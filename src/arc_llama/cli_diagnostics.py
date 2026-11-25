@@ -35,6 +35,7 @@ from arc_llama.platform_checks import (
     rebar_likely_enabled,
     user_in_groups,
 )
+from arc_llama.runtime import older_runtime_notice
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
 
 
@@ -382,6 +383,10 @@ def register_diagnostic_commands(
             console.print("    [dim]no config loaded[/dim]")
             report.add("llama_server", None, "No config loaded")
 
+        runtime_notice = older_runtime_notice(cfg.paths.llama_server) if cfg is not None else None
+        if runtime_notice:
+            report.add("llama_server_version", False, runtime_notice, severity="warn")
+
         # Mesa: old releases make Vulkan on Linux much slower (no-op on Windows).
         if cfg is not None and any(g.enabled and g.backend == Backend.VULKAN.value for g in cfg.gpus):
             mesa_warning = old_mesa_vulkan_warning(mesa_version())
@@ -448,6 +453,13 @@ def register_diagnostic_commands(
                 report.add(f"plugin_{entry['name']}", True, f"{entry['status']}{version}")
 
         # Summary of competitive-inference gates
+        if cfg is not None:
+            from arc_llama.update_notice import cached_notice
+
+            update = cached_notice(cfg)
+            if update:
+                console.print(f"\n  update: Arc Llama {update['latest']} available — {update['command']}")
+
         fails = report.failures
         warns = report.warnings
         console.print("\n  [bold]competitive-inference gates[/bold]")
