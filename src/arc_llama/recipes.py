@@ -69,6 +69,7 @@ class LaunchRecipe:
     n_gpu_layers: int = 999
     ctx: int = 8192
     parallel: int = 1
+    reasoning_budget: int | None = None
     cache_type_k: KVCacheType = KVCacheType.F16
     cache_type_v: KVCacheType = KVCacheType.F16
     rope_scaling: str | None = None
@@ -166,6 +167,8 @@ class LaunchRecipe:
             argv += ["--rope-scale", str(self.rope_scale)]
         if self.yarn_orig_ctx is not None:
             argv += ["--yarn-orig-ctx", str(self.yarn_orig_ctx)]
+        if self.reasoning_budget is not None:
+            argv += ["--reasoning-budget", str(self.reasoning_budget)]
         if self.threads is not None:
             argv += ["-t", str(self.threads)]
         if self.temp is not None:
@@ -552,6 +555,8 @@ def recipe_to_dict(recipe: LaunchRecipe) -> dict:
         d["rope_scale"] = recipe.rope_scale
     if recipe.yarn_orig_ctx is not None:
         d["yarn_orig_ctx"] = recipe.yarn_orig_ctx
+    if recipe.reasoning_budget is not None:
+        d["reasoning_budget"] = recipe.reasoning_budget
     if recipe.threads is not None:
         d["threads"] = recipe.threads
     if recipe.temp is not None:
