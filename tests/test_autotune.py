@@ -782,7 +782,7 @@ async def test_watchdog_recovery_lease_defers_tuning(cfg: Config, monkeypatch):
     from types import SimpleNamespace
 
     router = FakeRouter(cfg)
-    router.resources = SimpleNamespace(active_leases={"watchdog": 1})
+    router.resources = SimpleNamespace(exclusive_active=False, active_leases={"watchdog": 1})
     tuner = _make_tuner(cfg, router)
     calls = []
     monkeypatch.setattr(tuner, "_pick_candidate", lambda: calls.append("picked"))
