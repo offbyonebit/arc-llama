@@ -134,7 +134,7 @@ def register_model_commands(
     # ===========================================================================
 
     @cli.command("import")
-    @click.option("--from", "source", type=click.Choice(["ollama", "lmstudio"]), required=True)
+    @click.option("--from", "source", type=click.Choice(["ollama", "lmstudio"]), required=True, help="App to import models from.")
     @click.option("--root", type=click.Path(path_type=Path, exists=True, file_okay=False), default=None,
                   help="Override the other app's models folder.")
     @click.option("--dry-run", is_flag=True, help="List candidates without changing config or files.")
