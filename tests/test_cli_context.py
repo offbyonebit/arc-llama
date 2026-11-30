@@ -26,7 +26,7 @@ def context_config(tmp_path, monkeypatch):
                 port=18080,
                 gpu_pci_slot="gpu",
                 aliases=["demo-alias"],
-                recipe={"ctx": 8192, "cache_type_k": "q8_0", "parallel": 2},
+                recipe={"ctx": 8192, "cache_type_k": "q8_0", "cache_type_v": "q8_0", "parallel": 2},
             )
         ],
     )
