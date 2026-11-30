@@ -96,7 +96,7 @@ def test_bench_runs_on_the_loaded_model_and_prints_plain_text(monkeypatch, tmp_p
     cfg = _bench_config(tmp_path)
     monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
     monkeypatch.setattr("httpx.get", lambda *a, **k: _Health(["qwen-27b"]))
-    monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary: "b12243 (abc1234)")
+    monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary, **_: "b12243 (abc1234)")
     seen = {}
 
     async def fake_depths(url, model, depths, *, gen_tokens, headers=None):
@@ -147,7 +147,7 @@ def test_depth_commands_send_the_admin_token(monkeypatch, tmp_path, cli_runner, 
     cfg.server.admin_token = token
     monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
     monkeypatch.setattr("httpx.get", lambda *a, **k: _Health(["qwen-27b"]))
-    monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary: None)
+    monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary, **_: None)
     requests = []
 
     def respond(request):
@@ -208,5 +208,5 @@ def test_bench_backend_follows_the_models_own_runtime(tmp_path, monkeypatch):
     binary.write_bytes(b"")
     cfg.models[0].llama_server = str(binary)
     monkeypatch.setattr(launcher, "detect_backends", lambda path: {Backend.SYCL})
-    monkeypatch.setattr("arc_llama.benchmark.llama_cpp_build", lambda binary: None)
+    monkeypatch.setattr("arc_llama.benchmark.llama_cpp_build", lambda binary, **_: None)
     assert any(line.startswith("Backend: sycl on") for line in bench_lines(cfg, cfg.models[0].name, [], []))
