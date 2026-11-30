@@ -266,3 +266,19 @@ async def test_compatibility_probe_uses_the_launch_env_without_a_model_env(tmp_p
     result = await compat.assess_compatibility(cfg, {"name": "local"})
     assert probe.call_args.kwargs["env"] == {"FROM": "launch"}
     assert result["label"] == "SYCL runtime ABI mismatch"
+
+
+def test_build_probe_uses_configured_setvars(tmp_path, monkeypatch):
+    import arc_llama.platform_checks as checks
+    from arc_llama.benchmark import llama_cpp_build
+
+    configured = tmp_path / "oneapi-2026.2" / "setvars.sh"
+    configured.parent.mkdir()
+    configured.write_text("")
+    sources = []
+    monkeypatch.setattr(checks, "oneapi_setvars_path", lambda: tmp_path / "discovered-2026.1.sh")
+    monkeypatch.setattr(checks, "source_setvars", lambda path, *, force=False: sources.append(path) or {"X": "1"})
+    outputs = iter([SYMBOL_ERROR, "version: 1.0.0-dev (build 12395, commit abc1234)"])
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=next(outputs), stderr=""))
+    assert llama_cpp_build("llama-server", oneapi_setvars=str(configured)) == "b12395 (abc1234)"
+    assert sources == [configured]
