@@ -33,7 +33,7 @@ router.gguf_total_bytes = lambda path: weight_mb * 1_048_576
 out = []
 for vram in (8 * 1024, 10 * 1024, 12 * 1024):
     r = recipes.default_recipe(next(iter(Arch)), vram, weight_mb, f16_bytes_per_token=bpt)
-    m = ModelConfig("m", MODEL, 18080, "gpu", recipe={"ctx": r.ctx, "cache_type_k": r.cache_type_k.value})
+    m = ModelConfig("m", MODEL, 18080, "gpu", recipe={"ctx": r.ctx, "cache_type_k": r.cache_type_k.value, "cache_type_v": r.cache_type_v.value})
     need = router._estimate_model_vram_mb(m)
     out.append({"vram": vram, "ctx": r.ctx, "need": need})
 print(json.dumps({"margin": router._VRAM_SAFETY_MARGIN_MB, "rows": out}))
