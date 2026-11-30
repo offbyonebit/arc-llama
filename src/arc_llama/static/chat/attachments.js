@@ -134,7 +134,7 @@
     function start() {
       if (started) return;
       started = true;
-          if (ctx.pdfInput) ctx.pdfInput.accept = [".pdf", ...TEXT_EXTENSIONS, "text/plain", "application/pdf", "image/*"].join(",");
+          if (ctx.pdfInput) ctx.pdfInput.accept = [...new Set([...ctx.pdfInput.accept.split(",").filter(Boolean), ".pdf", ...TEXT_EXTENSIONS, "text/plain", "application/pdf", "image/*"])].join(",");
           ctx.input?.addEventListener("paste", (event) => {
             const images = Array.from(event.clipboardData?.items || [])
               .filter(item => item.kind === "file" && item.type.startsWith("image/"))
