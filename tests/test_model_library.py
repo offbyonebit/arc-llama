@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import importlib
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,19 +45,25 @@ def test_fit_badges() -> None:
     assert fit_badge(5000, None) == "unknown"
 
 
-def test_memory_need_reserves_windows_margin(monkeypatch) -> None:
-    import arc_llama.model_library as library
-
-    needs = {}
-    try:
-        for platform in ("linux", "win32"):
-            with monkeypatch.context() as patch:
-                patch.setattr(sys, "platform", platform)
-                importlib.reload(library)
-                needs[platform] = library.memory_need_mb(5000)
-    finally:
-        importlib.reload(library)
-    assert needs["win32"] - needs["linux"] == 512
+def test_memory_need_reserves_windows_margin() -> None:
+    # Reload in a throwaway interpreter. Reloading here would leave modules
+    # like onboarding holding the old classes and break later tests.
+    code = (
+        "import importlib, sys\n"
+        "import arc_llama.model_library as m\n"
+        "needs = []\n"
+        "for p in ('linux', 'win32'):\n"
+        "    sys.platform = p\n"
+        "    needs.append(importlib.reload(m).memory_need_mb(5000))\n"
+        "print(needs[1] - needs[0])\n"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([src, os.environ.get("PYTHONPATH", "")]))
+    res = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip().splitlines()[-1] == "512"
 
 
 def test_group_repo_files_folds_shards_and_flags_vision() -> None:
