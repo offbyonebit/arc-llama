@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,6 +45,27 @@ def test_fit_badges() -> None:
     assert fit_badge(5000, None) == "unknown"
 
 
+def test_memory_need_reserves_windows_margin() -> None:
+    # Reload in a throwaway interpreter. Reloading here would leave modules
+    # like onboarding holding the old classes and break later tests.
+    code = (
+        "import importlib, sys\n"
+        "import arc_llama.model_library as m\n"
+        "needs = []\n"
+        "for p in ('linux', 'win32'):\n"
+        "    sys.platform = p\n"
+        "    needs.append(importlib.reload(m).memory_need_mb(5000))\n"
+        "print(needs[1] - needs[0])\n"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([src, os.environ.get("PYTHONPATH", "")]))
+    res = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip().splitlines()[-1] == "512"
+
+
 def test_group_repo_files_folds_shards_and_flags_vision() -> None:
     files = [
         ("README.md", 10),
@@ -56,7 +80,8 @@ def test_group_repo_files_folds_shards_and_flags_vision() -> None:
     by_file = {o.file: o for o in options}
     assert set(by_file) == {"m-Q4_K_M.gguf", "Q8/m-Q8_0-00001-of-00002.gguf", "m-F32.gguf"}
     split = by_file["Q8/m-Q8_0-00001-of-00002.gguf"]
-    assert split.shards == 2 and split.size_mb == 20 * 1024 and split.fit == "fits"
+    assert split.shards == 2 and split.size_mb == 20 * 1024
+    assert split.fit == ("tight" if sys.platform == "win32" else "fits")
     assert by_file["m-Q4_K_M.gguf"].fit == "fits"
     assert by_file["m-F32.gguf"].fit == "unknown"
     assert [o.file for o in options][0] == "m-F32.gguf"  # sorted by size, unknown first
