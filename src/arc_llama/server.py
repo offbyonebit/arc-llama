@@ -2492,6 +2492,8 @@ def create_app(
 
         c: Config = request.app.state.cfg
         rt: Router = request.app.state.router
+        # scan_paths may have been edited since startup; walk what the file says now.
+        c.refresh_paths_from_disk(config_path or default_config_path())
         try:
             found = discover_ggufs(c)
             added = register_discovered(c, found)
