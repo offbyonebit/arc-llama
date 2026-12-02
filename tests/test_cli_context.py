@@ -8,9 +8,15 @@ import pytest
 from click.testing import CliRunner
 from helpers import FakeTensor, FakeTensorReader
 
+from arc_llama import router
 from arc_llama.cli import cli
 from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes, suggest_ctx
+
+
+def _expected_vram_mb() -> int:
+    """The fixture model's estimate: 1041 MiB plus the platform's safety margin."""
+    return 1041 + router._VRAM_SAFETY_MARGIN_MB
 
 
 @pytest.fixture
@@ -73,7 +79,7 @@ def test_context_metadata_text(context_config, monkeypatch):
     assert "KV per token (q8_0): 34 KiB" in result.output
     assert "Configured context: 8192; KV type: q8_0" in result.output
     assert "KV at configured context: 272 MiB" in result.output
-    assert "VRAM estimate: 1297 MiB" in result.output
+    assert f"VRAM estimate: {_expected_vram_mb()} MiB" in result.output
     assert "Card VRAM: 8192 MiB" in result.output
     assert "Largest context that fits (q8_0, estimate): 32768" in result.output
     assert "Largest context that fits (q4_0, estimate): 32768" in result.output
@@ -106,7 +112,7 @@ def test_context_json_fields_and_fit_inputs(context_config, monkeypatch):
         kv.value: estimate_kv_bytes(1, kv, f16_bytes_per_token=65536) / 1024
         for kv in (KVCacheType.F16, KVCacheType.Q8_0, KVCacheType.Q4_0)
     }
-    assert report["estimated_vram_mb"] == 1297
+    assert report["estimated_vram_mb"] == _expected_vram_mb()
     assert report["n_cpu_moe"] == report["weights_offloaded_mib"] == 0
     assert report["estimated_max_ctx"] == {"q8_0": 32768, "q4_0": 32768}
     assert fit.call_count == 2
@@ -167,7 +173,7 @@ def test_context_unknown_vram_skips_fit(context_config, monkeypatch, missing_gpu
     result = invoke_context(context_config, monkeypatch, "demo", "--json")
 
     assert text.exit_code == result.exit_code == 0
-    assert "VRAM estimate: 1297 MiB" in text.output
+    assert f"VRAM estimate: {_expected_vram_mb()} MiB" in text.output
     assert "Card VRAM: unknown" in text.output
     assert "Largest context" not in text.output
     report = json.loads(result.output)
@@ -290,7 +296,7 @@ def test_context_recipe_offload_and_explicit_zero(moe_context_config, monkeypatc
     assert report["n_cpu_moe"] == 2
     assert report["weights_offloaded_mib"] == 4096
     assert overridden["n_cpu_moe"] == overridden["weights_offloaded_mib"] == 0
-    assert overridden["estimated_vram_mb"] == 1297
+    assert overridden["estimated_vram_mb"] == _expected_vram_mb()
     assert report["estimated_max_ctx"]["q8_0"] > overridden["estimated_max_ctx"]["q8_0"]
 
 
