@@ -202,7 +202,7 @@ curl http://127.0.0.1:11437/v1/chat/completions \
 
 ### Updating llama.cpp safely
 
-New portable installs default to llama.cpp **b12243**.
+New portable installs default to llama.cpp **b12986**.
 `arc-llama runtime update` installs the newest llama.cpp release beside your
 current one and switches only after it passes two checks: its flags cover
 every recipe you have registered, and a canary launch of your smallest model
