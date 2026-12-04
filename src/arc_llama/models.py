@@ -26,7 +26,7 @@ from arc_llama.config import (
 )
 from arc_llama.gguf_meta import (
     gguf_shards,
-    gguf_total_bytes,
+    gguf_weight_bytes,
     has_mtp_heads,
     is_hybrid_ssm,
     is_moe,
@@ -177,7 +177,7 @@ def add_local_model(
     recipe = default_recipe(
         arch=arch,
         vram_mb=gpu.vram_mb or 8192,
-        model_file_mb=gguf_total_bytes(p) // (1024 * 1024),
+        model_file_mb=gguf_weight_bytes(p) // (1024 * 1024),
         kv_class=kv_class,
         backend=backend,
         trained_ctx=trained_ctx,
@@ -732,7 +732,7 @@ def register_discovered(
         recipe = default_recipe(
             arch=arch,
             vram_mb=gpu.vram_mb or 8192,
-            model_file_mb=gguf_total_bytes(rp) // (1024 * 1024),
+            model_file_mb=gguf_weight_bytes(rp) // (1024 * 1024),
             kv_class=kv_class,
             backend=backend,
             trained_ctx=trained_ctx,

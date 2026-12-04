@@ -47,6 +47,7 @@ _KV_METADATA_SUFFIXES = (
     "attention.sliding_window",
     "attention.recurrent_layers",
     "full_attention_interval",
+    "embedding_length_per_layer_input",  # marks per-layer input embeddings
 )
 
 
@@ -813,7 +814,11 @@ def override_tensor_saved_bytes(table: dict[str, int], patterns: list[str]) -> i
             compiled.append(re.compile(pat))
         except re.error as exc:
             raise ValueError(f"invalid override-tensor regex {pat!r}: {exc}") from exc
-    return sum(nbytes for name, nbytes in table.items() if any(c.search(name) for c in compiled))
+    return sum(
+        nbytes
+        for name, nbytes in table.items()
+        if not _is_host_only_tensor(name) and any(c.search(name) for c in compiled)
+    )
 
 
 def validate_override_patterns(
@@ -964,6 +969,23 @@ def missing_shards(path: Path | str) -> list[Path]:
     return [shard for shard in gguf_shards(path) if not shard.exists()]
 
 
+# llama.cpp keeps input-layer tensors in host memory whatever -ngl says
+# (llama-model.cpp sets dev_input to the CPU). per_layer_token_embd is one of
+# them: small in Gemma 3n, but an 11 GB table in Qwen4-35B-A3B, so it must not
+# count as VRAM. The token_embd input tensor is still counted, as before.
+def _is_host_only_tensor(name: str) -> bool:
+    return name.startswith("per_layer_token_embd.")
+
+
+def gguf_weight_bytes(path: Path | str) -> int:
+    """Weight bytes llama.cpp puts on the GPU: the file size, or the tensor
+    scan for models with per-layer input embeddings that stay in host RAM."""
+    total = gguf_total_bytes(path)
+    if read_gguf_meta(path).get("embedding_length_per_layer_input"):
+        total = estimate_weight_vram_bytes(path) or total
+    return total
+
+
 def gguf_total_bytes(path: Path | str) -> int:
     """Combined size of every present shard (the file size for single files)."""
     total = 0
@@ -1019,9 +1041,11 @@ def _scan_weight_tensors(path: Path | str) -> tuple[int, dict[int, int]] | None:
     expert_by_layer: dict[int, int] = {}
     unmatched_expert_names: list[str] = []
     for tensor in tensors:
+        name = getattr(tensor, "name", "") or ""
+        if _is_host_only_tensor(name):
+            continue
         nbytes = _tensor_vram_bytes(tensor)
         total += nbytes
-        name = getattr(tensor, "name", "") or ""
         layer = _expert_tensor_layer(name)
         if layer is not None:
             expert_by_layer[layer] = expert_by_layer.get(layer, 0) + nbytes
