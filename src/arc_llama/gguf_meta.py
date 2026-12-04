@@ -45,6 +45,8 @@ _KV_METADATA_SUFFIXES = (
     "attention.key_length",
     "attention.value_length",
     "attention.sliding_window",
+    "attention.recurrent_layers",
+    "full_attention_interval",
 )
 
 
@@ -459,12 +461,18 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
     key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
     value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
 
+    # Hybrids such as qwen4exp keep a scalar KV-head count but allocate KV only
+    # on their full-attention layers.
+    recurrent = _per_layer_values(meta.get("attention.recurrent_layers"), layers)
+    interval = meta.get("full_attention_interval")
+    if recurrent is None and isinstance(interval, int) and interval > 1:
+        recurrent = [int((layer + 1) % interval != 0) for layer in range(layers)]
     total_elements = 0
     for layer in range(layers):
         n_kv = kv_heads[layer]
         if n_kv < 0:
             return None
-        if n_kv == 0:
+        if n_kv == 0 or (recurrent is not None and recurrent[layer]):
             # Hybrid recurrent layers have no token-growing KV allocation.
             continue
         key_length = key_lengths[layer] if key_lengths is not None else None

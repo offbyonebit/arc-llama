@@ -223,6 +223,17 @@ class TestKvBytesPerToken:
         )
         assert result == 2 * 8 * (64 + 64) * 2
 
+    @pytest.mark.parametrize(
+        "layout",
+        [{"attention.recurrent_layers": [1, 1, 1, 0, 1, 1, 1, 0]}, {"full_attention_interval": 4}],
+        ids=["recurrent-layers", "full-attention-interval"],
+    )
+    def test_scalar_heads_count_only_full_attention_layers(self, tmp_path, monkeypatch, layout):
+        # qwen4exp: one scalar KV-head count, KV only on every fourth layer.
+        meta = {"architecture": "qwen4exp", "block_count": 8, "attention.head_count_kv": 2,
+                "attention.key_length": 256, "attention.value_length": 256, **layout}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 2 * 2 * (256 + 256) * 2
+
     def test_explicit_key_and_value_lengths_win(self, tmp_path, monkeypatch):
         result = self._estimate(
             tmp_path,
