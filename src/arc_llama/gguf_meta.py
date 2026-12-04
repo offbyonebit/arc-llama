@@ -45,6 +45,9 @@ _KV_METADATA_SUFFIXES = (
     "attention.key_length",
     "attention.value_length",
     "attention.sliding_window",
+    "attention.recurrent_layers",
+    "full_attention_interval",
+    "embedding_length_per_layer_input",  # marks per-layer input embeddings
 )
 
 
@@ -459,12 +462,18 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
     key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
     value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
 
+    # Hybrids such as qwen4exp keep a scalar KV-head count but allocate KV only
+    # on their full-attention layers.
+    recurrent = _per_layer_values(meta.get("attention.recurrent_layers"), layers)
+    interval = meta.get("full_attention_interval")
+    if recurrent is None and isinstance(interval, int) and interval > 1:
+        recurrent = [int((layer + 1) % interval != 0) for layer in range(layers)]
     total_elements = 0
     for layer in range(layers):
         n_kv = kv_heads[layer]
         if n_kv < 0:
             return None
-        if n_kv == 0:
+        if n_kv == 0 or (recurrent is not None and recurrent[layer]):
             # Hybrid recurrent layers have no token-growing KV allocation.
             continue
         key_length = key_lengths[layer] if key_lengths is not None else None
@@ -805,7 +814,11 @@ def override_tensor_saved_bytes(table: dict[str, int], patterns: list[str]) -> i
             compiled.append(re.compile(pat))
         except re.error as exc:
             raise ValueError(f"invalid override-tensor regex {pat!r}: {exc}") from exc
-    return sum(nbytes for name, nbytes in table.items() if any(c.search(name) for c in compiled))
+    return sum(
+        nbytes
+        for name, nbytes in table.items()
+        if not _is_host_only_tensor(name) and any(c.search(name) for c in compiled)
+    )
 
 
 def validate_override_patterns(
@@ -956,6 +969,23 @@ def missing_shards(path: Path | str) -> list[Path]:
     return [shard for shard in gguf_shards(path) if not shard.exists()]
 
 
+# llama.cpp keeps input-layer tensors in host memory whatever -ngl says
+# (llama-model.cpp sets dev_input to the CPU). per_layer_token_embd is one of
+# them: small in Gemma 3n, but an 11 GB table in Qwen4-35B-A3B, so it must not
+# count as VRAM. The token_embd input tensor is still counted, as before.
+def _is_host_only_tensor(name: str) -> bool:
+    return name.startswith("per_layer_token_embd.")
+
+
+def gguf_weight_bytes(path: Path | str) -> int:
+    """Weight bytes llama.cpp puts on the GPU: the file size, or the tensor
+    scan for models with per-layer input embeddings that stay in host RAM."""
+    total = gguf_total_bytes(path)
+    if read_gguf_meta(path).get("embedding_length_per_layer_input"):
+        total = estimate_weight_vram_bytes(path) or total
+    return total
+
+
 def gguf_total_bytes(path: Path | str) -> int:
     """Combined size of every present shard (the file size for single files)."""
     total = 0
@@ -1011,9 +1041,11 @@ def _scan_weight_tensors(path: Path | str) -> tuple[int, dict[int, int]] | None:
     expert_by_layer: dict[int, int] = {}
     unmatched_expert_names: list[str] = []
     for tensor in tensors:
+        name = getattr(tensor, "name", "") or ""
+        if _is_host_only_tensor(name):
+            continue
         nbytes = _tensor_vram_bytes(tensor)
         total += nbytes
-        name = getattr(tensor, "name", "") or ""
         layer = _expert_tensor_layer(name)
         if layer is not None:
             expert_by_layer[layer] = expert_by_layer.get(layer, 0) + nbytes

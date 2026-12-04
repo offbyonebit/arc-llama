@@ -19,15 +19,18 @@ from arc_llama.gguf_meta import (
     expert_count,
     expert_tensor_bytes_by_layer,
     gguf,
+    gguf_weight_bytes,
     has_mtp_heads,
     is_hybrid_ssm,
     is_moe,
     kv_bytes_per_token_f16,
     mtp_info,
+    override_tensor_saved_bytes,
     read_gguf_meta,
     scan_weight_tensors,
     tokenizer_fingerprint,
     trained_context_length,
+    validate_override_patterns,
 )
 
 
@@ -222,6 +225,17 @@ class TestKvBytesPerToken:
             },
         )
         assert result == 2 * 8 * (64 + 64) * 2
+
+    @pytest.mark.parametrize(
+        "layout",
+        [{"attention.recurrent_layers": [1, 1, 1, 0, 1, 1, 1, 0]}, {"full_attention_interval": 4}],
+        ids=["recurrent-layers", "full-attention-interval"],
+    )
+    def test_scalar_heads_count_only_full_attention_layers(self, tmp_path, monkeypatch, layout):
+        # qwen4exp: one scalar KV-head count, KV only on every fourth layer.
+        meta = {"architecture": "qwen4exp", "block_count": 8, "attention.head_count_kv": 2,
+                "attention.key_length": 256, "attention.value_length": 256, **layout}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 2 * 2 * (256 + 256) * 2
 
     def test_explicit_key_and_value_lengths_win(self, tmp_path, monkeypatch):
         result = self._estimate(
@@ -428,6 +442,37 @@ def _fused_moe_tensors() -> list[_FakeTensor]:
         _FakeTensor("blk.0.ffn_gate_inp.weight", 30),  # router: excluded
         _FakeTensor("blk.0.ffn_up_shexp.weight", 60),  # shared expert: excluded
     ]
+
+
+class TestHostOnlyInputTensors:
+    """llama.cpp keeps per_layer_token_embd in host RAM; in Qwen4-35B-A3B it is 11 GB."""
+
+    TENSORS = [
+        _FakeTensor("token_embd.weight", 1000),
+        _FakeTensor("per_layer_token_embd.weight", 50_000),
+        _FakeTensor("blk.0.ffn_up_exps.weight", 300),
+    ]
+
+    def test_scan_leaves_the_table_out(self, tmp_path, monkeypatch):
+        f = tmp_path / "qwen4.gguf"
+        f.write_bytes(b"x")
+        _patch_reader(monkeypatch, self.TENSORS, arch="qwen4exp")
+        assert scan_weight_tensors(f) == (1300, {0: 300})
+
+    def test_an_old_override_for_it_is_valid_but_saves_nothing(self):
+        table = {t.name: t.n_bytes for t in self.TENSORS}
+        assert validate_override_patterns(table, ["per_layer_token_embd"]) == (True, "")
+        assert override_tensor_saved_bytes(table, ["per_layer_token_embd"]) == 0
+
+    def test_weight_bytes_scan_only_models_with_per_layer_inputs(self, tmp_path, monkeypatch):
+        f = tmp_path / "qwen4.gguf"
+        f.write_bytes(b"x" * 64_000)
+        _patch_reader(monkeypatch, self.TENSORS, arch="qwen4exp")
+        assert gguf_weight_bytes(f) == 64_000
+        monkeypatch.setattr(
+            "arc_llama.gguf_meta.read_gguf_meta", lambda _p: {"embedding_length_per_layer_input": 128}
+        )
+        assert gguf_weight_bytes(f) == 1300
 
 
 class TestFusedExpertProjections:
