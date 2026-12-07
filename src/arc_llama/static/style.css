@@ -301,3 +301,5 @@ footer.error .status-dot { background: var(--red); }
 /* A package update is informational; it never blocks the model controls. */
 .update-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border); border-radius: 6px; }
 .update-notice[hidden] { display: none; }
+.runtime-confirm { margin-block: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; }
+.runtime-confirm[hidden], #runtime-rollback[hidden] { display: none; }
