@@ -23,15 +23,65 @@ from arc_llama.gguf_meta import (
     has_mtp_heads,
     is_hybrid_ssm,
     is_moe,
+    kv_bytes_f16_at_ctx,
     kv_bytes_per_token_f16,
+    max_layer_kv_bytes_f16_per_token,
+    mtp_draft_kv_bytes,
     mtp_info,
     override_tensor_saved_bytes,
     read_gguf_meta,
+    recurrent_state_bytes,
     scan_weight_tensors,
     tokenizer_fingerprint,
     trained_context_length,
     validate_override_patterns,
 )
+from arc_llama.recipes import KVCacheType, estimate_kv_bytes
+
+
+@pytest.fixture
+def ornith_kv_gguf(tmp_path):
+    path = tmp_path / "ornith-shaped.gguf"
+    writer = gguf.GGUFWriter(str(path), "qwen35moe")
+    writer.add_block_count(40)
+    writer.add_uint32("qwen35moe.full_attention_interval", 4)
+    writer.add_array("qwen35moe.attention.head_count_kv", [2 if (i + 1) % 4 == 0 else 0 for i in range(40)])
+    writer.add_key_length(256)
+    writer.add_value_length(256)
+    writer.add_context_length(262144)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return path
+
+
+def test_ornith_kv_geometry(ornith_kv_gguf):
+    # Ten attention layers; DeltaNet layers contribute no token-growing KV.
+    per_token = kv_bytes_per_token_f16(ornith_kv_gguf)
+    assert per_token == 20480
+    assert estimate_kv_bytes(262144, KVCacheType.F16, "default", per_token) == 5_368_709_120
+
+
+def test_ornith_q8_kv_at_trained_context(ornith_kv_gguf):
+    per_token = kv_bytes_per_token_f16(ornith_kv_gguf)
+    total = estimate_kv_bytes(262144, KVCacheType.Q8_0, "default", per_token)
+    assert total == 2_852_126_720  # 20480 * (34 / 64) * 262144.
+    assert total // 1_048_576 == 2720
+
+
+def test_ornith_q4_kv_uses_branch_multiplier(ornith_kv_gguf):
+    # Probe the active table at an exactly representable 64 f16 bytes. Do not
+    # freeze this branch's older Q4 multiplier when PR 151 corrects it.
+    table_q4_bytes = estimate_kv_bytes(1, KVCacheType.Q4_0, f16_bytes_per_token=64)
+    per_token = kv_bytes_per_token_f16(ornith_kv_gguf)
+    assert estimate_kv_bytes(262144, KVCacheType.Q4_0, "default", per_token) == (
+        262144 * 20480 * table_q4_bytes // 64
+    )
+
+
+def test_ornith_trained_context(ornith_kv_gguf):
+    assert trained_context_length(ornith_kv_gguf) == 262144
 
 
 # Metadata fields and tensor tables use separate reader doubles.
@@ -43,6 +93,51 @@ class _FakeFieldReader:
         if key not in self._fields:
             return None
         return _FakeField(self._fields[key])
+
+
+class TestMtpDraftKvBytes:
+    def _write(self, tmp_path, arch="qwen35", nextn=1, layers=65):
+        path = tmp_path / "mtp-kv.gguf"
+        writer = gguf.GGUFWriter(str(path), arch)
+        for key, value in {
+            "block_count": layers, "nextn_predict_layers": nextn,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 256, "attention.value_length": 256,
+        }.items():
+            writer.add_uint32(f"{arch}.{key}", value)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        return path
+
+    @pytest.mark.parametrize("nextn, per_token", [(1, 4096), (0, 0)])
+    def test_embedded_heads_from_real_metadata(self, tmp_path, nextn, per_token):
+        path = self._write(tmp_path, nextn=nextn)
+        assert mtp_draft_kv_bytes(path, 131072) == 131072 * per_token
+
+    @pytest.mark.parametrize("arch", ["qwen35_mtp", "qwen35moe_mtp"])
+    def test_sidecar_uses_all_layers(self, tmp_path, arch):
+        path = self._write(tmp_path, arch=arch, nextn=0, layers=2)
+        assert mtp_draft_kv_bytes(path, 32768) == 32768 * 2 * 4096
+
+    def test_only_last_layers_use_per_layer_geometry(self, tmp_path, monkeypatch):
+        path = self._write(tmp_path)
+        monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+            "architecture": "qwen35", "block_count": 4, "nextn_predict_layers": 2,
+            "attention.head_count_kv": [8, 8, 2, 4],
+            "attention.key_length": [128, 128, 256, 256],
+            "attention.value_length": [128, 128, 256, 256],
+        })
+        assert mtp_draft_kv_bytes(path, 32768) == 32768 * (2048 + 4096)
+
+    def test_unreadable_or_incomplete_metadata(self, tmp_path, monkeypatch):
+        path = tmp_path / "missing.gguf"
+        assert mtp_draft_kv_bytes(path, 32768) is None
+        monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+            "architecture": "qwen35", "block_count": 65, "nextn_predict_layers": 1,
+        })
+        assert mtp_draft_kv_bytes(path, 32768) is None
 
 
 class TestReadGgufMetaExpertCountKeys:
@@ -126,6 +221,69 @@ class TestReadGgufMetaExpertCountKeys:
         assert "expert_count" not in meta
 
 
+class TestRecurrentStateBytes:
+    def _meta(self):
+        return {
+            "architecture": "qwen35moe", "block_count": 40,
+            "ssm.conv_kernel": 4, "ssm.inner_size": 4096,
+            "ssm.state_size": 128, "ssm.group_count": 16,
+        }
+
+    def _estimate(self, tmp_path, monkeypatch, meta, n_seq=1):
+        path = tmp_path / "recurrent.gguf"
+        path.write_bytes(b"GGUF")
+        monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: meta)
+        return recurrent_state_bytes(path, n_seq)
+
+    def test_qwen35moe_state_geometry(self, tmp_path, monkeypatch):
+        # 30 recurrent layers. R=(4-1)*(4096+2*16*128)=24576 f32 elements;
+        # S=128*4096=524288. Default rollback=0: one row per sequence.
+        # 30*(24576+524288)*4 = 65863680 bytes = 62.8125 MiB.
+        one = self._estimate(tmp_path, monkeypatch, self._meta())
+        assert one == 65863680
+        assert self._estimate(tmp_path, monkeypatch, self._meta(), n_seq=2) == 2 * one
+        # Public 35B-A3B load log: four sequences, R=11.25 + S=240 MiB.
+        assert self._estimate(tmp_path, monkeypatch, self._meta(), n_seq=4) == 251.25 * 1024**2
+
+    def test_reads_ssm_geometry_from_gguf(self, tmp_path):
+        path = tmp_path / "ssm-metadata.gguf"
+        writer = gguf.GGUFWriter(str(path), "qwen35moe")
+        for key, value in self._meta().items():
+            if key != "architecture":
+                writer.add_uint32(f"qwen35moe.{key}", value)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        assert recurrent_state_bytes(path) == 65863680
+
+    @pytest.mark.parametrize("arch", ["qwen35", "qwen35moe", "qwen3next"])
+    def test_array_overrides_interval_and_excludes_mtp(self, tmp_path, monkeypatch, arch):
+        meta = {**self._meta(), "architecture": arch, "block_count": 9,
+                "nextn_predict_layers": 1, "full_attention_interval": 1,
+                "attention.recurrent_layers": [True, False] * 4 + [True]}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 4 * (24576 + 524288) * 4
+
+    def test_interval_layout_excludes_mtp(self, tmp_path, monkeypatch):
+        meta = {**self._meta(), "block_count": 41, "nextn_predict_layers": 1}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 65863680
+
+    def test_qwen35_27b_geometry(self, tmp_path, monkeypatch):
+        meta = {**self._meta(), "architecture": "qwen35", "block_count": 64,
+                "ssm.inner_size": 6144}
+        # 48 * (30720 conv + 786432 delta elements) * 4 = 149.625 MiB.
+        assert self._estimate(tmp_path, monkeypatch, meta) == 149.625 * 1024**2
+
+    @pytest.mark.parametrize("key", ["ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count"])
+    def test_missing_ssm_key_falls_back(self, tmp_path, monkeypatch, key):
+        meta = self._meta()
+        del meta[key]
+        assert self._estimate(tmp_path, monkeypatch, meta) is None
+
+    def test_other_architecture_is_unsupported(self, tmp_path, monkeypatch):
+        assert self._estimate(tmp_path, monkeypatch, {**self._meta(), "architecture": "llama"}) is None
+
+
 class TestTokenizerFingerprint:
     def _fingerprint(
         self,
@@ -187,9 +345,48 @@ class TestReadGgufMeta:
         assert meta["nextn_predict_layers"] == 1
         assert meta["block_count"] == 65
 
+    def test_reads_hybrid_attention_metadata_and_bool_array(self, tmp_path):
+        path = tmp_path / "hybrid.gguf"
+        writer = gguf.GGUFWriter(str(path), "qwen35")
+        writer.add_uint32("qwen35.full_attention_interval", 4)
+        writer.add_uint32("qwen35.nextn_predict_layers", 1)
+        writer.add_array("qwen35.attention.recurrent_layers", [True, False])
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+        meta = read_gguf_meta(path)
+        assert meta["full_attention_interval"] == 4
+        assert meta["nextn_predict_layers"] == 1
+        assert meta["attention.recurrent_layers"] == [1, 0]
+
     def test_missing_file_returns_empty(self):
         meta = read_gguf_meta("/nonexistent/file.gguf")
         assert meta == {}
+
+    @pytest.mark.parametrize("pattern", [2, [True, False]])
+    def test_reads_swa_metadata(self, tmp_path, pattern):
+        path = tmp_path / "swa.gguf"
+        writer = gguf.GGUFWriter(str(path), "gemma4")
+        key = "gemma4.attention.sliding_window_pattern"
+        if isinstance(pattern, list):
+            writer.add_array(key, pattern)
+        else:
+            writer.add_uint32(key, pattern)
+        writer.add_uint32("gemma4.attention.key_length_swa", 256)
+        writer.add_uint32("gemma4.attention.value_length_swa", 128)
+        writer.add_uint32("gemma4.attention.shared_kv_layers", 1)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+        meta = read_gguf_meta(path)
+        assert meta["attention.sliding_window_pattern"] == pattern
+        assert meta["attention.key_length_swa"] == 256
+        assert meta["attention.value_length_swa"] == 128
+        assert meta["attention.shared_kv_layers"] == 1
 
 
 class TestKvBytesPerToken:
@@ -198,6 +395,39 @@ class TestKvBytesPerToken:
         path.write_bytes(b"GGUF")
         monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: meta)
         return kv_bytes_per_token_f16(path)
+
+    def test_max_attention_layer_f16_geometry(self, tmp_path):
+        path = tmp_path / "qwen35moe.gguf"
+        writer = gguf.GGUFWriter(str(path), "qwen35moe")
+        writer.add_block_count(40)
+        writer.add_head_count_kv(2)
+        writer.add_key_length(256)
+        writer.add_value_length(256)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        assert max_layer_kv_bytes_f16_per_token(path) == 2048
+
+    def test_max_attention_layer_skips_recurrent_and_mtp(self, monkeypatch):
+        monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+            "architecture": "qwen35moe", "block_count": 4, "nextn_predict_layers": 1,
+            "attention.recurrent_layers": [True, False, False, False],
+            "attention.head_count_kv": [99, 1, 2, 99],
+            "attention.key_length": [256, 128, 256, 256],
+            "attention.value_length": [256, 128, 256, 256],
+        })
+        assert max_layer_kv_bytes_f16_per_token("synthetic.gguf") == 2048
+
+    def test_max_attention_layer_uses_derived_head_dimensions(self, monkeypatch):
+        monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+            "block_count": 2, "attention.head_count_kv": [1, 2],
+            "attention.head_count": 8, "embedding_length": 2048,
+        })
+        assert max_layer_kv_bytes_f16_per_token("synthetic.gguf") == 2048
+
+    def test_max_attention_layer_unknown_metadata(self):
+        assert max_layer_kv_bytes_f16_per_token("/nonexistent.gguf") is None
 
     def test_scalar_transformer_geometry(self, tmp_path, monkeypatch):
         # 32 layers × 8 KV heads × (128 K + 128 V) × 2-byte f16.
@@ -264,7 +494,7 @@ class TestKvBytesPerToken:
         )
         assert result is None
 
-    def test_qwen35_scalar_heads_use_hybrid_fallback(self, tmp_path, monkeypatch):
+    def test_qwen35_scalar_heads_count_only_full_attention(self, tmp_path, monkeypatch):
         result = self._estimate(
             tmp_path,
             monkeypatch,
@@ -278,10 +508,218 @@ class TestKvBytesPerToken:
                 "attention.value_length": 256,
             },
         )
-        assert result is None
+        assert result == 65536
+
+    def test_qwen35moe_default_attention_interval(self, tmp_path, monkeypatch):
+        assert (
+            self._estimate(
+                tmp_path,
+                monkeypatch,
+                {
+                    "architecture": "qwen35moe",
+                    "block_count": 40,
+                    "attention.head_count_kv": 2,
+                    "attention.key_length": 256,
+                    "attention.value_length": 256,
+                },
+            )
+            == 20480
+        )
+
+    def test_qwen35_excludes_mtp_layers(self, tmp_path, monkeypatch):
+        assert (
+            self._estimate(
+                tmp_path,
+                monkeypatch,
+                {
+                    "architecture": "qwen35",
+                    "block_count": 65,
+                    "nextn_predict_layers": 1,
+                    "attention.head_count_kv": 4,
+                    "full_attention_interval": 4,
+                    "attention.key_length": 256,
+                    "attention.value_length": 256,
+                },
+            )
+            == 65536
+        )
+
+    @pytest.mark.parametrize("architecture", ["qwen35", "qwen35moe", "qwen3next"])
+    def test_recurrent_array_overrides_interval(self, tmp_path, monkeypatch, architecture):
+        assert (
+            self._estimate(
+                tmp_path,
+                monkeypatch,
+                {
+                    "architecture": architecture,
+                    "block_count": 8,
+                    "full_attention_interval": 1,
+                    "attention.recurrent_layers": [True] * 6 + [False, False],
+                    "attention.head_count_kv": 2,
+                    "attention.key_length": 256,
+                    "attention.value_length": 256,
+                },
+            )
+            == 4096
+        )
+
+    def test_mtp_attention_layer_is_excluded(self, tmp_path, monkeypatch):
+        assert (
+            self._estimate(
+                tmp_path,
+                monkeypatch,
+                {
+                    "architecture": "qwen3next",
+                    "block_count": 8,
+                    "nextn_predict_layers": 1,
+                    "attention.recurrent_layers": [True] * 6 + [False, False],
+                    "attention.head_count_kv": [0] * 6 + [2, 4],
+                    "attention.key_length": 256,
+                    "attention.value_length": 256,
+                },
+            )
+            == 2048
+        )
+
+    @pytest.mark.parametrize("missing", ["attention.key_length", "attention.value_length"])
+    def test_hybrid_requires_explicit_head_lengths(self, tmp_path, monkeypatch, missing):
+        meta = {
+            "architecture": "qwen35",
+            "block_count": 8,
+            "embedding_length": 2048,
+            "attention.head_count": 16,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 256,
+            "attention.value_length": 256,
+        }
+        del meta[missing]
+        assert self._estimate(tmp_path, monkeypatch, meta) is None
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"full_attention_interval": 0},
+            {"attention.recurrent_layers": [True]},
+            {"nextn_predict_layers": 9},
+        ],
+    )
+    def test_invalid_hybrid_layer_metadata_falls_back(self, tmp_path, monkeypatch, overrides):
+        assert (
+            self._estimate(
+                tmp_path,
+                monkeypatch,
+                {
+                    "architecture": "qwen35",
+                    "block_count": 8,
+                    "attention.head_count_kv": 4,
+                    "attention.key_length": 256,
+                    "attention.value_length": 256,
+                    **overrides,
+                },
+            )
+            is None
+        )
 
     def test_incomplete_geometry_uses_family_fallback(self, tmp_path, monkeypatch):
         assert self._estimate(tmp_path, monkeypatch, {"block_count": 32}) is None
+
+
+class TestKvBytesAtContext:
+    def _estimate(self, tmp_path, monkeypatch, meta, ctx=32768, n_ubatch=512, n_seq=1):
+        path = tmp_path / "swa-model.gguf"
+        path.write_bytes(b"GGUF")
+        monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: meta)
+        return kv_bytes_f16_at_ctx(path, ctx, n_ubatch, n_seq)
+
+    def _gemma3(self):
+        return {
+            "architecture": "gemma3", "block_count": 34,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 256, "attention.value_length": 256,
+            "attention.sliding_window": 1024,
+        }
+
+    def test_gemma3_default_pattern(self, tmp_path, monkeypatch):
+        assert self._estimate(tmp_path, monkeypatch, self._gemma3()) == 814 * 1024**2
+
+    def test_gemma4_per_layer_heads_and_swa_dimensions(self, tmp_path, monkeypatch):
+        pattern = [i % 6 != 5 for i in range(30)]
+        meta = {
+            "architecture": "gemma4", "block_count": 30,
+            "attention.sliding_window_pattern": pattern,
+            "attention.head_count_kv": [8 if swa else 2 for swa in pattern],
+            "attention.key_length": 512, "attention.value_length": 512,
+            "attention.key_length_swa": 256, "attention.value_length_swa": 256,
+            "attention.sliding_window": 1024,
+        }
+        assert self._estimate(tmp_path, monkeypatch, meta) == 940 * 1024**2
+
+    def test_gemma4_swa_window_is_per_parallel_sequence(self, tmp_path, monkeypatch):
+        # B60, b12243: -c 32768 -ub 4096 --parallel 2 allocated 2 x 5120 SWA
+        # cells (2000 MiB) plus 640 MiB of full-attention KV.
+        pattern = [i % 6 != 5 for i in range(30)]
+        meta = {
+            "architecture": "gemma4", "block_count": 30,
+            "attention.sliding_window_pattern": pattern,
+            "attention.head_count_kv": [8 if swa else 2 for swa in pattern],
+            "attention.key_length": 512, "attention.value_length": 512,
+            "attention.key_length_swa": 256, "attention.value_length_swa": 256,
+            "attention.sliding_window": 1024,
+        }
+        assert self._estimate(tmp_path, monkeypatch, meta, n_ubatch=4096) == 1640 * 1024**2
+        assert self._estimate(tmp_path, monkeypatch, meta, n_ubatch=4096, n_seq=2) == (
+            2640 * 1024**2
+        )
+
+    def test_gpt_oss_default_pattern(self, tmp_path, monkeypatch):
+        meta = {
+            "architecture": "gpt-oss", "block_count": 24,
+            "attention.head_count_kv": 8,
+            "attention.key_length": 64, "attention.value_length": 64,
+            "attention.sliding_window": 128,
+        }
+        assert self._estimate(tmp_path, monkeypatch, meta) == 786 * 1024**2
+
+    def test_small_context_caps_swa_before_padding(self, tmp_path, monkeypatch):
+        assert self._estimate(tmp_path, monkeypatch, self._gemma3(), ctx=1024) == 136 * 1024**2
+        assert self._estimate(tmp_path, monkeypatch, self._gemma3(), ctx=257) == (
+            5 * 257 + 29 * 512
+        ) * 4096
+
+    @pytest.mark.parametrize("pattern, expected_mib", [(2, 2278), (0, 204), (1, 4352)])
+    def test_uint_pattern_overrides_default(self, tmp_path, monkeypatch, pattern, expected_mib):
+        meta = {**self._gemma3(), "attention.sliding_window_pattern": pattern}
+        assert self._estimate(tmp_path, monkeypatch, meta) == expected_mib * 1024**2
+
+    def test_ubatch_changes_swa_cells(self, tmp_path, monkeypatch):
+        assert self._estimate(tmp_path, monkeypatch, self._gemma3(), n_ubatch=1024) == 872 * 1024**2
+
+    def test_shared_kv_is_unsupported(self, tmp_path, monkeypatch):
+        meta = {**self._gemma3(), "attention.shared_kv_layers": 1}
+        assert self._estimate(tmp_path, monkeypatch, meta) is None
+
+    @pytest.mark.parametrize("missing", [
+        "block_count", "attention.head_count_kv", "attention.key_length",
+        "attention.value_length", "attention.sliding_window",
+    ])
+    def test_incomplete_swa_geometry_falls_back(self, tmp_path, monkeypatch, missing):
+        meta = self._gemma3()
+        del meta[missing]
+        assert self._estimate(tmp_path, monkeypatch, meta) is None
+
+    def test_gemma4_requires_its_pattern_and_swa_lengths(self, tmp_path, monkeypatch):
+        meta = {**self._gemma3(), "architecture": "gemma4"}
+        assert self._estimate(tmp_path, monkeypatch, meta) is None
+        meta["attention.sliding_window_pattern"] = [True] * 34
+        assert self._estimate(tmp_path, monkeypatch, meta) is None
+
+    def test_plain_transformer_is_per_token_times_context(self, tmp_path, monkeypatch):
+        meta = {
+            "architecture": "llama", "block_count": 32,
+            "attention.head_count_kv": 8,
+            "attention.key_length": 128, "attention.value_length": 128,
+        }
+        assert self._estimate(tmp_path, monkeypatch, meta) == 32 * 8 * 256 * 2 * 32768
 
 
 class TestMtpDetection:

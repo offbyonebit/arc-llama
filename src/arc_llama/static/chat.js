@@ -17,11 +17,15 @@ applyTheme(typeof localStorage === "undefined" ? "dark" : (localStorage.getItem(
   if (typeof ResizeObserver !== "undefined") new ResizeObserver(publish).observe(header);
 })();
 const chatLog = $("#chat-log");
+const replyAnnouncement = $("#reply-announcement");
 const emptyState = $("#empty-state");
 const modelSelect = $("#model-select");
 const modelStatus = $("#model-status");
 const statusText = $("#status-text");
 const input = $("#message-input");
+const thinkToggle = $("#think-toggle");
+let thinkingEnabled = true;
+let savingThinking = false;
 const sendButton = $("#send-button");
 const inputWrap = $("#input-wrap");
 const commandPalette = $("#command-palette");
@@ -337,14 +341,44 @@ let compacting = false;
 let compactAbort = null;
 const compactor = window.ArcChat.compaction;
 function effectiveConversation(entries = conversation) { return compactor.effective(entries, compactionState); }
-function chatBusy() { return generating || sendingMessage || generatingImage || compacting; }
+function chatBusy() { return generating || sendingMessage || generatingImage || compacting || savingThinking; }
 function allowChatChange() {
+  restoreQueuedMessage();
   if (!chatBusy()) return true;
   showError("Finish or stop the current request before changing chats or models.");
   return false;
 }
 // Abort handle for the generation in flight; the send button stops it.
 let activeAbort = null;
+let queuedMessage = null;
+
+function renderQueuedMessage() {
+  $("#queued-message").hidden = !queuedMessage;
+  $("#queued-message-text").textContent = queuedMessage ? `Queued: ${queuedMessage.text}` : "";
+  if (generating && activeAbort) setStopMode(true);
+}
+
+function restoreQueuedMessage(message = queuedMessage) {
+  if (!message) return;
+  if (message === queuedMessage) queuedMessage = null;
+  input.value = input.value && input.value !== message.text ? `${message.text}\n\n${input.value}` : message.text;
+  renderQueuedMessage();
+  input.dispatchEvent(new Event("input"));
+}
+
+function queueMessage() {
+  const text = input.value.trim();
+  if (!text) return;
+  if (getAttachments().length) {
+    showError("Queue text only. Send attachments after the current reply.");
+    return;
+  }
+  // One slot: sending another message replaces the queued text.
+  queuedMessage = { text, chatId: currentChatId, model: selectedModel };
+  input.value = "";
+  input.dispatchEvent(new Event("input"));
+  renderQueuedMessage();
+}
 // DOM of the latest exchange, for Regenerate / Edit.
 let lastUserDiv = null;
 let lastAssistantDiv = null;
@@ -398,6 +432,7 @@ const attachmentsComponent = window.ArcChat.createAttachments({
   attachButton,
   pdfInput,
   inputWrap,
+  input,
   authHeaders,
   request: (...args) => fetch(...args),
   escapeHtml,
@@ -457,6 +492,8 @@ const workComponent = window.ArcChat.createWork({
 });
 
 const historyComponent = window.ArcChat.createHistory({
+  get thinkingEnabled() { return thinkingEnabled; },
+  set thinkingEnabled(value) { setThinkingEnabled(value); },
   allowChatChange,
   refreshBudget,
   get compactionState() { return compactionState; },
@@ -543,7 +580,7 @@ function openSettingsFromLink() {
 async function saveCurrentChat({ strict = false, state = compactionState } = {}) {
   if (conversation.length === 0 && !currentChatId) return;
   const firstUser = conversation.find(m => m.role === "user");
-  const savedTitle = strict ? loadChats().find(c => c.id === currentChatId)?.title : null;
+  const savedTitle = loadChats().find(c => c.id === currentChatId)?.title;
   const title = savedTitle || truncateTitle(firstUser ? firstUser.content : "New chat");
   const now = Date.now();
   if (!currentChatId) {
@@ -557,6 +594,7 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
     messages: conversation.map(m => ({ role: m.role, content: m.content,
       ...(m.images?.length ? { images: m.images } : {}), ...(m.thinking ? { thinking: m.thinking } : {}), ...(m.status ? { status: m.status } : {}) })),
     compaction: state,
+    thinking_enabled: thinkingEnabled,
     createdAt: now,
     updatedAt: now,
   };
@@ -570,6 +608,7 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
         title,
         messages: chatDoc.messages,
         compaction: state,
+        thinking_enabled: thinkingEnabled,
       }),
     });
     if (strict && (state
@@ -603,6 +642,7 @@ async function newChat() {
   lastUserDiv = null;
   lastAssistantDiv = null;
   currentChatId = null;
+  setThinkingEnabled(true);
   chatLog.innerHTML = "";
   chatLog.appendChild(emptyState);
   emptyState.style.display = "";
@@ -638,7 +678,7 @@ async function fetchModels() {
     const r = await fetch("/v1/models");
     if (!r.ok) throw new Error(`status ${r.status}`);
     const data = await r.json();
-    const local = (data.data || []).filter(m => m.object === "model" && m.owned_by !== "arc-llama-alias");
+    const local = (data.data || []).filter(m => m.object === "model" && m.owned_by !== "arc-llama-alias" && m.metadata?.missing !== true);
     for (const m of local) {
       m.ctx = m.ctx ?? m.metadata?.ctx;
       m.capabilities = m.metadata?.capabilities || [];
@@ -981,8 +1021,42 @@ let budgetSequence = 0;
 let countedBudget = null;
 
 function budgetPayload(entries) {
-  return { model: selectedModel, messages: toApiMessages(entries), max_tokens: presetFor(selectedModel).max_tokens };
+  return { model: selectedModel, messages: toApiMessages(entries), max_tokens: presetFor(selectedModel).max_tokens, ...thinkingOptions() };
 }
+
+function thinkingOptions() {
+  return thinkingEnabled ? {} : { chat_template_kwargs: { enable_thinking: false } };
+}
+
+function setThinkingEnabled(value) {
+  thinkingEnabled = value !== false;
+  if (thinkToggle) thinkToggle.checked = thinkingEnabled;
+  refreshBudget();
+}
+
+thinkToggle?.addEventListener("change", async () => {
+  const previous = thinkingEnabled;
+  if (!allowChatChange()) { thinkToggle.checked = previous; return; }
+  setThinkingEnabled(thinkToggle.checked);
+  if (!currentChatId) return; // The first send persists the new chat's choice.
+  savingThinking = true;
+  thinkToggle.disabled = true;
+  try {
+    await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thinking_enabled: thinkingEnabled }),
+    });
+    const chats = loadChats();
+    const chat = chats.find(c => c.id === currentChatId);
+    if (chat) { chat.thinking_enabled = thinkingEnabled; saveChats(chats); }
+  } catch (error) {
+    setThinkingEnabled(previous);
+    showError("Could not save Think setting: " + error.message);
+  } finally {
+    savingThinking = false;
+    thinkToggle.disabled = false;
+  }
+});
 
 function draftEntries() {
   const attachments = buildAttachmentText();
@@ -1077,9 +1151,11 @@ function offerBudgetChoices(budget, retry) {
 }
 
 function setStopMode(on) {
-  sendButton.classList.toggle("stop", on);
-  sendButton.setAttribute("aria-label", on ? "Stop generating" : "Send");
-  sendButton.title = on ? "Stop generating" : "";
+  const queue = on && !!input.value.trim();
+  sendButton.classList.toggle("stop", on && !queue);
+  sendButton.setAttribute("aria-label", queue ? (queuedMessage ? "Replace queued message" : "Queue message") : on ? "Stop generating" : "Send");
+  sendButton.title = queue ? "Send after this reply" : on ? "Stop generating" : "";
+  $("#stop-reply").hidden = !on;
   if (on) sendButton.disabled = false;
 }
 
@@ -1164,11 +1240,13 @@ function renderUserImages(div, images) {
   div.appendChild(strip);
 }
 
-async function sendMessage() {
+async function sendMessage(queuedText = null) {
+  const fromQueue = typeof queuedText === "string";
+  if (generating) { queueMessage(); return; }
   if (compacting) return;
-  if (isComposerActionActive()) { sendComposerAction(); return; }
+  if (!fromQueue && isComposerActionActive()) { sendComposerAction(); return; }
   if (chatBusy()) return;
-  const text = input.value.trim();
+  const text = fromQueue ? queuedText : input.value.trim();
   if (!text && !hasReadyAttachments()) return;
   if (!selectedModel) {
     // The message stays in the composer for when a model is ready.
@@ -1177,25 +1255,27 @@ async function sendMessage() {
     if (!(last?.classList.contains("error-card") && last.textContent.includes(note))) showError(note);
     return;
   }
-  if (hasProcessingAttachments()) {
+  if (!fromQueue && hasProcessingAttachments()) {
     showError("Please wait for attachments to finish processing.");
     return;
   }
 
-  const images = getAttachments().filter(a => a.image && !a.error && !a.processing);
+  const images = fromQueue ? [] : getAttachments().filter(a => a.image && !a.error && !a.processing);
   if (images.length && !modelCanSeeImages(selectedModel)) {
     showError(`${selectedModel} cannot read images. Pick a vision model or remove the image.`);
     return;
   }
-  const attachmentText = buildAttachmentText();
+  const attachmentText = fromQueue ? "" : buildAttachmentText();
   const fullText = text
     ? attachmentText ? `${text}\n\n${attachmentText}` : text
     : attachmentText;
 
-  input.value = "";
-  input.style.height = "auto";
-  clearAttachments();
-  clearDraft();
+  if (!fromQueue) {
+    input.value = "";
+    input.style.height = "auto";
+    clearAttachments();
+    clearDraft();
+  }
   const userEntry = { role: "user", content: fullText };
   if (images.length) userEntry.images = images.map(a => a.image);
   conversation.push(userEntry);
@@ -1222,6 +1302,7 @@ async function sendMessage() {
 // here directly, so a retried send never duplicates the user turn.
 async function runSend() {
   if (generating || compacting || !selectedModel || !conversation.length) return false;
+  if (replyAnnouncement) replyAnnouncement.textContent = "";
   const retryChatId = currentChatId;
   const retryModel = selectedModel;
   const retryTranscript = conversation;
@@ -1293,6 +1374,7 @@ async function runSend() {
   let lastDisplayedContent = "";
   let currentThinking = "";
   let replyFinished = false;
+  let succeeded = false;
 
   try {
     const r = await fetch("/v1/chat/completions", {
@@ -1305,6 +1387,7 @@ async function runSend() {
         stream: true,
         max_tokens: preset.max_tokens,
         stream_options: { include_usage: true },
+        ...thinkingOptions(),
         ...(preset.temperature != null ? { temperature: preset.temperature } : {}),
       }),
     });
@@ -1387,7 +1470,11 @@ async function runSend() {
     await serverAppendMessages(currentChatId, [{ role: "assistant", content: conversation[convoIndex].content }]);
     await saveCurrentChat();
     renderTurnActions();
-    if (replyFinished) window.ArcFirstAnswer?.completed(selectedModel, finalParsed.content, m);
+    if (replyFinished) {
+      if (replyAnnouncement && finalParsed.content.trim()) replyAnnouncement.textContent = "Reply ready";
+      window.ArcFirstAnswer?.completed(selectedModel, finalParsed.content, m);
+    }
+    succeeded = replyFinished && !controller.signal.aborted;
   } catch (e) {
     const partial = parseThinking(streamRaw);
     if (partial.content.trim() || partial.thinking.trim()) {
@@ -1419,7 +1506,7 @@ async function runSend() {
     lastUsage = null;
     streamStartTime = null;
     streamTokenCount = 0;
-    finishGeneration();
+    finishGeneration(succeeded);
   }
 }
 
@@ -1432,7 +1519,7 @@ function renderResponseStatus(div, status) {
   div.appendChild(note);
 }
 
-function finishGeneration() {
+function finishGeneration(succeeded = false) {
   generating = false;
   refreshCompactionControls();
   setStopMode(false);
@@ -1451,6 +1538,18 @@ function finishGeneration() {
     }
   }
   input.focus();
+  const queued = queuedMessage;
+  if (queued) {
+    queuedMessage = null;
+    renderQueuedMessage();
+    if (succeeded) {
+      // The parent send releases its persistence lock before this next turn starts.
+      setTimeout(() => {
+        if (chatBusy() || document.body.classList.contains("work-mode") || currentChatId !== queued.chatId || selectedModel !== queued.model) restoreQueuedMessage(queued);
+        else sendMessage(queued.text);
+      }, 0);
+    } else restoreQueuedMessage(queued);
+  }
 }
 
 
@@ -1755,6 +1854,12 @@ $("#compact-undo").addEventListener("click", undoCompaction);
 $("#compact-cancel").addEventListener("click", () => compactAbort?.abort());
 
 input.addEventListener("keydown", async (e) => {
+  if (generating && e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    hideCommandPalette();
+    queueMessage();
+    return;
+  }
   if (commandPalette.classList.contains("open")) {
     const items = commandPalette.querySelectorAll(".command-item");
     if (e.key === "ArrowDown") {
@@ -1801,8 +1906,9 @@ input.addEventListener("keydown", async (e) => {
 });
 
 sendButton.addEventListener("click", async () => {
-  if (generating && activeAbort) {
-    activeAbort.abort();
+  if (generating) {
+    if (input.value.trim()) queueMessage();
+    else if (activeAbort) activeAbort.abort();
     return;
   }
   const text = input.value.trim();
@@ -1823,12 +1929,16 @@ sendButton.addEventListener("click", async () => {
 $("#theme-toggle").addEventListener("click", () => { const next = document.documentElement.dataset.theme === "light" ? "dark" : "light"; localStorage.setItem(THEME_KEY, next); applyTheme(next); });
 
 input.addEventListener("input", () => {
+  if (generating && activeAbort) setStopMode(true);
   refreshBudget();
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 96) + "px";
   updateCommandPalette();
   saveDraft();
 });
+
+$("#stop-reply").addEventListener("click", () => activeAbort?.abort());
+$("#queued-message-remove").addEventListener("click", () => { queuedMessage = null; renderQueuedMessage(); });
 
 // Draft persistence: an unsent composer draft survives a page refresh, per
 // model, so a reload never eats what the user already typed. Cleared on a
@@ -1860,6 +1970,8 @@ function restoreDraft() {
   settingsComponent.start();
   historyComponent.start();
   workComponent.start();
+  window.addEventListener("beforeunload", () => restoreQueuedMessage());
+  window.ArcChat.createSpeech?.({ document, chatLog, settings: $("#speech-settings") }).start();
   window.addEventListener("arc-paper-work-mode", syncPaperModels);
   $("#work-model").addEventListener("change", syncPaperModels);
   await loadPluginActions();

@@ -81,6 +81,22 @@ def router(cfg: Config):
     return FakeRouter()
 
 
+async def test_tick_does_not_start_a_sweep_during_exclusive_maintenance(cfg, router, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    router.resources = SimpleNamespace(exclusive_active=True, active_leases={})
+    tuner = Autotuner(cfg, router, version="test")
+    sweep = AsyncMock()
+    monkeypatch.setattr(tuner, "_run_sweep", sweep)
+    monkeypatch.setattr(tuner, "_pick_candidate", lambda: cfg.models[0])
+    await tuner._tick()
+    sweep.assert_not_awaited()
+    router.resources.exclusive_active = False
+    await tuner._tick()
+    sweep.assert_awaited_once()
+
+
 # ---------------------------------------------------------------------------
 # 1. Fingerprint changes when inputs change; stable otherwise.
 # ---------------------------------------------------------------------------
@@ -776,3 +792,15 @@ async def test_completed_sweep_retains_measured_before_after(cfg, monkeypatch):
     monkeypatch.setattr("arc_llama.tune.tune_model", aborted_report)
     await tuner._run_sweep(cfg.models[0])
     assert tuner.last_results["m"] == result
+
+
+async def test_watchdog_recovery_lease_defers_tuning(cfg: Config, monkeypatch):
+    from types import SimpleNamespace
+
+    router = FakeRouter(cfg)
+    router.resources = SimpleNamespace(exclusive_active=False, active_leases={"watchdog": 1})
+    tuner = _make_tuner(cfg, router)
+    calls = []
+    monkeypatch.setattr(tuner, "_pick_candidate", lambda: calls.append("picked"))
+    await tuner._tick()
+    assert calls == []

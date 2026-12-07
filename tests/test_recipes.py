@@ -35,6 +35,23 @@ def test_reasoning_budget_argv_and_dict_round_trip(budget):
 
 
 class TestEstimateKvBytes:
+    @pytest.mark.parametrize(
+        ("kv_type", "scale"),
+        [
+            (KVCacheType.F32, 2.0),
+            (KVCacheType.F16, 1.0),
+            (KVCacheType.Q8_0, 0.53125),
+            (KVCacheType.Q5_1, 0.375),
+            (KVCacheType.Q5_0, 0.34375),
+            (KVCacheType.Q4_1, 0.3125),
+            (KVCacheType.Q4_0, 0.28125),
+        ],
+    )
+    def test_block_storage_scale(self, kv_type, scale):
+        assert estimate_kv_bytes(32768, kv_type, f16_bytes_per_token=1024) == (
+            32768 * 1024 * scale
+        )
+
     def test_default_f16(self):
         # 70 KiB/token at f16 for default class
         assert estimate_kv_bytes(1024, KVCacheType.F16, "default") == 1024 * 70 * 1024
@@ -64,12 +81,29 @@ class TestEstimateKvBytes:
 
 
 class TestSuggestCtx:
+    @pytest.mark.parametrize(
+        ("kv_type", "expected"),
+        [(KVCacheType.Q4_0, 57344), (KVCacheType.Q5_0, 45056)],
+    )
+    def test_quantized_block_sizes_use_remaining_vram(self, kv_type, expected):
+        ctx = suggest_ctx(
+            vram_mb=8192,
+            model_file_mb=6144,
+            kv_type=kv_type,
+            f16_bytes_per_token=64 * 1024,
+            safety_margin_mb=256,
+        )
+        assert ctx == expected
+        assert estimate_kv_bytes(ctx, kv_type, f16_bytes_per_token=64 * 1024) <= 1024**3
+        assert estimate_kv_bytes(ctx + 4096, kv_type, f16_bytes_per_token=64 * 1024) > 1024**3
+
     def test_q8_context_accounts_for_block_scale_bytes(self):
         f16_per_token = 64 * 1024
         ctx = suggest_ctx(
             vram_mb=8 * 1024,
             model_file_mb=6 * 1024,
             kv_type=KVCacheType.Q8_0,
+            safety_margin_mb=256,
             f16_bytes_per_token=f16_per_token,
         )
         # After the default compute/safety reserves, KV has exactly 1 GiB.
@@ -118,12 +152,14 @@ class TestSuggestCtx:
             model_file_mb=6 * 1024,
             kv_type=KVCacheType.F16,
             ctx_cap=1_000_000,
+            safety_margin_mb=256,
         )
         f32_ctx = suggest_ctx(
             vram_mb=8 * 1024,
             model_file_mb=6 * 1024,
             kv_type=KVCacheType.F32,
             ctx_cap=1_000_000,
+            safety_margin_mb=256,
         )
         assert f32_ctx < f16_ctx
 
@@ -153,6 +189,20 @@ class TestSuggestCtx:
             trained_ctx=32768,
         )
         assert ctx == 32768
+
+    @pytest.mark.parametrize(
+        "rope_scale,ctx_cap,expected",
+        [(None, 1048576, 262144), (2.0, 1048576, 524288), (2.0, 393216, 393216)],
+    )
+    def test_yarn_extends_trained_context_ceiling(self, rope_scale, ctx_cap, expected):
+        assert suggest_ctx(
+            vram_mb=1024 * 1024,
+            model_file_mb=1,
+            kv_type=KVCacheType.Q8_0,
+            trained_ctx=262144,
+            ctx_cap=ctx_cap,
+            rope_scale=rope_scale,
+        ) == expected
 
     def test_trained_context_ignored_when_larger(self):
         ctx = suggest_ctx(
@@ -456,6 +506,15 @@ class TestDefaultRecipe:
 
 
 class TestLaunchRecipeArgv:
+    def test_yarn_flags_are_opt_in(self):
+        flags = ("--rope-scaling", "--rope-scale", "--yarn-orig-ctx")
+        assert all(flag not in LaunchRecipe().to_argv() for flag in flags)
+        argv = LaunchRecipe(rope_scaling="yarn", rope_scale=2.0, yarn_orig_ctx=262144).to_argv()
+        for flag, value in zip(flags, ("yarn", "2.0", "262144"), strict=True):
+            assert argv[argv.index(flag) + 1] == value
+        assert "--rope-scaling" not in LaunchRecipe(rope_scale=2.0).to_argv()
+        assert "--yarn-orig-ctx" not in LaunchRecipe(rope_scale=2.0).to_argv()
+
     def test_all_fields_present(self):
         r = LaunchRecipe(
             n_gpu_layers=999,
@@ -670,6 +729,9 @@ class TestRecipeToDict:
         assert "temp" not in d
         assert "top_p" not in d
         assert "top_k" not in d
+        assert "rope_scaling" not in d
+        assert "rope_scale" not in d
+        assert "yarn_orig_ctx" not in d
 
     def test_optional_sampling_fields_serialised_when_set(self):
         from arc_llama.recipes import recipe_to_dict

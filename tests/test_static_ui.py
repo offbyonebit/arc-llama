@@ -408,17 +408,18 @@ def test_dashboard_offers_connect_a_frontend_action():
     assert 'doc.querySelector("#frontend-dialog").showModal()' in js
 
 
-def test_frontend_dialog_lists_three_guided_choices():
+def test_frontend_dialog_lists_four_guided_choices():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
 
     assert 'id="tab-openwebui"' in html
     assert 'id="tab-ollama"' in html
     assert 'id="tab-generic"' in html
+    assert 'id="tab-recipes"' in html
     assert "Open WebUI" in html
     assert "Ollama" in html
     # Panels are tabpanels controlled by the tabs, one visible by default.
     assert 'role="tabpanel"' in html
-    assert html.count('role="tabpanel"') == 3
+    assert html.count('role="tabpanel"') == 4
 
 
 def test_frontend_dialog_uses_no_external_assets():
@@ -490,7 +491,7 @@ def test_frontend_tabs_are_keyboard_accessible():
     js = (STATIC / "dashboard" / "integration.js").read_text(encoding="utf-8")
 
     assert 'role="tablist"' in html
-    assert html.count('role="tab"') == 3
+    assert html.count('role="tab"') == 4
     assert 'aria-selected="true"' in html
     assert 'aria-selected="false"' in html
     assert 'tab.setAttribute("aria-selected"' in js
@@ -959,8 +960,14 @@ def test_work_view_never_defaults_to_the_servers_own_folder():
     assert "body.work-mode .compact-controls" in css      # chat-only controls stay out of the Work view
 
 
+def test_work_budget_waits_for_the_agent_list():
+    # Right after first-run the model list can arrive before /v1/agent/info fills the agent picker.
+    work = (STATIC / "chat" / "work.js").read_text(encoding="utf-8")
+    assert '!model || !work.harness || run?.status === "running"' in work
+
+
 def test_work_view_uses_current_script_version():
-    assert "/chat/work.js?v=paper-24" in (STATIC / "chat.html").read_text(encoding="utf-8")
+    assert "/chat/work.js?v=paper-25" in (STATIC / "chat.html").read_text(encoding="utf-8")
 
 
 def test_work_view_checks_the_remembered_folder_still_exists():
@@ -1028,3 +1035,66 @@ def test_work_page_harness_installs_send_the_admin_token():
     work = chat[chat.index("window.ArcChat.createWork({") :]
     work = work[: work.index("});")]
     assert "authHeaders(" in work
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_thanksgiving_turkey_dates_and_once_per_browser():
+    """The turkey only shows in US Thanksgiving week, once, and never in automation."""
+    script = json.dumps(str(STATIC / "turkey.js"))
+    program = f"""
+      require('vm').runInThisContext(require('fs').readFileSync({script}, 'utf8'));
+      const T = globalThis.ArcTurkey;
+      const store = seen => ({{ getItem: () => seen }});
+      const nav = {{ webdriver: false }};
+      console.log(JSON.stringify({{
+        days: [2024, 2025, 2026, 2027, 2028].map(T.thanksgiving),
+        week: [
+          new Date(2026, 10, 22, 23, 59), new Date(2026, 10, 23, 0, 0), new Date(2026, 10, 29, 23, 59),
+          new Date(2026, 10, 30, 0, 0), new Date(2024, 11, 1, 12), new Date(2024, 11, 2, 0, 0),
+        ].map(T.isThanksgivingWeek),
+        fresh: T.shouldRun(new Date(2026, 10, 26), store(null), nav, false),
+        seen: T.shouldRun(new Date(2026, 10, 26), store('2026'), nav, false),
+        automated: T.shouldRun(new Date(2026, 10, 26), store(null), {{ webdriver: true }}, false),
+        reduced: T.shouldRun(new Date(2026, 10, 26), store(null), nav, true),
+        blocked: T.shouldRun(new Date(2026, 10, 26), {{ getItem() {{ throw new Error('no'); }} }}, nav, false),
+      }}));
+    """
+    out = json.loads(subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout)
+    assert out["days"] == [28, 27, 26, 25, 23]
+    assert out["week"] == [False, True, True, False, True, False]
+    assert out["fresh"] is True
+    assert not any(out[k] for k in ("seen", "automated", "reduced", "blocked"))
+    for page in ("chat.html", "index.html"):
+        assert '<script src="/turkey.js?v=turkey-1"></script>' in (STATIC / page).read_text(encoding="utf-8")
+    for art in ("turkey-walk.png", "cornucopia.png"):
+        assert 0 < (STATIC / "assets" / art).stat().st_size < 40_000  # keep the egg tiny
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_ambient_dates_and_once_per_browser():
+    """The ambient animation only runs in December, once, and never in automation."""
+    script = json.dumps(str(STATIC / "ambient.js"))
+    program = f"""
+      require('vm').runInThisContext(require('fs').readFileSync({script}, 'utf8'));
+      const A = globalThis.ArcAmbient;
+      const store = seen => ({{ getItem: () => seen }});
+      const nav = {{ webdriver: false }};
+      console.log(JSON.stringify({{
+        month: [
+          new Date(2026, 10, 30, 23, 59), new Date(2026, 11, 1, 0, 0), new Date(2026, 11, 31, 23, 59), new Date(2027, 0, 1, 0, 0),
+        ].map(A.isDecember),
+        fresh: A.shouldRun(new Date(2026, 11, 3), store(null), nav, false),
+        seen: A.shouldRun(new Date(2026, 11, 3), store('2026'), nav, false),
+        automated: A.shouldRun(new Date(2026, 11, 3), store(null), {{ webdriver: true }}, false),
+        reduced: A.shouldRun(new Date(2026, 11, 3), store(null), nav, true),
+        blocked: A.shouldRun(new Date(2026, 11, 3), {{ getItem() {{ throw new Error('no'); }} }}, nav, false),
+      }}));
+    """
+    out = json.loads(subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout)
+    assert out["month"] == [False, True, True, False]
+    assert out["fresh"] is True
+    assert not any(out[k] for k in ("seen", "automated", "reduced", "blocked"))
+    for page in ("chat.html", "index.html"):
+        html = (STATIC / page).read_text(encoding="utf-8")
+        assert '<script src="/ambient.js?v=ambient-1"></script>' in html
+        assert html.index("/turkey.js") < html.index("/ambient.js")  # it checks the November week first

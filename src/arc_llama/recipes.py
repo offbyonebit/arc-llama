@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -33,6 +34,18 @@ class KVCacheType(str, Enum):
     Q5_0 = "q5_0"
     Q4_1 = "q4_1"
     Q4_0 = "q4_0"
+
+
+# ggml block storage relative to 32 f16 elements (64 bytes).
+KV_TYPE_F16_SCALE: dict[KVCacheType, float] = {
+    KVCacheType.F32: 2.0,
+    KVCacheType.F16: 1.0,
+    KVCacheType.Q8_0: 0.53125,
+    KVCacheType.Q5_1: 0.375,
+    KVCacheType.Q5_0: 0.34375,
+    KVCacheType.Q4_1: 0.3125,
+    KVCacheType.Q4_0: 0.28125,
+}
 
 
 # Approx KV bytes per token at f16 for a few well-known architectures.
@@ -72,6 +85,9 @@ class LaunchRecipe:
     reasoning_budget: int | None = None
     cache_type_k: KVCacheType = KVCacheType.F16
     cache_type_v: KVCacheType = KVCacheType.F16
+    rope_scaling: str | None = None
+    rope_scale: float | None = None
+    yarn_orig_ctx: int | None = None
     threads: int | None = None
     temp: float | None = None
     top_p: float | None = None
@@ -158,6 +174,12 @@ class LaunchRecipe:
             "--cache-type-v",
             self.cache_type_v.value,
         ]
+        if self.rope_scaling is not None:
+            argv += ["--rope-scaling", self.rope_scaling]
+        if self.rope_scale is not None:
+            argv += ["--rope-scale", str(self.rope_scale)]
+        if self.yarn_orig_ctx is not None:
+            argv += ["--yarn-orig-ctx", str(self.yarn_orig_ctx)]
         if self.reasoning_budget is not None:
             argv += ["--reasoning-budget", str(self.reasoning_budget)]
         if self.threads is not None:
@@ -244,15 +266,7 @@ def estimate_kv_bytes(
         if f16_bytes_per_token is not None and f16_bytes_per_token > 0
         else KV_PER_TOKEN_F16_BYTES.get(kv_class, KV_PER_TOKEN_F16_BYTES["default"])
     )
-    scale = {
-        KVCacheType.F32: 2.0,
-        KVCacheType.F16: 1.0,
-        KVCacheType.Q8_0: 0.53125,
-        KVCacheType.Q5_1: 0.375,
-        KVCacheType.Q5_0: 0.375,
-        KVCacheType.Q4_1: 0.3125,
-        KVCacheType.Q4_0: 0.3125,
-    }.get(kv_type, 1.0)
+    scale = KV_TYPE_F16_SCALE.get(kv_type, 1.0)
     return int(ctx * f16_per_token * scale)
 
 
@@ -269,17 +283,18 @@ def suggest_ctx(
     kv_type: KVCacheType,
     kv_class: str = "default",
     compute_buffer_mb: int = 768,
-    safety_margin_mb: int = 256,
+    safety_margin_mb: int = 768 if sys.platform == "win32" else 256,  # match router._VRAM_SAFETY_MARGIN_MB
     ctx_cap: int = DEFAULT_CTX_CAP,
     trained_ctx: int | None = None,
     parallel: int = 1,
     f16_bytes_per_token: int | None = None,
+    rope_scale: float | None = None,
 ) -> int:
     """Pick the largest power-of-2-ish context that fits comfortably in VRAM.
 
     Rounds *down* to the nearest multiple of 4096 and clamps to `ctx_cap`.
-    If `trained_ctx` is known, the result is also clamped to it (the model
-    silently uses its trained length as a ceiling at runtime).
+    If `trained_ctx` is known, it also caps the result, extended by an
+    explicitly supplied `rope_scale` greater than one for YaRN recipes.
 
     The KV cache scales linearly with the number of parallel sequences, so
     `parallel` multiplies the per-token estimate.
@@ -292,15 +307,7 @@ def suggest_ctx(
         if f16_bytes_per_token is not None and f16_bytes_per_token > 0
         else KV_PER_TOKEN_F16_BYTES.get(kv_class, KV_PER_TOKEN_F16_BYTES["default"])
     )
-    scale = {
-        KVCacheType.F32: 2.0,
-        KVCacheType.F16: 1.0,
-        KVCacheType.Q8_0: 0.53125,
-        KVCacheType.Q5_1: 0.375,
-        KVCacheType.Q5_0: 0.375,
-        KVCacheType.Q4_1: 0.3125,
-        KVCacheType.Q4_0: 0.3125,
-    }.get(kv_type, 1.0)
+    scale = KV_TYPE_F16_SCALE.get(kv_type, 1.0)
     if parallel < 1:
         parallel = 1
     bytes_per_token = int(f16_per_token * scale) * parallel
@@ -310,8 +317,11 @@ def suggest_ctx(
     rounded = (max_tokens // 4096) * 4096
     # Clamp to the smallest applicable ceiling: trained context, then ctx_cap.
     ceiling = ctx_cap
-    if trained_ctx is not None and trained_ctx < ceiling:
-        ceiling = trained_ctx
+    if trained_ctx is not None:
+        trained_ceiling = (
+            int(trained_ctx * rope_scale) if rope_scale is not None and rope_scale > 1 else trained_ctx
+        )
+        ceiling = min(ceiling, trained_ceiling)
     return max(4096, min(rounded, ceiling))
 
 
@@ -536,6 +546,12 @@ def recipe_to_dict(recipe: LaunchRecipe) -> dict:
         "cache_type_k": recipe.cache_type_k.value,
         "cache_type_v": recipe.cache_type_v.value,
     }
+    if recipe.rope_scaling is not None:
+        d["rope_scaling"] = recipe.rope_scaling
+    if recipe.rope_scale is not None:
+        d["rope_scale"] = recipe.rope_scale
+    if recipe.yarn_orig_ctx is not None:
+        d["yarn_orig_ctx"] = recipe.yarn_orig_ctx
     if recipe.reasoning_budget is not None:
         d["reasoning_budget"] = recipe.reasoning_budget
     if recipe.threads is not None:

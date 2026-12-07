@@ -70,10 +70,40 @@ when a projector is attached, or only `rerank` for a reranker.
 Arc Llama also provides a small compatibility surface for Ollama-aware clients:
 
 - `GET /api/tags` returns registered local and upstream models.
-- `POST /api/chat` accepts Ollama `messages` requests and supports JSON or
-  newline-delimited streaming responses.
-- `POST /api/generate` accepts an Ollama `prompt` and supports JSON or
-  newline-delimited streaming responses.
+- `POST /api/chat` translates text, base64 PNG/JPEG/GIF/WebP images, function
+  tools and tool-result history to the OpenAI chat path. Tool arguments return
+  as JSON objects. Streamed argument fragments are assembled before a complete
+  tool-call event is emitted; ordinary text streams immediately as NDJSON.
+- `POST /api/generate` translates `prompt`, `system` and optional images to the
+  same chat path, returning Ollama `response` text in JSON or NDJSON.
+- Both accept `format: "json"` or a JSON schema object through OpenAI
+  `response_format`. Sampling options supported here are `temperature`,
+  `top_p`, `top_k`, `min_p`, `stop`, `seed`, `repeat_penalty` and `num_predict`.
+  Actual tool, vision and schema enforcement still depends on the model and
+  active llama-server build.
+- `POST /api/show` returns basic local-library details, known GGUF architecture
+  and context metadata, configured context parameters and capability tags.
+  Unavailable templates, licenses, quantization/parameter counts and full
+  tokenizer metadata are omitted; `verbose: true` is refused explicitly.
+- `GET /api/ps` lists ready local models with known file sizes and basic
+  details. It omits unmeasured VRAM allocation, content digests and per-request
+  expiration times. Upstream-server residency is not observable here.
+
+Common client settings `keep_alive`, `think` and server load options such as
+`num_ctx`, `num_gpu`, `num_thread`, `num_batch`, `main_gpu`, `use_mmap`,
+`use_mlock`, `numa`, `low_vram`, `f16_kv`, `logits_all`, `vocab_only` and
+`num_gqa` are accepted and ignored. Configure model lifetime, context and runtime
+settings in Arc Llama's controls; `think` does not change reasoning behavior.
+Unmappable prompt controls (raw/templates/suffixes and legacy encoded context)
+and unknown options return clear errors. Load-only empty requests are refused
+rather than being treated as chat generation. Invalid upstream tool arguments
+or truncated streams return errors; a failed stream does not emit a successful
+completion marker.
+
+Field names and response shapes follow the
+[public Ollama API documentation](https://github.com/ollama/ollama/blob/main/docs/api.md)
+(accessed 2026-11-16). Tests exercise controlled upstream responses; they do not
+establish native GPU inference, model tool quality or JSON-schema enforcement.
 
 The Ollama routes translate requests into Arc Llama's existing model router;
 they do not implement Ollama model storage, Modelfiles, or runtime management.
@@ -107,3 +137,65 @@ use the same backend. The launcher exposes all of them to llama-server
 (`ONEAPI_DEVICE_SELECTOR` or `--device`), and the fit check
 counts their combined VRAM. An invalid combination falls back to the model's
 single GPU with a warning.
+
+## Anthropic Messages compatibility
+
+`POST /v1/messages` translates Messages requests through the same local/upstream
+chat proxy as `/v1/chat/completions`. Use a registered model name or alias, not a
+hosted model name unless that name exists in your registry. Remote access follows
+the existing client-key rules; this route accepts either `x-api-key` or
+`Authorization: Bearer <key>`. If both are supplied, Bearer takes precedence.
+Beta/version headers are accepted without enabling hosted service features.
+
+Supported request shapes include string or text-block system prompts; user and
+assistant text; base64 PNG/JPEG/GIF/WebP images; client tools with `input_schema`;
+assistant `tool_use` and user `tool_result` blocks; tool selection and parallel
+call control; `max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences` and
+`stream`. Tool errors are preserved as labeled tool output. Metadata, cache
+hints and hosted service-tier/speed/geography hints are accepted and ignored.
+They do not enable prompt caching, hosted tools or geography guarantees locally.
+
+`thinking: {"type":"adaptive"}` and `thinking: {"type":"enabled"}` enable
+runtime template thinking; `disabled` disables it. An enabled request's
+`budget_tokens` is accepted and ignored: a fixed thinking budget is not enforced
+by the local runtime. `output_config.effort` maps to `reasoning_effort`, and its
+JSON schema format maps to OpenAI `response_format`. These remain dependent on
+the chosen runtime/template. Signed thinking-history blocks, server-executed
+tools, PDF/documents and automatic context edits cannot be faithfully mapped
+and return a descriptive 400. The adapter returns final
+text and tool calls, without hosted signed-reasoning blocks. Other unsupported
+answer-changing request fields are errors rather than silently discarded.
+
+Responses contain text/tool-use blocks, JSON object tool inputs, stop reasons
+and token usage. Length and tool-call finishes map to `max_tokens` and `tool_use`.
+An explicitly reported matched stop string maps to `stop_sequence`; a generic
+OpenAI `stop` without that information maps to `end_turn` because it cannot
+identify whether a custom sequence or ordinary end-of-turn ended generation.
+Usage counts are forwarded, not estimated: an unreported count is zero and does
+not establish that no tokens were consumed. No hosted cache-token counts are
+invented.
+
+Streams emit `message_start`, indexed content block start/delta/stop events,
+`message_delta` and `message_stop`. Text is forwarded incrementally. Tool
+metadata/arguments are collected until completion so split names/IDs and
+parallel calls form stable blocks; argument fragments then use
+`input_json_delta`. Final usage arrives in `message_delta`. A malformed,
+truncated or failed upstream stream emits `error` without a success terminator.
+Disconnects close the existing proxy's response/client and release local work.
+
+```sh
+curl http://127.0.0.1:11437/v1/messages \
+  -H 'content-type: application/json' \
+  -H 'x-api-key: YOUR_ARC_KEY' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"YOUR_REGISTERED_MODEL","max_tokens":128,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Contract sources, accessed 2026-11-16:
+[Messages request/response reference](https://platform.claude.com/docs/en/api/messages/create),
+[stream event reference](https://platform.claude.com/docs/en/build-with-claude/streaming),
+and [the Python SDK request fields](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/resources/messages/messages.py).
+A [CLI report](https://github.com/anthropics/claude-code/issues/68551) describes
+adaptive thinking/cache hints sent to custom endpoints; this is reported client
+behavior, not a measured CLI session here. Automated compatibility checks use
+controlled upstream responses; no complete external CLI workflow is claimed.

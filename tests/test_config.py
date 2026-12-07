@@ -97,6 +97,120 @@ def test_find_model_matches_name_alias_display_name_and_filename(tmp_path):
     assert cfg.find_model("missing") is None
 
 
+def test_save_preserves_comments_key_order_and_model_notes(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('''# Backup: keep this file — tuning notes
+version = 1
+[server] # local settings
+port = 11436 # chosen port
+host = "127.0.0.1"
+# End of server notes
+[[models]] # first model notes
+name = "first"
+path = "/old.gguf" # backup path
+port = 8081
+gpu_pci_slot = "gpu"
+[models.recipe]
+ctx = 2048 # tuned context
+[[models]] # second model notes
+name = "second"
+path = "/second.gguf"
+port = 8082
+gpu_pci_slot = "gpu"
+''', encoding="utf-8")
+    cfg = load_config(path)
+    cfg.server.port = 12345
+    cfg.models[0].path = "/new.gguf"
+    cfg.models[0].recipe["ctx"] = 4096
+    cfg.models[0].recipe["optional"] = None
+    # Reordering must keep comments with their model, not their old index.
+    cfg.models.reverse()
+    for _ in range(2):
+        cfg.save(path)
+        text = path.read_text(encoding="utf-8")
+        for comment in ("# Backup: keep this file — tuning notes", "# local settings",
+                        "# chosen port", "# End of server notes", "# first model notes",
+                        "# backup path", "# tuned context", "# second model notes"):
+            assert text.count(comment) == 1
+        assert text.index("port = 12345") < text.index('host = "127.0.0.1"')
+        assert text.index("# second model notes") < text.index("# first model notes")
+        loaded = load_config(path)
+        assert loaded.models[1].path == "/new.gguf"
+        assert loaded.models[1].recipe["ctx"] == 4096
+        assert "optional" not in loaded.models[1].recipe
+
+
+def test_save_does_not_replace_invalid_existing_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    original = '[server\n# recover these notes\n'
+    path.write_text(original)
+    with pytest.raises(Exception, match="Unexpected"):
+        Config().save(path)
+    assert path.read_text() == original
+    assert not list(tmp_path.glob(".config.toml.tmp.*"))
+
+
+def test_yarn_recipe_toml_round_trip(tmp_path):
+    from arc_llama.recipes import recipe_to_dict
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'version = 1\n[[models]]\nname = "qwen"\npath = "model.gguf"\n'
+        'port = 18080\ngpu_pci_slot = "gpu"\n[models.recipe]\n'
+        'rope_scaling = "yarn"\nrope_scale = 2.0\nyarn_orig_ctx = 262144\n',
+        encoding="utf-8",
+    )
+    loaded = load_config(path)
+    recipe = loaded.models[0].launch_recipe()
+    assert recipe.rope_scaling == "yarn"
+    assert recipe.rope_scale == 2.0
+    assert recipe.yarn_orig_ctx == 262144
+    argv = recipe.to_argv()
+    assert argv[argv.index("--yarn-orig-ctx") + 1] == "262144"
+    saved = recipe_to_dict(recipe)
+    assert saved["rope_scaling"] == "yarn"
+    assert saved["rope_scale"] == 2.0
+    assert saved["yarn_orig_ctx"] == 262144
+    loaded.models[0].recipe = saved
+    loaded.save(path)
+    assert load_config(path).models[0].launch_recipe() == recipe
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("rope_scaling", '"linear"'),
+        ("rope_scale", "1.0"),
+        ("rope_scale", "0.0"),
+        ("rope_scale", "-2.0"),
+        ("rope_scale", "inf"),
+        ("rope_scale", "nan"),
+        ("rope_scale", '"2.0"'),
+        ("rope_scale", "true"),
+        ("yarn_orig_ctx", '"262k"'),
+        ("yarn_orig_ctx", "0"),
+        ("yarn_orig_ctx", "-1"),
+        ("yarn_orig_ctx", "true"),
+        ("yarn_orig_ctx", "262144.0"),
+    ],
+)
+def test_yarn_recipe_rejects_invalid_config(tmp_path, key, value):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'version = 1\n[[models]]\nname = "qwen"\npath = "model.gguf"\n'
+        'port = 18080\ngpu_pci_slot = "gpu"\n[models.recipe]\n'
+        f"{key} = {value}\n",
+        encoding="utf-8",
+    )
+    message = (
+        r"^recipe\.yarn_orig_ctx must be a positive whole number$"
+        if key == "yarn_orig_ctx"
+        else key
+    )
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
+
+
 def test_windows_default_paths_use_appdata(monkeypatch):
     import os
 

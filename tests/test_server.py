@@ -19,6 +19,7 @@ from arc_llama.config import (
     ProfileConfig,
     ServerConfig,
     TuneConfig,
+    load_config,
 )
 from arc_llama.failures import StartupFailureError
 from arc_llama.server import _local_request_body, create_app
@@ -122,6 +123,13 @@ def test_local_chat_preserves_supported_explicit_reasoning_format():
     body = {"model": "gemma", "messages": [], "reasoning_format": "none"}
 
     assert json.loads(_local_request_body(body, "/v1/chat/completions")) == body
+
+
+def test_local_chat_forwards_template_thinking_control():
+    body = {"model": "qwen", "messages": [], "chat_template_kwargs": {"enable_thinking": False}}
+    forwarded = json.loads(_local_request_body(body, "/v1/chat/completions"))
+    assert forwarded["chat_template_kwargs"] == {"enable_thinking": False}
+    assert forwarded["reasoning_format"] == "auto"
 
 
 def test_local_chat_rejects_unknown_reasoning_format():
@@ -497,6 +505,29 @@ def test_list_models_includes_upstream(monkeypatch):
     assert "llama3.1" in ids
     upstream = next(m for m in data if m["id"] == "llama3.1")
     assert upstream["owned_by"] == "upstream:ollama"
+
+
+def test_list_models_reports_missing_files_without_changing_config(tmp_path):
+    from conftest import make_config
+
+    cfg = make_config(tmp_path)
+    cfg.admin_token = "test-admin-token"
+    model_path = tmp_path / "model with spaces.gguf"
+    model_path.write_bytes(b"GGUF")
+    cfg.models[0].path = str(model_path)
+    config_path = tmp_path / "config.toml"
+    cfg.save(config_path)
+    before = config_path.read_bytes()
+
+    with TestClient(create_app(cfg, config_path=config_path)) as client:
+        response = client.get("/v1/models")
+
+    assert response.status_code == 200
+    models = {m["id"]: m for m in response.json()["data"]}
+    assert models["qwen"]["metadata"]["missing"] is False
+    assert models["gemma"]["metadata"]["missing"] is True
+    assert {"qwen.gguf", "gemma.gguf"} <= models.keys()
+    assert config_path.read_bytes() == before
 
 
 def test_admin_status_includes_upstreams(monkeypatch):
@@ -1024,6 +1055,54 @@ def _edit_app(monkeypatch, tmp_path):
     return create_app(cfg), cfg
 
 
+def test_idle_setting_and_operation_holds(monkeypatch, tmp_path):
+    from arc_llama.server import _idle_busy
+
+    monkeypatch.setattr(FakeRouterWithRebuild, "all_models", lambda self: self.cfg.models)
+    app, cfg = _edit_app(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        edited = client.post("/admin/models/qwen/edit", json={"idle_unload_minutes": 5})
+        assert edited.status_code == 200
+        assert cfg.models[0].idle_unload_minutes == 5
+        models = client.get("/admin/status").json()["models"]
+        assert models[0]["idle_unload_minutes"] == 5
+        hold = client.post("/admin/idle-hold/qwen", json={})
+        assert hold.status_code == 200
+        identity = hold.json()["id"]
+        assert _idle_busy(app)
+        assert client.post("/admin/idle-hold/qwen", json={"id": identity}).status_code == 200
+        assert client.post("/admin/idle-hold/qwen", json={
+            "id": identity, "release": True,
+        }).status_code == 200
+        assert not _idle_busy(app)
+        identity = client.post("/admin/idle-hold/qwen", json={}).json()["id"]
+        app.state.idle_holds[identity] = ("qwen", -1)
+        assert not _idle_busy(app, now=0)
+        assert client.post("/admin/idle-hold/qwen", json={"id": identity}).status_code == 404
+
+
+@pytest.mark.parametrize("value", [-1, 10081, 1.5, True, "5", None])
+def test_idle_setting_rejects_invalid_values(monkeypatch, tmp_path, value):
+    app, cfg = _edit_app(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        assert client.post("/admin/models/qwen/edit", json={
+            "idle_unload_minutes": value,
+        }).status_code == 400
+    assert cfg.models[0].idle_unload_minutes == 0
+
+
+def test_idle_setting_rolls_back_when_save_fails(monkeypatch, tmp_path):
+    app, cfg = _edit_app(monkeypatch, tmp_path)
+    def fail_save(self, path=None):
+        raise OSError("disk full")
+    monkeypatch.setattr(Config, "save", fail_save)
+    with TestClient(app) as client:
+        assert client.post("/admin/models/qwen/edit", json={
+            "idle_unload_minutes": 5,
+        }).status_code == 500
+    assert cfg.models[0].idle_unload_minutes == 0
+
+
 def test_admin_edit_accepts_flash_attn_and_batch_size(monkeypatch, tmp_path):
     app, cfg = _edit_app(monkeypatch, tmp_path)
     with TestClient(app) as client:
@@ -1389,6 +1468,35 @@ def test_admin_scan_persists_to_custom_config_path(monkeypatch, tmp_path):
     assert custom_path.exists()
     assert not default_path.exists()
     assert any(m.name == "new" for m in cfg.models)
+
+
+def test_admin_models_reload_picks_up_cli_added_models(monkeypatch, tmp_path):
+    """`arc-llama add` saves config.toml in another process; the running server must load it and keep it."""
+    import arc_llama.server as server_mod
+
+    monkeypatch.setattr(server_mod, "Router", FakeRouterWithRebuild)
+    monkeypatch.setattr(server_mod, "UpstreamManager", FakeUpstreamManager)
+    path = tmp_path / "config.toml"
+    gpu = GPUConfig(pci_slot="0000:03:00.0", sycl_index=0, arch="battlemage", vram_mb=24576)
+    old = ModelConfig(name="old", path=str(tmp_path / "old.gguf"), port=18080, gpu_pci_slot=gpu.pci_slot)
+    cfg = Config(server=ServerConfig(admin_token=None), paths=PathsConfig(models_dir=str(tmp_path / "models")),
+                 gpus=[gpu], models=[old], tune=TuneConfig(auto=False))
+    cfg.save(path)
+    app = create_app(cfg, config_path=path)
+    on_disk = load_config(path)
+    on_disk.models.append(ModelConfig(name="new", path=str(tmp_path / "new.gguf"), port=18081,
+                                      gpu_pci_slot=gpu.pci_slot))
+    on_disk.save(path)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/models/reload")
+        again = client.post("/admin/models/reload")
+
+    assert response.status_code == 200 and response.json() == {"added": ["new"]}
+    assert again.json() == {"added": []}
+    assert [m.name for m in cfg.models] == ["old", "new"]
+    cfg.save(path)  # a later web UI save no longer erases the CLI-added model
+    assert load_config(path).find_model("new") is not None
 
 
 def test_local_request_bumps_tuner_use_count(monkeypatch, tmp_path):
@@ -2018,3 +2126,39 @@ def test_agent_offers_questions_only_to_a_client_that_answers_them(monkeypatch, 
         assert client.post("/v1/agent", json={"model": "test", "task": "go", "questions": True}).status_code == 200
         assert client.post("/v1/agent", json={"model": "test", "task": "go", "questions": "yes"}).status_code == 400
     assert seen[0] is None and callable(seen[1]) and len(seen) == 2
+
+
+@pytest.mark.parametrize("single_resident", [True, False])
+def test_model_edit_preview_validates_estimates_without_mutation(monkeypatch, tmp_path, single_resident):
+    import copy
+
+    import arc_llama.server as server_mod
+
+    app, cfg = _edit_app(monkeypatch, tmp_path)
+    cfg.server.single_resident = single_resident
+    cfg.server.admin_token = "secret"
+    before = copy.deepcopy(cfg.models[0])
+    seen = []
+
+    def estimate(model, gpu, cache):
+        seen.append((model.recipe, model.kv_class, gpu.pci_slot))
+        return {"estimated_mb": 7000, "headroom_mb": 17576, "fit": True}
+
+    monkeypatch.setattr(server_mod, "model_vram_fit_info", estimate)
+    monkeypatch.setattr(cfg, "save", lambda *a: pytest.fail("preview saved config"))
+    monkeypatch.setattr(FakeRouterWithRebuild, "rebuild_model", lambda *a: pytest.fail("preview rebuilt runtime"))
+    headers = {"Authorization": "Bearer secret"}
+    body = {"preview": True, "ctx": 16384, "cache_type_k": "q4_0", "kv_class": "moe_a3b"}
+    with TestClient(app) as client:
+        assert client.post("/admin/models/qwen/edit", json=body).status_code == 401
+        assert client.post("/admin/models/qwen/edit", json={**body, "ctx": -1}, headers=headers).status_code == 400
+        response = client.post("/admin/models/qwen/edit", json=body, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["preview"] is True
+        fit = response.json()["vram_estimate"]
+        assert fit["estimated_mb"] == 7000
+        assert fit["fit"] is (True if single_resident else None)
+    assert seen[-1][0]["ctx"] == 16384 and seen[-1][0]["cache_type_k"] == "q4_0"
+    assert seen[-1][1] == "moe_a3b"
+    assert cfg.models[0] == before
+    assert cfg.model_saved_settings == {}

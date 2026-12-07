@@ -2,6 +2,10 @@
 <html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="apple-touch-icon" href="/assets/app-icon-192.png" />
+<meta name="theme-color" content="#163c36" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>arc-llama: Local inference</title>
 <link rel="icon" type="image/png" href="/assets/arc-llama-logo.png?v=ui-0.15" />
@@ -92,6 +96,20 @@
     </div>
   </section>
 
+  <section class="flow-section runtime-section" data-area="system" aria-labelledby="runtime-title">
+    <div class="section-head compact"><div><h2 id="runtime-title">Runtime</h2></div><button id="runtime-refresh" class="ghost" type="button">Refresh history</button></div>
+    <p id="runtime-current" class="section-copy">Loading runtime history…</p>
+    <ul id="runtime-builds" class="section-copy"></ul>
+    <p id="runtime-busy-reason" class="section-copy"></p>
+    <button id="runtime-rollback" class="secondary" type="button" hidden></button>
+    <div id="runtime-confirm" class="runtime-confirm" role="group" aria-label="Confirm runtime rollback" hidden>
+      <p>Roll back the runtime? Loaded models will stop and restart with the previous build.</p>
+      <button id="runtime-confirm-yes" class="danger" type="button">Roll back and restart models</button>
+      <button id="runtime-confirm-cancel" class="ghost" type="button">Cancel</button>
+    </div>
+    <p id="runtime-action-status" class="section-copy" role="status" aria-live="polite"></p>
+  </section>
+
   <section class="flow-section library-section" data-area="models" aria-labelledby="library-title">
     <div class="section-head compact">
       <div>
@@ -132,6 +150,15 @@
     </details>
   </section>
 
+  <section class="flow-section network-section" data-area="system" aria-labelledby="network-title">
+    <div class="section-head compact"><div>
+      <h2 id="network-title">Use Chat from your phone</h2>
+      <p id="network-hint" class="section-copy" role="status">Reading local addresses…</p>
+    </div><button id="network-refresh" class="ghost" type="button">Refresh addresses</button></div>
+    <div id="network-addresses" class="network-addresses"></div>
+    <p class="section-copy">On your phone, open the address and choose Share → Add to Home Screen on iPhone, or Install app / Add to Home screen in your Android browser. An HTTPS address is required for promoted app installation; plain HTTP LAN links still open Chat. No offline cache is added.</p>
+  </section>
+
   <section class="flow-section harnesses-section" data-area="system" aria-labelledby="harnesses-title">
     <div class="section-head compact">
       <div>
@@ -139,6 +166,9 @@
         <p class="section-copy">OpenCode and Hermes can run Work tasks. Arc Llama can install a tested copy of each for you.</p>
       </div>
     </div>
+    <label><input id="work-mode-enabled" type="checkbox" role="switch" disabled> Enable Work (experimental)</label>
+    <p class="section-copy">Work lets an agent read files, make edits and run commands in a project folder.</p>
+    <p id="work-mode-status" class="section-copy" role="status"></p>
     <div id="harness-list" class="harness-list" aria-live="polite"></div>
   </section>
 
@@ -235,6 +265,7 @@
     <button role="tab" id="tab-openwebui" class="frontend-tab" aria-controls="panel-openwebui" aria-selected="true">Open WebUI</button>
     <button role="tab" id="tab-ollama" class="frontend-tab" aria-controls="panel-ollama" aria-selected="false">Ollama</button>
     <button role="tab" id="tab-generic" class="frontend-tab" aria-controls="panel-generic" aria-selected="false">OpenAI-compatible client</button>
+    <button role="tab" id="tab-recipes" class="frontend-tab" aria-controls="panel-recipes" aria-selected="false">App recipes</button>
   </div>
   <div class="frontend-panels">
     <section id="panel-openwebui" role="tabpanel" aria-labelledby="tab-openwebui" class="frontend-panel">
@@ -246,7 +277,7 @@
         <code id="openwebui-url" class="frontend-value">Detecting…</code>
         <button id="copy-openwebui-url" class="secondary frontend-copy">Copy</button>
       </div>
-      <p id="openwebui-key-note" class="frontend-note">API Key: any non-empty string; arc-llama does not validate client keys.</p>
+      <p id="openwebui-key-note" class="frontend-note">On localhost, clients can use any non-empty API key string. For LAN callers, create a key with <code>arc-llama keys create &lt;name&gt;</code> and use it as the API key; remote keys are validated once any key exists (<code>arc-llama serve --lan</code> creates one automatically).</p>
       <p id="openwebui-lan-note" class="frontend-note lan-note" hidden></p>
       <p class="frontend-note">Models then appear automatically in the Open WebUI model picker. arc-llama never signs in to or modifies your Open WebUI account; you add the connection yourself.</p>
     </section>
@@ -272,11 +303,28 @@
         <button id="copy-generic-curl" class="secondary frontend-copy">Copy curl command</button>
       </div>
     </section>
+    <section id="panel-recipes" role="tabpanel" aria-labelledby="tab-recipes" class="frontend-panel" hidden>
+      <p class="frontend-note">These apps use the OpenAI-compatible API. Refresh after switching models.</p>
+      <p id="recipe-status" class="frontend-note" role="status"></p>
+      <div class="frontend-field recipe-controls">
+        <label for="recipe-select">App</label>
+        <select id="recipe-select" aria-label="Frontend recipe" disabled></select>
+        <button id="refresh-recipes" class="ghost" type="button">Refresh details</button>
+      </div>
+      <ol id="recipe-steps" class="frontend-steps"></ol>
+      <p id="recipe-label" class="frontend-note"></p>
+      <pre class="frontend-code"><code id="recipe-snippet"></code></pre>
+      <div class="frontend-field">
+        <button id="copy-recipe" class="secondary frontend-copy" type="button" disabled>Copy snippet</button>
+        <a id="recipe-docs" target="_blank" rel="noopener noreferrer" hidden>Official setup docs</a>
+      </div>
+    </section>
   </div>
   <p class="frontend-hint">Prefer to type it yourself? The API listens on OpenAI paths under <span id="frontend-port-hint" class="frontend-port">…</span>.</p>
 </dialog>
 
-    <script src="/dashboard/library.js?v=discover-1"></script>
+    <script src="/vendor/qrcode-generator-1.4.4.min.js"></script>
+    <script src="/dashboard/library.js?v=download-cancel-1"></script>
     <script src="/dashboard/measurements.js?v=ui-0.25"></script>
     <script src="/dashboard/plugins.js?v=ui-0.21"></script>
     <script src="/dashboard/integration.js?v=ui-0.21"></script>
@@ -284,7 +332,9 @@
     <script src="/harnesses.js?v=harness-1"></script>
     <script src="/ui-flags.js"></script>
     <script src="/paper.js?v=paper-6"></script>
+    <script src="/turkey.js?v=turkey-1"></script>
+    <script src="/ambient.js?v=ambient-1"></script>
     <script src="/dashboard/onboarding.js?v=first-run-4"></script>
-    <script src="/app.js?v=discover-1"></script>
+    <script src="/app.js?v=download-cancel-1"></script>
 </body>
 </html>

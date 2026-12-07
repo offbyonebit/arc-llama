@@ -50,7 +50,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-import tomli_w
+import tomlkit
 
 if sys.version_info >= (3, 11):
     import tomllib  # noqa: F401
@@ -111,6 +111,9 @@ class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 11437
     single_resident: bool = True
+    watchdog: bool = True
+    work_mode: bool = False
+    """Enable experimental Work; ARC_LLAMA_EXPERIMENTAL_AGENT remains an override."""
     admin_token: str | None = None
     """Bearer token required for destructive admin endpoints (load, stop, edit, scan).
     Set via `arc-llama serve --admin-token` or env var ARC_LLAMA_ADMIN_TOKEN."""
@@ -137,10 +140,18 @@ class ServerConfig:
     """Maximum gap between streamed chunks. Zero means unlimited."""
     check_updates: bool = False
     """Opt in to a daily PyPI version check while the dashboard is open. Off by default."""
+    runtime_self_check: bool = True
+    """Check simple inference after a runtime/backend change; warnings never unload a model."""
 
     def __post_init__(self) -> None:
+        if type(self.work_mode) is not bool:
+            raise ValueError("server.work_mode must be a boolean")
         if not isinstance(self.check_updates, bool):
             raise ValueError("server.check_updates must be a boolean")
+        if not isinstance(self.watchdog, bool):
+            raise ValueError("server.watchdog must be a boolean")
+        if type(self.runtime_self_check) is not bool:
+            raise ValueError("server.runtime_self_check must be a boolean")
         for name in ("inference_first_response_seconds", "inference_stream_idle_seconds"):
             value = getattr(self, name)
             if (
@@ -325,6 +336,10 @@ class ModelConfig:
     recipe: dict[str, Any] = field(default_factory=dict)
     aliases: list[str] = field(default_factory=list)
     """Extra strings that should match this model in the OpenAI `model` field."""
+    import_source: str = ""
+    """Other-app provenance: original imported files are never deleted."""
+    import_link_path: str = ""
+    """Only a hardlink created by Arc, eligible for library cleanup."""
     tune_state: str = "untuned"  # untuned | tuned | failed | skipped
     tuned_at: float | None = None
     tune_fingerprint: str = ""
@@ -334,9 +349,33 @@ class ModelConfig:
     """Model-only executable override; empty inherits paths.llama_server."""
     env: dict[str, str] = field(default_factory=dict)
     """Applied after automatic GPU defaults, only to this model's subprocesses."""
+    idle_unload_minutes: int = 0
+    """Unload after this many idle minutes; zero keeps the model resident."""
 
     def __post_init__(self) -> None:
         validate_model_runtime(self.llama_server, self.env)
+        if (
+            isinstance(self.idle_unload_minutes, bool)
+            or not isinstance(self.idle_unload_minutes, int)
+            or not 0 <= self.idle_unload_minutes <= 10080
+        ):
+            raise ValueError("idle_unload_minutes must be an integer from 0 to 10080")
+        recipe = self.recipe or {}
+        if recipe.get("rope_scaling") is not None and recipe["rope_scaling"] != "yarn":
+            raise ValueError("recipe.rope_scaling must be 'yarn'")
+        rope_scale = recipe.get("rope_scale")
+        if rope_scale is not None and (
+            isinstance(rope_scale, bool)
+            or not isinstance(rope_scale, (int, float))
+            or not math.isfinite(rope_scale)
+            or rope_scale <= 1
+        ):
+            raise ValueError("recipe.rope_scale must be a finite number greater than 1")
+        yarn_orig_ctx = recipe.get("yarn_orig_ctx")
+        if yarn_orig_ctx is not None and (
+            isinstance(yarn_orig_ctx, bool) or not isinstance(yarn_orig_ctx, int) or yarn_orig_ctx <= 0
+        ):
+            raise ValueError("recipe.yarn_orig_ctx must be a positive whole number")
 
     def launch_recipe(self) -> LaunchRecipe:
         r = self.recipe or {}
@@ -360,6 +399,9 @@ class ModelConfig:
             reasoning_budget=budget,
             cache_type_k=KVCacheType(r.get("cache_type_k", "f16")),
             cache_type_v=KVCacheType(r.get("cache_type_v", "f16")),
+            rope_scaling=r.get("rope_scaling"),
+            rope_scale=float(r["rope_scale"]) if r.get("rope_scale") is not None else None,
+            yarn_orig_ctx=int(r["yarn_orig_ctx"]) if r.get("yarn_orig_ctx") is not None else None,
             threads=r.get("threads"),
             temp=r.get("temp"),
             top_p=r.get("top_p"),
@@ -576,8 +618,12 @@ class Config:
         lock = _save_locks.setdefault(key, threading.Lock())
         with lock:
             try:
-                with open(tmp, "wb") as f:
-                    tomli_w.dump(self.to_toml_dict(), f)
+                # Read under the same lock as the replace, including edits made
+                # since load_config. A malformed file must not be overwritten.
+                doc = tomlkit.parse(path.read_text(encoding="utf-8")) if path.exists() else tomlkit.document()
+                _update_toml(doc, self.to_toml_dict())
+                with open(tmp, "w", encoding="utf-8", newline="") as f:
+                    tomlkit.dump(doc, f)
                     f.flush()
                     os.fsync(f.fileno())
                 try:
@@ -625,10 +671,32 @@ class Config:
         return path
 
 
+def _update_toml(target: Any, values: dict[str, Any]) -> None:
+    """Update values in place, retaining existing TOML trivia and key order."""
+    for key in list(target):
+        if key not in values:
+            del target[key]
+    for key, value in values.items():
+        old = target.get(key)
+        if isinstance(value, dict) and isinstance(old, dict):
+            _update_toml(old, value)
+        elif key in _ENTRY_KEYS and isinstance(value, list) and isinstance(old, tomlkit.items.AoT):
+            identity = _ENTRY_KEYS[key]
+            entries = {entry.get(identity): entry for entry in old}
+            updated = tomlkit.aot()
+            for entry in value:
+                table = entries.get(entry[identity], tomlkit.table())
+                _update_toml(table, entry)
+                updated.append(table)
+            target[key] = updated
+        elif old != value:
+            target[key] = value
+
+
 def _strip_none(obj: Any) -> Any:
     """Recursively remove dict keys whose value is None.
 
-    TOML has no null type, so None values crash tomli_w. This is applied
+    TOML has no null type, so None values cannot be serialized. This is applied
     to the whole config tree before persistence.
     """
     if isinstance(obj, dict):

@@ -2,6 +2,10 @@
 <html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="apple-touch-icon" href="/assets/app-icon-192.png" />
+<meta name="theme-color" content="#163c36" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Chat: arc-llama</title>
 <link rel="icon" type="image/png" href="/assets/arc-llama-logo.png?v=ui-0.15" />
@@ -12,7 +16,7 @@
 <script src="/vendor/highlight-11.9.0.min.js"></script>
 <link rel="stylesheet" href="/vendor/github-dark-11.9.0.min.css" />
 <link rel="stylesheet" href="/paper-tokens.css?v=paper-3" />
-<link rel="stylesheet" href="/paper.css?v=paper-10" />
+<link rel="stylesheet" href="/paper.css?v=chat-basics-1" />
 <link rel="stylesheet" href="/harnesses.css?v=harness-1" />
 <link rel="stylesheet" href="/onboarding.css?v=first-answer-1" />
 </head>
@@ -79,6 +83,7 @@
     <div class="hint">Select a model and send a message to begin chatting with arc-llama.</div>
   </div>
 </main>
+<div id="reply-announcement" class="reply-announcement" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <section id="work-view" aria-label="Work">
   <div class="work-scroll">
@@ -145,7 +150,7 @@
 
 <div class="input-area">
   <div class="input-wrap" id="input-wrap">
-    <input type="file" id="pdf-input" accept=".pdf,.txt,.md,.py,.json,.yaml,.yml,.csv,text/plain,application/pdf,image/*" multiple />
+    <input type="file" id="pdf-input" accept=".pdf,.docx,.xlsx,.pptx,.txt,.md,.py,.json,.yaml,.yml,.csv,text/plain,application/pdf,image/*" multiple />
     <button id="attach-button" aria-label="Attach file" title="Attach file">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
         <path d="M16.5 6v11.5c0 2.5-2 4.5-4.5 4.5s-4.5-2-4.5-4.5V5c0-1.7 1.3-3 3-3s3 1.3 3 3v11.5c0 0.8-0.7 1.5-1.5 1.5s-1.5-0.7-1.5-1.5V6h-2v10.5c0 1.9 1.6 3.5 3.5 3.5s3.5-1.6 3.5-3.5V5c0-2.8-2.2-5-5-5s-5 2.2-5 5v12.5c0 3.6 2.9 6.5 6.5 6.5s6.5-2.9 6.5-6.5V6h-2z"/>
@@ -164,11 +169,14 @@
     </button>
     <div id="command-palette" class="command-palette" role="listbox" aria-label="Slash commands"></div>
   </div>
-  <div class="hint" id="chat-hint">Enter to send · Shift+Enter for a new line</div>
+  <div id="queued-message" class="queued-message" role="status" hidden><span id="queued-message-text"></span><button id="queued-message-remove" type="button" aria-label="Remove queued message">Remove</button></div>
+  <div class="hint" id="chat-hint">Enter to send · Shift+Enter for a new line <button id="stop-reply" type="button" hidden>Stop reply</button></div>
+  <label class="think-control" title="Thinking models only. Off asks supported models for a direct answer."><input id="think-toggle" type="checkbox" checked /> Think</label>
 </div>
 
 <div id="history-panel">
   <div class="h-title">Chat History</div>
+  <input class="h-search" id="h-search" type="search" placeholder="Search chats" aria-label="Search chat history">
   <div class="h-folder-bar">
     <select id="h-folder" aria-label="Select folder"></select>
     <button id="h-new-folder" class="h-folder-add" title="New folder">+</button>
@@ -190,20 +198,24 @@
   <div id="s-fields"></div>
   <div class="s-feedback" id="s-feedback"></div>
   <div id="s-preset" class="s-preset"></div>
+  <div id="speech-settings" class="s-field" hidden></div>
 </div>
 
     <script src="/markdown_safety.js?v=ui-0.14"></script>
-    <script src="/chat/rendering.js?v=ui-0.26"></script>
+    <script src="/chat/rendering.js?v=chat-basics-1"></script>
     <script src="/chat/attachments.js?v=ui-0.25"></script>
-    <script src="/chat/settings.js?v=thinking-budget-1"></script>
-    <script src="/chat/history.js?v=ui-0.27"></script>
+    <script src="/chat/settings.js?v=idle-1"></script>
+    <script src="/chat/history.js?v=chat-basics-1"></script>
     <script src="/chat/compaction.js?v=ui-0.27"></script>
     <script src="/harnesses.js?v=harness-1"></script>
-    <script src="/chat/work.js?v=paper-24"></script>
+    <script src="/chat/work.js?v=paper-25"></script>
     <script src="/ui-flags.js"></script>
     <script src="/paper.js?v=paper-6"></script>
+    <script src="/turkey.js?v=turkey-1"></script>
+    <script src="/ambient.js?v=ambient-1"></script>
     <script src="/chat/streaming.js?v=stream-1"></script>
     <script src="/chat/onboarding.js?v=first-answer-1"></script>
-    <script src="/chat.js?v=thinking-budget-1"></script>
+    <script src="/chat/speech.js?v=local-voice-1"></script>
+    <script src="/chat.js?v=local-voice-1"></script>
 </body>
 </html>

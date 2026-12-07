@@ -59,6 +59,78 @@ function authHeaders(headers = {}) {
 }
 
 let adminTokenReady = null;
+let runtimeHistory = null;
+let runtimeBusy = false;
+
+async function loadRuntimeHistory() {
+  if (runtimeBusy) return;
+  try {
+    const response = await fetch("/admin/runtime/history", { headers: authHeaders() });
+    if (!response.ok) throw new Error(response.status === 401 ? "Local admin access is required." : "Runtime history is unavailable.");
+    runtimeHistory = await response.json();
+    if (runtimeBusy) return;
+    $("#runtime-current").textContent = `Current build: ${runtimeHistory.current.build}${runtimeHistory.current.available ? "" : " (file missing)"}`;
+    $("#runtime-builds").replaceChildren();
+    for (const build of runtimeHistory.builds) {
+      const item = document.createElement("li");
+      const date = build.installed_at == null ? "Install date not recorded" :
+        `${new Date(build.installed_at * 1000).toLocaleString()} (${build.date_source})`;
+      item.textContent = `${build.build} · ${date} · ${build.path}`;
+      $("#runtime-builds").appendChild(item);
+    }
+    const previous = runtimeHistory.previous;
+    $("#runtime-rollback").hidden = !previous;
+    $("#runtime-rollback").textContent = previous ? `Roll back to ${previous.build}` : "";
+    $("#runtime-rollback").disabled = !!runtimeHistory.busy_reason;
+    $("#runtime-busy-reason").textContent = runtimeHistory.busy_reason || (previous ? "Loaded models restart when you roll back." : "No earlier runtime is available for rollback.");
+  } catch (error) {
+    if (!runtimeBusy) $("#runtime-current").textContent = error.message;
+  }
+}
+
+function bindRuntimeControls() {
+  $("#runtime-refresh").addEventListener("click", loadRuntimeHistory);
+  $("#runtime-rollback").addEventListener("click", () => {
+    if (runtimeBusy || !runtimeHistory?.previous) return;
+    $("#runtime-confirm").hidden = false;
+    $("#runtime-confirm-cancel").focus();
+  });
+  function cancelRuntimeRollback() {
+    if (runtimeBusy) return;
+    $("#runtime-confirm").hidden = true;
+    $("#runtime-rollback").focus();
+  }
+  $("#runtime-confirm-cancel").addEventListener("click", cancelRuntimeRollback);
+  $("#runtime-confirm").addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.preventDefault(); cancelRuntimeRollback(); }
+  });
+  $("#runtime-confirm-yes").addEventListener("click", async () => {
+    if (runtimeBusy || !runtimeHistory?.previous) return;
+    runtimeBusy = true;
+    for (const id of ["runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel"]) $("#" + id).disabled = true;
+    $("#runtime-action-status").textContent = "Stopping loaded models and restoring the previous runtime…";
+    try {
+      const response = await fetch("/admin/runtime/rollback", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ expected_previous: runtimeHistory.previous.path }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Runtime rollback failed.");
+      const failures = data.restart_errors || [];
+      $("#runtime-action-status").textContent = failures.length ?
+        `Runtime rolled back. Some models could not restart: ${failures.map(item => `${item.model}: ${item.message}`).join("; ")}` :
+        `Runtime rolled back. Restarted ${(data.restarted || []).length} loaded model(s).`;
+      await fetchStatus(true);
+    } catch (error) {
+      $("#runtime-action-status").textContent = error.message;
+    } finally {
+      runtimeBusy = false;
+      $("#runtime-confirm").hidden = true;
+      for (const id of ["runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel"]) $("#" + id).disabled = false;
+      await loadRuntimeHistory();
+      $("#runtime-action-status").tabIndex = -1;
+      $("#runtime-action-status").focus();
+    }
+  });
+}
 async function initAdminToken() {
   adminTokenReady ??= loadAdminToken();
   return adminTokenReady;
@@ -249,6 +321,13 @@ function createModelCard(model) {
     gpu?.name || "GPU assignment unavailable",
   ].join(" · ");
   body.append(title, meta);
+  if (model.correctness_check?.status === "warning") {
+    const warning = document.createElement("p");
+    warning.className = "model-card-file-warning";
+    warning.textContent = `Runtime self-check warning (${model.correctness_check.build}): ${model.correctness_check.detail} ${model.loaded ? "The model remains running." : "This warning is from the last self-check."} Consider arc-llama runtime rollback. `;
+    const link = document.createElement("a"); link.href = "/#system"; link.textContent = "System details";
+    warning.append(link); body.append(warning);
+  }
   const fileState = readiness(model);
   if (fileState.available === false) {
     const problem = document.createElement("p");
@@ -275,8 +354,14 @@ function createModelCard(model) {
     deleteModel(model);
   });
   remove.setAttribute("aria-label", `Delete model ${displayName(model)}`);
-  remove.title = `Delete ${displayName(model)} from this computer`;
+  const deleteBlocked = model.loaded || ["ready", "loading", "draining"].includes(model.state);
+  remove.disabled = deleteBlocked;
+  remove.title = deleteBlocked ? "Stop this model before deleting it; it is loaded or loading." : `Delete ${displayName(model)} from this computer`;
   side.appendChild(remove);
+  if (deleteBlocked) {
+    const hint = document.createElement("small"); hint.textContent = "Stop the model before deleting it.";
+    side.appendChild(hint);
+  }
   const memory = document.createElement("div");
   memory.className = "paper-model-fit";
   memory.textContent = model.vram_estimate?.estimated_mb != null ? `~${fmtGiB(model.vram_estimate.estimated_mb)}` : "Unavailable";
@@ -390,6 +475,13 @@ function renderReadiness() {
     : fileState.available === true ? "The first message loads this model. File contents and inference have not been checked."
     : "File availability has not been reported. The first message attempts to load this model.";
   container.append(heading, metrics, note);
+  if (model.watchdog_error) {
+    const warning = document.createElement("p");
+    warning.className = "model-card-file-warning";
+    warning.setAttribute("role", "status");
+    warning.textContent = model.watchdog_error;
+    container.appendChild(warning);
+  }
   if (fileState.available === false) {
     const problem = document.createElement("p");
     problem.className = "model-card-file-warning";
@@ -935,6 +1027,10 @@ async function deleteModel(model) {
 }
 
 async function deleteModelOnce(model) {
+  if (model.loaded || ["ready", "loading", "draining"].includes(model.state)) {
+    setFooter("Stop the model before deleting it; it is loaded or loading.", true);
+    return;
+  }
   const label = displayName(model);
   let managed = false;
   let sizeText = "";
@@ -1006,8 +1102,49 @@ function startStatusPolling() {
   scheduleStatusPoll();
 }
 
+async function fetchNetworkInfo() {
+  const list = $("#network-addresses");
+  const hint = $("#network-hint");
+  const refresh = $("#network-refresh");
+  if (!list || !hint) return;
+  if (refresh) refresh.disabled = true;
+  list.replaceChildren();
+  try {
+    const response = await fetch("/admin/network", { headers: authHeaders() });
+    if (!response.ok) throw new Error("Local addresses unavailable");
+    const data = await response.json();
+    hint.textContent = data.hint || "Run arc-llama serve --lan to enable phone access.";
+    if (!data.enabled) return;
+    for (const item of data.addresses || []) {
+      const url = new URL(item.url);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== "/chat") continue;
+      const card = document.createElement("div");
+      card.className = "network-address";
+      const label = document.createElement("strong");
+      label.textContent = item.kind === "tailscale" ? "Tailscale" : "LAN";
+      const link = document.createElement("a");
+      link.href = url.href;
+      link.textContent = url.href;
+      const code = document.createElement("div");
+      code.className = "network-qr";
+      const qr = window.qrcode(0, "M");
+      qr.addData(url.href, "Byte");
+      qr.make();
+      code.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+      code.firstElementChild?.setAttribute("aria-label", `QR code for ${url.href}`);
+      card.append(label, link, code);
+      list.appendChild(card);
+    }
+  } catch (_) {
+    hint.textContent = "Could not read local addresses. Run arc-llama serve --lan, then refresh addresses.";
+  } finally {
+    if (refresh) refresh.disabled = false;
+  }
+}
+
 // Dashboard event binding and bootstrap.
 integrationController.bind();
+$("#network-refresh")?.addEventListener("click", fetchNetworkInfo);
 
 // Dashboard views; ordinary modified/middle clicks retain native link behavior.
 for (const link of document.querySelectorAll("[data-view-link]")) {
@@ -1030,10 +1167,13 @@ $("#stop-all").addEventListener("click", stopAll);
 $("#theme-toggle").addEventListener("click", () => { const next = document.documentElement.dataset.theme === "light" ? "dark" : "light"; localStorage.setItem(THEME_KEY, next); applyTheme(next); });
 
 (async () => {
+  bindRuntimeControls();
   libraryController.bind();
   await initAdminToken();
   void loadUpdateNotice();
   setInterval(loadUpdateNotice, 24 * 60 * 60 * 1000);
+  void loadRuntimeHistory();
+  void fetchNetworkInfo();
   await fetchStatus(true);
   await pluginsController.start();
   pluginsController.bind();
