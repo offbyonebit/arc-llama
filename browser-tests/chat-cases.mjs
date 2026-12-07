@@ -234,8 +234,9 @@ export async function testKeyboardHistoryAndDeleteConfirmation({ page, origin })
     });
     if (!ring) throw new Error("history card lacks keyboard focus or a visible ring");
     await page.keyboard.press(key);
-    await page.waitForSelector(".message.user .content");
-    if (await page.locator("#history-panel").evaluate(el => el.classList.contains("open"))) throw new Error("keyboard did not open chat");
+    // The first pass already left a user message on screen, so wait for the panel itself to close.
+    await page.waitForFunction(() => !document.querySelector("#history-panel").classList.contains("open"), null, { timeout: 5000 })
+      .catch(() => { throw new Error("keyboard did not open chat"); });
   }
   await openHistory();
   const trigger = page.locator('.h-card[data-id="keyboard-a"] .h-delete');
