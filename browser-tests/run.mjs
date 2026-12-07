@@ -1,5 +1,6 @@
 import { testChatQueueAutoSend, testChatQueueStopRestores, testChatQueueSwitchRestores, testChatQueueRemove, testChatQueueErrorRestores } from "./queue-cases.mjs";
 import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload } from "./settings-preview-cases.mjs";
+import { testOfficeTextAttachment } from "./office-attachment-cases.mjs";
 import { testGuidedDynamicCatalogStates, testGuidedFirstAnswer, testGuidedPauseRetryAndErrors, testGuidedHardwareAndSmallScreen, testWelcomePreservesDraftAndDoesNotClaimFailureAsSuccess, testWelcomeNeedsCompleteNonemptyReply, testGuidedHidesEmptyLibraryUntilSetupAnswers, testGuidedLibraryReturnsWhenSetupStatusFails, testChatWithoutModelsPointsToSetup, testWorkNavHiddenWhenWorkIsOff, testWorkNavShownWhenWorkIsOn } from "./onboarding-cases.mjs";
 import { testChatSseFraming, testChatSseErrorsKeepPartial } from "./streaming-cases.mjs";
 import { testWorkAgentInstallFlow, testWorkAgentInstallCancelKeepsSelection, testWorkOffersManagedCopyBesideOwnOpenCode, testSystemAgentsPanel, testSystemAgentsOffWithoutExperimental, testSystemWorkSetting } from "./harness-install-cases.mjs";
@@ -123,6 +124,7 @@ const TESTS = [
   ["settings-pending-reload", testSettingsPendingReload],
   ["settings-unloaded-no-reload", testSettingsUnloadedNoReload],
   ["settings-automatic-reload", testSettingsAutomaticReload],
+  ["office-text-attachment", testOfficeTextAttachment],
   ["guided-dynamic-catalog", testGuidedDynamicCatalogStates],
   ["guided-first-answer", testGuidedFirstAnswer],
   ["guided-hides-empty-library", testGuidedHidesEmptyLibraryUntilSetupAnswers],
