@@ -112,6 +112,8 @@ class ServerConfig:
     port: int = 11437
     single_resident: bool = True
     watchdog: bool = True
+    work_mode: bool = False
+    """Enable experimental Work; ARC_LLAMA_EXPERIMENTAL_AGENT remains an override."""
     admin_token: str | None = None
     """Bearer token required for destructive admin endpoints (load, stop, edit, scan).
     Set via `arc-llama serve --admin-token` or env var ARC_LLAMA_ADMIN_TOKEN."""
@@ -140,6 +142,8 @@ class ServerConfig:
     """Opt in to a daily PyPI version check while the dashboard is open. Off by default."""
 
     def __post_init__(self) -> None:
+        if type(self.work_mode) is not bool:
+            raise ValueError("server.work_mode must be a boolean")
         if not isinstance(self.check_updates, bool):
             raise ValueError("server.check_updates must be a boolean")
         if not isinstance(self.watchdog, bool):
