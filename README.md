@@ -1058,3 +1058,15 @@ Install behavior references: [MDN PWA installability](https://developer.mozilla.
 and [Tailscale Serve HTTPS proxy](https://tailscale.com/docs/reference/tailscale-cli/serve),
 accessed 2026-11-16. QR rendering uses the locally vendored MIT-licensed
 qrcode-generator 1.4.4; its original header and license are in `static/vendor`.
+
+The System page's **Connect a frontend → App recipes** tab includes Continue,
+Cline, Zed, SillyTavern, AnythingLLM and Jan. Examples use the current loaded
+chat model, falling back to a configured chat model (or a labeled placeholder).
+Refresh details after switching models. All six use the OpenAI-compatible API;
+Continue has YAML, Zed has a settings block when its context is known (otherwise
+form values), with its API key entered separately in the provider UI. Apps
+configured through forms have copyable field values
+rather than an invented import format. Each recipe links its current official
+setup docs. Replace the key placeholder using the localhost/LAN guidance in the
+panel; no actual key is included in a recipe. Custom frontend capabilities still
+depend on the chosen model.

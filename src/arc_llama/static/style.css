@@ -309,3 +309,6 @@ footer.error .status-dot { background: var(--red); }
 .network-address a { overflow-wrap:anywhere; }
 .network-qr { width:192px; max-width:100%; padding:0; background:white; }
 .network-qr svg { display:block; width:100%; height:auto; }
+
+#panel-recipes .frontend-field { flex-wrap:wrap; align-items:center; }
+.recipe-controls select { flex:1; min-width:140px; }
