@@ -1795,3 +1795,6 @@ header > * { position: relative; z-index: 1; }
 .queued-message button, #stop-reply { margin-left: 8px; font: inherit; cursor: pointer; }
 body.work-mode .queued-message { display: none; }
 #queued-message-text { display: inline-block; max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+
+.s-field label small { display: block; font-size: 10px; font-weight: normal; opacity: .7; text-transform: none; }
+.s-hint { font-size: 11px; color: var(--fg-mute); margin: 2px 0 5px; line-height: 1.4; }
