@@ -140,6 +140,8 @@ class ServerConfig:
     """Maximum gap between streamed chunks. Zero means unlimited."""
     check_updates: bool = False
     """Opt in to a daily PyPI version check while the dashboard is open. Off by default."""
+    runtime_self_check: bool = True
+    """Check simple inference after a runtime/backend change; warnings never unload a model."""
 
     def __post_init__(self) -> None:
         if type(self.work_mode) is not bool:
@@ -148,6 +150,8 @@ class ServerConfig:
             raise ValueError("server.check_updates must be a boolean")
         if not isinstance(self.watchdog, bool):
             raise ValueError("server.watchdog must be a boolean")
+        if type(self.runtime_self_check) is not bool:
+            raise ValueError("server.runtime_self_check must be a boolean")
         for name in ("inference_first_response_seconds", "inference_stream_idle_seconds"):
             value = getattr(self, name)
             if (
