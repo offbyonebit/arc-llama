@@ -20,6 +20,48 @@ def _inline_router_threads(monkeypatch):
     monkeypatch.setattr(router_mod.asyncio, "to_thread", inline_to_thread)
 
 
+@pytest.mark.parametrize("spec_type, draft_mb", [
+    ("", 0), ("ngram-mod", 0), ("draft-mtp", 128), ("ngram-mod,draft-mtp", 128),
+])
+def test_vram_estimates_add_embedded_mtp_kv(tmp_path, monkeypatch, spec_type, draft_mb):
+    path = tmp_path / "mtp.gguf"
+    path.write_bytes(b"GGUF")
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+        "architecture": "qwen35", "block_count": 65, "nextn_predict_layers": 1,
+        "attention.head_count_kv": 4,
+        "attention.key_length": 256, "attention.value_length": 256,
+    })
+    model = ModelConfig(name="mtp", path=str(path), port=18080, gpu_pci_slot="gpu",
+                        recipe={"ctx": 32768, "cache_type_k": "q8_0"})
+    quick_without = estimate_model_vram_quick_mb(model)
+    exact_without = router_mod._estimate_model_vram_mb(model, ctx=65536)
+    model.recipe["spec_type"] = spec_type
+    assert estimate_model_vram_quick_mb(model) == quick_without + draft_mb
+    assert router_mod._estimate_model_vram_mb(model, ctx=65536) == exact_without + 2 * draft_mb
+
+
+def test_mtp_draft_kv_uses_sidecar_path(tmp_path, monkeypatch):
+    main = tmp_path / "main.gguf"
+    draft = tmp_path / "draft.gguf"
+    main.write_bytes(b"GGUF")
+    draft.write_bytes(b"GGUF")
+
+    def metadata(path):
+        return {
+            "architecture": "qwen35_mtp" if str(path) == str(draft) else "qwen35",
+            "block_count": 1, "nextn_predict_layers": 0,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 256, "attention.value_length": 256,
+        }
+
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", metadata)
+    model = ModelConfig(name="mtp", path=str(main), port=18080, gpu_pci_slot="gpu",
+                        recipe={"spec_type": "draft-mtp", "spec_draft_model": str(draft)})
+    assert router_mod._mtp_draft_kv_mb(model, 32768) == 128
+    model.recipe.pop("spec_draft_model")
+    assert router_mod._mtp_draft_kv_mb(model, 32768) == 0
+
+
 def test_quick_vram_estimate_uses_file_kv_and_fixed_overhead(tmp_path, monkeypatch):
     model_file = tmp_path / "dense.gguf"
     model_file.write_bytes(b"x" * (1_048_576 + 1))
@@ -32,8 +74,15 @@ def test_quick_vram_estimate_uses_file_kv_and_fixed_overhead(tmp_path, monkeypat
     )
     monkeypatch.setattr("arc_llama.router.kv_bytes_per_token_f16", lambda _path: 1024)
 
-    # 2 MiB rounded-up weights + 4 MiB q8 KV + 768 MiB compute + 256 MiB safety.
-    assert estimate_model_vram_quick_mb(model) == 1030
+    # 2 MiB rounded-up weights + 4 MiB q8 KV + compute and platform safety overhead.
+    expected = 2 + 4 + router_mod._VRAM_COMPUTE_BUFFER_MB + router_mod._VRAM_SAFETY_MARGIN_MB
+    assert estimate_model_vram_quick_mb(model) == expected
+
+
+@pytest.mark.parametrize("platform,expected", [("win32", 768), ("linux", 256), ("darwin", 256)])
+def test_vram_safety_margin_by_platform(monkeypatch, platform, expected):
+    monkeypatch.setattr(router_mod.sys, "platform", platform)
+    assert router_mod._vram_safety_margin_mb() == expected
 
 
 def test_quick_vram_estimate_defers_offloaded_models(tmp_path):
@@ -48,6 +97,244 @@ def test_quick_vram_estimate_defers_offloaded_models(tmp_path):
     )
 
     assert estimate_model_vram_quick_mb(model) is None
+
+
+@pytest.mark.parametrize("estimator", [estimate_model_vram_quick_mb, router_mod._estimate_model_vram_mb])
+def test_vram_estimate_sizes_mixed_kv_and_defaults_v_to_f16(tmp_path, monkeypatch, estimator):
+    model_file = tmp_path / "dense.gguf"
+    model_file.write_bytes(b"GGUF")
+    mib = 1_048_576
+    monkeypatch.setattr(router_mod, "gguf_total_bytes", lambda _path: mib)
+    monkeypatch.setattr(router_mod, "estimate_weight_vram_bytes", lambda _path: mib)
+    monkeypatch.setattr(router_mod, "kv_bytes_per_token_f16", lambda _path: mib)
+    model = ModelConfig(
+        name="dense",
+        path=str(model_file),
+        port=18080,
+        gpu_pci_slot="gpu",
+        recipe={"ctx": 64, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
+    )
+    # f16 KV = 64 MiB, q8_0 = 34 MiB, mixed halves = 49 MiB.
+    overhead = 1 + router_mod._VRAM_COMPUTE_BUFFER_MB + router_mod._VRAM_SAFETY_MARGIN_MB
+    q8 = estimator(model)
+    assert q8 == overhead + 34
+    model.recipe["cache_type_v"] = "f16"
+    mixed = estimator(model)
+    assert mixed == overhead + 49
+    model.recipe["cache_type_k"] = "f16"
+    f16 = estimator(model)
+    assert f16 == overhead + 64
+    assert mixed == (q8 + f16) // 2
+    model.recipe["cache_type_v"] = "q8_0"
+    assert estimator(model) == mixed  # Reversing K/V has the same cost.
+    # The launcher passes --cache-type-v f16 when a recipe only sets K.
+    model.recipe = {"ctx": 64, "cache_type_k": "q8_0"}
+    assert estimator(model) == mixed
+
+
+def test_min_moe_offload_uses_mixed_kv_cost(tmp_path, monkeypatch):
+    from arc_llama.recipes import KVCacheType
+
+    mib = 1_048_576
+    monkeypatch.setattr(router_mod, "scan_weight_tensors", lambda _path: (256 * mib, {0: 128 * mib}))
+    monkeypatch.setattr(router_mod, "kv_bytes_per_token_f16", lambda _path: mib)
+    model = ModelConfig(
+        name="moe", path=str(tmp_path / "model.gguf"), port=18080, gpu_pci_slot="gpu",
+        recipe={"ctx": 64, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
+    )
+    # Enough room for full weights + all-q8 KV, but mixed K/V needs expert offload.
+    budget = 256 + 34 + router_mod._VRAM_COMPUTE_BUFFER_MB + router_mod._VRAM_SAFETY_MARGIN_MB
+    assert router_mod.min_moe_offload_layers(model, budget) == 0
+    model.recipe["cache_type_v"] = "f16"
+    assert router_mod.min_moe_offload_layers(model, budget) == 1
+    # Tuner trial types continue to apply to both halves.
+    assert router_mod.min_moe_offload_layers(model, budget, kv_type=KVCacheType.Q8_0) == 0
+    model.recipe.pop("cache_type_v")  # The launcher's V default is f16.
+    assert router_mod.min_moe_offload_layers(model, budget) == 1
+
+
+def test_exact_vram_trial_kv_overrides_both_halves(tmp_path, monkeypatch):
+    from arc_llama.recipes import KVCacheType
+
+    mib = 1_048_576
+    monkeypatch.setattr(router_mod, "estimate_weight_vram_bytes", lambda _path: mib)
+    monkeypatch.setattr(router_mod, "kv_bytes_per_token_f16", lambda _path: mib)
+    model = ModelConfig(
+        name="dense", path=str(tmp_path / "model.gguf"), port=18080, gpu_pci_slot="gpu",
+        recipe={"ctx": 64, "cache_type_k": "q8_0", "cache_type_v": "f16"},
+    )
+    overhead = 1 + router_mod._VRAM_COMPUTE_BUFFER_MB + router_mod._VRAM_SAFETY_MARGIN_MB
+    assert router_mod._estimate_model_vram_mb(model, kv_type=KVCacheType.Q8_0) == overhead + 34
+    assert router_mod._estimate_model_vram_mb(model, ctx=128, kv_type=KVCacheType.Q8_0) == overhead + 68
+
+
+@pytest.mark.parametrize("estimator", [estimate_model_vram_quick_mb, router_mod._estimate_model_vram_mb])
+@pytest.mark.parametrize("k,v,flash,extra", [
+    ("q8_0", "q8_0", "auto", 512),
+    ("f16", "f16", None, 0),
+    ("f32", "f32", "on", 0),
+    ("q8_0", "q8_0", "off", 0),
+    ("f16", "q8_0", "on", 512),
+    ("q4_0", None, None, 512),
+])
+def test_sycl_fa_staging_backend_and_recipe_gates(tmp_path, monkeypatch, estimator, k, v, flash, extra):
+    path = tmp_path / "model.gguf"
+    path.write_bytes(b"GGUF")
+    monkeypatch.setattr(router_mod, "estimate_weight_vram_bytes", lambda _path: 1_048_576)
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+        "architecture": "qwen35moe", "block_count": 40,
+        "attention.head_count_kv": 2, "attention.key_length": 256, "attention.value_length": 256,
+    })
+    recipe = {"ctx": 262144, "cache_type_k": k, "flash_attn": flash}
+    if v is not None:
+        recipe["cache_type_v"] = v
+    model = ModelConfig(name="moe", path=str(path), port=18080, gpu_pci_slot="gpu", recipe=recipe)
+    sycl = estimator(model, backend="sycl")
+    vulkan = estimator(model, backend="vulkan")
+    assert sycl == vulkan + extra
+    assert estimator(model) == vulkan  # Unknown backend retains the backend-neutral base.
+    if estimator is router_mod._estimate_model_vram_mb:
+        assert estimator(model, ctx=131072, backend="sycl") == (
+            estimator(model, ctx=131072, backend="vulkan") + extra // 2
+        )
+
+
+def test_sycl_fa_staging_unknown_geometry_is_zero(tmp_path, monkeypatch):
+    model = ModelConfig(name="m", path=str(tmp_path / "m.gguf"), port=1, gpu_pci_slot="gpu")
+    monkeypatch.setattr(router_mod, "max_layer_kv_bytes_f16_per_token", lambda _path: None)
+    assert router_mod._sycl_fa_staging_mb(model, {"cache_type_k": "q8_0"}, backend="sycl") == 0
+
+
+def test_admin_fit_adds_staging_after_backend_neutral_cache(tmp_path, monkeypatch):
+    from arc_llama.config import GPUConfig
+
+    path = tmp_path / "m.gguf"
+    path.write_bytes(b"GGUF")
+    model = ModelConfig(name="m", path=str(path), port=1, gpu_pci_slot="gpu",
+        recipe={"ctx": 262144, "cache_type_k": "q8_0", "n_cpu_moe": 1})
+    monkeypatch.setattr(router_mod, "estimate_weight_vram_bytes", lambda *args, **kwargs: 1_048_576)
+    monkeypatch.setattr(router_mod, "max_layer_kv_bytes_f16_per_token", lambda _path: 2048)
+    gpu = GPUConfig("gpu", 0, "battlemage", vram_mb=8192, backend="vulkan")
+    cache = {}
+    base = router_mod.model_vram_fit_info(model, gpu, cache)["estimated_mb"]
+    gpu.backend = "sycl"
+    assert router_mod.model_vram_fit_info(model, gpu, cache)["estimated_mb"] == base + 512
+
+
+def test_admission_guard_counts_sycl_staging(tmp_path, monkeypatch):
+    from conftest import make_config
+
+    cfg = make_config(tmp_path, single_resident=True)
+    model, gpu = cfg.models[0], cfg.gpus[0]
+    model.recipe.update(ctx=262144, cache_type_k="q8_0", cache_type_v="q8_0")
+    gpu.vram_mb = 1500
+    monkeypatch.setattr(router_mod, "_estimate_model_vram_mb", lambda _model: 1024)
+    monkeypatch.setattr(router_mod, "max_layer_kv_bytes_f16_per_token", lambda _path: 2048)
+    router = Router(cfg)
+    gpu.backend = "vulkan"
+    router._check_vram_fit(model, gpu)
+    gpu.backend = "sycl"
+    with pytest.raises(RuntimeError, match="needs ~1536 MiB"):
+        router._check_vram_fit(model, gpu)
+
+
+def test_admission_guard_uses_the_models_own_runtime_backend(tmp_path, monkeypatch):
+    """A model on a Vulkan-only runtime gets no SYCL staging on a SYCL GPU."""
+    from conftest import make_config
+
+    from arc_llama.arch import Backend
+
+    cfg = make_config(tmp_path, single_resident=True)
+    model, gpu = cfg.models[0], cfg.gpus[0]
+    model.recipe.update(ctx=262144, cache_type_k="q8_0", cache_type_v="q8_0")
+    gpu.vram_mb, gpu.backend = 1500, "sycl"
+    monkeypatch.setattr(router_mod, "_estimate_model_vram_mb", lambda _model: 1024)
+    monkeypatch.setattr(router_mod, "max_layer_kv_bytes_f16_per_token", lambda _path: 2048)
+    monkeypatch.setattr(router_mod, "estimate_model_vram_quick_mb", lambda *_a, **_k: 1024)
+    monkeypatch.setattr(router_mod, "model_backend", lambda *_args: Backend.VULKAN)
+    Router(cfg)._check_vram_fit(model, gpu)
+    info = router_mod.model_vram_fit_info(model, gpu, {}, cfg)
+    monkeypatch.setattr(router_mod, "model_backend", lambda *_args: Backend.SYCL)
+    assert router_mod.model_vram_fit_info(model, gpu, {}, cfg)["estimated_mb"] == (
+        info["estimated_mb"] + 512
+    )
+
+
+def test_quick_vram_estimate_uses_qwen_hybrid_metadata_over_family(tmp_path, monkeypatch):
+    model_file = tmp_path / "qwen35moe.gguf"
+    model_file.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        "arc_llama.gguf_meta.read_gguf_meta",
+        lambda _path: {
+            "architecture": "qwen35moe",
+            "block_count": 40,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 256,
+            "attention.value_length": 256,
+        },
+    )
+    model = ModelConfig(
+        name="qwen35moe",
+        path=str(model_file),
+        port=18080,
+        gpu_pci_slot="gpu",
+        kv_class="default",
+        recipe={"ctx": 8192, "cache_type_k": "f16"},
+    )
+
+    # 1 MiB weights + 160 MiB metadata KV (not the default bucket's 560 MiB).
+    assert estimate_model_vram_quick_mb(model) == (
+        1 + 160 + router_mod._VRAM_COMPUTE_BUFFER_MB + router_mod._VRAM_SAFETY_MARGIN_MB
+    )
+
+
+def test_quick_vram_estimate_uses_context_sized_gemma_kv(tmp_path, monkeypatch):
+    path = tmp_path / "gemma3.gguf"
+    path.write_bytes(b"GGUF")
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+        "architecture": "gemma3", "block_count": 34,
+        "attention.head_count_kv": 4,
+        "attention.key_length": 256, "attention.value_length": 256,
+        "attention.sliding_window": 1024,
+    })
+    model = ModelConfig(
+        name="gemma3", path=str(path), port=18080, gpu_pci_slot="gpu",
+        kv_class="gemma_swa", recipe={"ctx": 32768, "cache_type_k": "f16"},
+    )
+    assert estimate_model_vram_quick_mb(model) == (
+        1 + 814 + router_mod._VRAM_COMPUTE_BUFFER_MB + router_mod._VRAM_SAFETY_MARGIN_MB
+    )
+
+
+def test_context_sized_kv_per_token_rounds_up(tmp_path, monkeypatch):
+    model = ModelConfig(name="swa", path=str(tmp_path / "model.gguf"), port=18080, gpu_pci_slot="gpu")
+    monkeypatch.setattr(router_mod, "kv_bytes_per_token_f16", lambda _path: None)
+    seen = []
+
+    def at_context(path, ctx, n_ubatch, n_seq):
+        seen.append((path, ctx, n_ubatch, n_seq))
+        return 32769
+
+    monkeypatch.setattr(router_mod, "kv_bytes_f16_at_ctx", at_context)
+    assert router_mod._kv_f16_bytes_per_token_at_ctx(model, 32) == 1025
+    assert seen == [(model.path, 32, 512, 1)]
+
+
+def test_context_sized_kv_passes_recipe_ubatch_and_parallel(tmp_path, monkeypatch):
+    model = ModelConfig(
+        name="swa", path=str(tmp_path / "model.gguf"), port=18080, gpu_pci_slot="gpu",
+        recipe={"ctx": 32768, "ubatch_size": 4096, "parallel": 2},
+    )
+    monkeypatch.setattr(router_mod, "kv_bytes_per_token_f16", lambda _path: None)
+    seen = []
+
+    def at_context(path, ctx, n_ubatch, n_seq):
+        seen.append((ctx, n_ubatch, n_seq))
+        return ctx
+
+    monkeypatch.setattr(router_mod, "kv_bytes_f16_at_ctx", at_context)
+    router_mod._kv_f16_bytes_per_token_at_ctx(model, 32768)
+    assert seen == [(32768, 4096, 2)]
 
 
 async def test_single_resident_policy_stops_other_models_before_starting_target(
@@ -509,7 +796,7 @@ def test_min_moe_offload_layers_against_ctx_and_kv(tmp_path, monkeypatch):
     monkeypatch.setattr("arc_llama.gguf_meta.scan_weight_tensors", lambda _p: scan)
     monkeypatch.setattr("arc_llama.router.scan_weight_tensors", lambda _p: scan)
 
-    vram = 25000
+    vram = 25000 + router_mod._VRAM_SAFETY_MARGIN_MB - 256
     assert min_moe_offload_layers(model, vram, ctx=8192, kv_type=KVCacheType.F16) == 6
     assert min_moe_offload_layers(model, vram, ctx=8192, kv_type=KVCacheType.Q8_0) == 5
     # Larger context consumes more KV: the minimum must move with ctx too.
@@ -561,3 +848,68 @@ def test_model_size_fixture_is_sparse_on_both_platforms(tmp_path):
         assert (high.value << 32) | low < 1024**2
     else:
         assert info.st_blocks * 512 < 1024**2
+
+
+@pytest.mark.parametrize("parallel, state_mb", [(1, 62), (2, 125)])
+def test_quick_vram_estimate_adds_recurrent_state(tmp_path, monkeypatch, parallel, state_mb):
+    path = tmp_path / "qwen35moe-state.gguf"
+    path.write_bytes(b"GGUF")
+    meta = {
+        "architecture": "qwen35moe", "block_count": 40,
+        "ssm.conv_kernel": 4, "ssm.inner_size": 4096,
+        "ssm.state_size": 128, "ssm.group_count": 16,
+    }
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: meta)
+    model = ModelConfig(
+        name="qwen35moe", path=str(path), port=18080, gpu_pci_slot="gpu",
+        recipe={"ctx": 8192, "cache_type_k": "f16", "parallel": parallel},
+    )
+    with_state = estimate_model_vram_quick_mb(model)
+    del meta["ssm.conv_kernel"]
+    without_state = estimate_model_vram_quick_mb(model)
+    assert with_state == without_state + state_mb
+
+
+@pytest.mark.parametrize("parallel", ["", None, 0])
+def test_recurrent_state_empty_parallel_uses_one_sequence(tmp_path, monkeypatch, parallel):
+    path = tmp_path / "qwen35-state.gguf"
+    path.write_bytes(b"GGUF")
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+        "architecture": "qwen35", "block_count": 64,
+        "ssm.conv_kernel": 4, "ssm.inner_size": 6144,
+        "ssm.state_size": 128, "ssm.group_count": 16,
+    })
+    model = ModelConfig(
+        name="qwen35", path=str(path), port=18080, gpu_pci_slot="gpu",
+        recipe={"parallel": 1},
+    )
+    one_sequence_mb = estimate_model_vram_quick_mb(model)
+    assert router_mod._recurrent_state_mb(model) == 149
+
+    model.recipe["parallel"] = parallel
+    assert estimate_model_vram_quick_mb(model) == one_sequence_mb
+
+
+@pytest.mark.parametrize("spec_type, n_max, parallel, state_mb", [
+    ("draft-mtp,ngram-mod", 3, 1, 598),  # 27B prod args: 1 cell + 3 rollback rows
+    ("draft-mtp", None, 1, 598),  # llama.cpp default spec-draft-n-max is 3
+    ("draft-mtp", 1, 1, 299),
+    ("draft-mtp,ngram-mod", 3, 2, 1197),
+    ("ngram-mod", 3, 1, 149),  # ngram-only keeps no rollback rows
+    (None, 3, 1, 149),
+])
+def test_recurrent_state_counts_spec_rollback_rows(
+    tmp_path, monkeypatch, spec_type, n_max, parallel, state_mb
+):
+    path = tmp_path / "qwen35-spec.gguf"
+    path.write_bytes(b"GGUF")
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+        "architecture": "qwen35", "block_count": 64,
+        "ssm.conv_kernel": 4, "ssm.inner_size": 6144,
+        "ssm.state_size": 128, "ssm.group_count": 16,
+    })
+    model = ModelConfig(
+        name="qwen35", path=str(path), port=18080, gpu_pci_slot="gpu",
+        recipe={"parallel": parallel, "spec_type": spec_type, "spec_draft_n_max": n_max},
+    )
+    assert router_mod._recurrent_state_mb(model) == state_mb

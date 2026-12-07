@@ -141,6 +141,32 @@ prints the fit estimate and endpoints, then serves. An existing recognised
 SYCL runtime is preserved. Use `--setup-only` to prepare and inspect the launch
 plan without starting the service, or `--backend sycl` to request SYCL.
 
+To reuse weights already downloaded by another app, inspect then import them:
+
+```bash
+arc-llama import --from ollama --dry-run
+arc-llama import --from ollama
+arc-llama import --from lmstudio --dry-run
+arc-llama import --from lmstudio
+```
+
+Ollama manifests map model names/tags to local GGUF blobs under
+`OLLAMA_MODELS` or `~/.ollama/models`. LM Studio uses `~/.lmstudio/models` and
+`~/.cache/lm-studio/models`; Windows defaults use `USERPROFILE`. Override either
+source with `--root PATH`, and optionally choose a configured GPU with `--gpu`.
+Initialize Arc Llama's GPU config before a real import; dry-run only lists files
+and does not create config. Multi-part, auxiliary and non-GGUF models are skipped
+with reasons. Newer Ollama manifest lists select an installed single-file GGUF
+variant, preferring the llama.cpp runner. No model bytes are downloaded or copied.
+
+Linux registers the original path. Windows prefers an ordinary hardlink in the
+Arc models directory on the same volume and falls back to the original path
+when linking is unavailable, including across volumes; no symlinks are created.
+Imported source files are protected. Library deletion can remove only a hardlink
+Arc created under its `models/imports` directory; it never deletes the other
+app's original file or projector. Moving/removing the source can break a
+referenced model; a hardlinked model keeps its own directory entry until deleted.
+
 The individual steps remain available when you want explicit control:
 
 ```bash
@@ -161,6 +187,8 @@ arc-llama install-runtime
 
 # 4. Look at what was found
 arc-llama doctor
+# Optional redacted JSON for bug reports (same exit code):
+# arc-llama doctor --json > doctor.json
 arc-llama gpus
 
 # 5. Auto-register every GGUF found under your scan paths.
@@ -217,8 +245,57 @@ arc-llama runtime update --dry-run       # check and canary, keep current
 arc-llama runtime rollback               # undo the last switch
 ```
 
+**System → Runtime** lists the current runtime and earlier files still on disk.
+Dates come from recorded update history or a labeled install-marker timestamp;
+unrecorded dates remain unknown. **Roll back to …** asks for confirmation, then
+stops and restarts loaded models with the previous runtime. Loading, downloads,
+setup, active requests and tuning must finish first. A successful switch with a
+model reload failure is reported separately, so retrying does not accidentally
+roll back another build. The admin endpoints require the configured admin token.
+
 Stop `arc-llama serve` first if it has a model loaded; the canary respects the
 single-resident GPU lock.
+
+### Thinking models
+
+The **Think** checkbox beside the chat composer remembers its choice per chat.
+It defaults on, preserving the model's configured behavior. Off asks compatible
+thinking templates for a direct answer using `enable_thinking: false`; templates
+that do not support this setting can ignore it. Work mode and model recipes are
+unaffected.
+
+After a runtime update, rollback or a model's runtime/backend change, its next
+load runs two short greedy correctness prompts for chat models. Embedding and
+reranking models are excluded. An existing installation first
+records an observed baseline; an ordinary reload does not repeat the check.
+Failures leave the model running and show a warning with the build on its card
+and in `arc-llama doctor`, with `arc-llama runtime rollback` as a recovery option.
+The check never rolls back automatically. Set `runtime_self_check = false` in
+`[server]` to disable these prompts (default `true`). Results are saved in the
+state directory; these simple checks are not a general model-quality test.
+
+### Starting at Windows login
+
+Use the current Python environment and config to register login startup:
+
+```bash
+arc-llama autostart enable
+arc-llama autostart status
+arc-llama autostart disable
+```
+
+The task starts `serve` at your next login for your user, with no elevated run
+level or password. `--config PATH` before `autostart` selects another config;
+each user/config pair has its own task. Status shows the registered command.
+Disable removes only this command's task; a server already running continues
+until stopped. Task Scheduler keeps the startup command inspectable without a
+Startup-folder shortcut.
+
+Startup prefers the current environment's `pythonw.exe`. If it is absent,
+Windows PowerShell starts the same Python with a hidden window and waits for
+the server. Output goes to the log path printed by enable, under the state
+directory's `autostart` folder. Relative paths use the config folder when it
+exists. On Linux these commands print the `arc-llama systemd` alternative.
 
 ### Keeping long chats usable
 
@@ -280,7 +357,14 @@ its files in place.
 
 ## Work: local project conversations
 
-Enable experimental Work when starting the server:
+Enable **Work (experimental)** in **System → Agents for Work**. The switch saves
+`work_mode = true` in the `[server]` section of your config (default `false`).
+Reload the page to update navigation; the server needs no restart. New CLI
+invocations read the same setting, including a config selected with `--config`.
+Changing the switch uses the same admin authentication as other settings.
+Work lets an agent read files, make edits and run commands in a project folder.
+
+You can also enable Work when starting the server:
 
 ```bash
 ARC_LLAMA_EXPERIMENTAL_AGENT=1 arc-llama serve
@@ -592,6 +676,7 @@ host = "127.0.0.1"
 port = 11437
 single_resident = true
 check_updates = false  # true: check PyPI daily for a newer Arc Llama (see "Update check")
+watchdog = true         # idle health checks; set false to disable automatic recovery
 
 [paths]
 llama_server = "/usr/local/bin/llama-server"   # Windows: "C:\\...\\llama-server.exe"
@@ -666,9 +751,9 @@ restart. For one run only, use `arc-llama serve --no-check-updates`. When it is
 off, Arc Llama never contacts PyPI.
 
 > [!NOTE]
-> The optional agent/coding-assistant mode is experimental. Enable it by setting
-> `ARC_LLAMA_EXPERIMENTAL_AGENT=1` before running `arc-llama serve` for web Work,
-> or before running `arc-llama agent`, `code`, or `agent-tui`.
+> The optional agent/coding-assistant mode is experimental. Enable it in System,
+> with `[server] work_mode = true`, or with `ARC_LLAMA_EXPERIMENTAL_AGENT=1`.
+> The environment variable still enables Work when the saved setting is off.
 
 `kv_class` controls the KV-cache size estimate that `arc-llama add` uses to
 pick a context length. Currently:
@@ -968,3 +1053,62 @@ output hashes even across identical requests on this SYCL runtime, so the
 strict comparison guard rejected the candidates. The original draft length 3
 and effective confidence 0.75 were restored. No additional verified speedup
 is claimed for this validation; DeepSeek is credited for the tuning approach.
+
+The model watchdog checks ready local llama-server processes every 60 seconds,
+using a 2-second HTTP timeout. It skips active inference (including benchmark
+requests), model loads, tuning and GPU resource leases, and checks again after a
+probe before stopping anything. Three consecutive failed health checks, or an
+exited process, triggers a restart with the existing launch plan. A successful
+health check resets the failure count. `/health` cannot detect an empty reply
+when the runtime still reports healthy; this is process/health recovery, not
+validation of generated answers.
+
+Recovery attempts back off for 60, 120 and 240 seconds. After three attempts in
+one hour, further automatic recovery pauses until you explicitly stop and load
+the model (or restart Arc Llama). Recovery failures and the pause reason appear
+on the model card. Set `[server] watchdog = false` in config and restart Arc
+Llama to disable all watchdog probes and restarts. Recovery history is local to
+the running router, not persisted across restarts. Long-running B60 soak tests
+on Linux and Windows are still required before shipping this feature.
+
+### Chat from a phone
+
+Run `arc-llama serve --lan` and open **System → Use Chat from your phone** on
+this computer. The panel shows addresses for the actual bind interface and a QR
+code for each address. It includes a Tailscale adapter when one is present.
+The code contains only the chat address: no API/admin key, query parameter or
+login token. `--lan` keeps its existing one-time key creation; enter that key in
+Chat on the phone when prompted. Create another with `arc-llama keys create NAME`
+if needed. Connect the phone to the same LAN or Tailscale network.
+
+Address discovery reads local adapter configuration (Linux interface ioctl and
+`/proc/net/if_inet6`, or Windows `Get-NetIPAddress`); it does not send probes or
+perform DNS lookups. The CLI uses the same discovery. A specific bind IP shows
+only that address; wildcard IPv4 and IPv6 binds show addresses in that family.
+No QR appears for a loopback-only bind. Addresses describe configuration, not a
+measured phone-to-server connectivity test.
+
+Chat includes a manifest and 192/512-pixel icons for a standalone home-screen
+window. Use **Share → Add to Home Screen** on iPhone, or **Install app / Add to
+Home screen** in the Android browser. Promoted PWA installation requires HTTPS
+(or localhost on the same device); an HTTP LAN address still opens Chat but
+may only offer a shortcut. To install over the network, open your trusted HTTPS
+reverse-proxy/Tailscale Serve address. The panel does not configure TLS or guess
+a proxy hostname. No service worker or offline API cache is added.
+
+Install behavior references: [MDN PWA installability](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Guides/Making_PWAs_installable)
+and [Tailscale Serve HTTPS proxy](https://tailscale.com/docs/reference/tailscale-cli/serve),
+accessed 2026-11-16. QR rendering uses the locally vendored MIT-licensed
+qrcode-generator 1.4.4; its original header and license are in `static/vendor`.
+
+The System page's **Connect a frontend → App recipes** tab includes Continue,
+Cline, Zed, SillyTavern, AnythingLLM and Jan. Examples use the current loaded
+chat model, falling back to a configured chat model (or a labeled placeholder).
+Refresh details after switching models. All six use the OpenAI-compatible API;
+Continue has YAML, Zed has a settings block when its context is known (otherwise
+form values), with its API key entered separately in the provider UI. Apps
+configured through forms have copyable field values
+rather than an invented import format. Each recipe links its current official
+setup docs. Replace the key placeholder using the localhost/LAN guidance in the
+panel; no actual key is included in a recipe. Custom frontend capabilities still
+depend on the chosen model.

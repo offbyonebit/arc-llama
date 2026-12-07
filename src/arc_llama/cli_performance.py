@@ -10,6 +10,8 @@ from typing import Any
 
 import click
 
+from arc_llama.cli_support import unknown_model_message
+
 
 def register_performance_commands(
     cli: click.Group,
@@ -95,7 +97,7 @@ def register_performance_commands(
         """
         cfg = load_config(ctx.obj["config_path"])
         if cfg.find_model(model) is None:
-            console.print(f"[red]Model '{model}' is not registered in the config.[/red]")
+            console.print(f"[red]{unknown_model_message(cfg, model)}[/red]")
             sys.exit(1)
         url = server_url_from(ctx, server_url)
 
@@ -134,6 +136,7 @@ def register_performance_commands(
                 rows = await benchmark_mod.benchmark_depths(
                     url, model, runnable, gen_tokens=gen_tokens,
                     headers={"Authorization": f"Bearer {token}"} if token else None,
+                    idle_unload_minutes=model_cfg.idle_unload_minutes,
                 )
                 if as_json:
                     click.echo(
@@ -212,7 +215,7 @@ def register_performance_commands(
             )
         model_cfg = cfg.find_model(model)
         if model_cfg is None:
-            raise click.ClickException(f"Model '{model}' is not registered in the config.")
+            raise click.ClickException(unknown_model_message(cfg, model))
         if model_cfg.name not in loaded:
             console.print(f"Loading {model_cfg.name} first; this replaces what the server has loaded.")
         gen = benchmark_mod.DEFAULT_GEN_TOKENS
@@ -224,6 +227,7 @@ def register_performance_commands(
             benchmark_mod.benchmark_depths(
                 url, model_cfg.name, runnable, gen_tokens=gen,
                 headers={"Authorization": f"Bearer {token}"} if token else None,
+                idle_unload_minutes=model_cfg.idle_unload_minutes,
             )
         )
         click.echo("\n".join(benchmark_mod.bench_lines(cfg, model_cfg.name, rows, skipped)))
@@ -251,8 +255,8 @@ def register_performance_commands(
         show_default=True,
         help="What to optimise: generation tok/s, prompt-eval tok/s, or both.",
     )
-    @click.option("--prompt-tokens", type=int, default=1024, show_default=True)
-    @click.option("--gen-tokens", type=int, default=128, show_default=True)
+    @click.option("--prompt-tokens", type=int, default=1024, show_default=True, help="Approximate prompt tokens per tuning run.")
+    @click.option("--gen-tokens", type=int, default=128, show_default=True, help="Tokens to generate per tuning run.")
     @click.option(
         "--apply/--dry-run",
         "apply_",
@@ -372,7 +376,7 @@ def register_performance_commands(
 
             assert model is not None
             if cfg.find_model(model) is None:
-                console.print(f"[red]Model '{model}' is not registered in the config.[/red]")
+                console.print(f"[red]{unknown_model_message(cfg, model)}[/red]")
                 sys.exit(1)
             report = asyncio.run(
                 tune_model(
@@ -446,15 +450,15 @@ def register_performance_commands(
     @click.option(
         "--tune-mtp", is_flag=True, help="Sweep MTP length/confidence and confirm a winner."
     )
-    @click.option("--repeats", default=5, show_default=True, type=click.IntRange(5, 25))
-    @click.option("--gen-tokens", default=128, show_default=True, type=click.IntRange(16, 4096))
+    @click.option("--repeats", default=5, show_default=True, type=click.IntRange(5, 25), help="Measured repeats per configuration with --tune-mtp.")
+    @click.option("--gen-tokens", default=128, show_default=True, type=click.IntRange(16, 4096), help="Tokens to generate per request with --tune-mtp.")
     @click.option(
         "--prompt-file",
         type=click.Path(exists=True, dir_okay=False, path_type=Path),
         help="Local benchmark prompt for --tune-mtp (default: Python coding task).",
     )
     @click.option("--json", "as_json", is_flag=True, help="Emit the MTP tuning report as JSON.")
-    @click.option("--draft-tokens", default=4, show_default=True, type=click.IntRange(1, 16))
+    @click.option("--draft-tokens", default=4, show_default=True, type=click.IntRange(1, 16), help="Maximum draft tokens per speculative step.")
     @click.option(
         "--verify/--no-verify",
         default=True,
@@ -496,7 +500,7 @@ def register_performance_commands(
         cfg = load_config(cfg_path)
         target = cfg.find_model(model)
         if target is None:
-            raise click.ClickException(f"unknown model {model!r}")
+            raise click.ClickException(unknown_model_message(cfg, model))
         caps = probe_model_caps(cfg, target)
         if tune_mtp:
             from dataclasses import asdict

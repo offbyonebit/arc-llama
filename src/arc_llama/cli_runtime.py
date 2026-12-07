@@ -59,7 +59,7 @@ def register_runtime_commands(
         if not runtimes:
             console.print("[yellow]No installed Arc Llama runtimes found.[/yellow]")
             return
-        active = str(Path(cfg.paths.llama_server).expanduser().resolve())
+        active = Path(cfg.paths.llama_server).expanduser().resolve()
         table = Table(title="Installed llama.cpp runtimes")
         table.add_column("Tag")
         table.add_column("Backend")
@@ -71,7 +71,7 @@ def register_runtime_commands(
 
     @runtime_group.command("use")
     @click.argument("tag")
-    @click.option("--backend", type=click.Choice(["vulkan", "sycl"]), default=None)
+    @click.option("--backend", type=click.Choice(["vulkan", "sycl"]), default=None, help="Backend of the installed runtime to select.")
     @click.pass_context
     def runtime_use_cmd(ctx: click.Context, tag: str, backend: str | None) -> None:
         """Select an already-installed runtime by release tag."""
@@ -117,6 +117,7 @@ def register_runtime_commands(
         help="Skip the trial launch; only check the candidate's flags.",
     )
     @click.option("--dry-run", is_flag=True, help="Install and test, but keep the current runtime.")
+    @click.option("--allow-known-bad", is_flag=True, help="Explicitly allow a runtime on the shipped known-bad list.")
     @click.pass_context
     def runtime_update_cmd(
         ctx: click.Context,
@@ -125,6 +126,7 @@ def register_runtime_commands(
         canary_model: str | None,
         no_canary: bool,
         dry_run: bool,
+        allow_known_bad: bool,
     ) -> None:
         """Install a newer llama.cpp beside the current one and switch only if it passes.
 
@@ -151,6 +153,7 @@ def register_runtime_commands(
                 canary_model=canary_model,
                 canary=not no_canary,
                 dry_run=dry_run,
+                allow_known_bad=allow_known_bad,
             )
         except RuntimeInstallError as exc:
             raise click.ClickException(f"download failed: {exc}") from exc

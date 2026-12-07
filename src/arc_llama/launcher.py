@@ -43,7 +43,7 @@ from arc_llama.binary import (
 )
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
-from arc_llama.gguf_meta import has_mtp_heads
+from arc_llama.gguf_meta import has_mtp_heads, trained_context_length
 from arc_llama.gpu_ownership import check_gpu_ownership, host_memory_pressure
 from arc_llama.platform_checks import (
     oneapi_runtime_env_needed,
@@ -138,6 +138,15 @@ _IS_WINDOWS = sys.platform == "win32"
 # Not defined on POSIX. Fallback lets the Windows code path stay import-safe
 # when exercised under tests that monkeypatch _IS_WINDOWS on a Linux runner.
 _CTRL_BREAK_EVENT = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
+
+
+def _has_console() -> bool:
+    """False under pythonw.exe, where children would get their own console."""
+    try:
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return True
+
 
 # Linux prctl(2) constant. We don't import a real binding — one syscall.
 _PR_SET_PDEATHSIG = 1
@@ -568,6 +577,18 @@ def build_plan(
                 model.name,
             )
 
+    trained_ctx = trained_context_length(model.path)
+    if trained_ctx is not None:
+        ceiling = trained_ctx
+        if recipe.rope_scaling == "yarn" and recipe.rope_scale is not None and recipe.rope_scale > 1:
+            ceiling = int(trained_ctx * recipe.rope_scale)
+        if recipe.ctx > ceiling:
+            log.warning(
+                '[%s] ctx %d is above the model\'s trained context %d; llama.cpp will serve %d. '
+                'Set rope_scaling = "yarn" and rope_scale in the recipe to go past it.',
+                model.name, recipe.ctx, ceiling, ceiling,
+            )
+
     # 3. Launch policy: only verified adjustments (e.g. Vulkan q8 needs
     #    --flash-attn). Do not strip draft-mtp or auto-switch backends based
     #    on unbenchmarked arch heuristics.
@@ -789,7 +810,7 @@ class LlamaServer:
         if self.plan.resident_lock_path is not None and fcntl is not None:
             lock_path = self.plan.resident_lock_path
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock_file = open(lock_path, "a+")
+            lock_file = open(lock_path, "a+", encoding="utf-8")
             try:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -809,6 +830,10 @@ class LlamaServer:
             # without Unix-specific killpg. The constant is only defined on
             # Windows; the getattr guard keeps tests on Linux valid.
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if not _has_console():
+                # pythonw/login startup: without this Windows opens a visible
+                # console for the child, and closing it kills the model.
+                popen_kwargs["creationflags"] |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
             popen_kwargs["preexec_fn"] = _preexec_isolate_and_pdeathsig
         try:
@@ -996,12 +1021,13 @@ class LlamaServer:
             # processes. CTRL_BREAK_EVENT goes to the whole CREATE_NEW_PROCESS_GROUP
             # (the closest equivalent to SIGTERM here); taskkill /T kills the whole
             # subtree, mirroring killpg on the Linux side below.
+            grace = drain_seconds
             try:
                 proc.send_signal(_CTRL_BREAK_EVENT)
             except (ProcessLookupError, OSError):
-                pass
+                grace = 0  # no shared console, so the break never arrived
             try:
-                proc.wait(timeout=drain_seconds)
+                proc.wait(timeout=grace)
             except subprocess.TimeoutExpired:
                 log.warning("[%s] CTRL_BREAK timed out, force-killing process tree", self.name)
                 try:
@@ -1009,6 +1035,7 @@ class LlamaServer:
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                         capture_output=True,
                         timeout=drain_seconds,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     if proc.poll() is None:

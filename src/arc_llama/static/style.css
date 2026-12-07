@@ -301,3 +301,14 @@ footer.error .status-dot { background: var(--red); }
 /* A package update is informational; it never blocks the model controls. */
 .update-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border); border-radius: 6px; }
 .update-notice[hidden] { display: none; }
+.runtime-confirm { margin-block: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; }
+.runtime-confirm[hidden], #runtime-rollback[hidden] { display: none; }
+
+.network-addresses { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:20px; }
+.network-address { display:grid; gap:10px; justify-items:start; min-width:0; }
+.network-address a { overflow-wrap:anywhere; }
+.network-qr { width:192px; max-width:100%; padding:0; background:white; }
+.network-qr svg { display:block; width:100%; height:auto; }
+
+#panel-recipes .frontend-field { flex-wrap:wrap; align-items:center; }
+.recipe-controls select { flex:1; min-width:140px; }

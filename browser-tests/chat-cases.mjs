@@ -9,6 +9,11 @@ import {
 } from "./harness.mjs";
 
 export async function testChatSelection({ page, origin }) {
+  await page.route("**/v1/models", route => route.fulfill({
+    status: 200, contentType: "application/json", body: JSON.stringify({ ...MODELS, data: [
+      ...MODELS.data, { ...MODELS.data[0], id: "missing", metadata: { ...MODELS.data[0].metadata, missing: true } },
+    ] }),
+  }));
   await openChat(page, origin);
   const options = await page.$$eval("#model-select option", (els) => els.map((e) => e.value));
   if (options.join(",") !== "qwen,gemma") throw new Error(`unexpected model options: ${options}`);
@@ -87,6 +92,200 @@ export async function testChatSend({ page, origin }) {
   await page.waitForFunction(() => document.getElementById("ctx-meter").classList.contains("visible"), {
     timeout: 5000,
   });
+}
+
+export async function testChatRename({ page, origin }) {
+  const chat = { id: "rename-chat", title: "Original title", created_at: 1, updated_at: 2,
+    messages: [{ role: "user", content: "Original prompt" }] };
+  const patches = [], puts = [];
+  let failSave = false;
+  await page.route("**/v1/chats", route => route.fulfill({ status: 200, contentType: "application/json",
+    body: JSON.stringify({ data: [chat] }) }));
+  await page.route("**/v1/chats/rename-chat", route => {
+    const method = route.request().method();
+    if (method === "PATCH") {
+      const body = route.request().postDataJSON();
+      patches.push(body);
+      if (failSave) return route.fulfill({ status: 500, body: "save failed" });
+      chat.title = body.title;
+    }
+    if (method === "PUT") puts.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(chat) });
+  });
+  await openChat(page, origin);
+  await page.click("#history-toggle");
+  const rename = page.locator('.h-card[data-id="rename-chat"] .h-rename');
+  await rename.focus();
+  await page.keyboard.press("Enter");
+  const editor = page.getByRole("textbox", { name: "Chat title", exact: true });
+  await editor.fill("Keep <these> notes");
+  await editor.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".h-card-title")?.textContent === "Keep <these> notes");
+  if (patches.length !== 1 || patches[0].title !== chat.title) throw new Error("rename did not PATCH the title");
+  if (!(await rename.evaluate(el => el === document.activeElement))) throw new Error("rename did not restore keyboard focus");
+  const cached = await page.evaluate(() => JSON.parse(localStorage.getItem("arc-llama-chats")));
+  if (cached[0].title !== chat.title) throw new Error("renamed title was not cached");
+  await rename.press("Enter");
+  await editor.fill("Discard this title");
+  await editor.press("Escape");
+  if (patches.length !== 1 || !(await page.locator("#history-panel").evaluate(el => el.classList.contains("open")))) {
+    throw new Error("Escape saved the rename or closed history");
+  }
+  failSave = true;
+  await rename.press("Enter");
+  await editor.fill("Failed rename");
+  await editor.press("Enter");
+  await page.waitForSelector(".message.error");
+  if (chat.title !== "Keep <these> notes") throw new Error("failed save changed title");
+  await editor.press("Escape");
+  await page.locator('.h-card[data-id="rename-chat"] .h-card-title').click();
+  await page.waitForSelector(".message.user");
+  await page.fill("#message-input", "A follow-up");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelector(".message.assistant .turn-action"));
+  if (!puts.length || puts.some(body => body.title !== "Keep <these> notes")) throw new Error("sending overwrote the custom title");
+}
+
+export async function testThinkToggle({ page, origin }) {
+  let chat = { id: "think-chat", title: "Thinking choice", messages: [], thinking_enabled: true };
+  const requests = [], budgets = [];
+  let failSave = false;
+  const json = value => ({ status: 200, contentType: "application/json", body: JSON.stringify(value) });
+  await page.route("**/v1/chats", route => {
+    if (route.request().method() === "POST") chat = { ...chat, ...route.request().postDataJSON() };
+    return route.fulfill(json(route.request().method() === "GET" ? { data: [chat] } : chat));
+  });
+  await page.route("**/v1/chats/think-chat", route => {
+    if (["PATCH", "PUT"].includes(route.request().method())) {
+      if (failSave) return route.fulfill({ status: 500, body: "save failed" });
+      chat = { ...chat, ...route.request().postDataJSON() };
+    }
+    return route.fulfill(json(chat));
+  });
+  await page.route("**/v1/chat/completions", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: ASSISTANT_REPLY });
+  });
+  await page.route("**/v1/chat/budget", route => {
+    budgets.push(route.request().postDataJSON());
+    return route.fulfill(json({ prompt_tokens: 5, reserved_tokens: 1024, total_tokens: 1029, context_tokens: 8192, exact: true }));
+  });
+  await openChat(page, origin);
+  const toggle = page.getByRole("checkbox", { name: "Think", exact: true });
+  if (!(await toggle.isChecked())) throw new Error("Think must default on");
+  await page.fill("#message-input", "Default request");
+  await page.press("#message-input", "Enter");
+  await page.waitForSelector(".message.assistant .turn-action");
+  if ("chat_template_kwargs" in requests[0] || "reasoning_budget" in requests[0]) throw new Error("Think on changed the request");
+  await toggle.uncheck();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
+  if (chat.thinking_enabled !== false) throw new Error("Think off was not persisted");
+  await page.fill("#message-input", "Direct answer");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".message.assistant .turn-action").length > 0 && !document.querySelector("#send-button").classList.contains("stop"));
+  if (requests[1]?.chat_template_kwargs?.enable_thinking !== false) throw new Error("Think off missing from generation");
+  if (!budgets.some(body => body.chat_template_kwargs?.enable_thinking === false)) throw new Error("budget omitted the template setting");
+  await page.reload();
+  await page.click("#history-toggle");
+  await page.locator('.h-card[data-id="think-chat"] .h-card-title').click();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").checked);
+  await toggle.check();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
+  if (chat.thinking_enabled !== true) throw new Error("Think on was not saved");
+  failSave = true;
+  await toggle.uncheck();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
+  if (!(await toggle.isChecked()) || !chat.thinking_enabled) throw new Error("failed persistence did not restore the saved choice");
+}
+
+export async function testKeyboardHistoryAndDeleteConfirmation({ page, origin }) {
+  let chats = [
+    { id: "keyboard-a", title: "First chat", created_at: 1, updated_at: 2 },
+    { id: "keyboard-b", title: "Second chat", created_at: 1, updated_at: 1 },
+  ];
+  const deleted = [];
+  let failDelete = true;
+  const json = value => ({ status: 200, contentType: "application/json", body: JSON.stringify(value) });
+  await page.route("**/v1/chats", route => route.fulfill(json({ data: chats })));
+  await page.route("**/v1/chats/keyboard-*", route => {
+    const id = route.request().url().split("/").pop();
+    if (route.request().method() === "DELETE") {
+      deleted.push(id);
+      if (failDelete) return route.fulfill({ status: 500, body: "delete failed" });
+      chats = chats.filter(chat => chat.id !== id);
+      return route.fulfill(json({ deleted: true }));
+    }
+    return route.fulfill(json({ ...chats.find(chat => chat.id === id), messages: [{ role: "user", content: "Saved by keyboard" }] }));
+  });
+  await openChat(page, origin);
+  async function openHistory() {
+    await page.click("#history-toggle");
+    await page.waitForSelector('#history-panel[aria-busy="false"] .h-card');
+  }
+  for (const key of ["Enter", "Space"]) {
+    await openHistory();
+    const card = page.locator('.h-card[data-id="keyboard-a"]');
+    await card.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    const ring = await card.evaluate(el => {
+      const style = getComputedStyle(el);
+      return el === document.activeElement && style.outlineStyle !== "none" && parseFloat(style.outlineWidth) >= 2;
+    });
+    if (!ring) throw new Error("history card lacks keyboard focus or a visible ring");
+    await page.keyboard.press(key);
+    await page.waitForSelector(".message.user .content");
+    if (await page.locator("#history-panel").evaluate(el => el.classList.contains("open"))) throw new Error("keyboard did not open chat");
+  }
+  await openHistory();
+  const trigger = page.locator('.h-card[data-id="keyboard-a"] .h-delete');
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  const confirmation = page.locator('.h-card[data-id="keyboard-a"] .h-delete-confirm');
+  await confirmation.waitFor();
+  if (deleted.length || !(await confirmation.getByRole("button", { name: "Cancel" }).evaluate(el => el === document.activeElement))) {
+    throw new Error("delete ran without confirmation or failed to focus Cancel");
+  }
+  await page.keyboard.press("Escape");
+  if (await confirmation.count() || deleted.length || !(await trigger.evaluate(el => el === document.activeElement))) throw new Error("Escape did not cancel and restore focus");
+  await trigger.press("Enter");
+  await confirmation.getByRole("button", { name: "Cancel" }).press("Enter");
+  if (deleted.length) throw new Error("Cancel deleted the chat");
+  await trigger.press("Enter");
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".message.error");
+  if (deleted.length !== 1 || !(await page.locator('.h-card[data-id="keyboard-a"]').count())) throw new Error("failed deletion removed the chat");
+  failDelete = false;
+  await confirmation.getByRole("button", { name: "Delete chat", exact: true }).press("Enter");
+  await page.waitForFunction(() => !document.querySelector('.h-card[data-id="keyboard-a"]'));
+  if (deleted.join(",") !== "keyboard-a,keyboard-a") throw new Error("confirmed delete used the wrong chat");
+  if (!(await page.locator('.h-card[data-id="keyboard-b"]').evaluate(el => el === document.activeElement))) throw new Error("delete did not move focus to the remaining chat");
+}
+
+export async function testMobileComposerFont({ page, origin }) {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openChat(page, origin);
+  const mobile = await page.locator("#message-input").evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+  if (mobile < 16) throw new Error(`mobile composer font is ${mobile}px`);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const desktop = await page.locator("#message-input").evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+  if (desktop !== 15) throw new Error(`desktop composer changed from 15px: ${desktop}`);
+}
+
+export async function testReplyReadyAnnouncement({ page, origin }) {
+  await openChat(page, origin);
+  const status = page.locator("#reply-announcement");
+  if (await status.getAttribute("aria-live") !== "polite" || await status.getAttribute("aria-atomic") !== "true") throw new Error("reply status lacks live-region semantics");
+  await page.fill("#message-input", "Hello");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelector("#reply-announcement").textContent === "Reply ready");
+  await page.route("**/v1/chat/completions", route => route.fulfill({ status: 200, contentType: "text/event-stream",
+    body: 'data: {"choices":[{"delta":{"content":"Partial answer"}}]}\n\n' }));
+  await page.fill("#message-input", "An interrupted reply");
+  await page.press("#message-input", "Enter");
+  await page.waitForSelector(".message.assistant .stopped-note");
+  if (await status.textContent()) throw new Error("an interrupted response was announced as ready");
 }
 
 export async function testStructuredLoadFailure({ page, origin }) {
@@ -352,7 +551,7 @@ export async function testTextAttachmentExtensionFallback({ page, origin }) {
   });
   await openChat(page, origin);
   await page.setInputFiles("#pdf-input", {
-    name: "notes.md", mimeType: "", buffer: Buffer.from("# Field notes\nKeep the blue folder."),
+    name: "settings.toml", mimeType: "", buffer: Buffer.from('folder = "blue"'),
   });
   await page.waitForFunction(() => {
     const chip = document.querySelector(".attachment-chip");
@@ -362,8 +561,48 @@ export async function testTextAttachmentExtensionFallback({ page, origin }) {
   await page.press("#message-input", "Enter");
   await page.waitForSelector(".message.assistant .turn-action");
   const user = requests[0]?.messages.find(message => message.role === "user");
-  if (!user?.content.includes("[Attachment: notes.md]") || !user.content.includes("Keep the blue folder.")) {
+  if (!user?.content.includes("[Attachment: settings.toml]") || !user.content.includes('folder = "blue"')) {
     throw new Error("text extension fallback did not include the attachment content");
+  }
+}
+
+export async function testPasteImage({ page, origin }) {
+  const requests = [];
+  await page.route("**/v1/models", route => {
+    const models = JSON.parse(JSON.stringify(MODELS));
+    models.data[0].metadata.capabilities = ["chat", "completion", "vision"];
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(models) });
+  });
+  await page.route("**/v1/chat/completions", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: ASSISTANT_REPLY });
+  });
+  await openChat(page, origin);
+  const textPrevented = await page.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", "ordinary text");
+    const event = new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true });
+    document.querySelector("#message-input").dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  if (textPrevented || await page.locator(".attachment-chip").count()) throw new Error("text paste was intercepted");
+  await page.evaluate(bytes => {
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([new Uint8Array(bytes)], "clipboard.png", { type: "image/png" }));
+    document.querySelector("#message-input").dispatchEvent(new ClipboardEvent("paste", {
+      clipboardData, bubbles: true, cancelable: true,
+    }));
+  }, Array.from(PNG_1PX));
+  await page.waitForFunction(() => {
+    const chip = document.querySelector(".attachment-chip");
+    return chip && !chip.classList.contains("processing") && !chip.classList.contains("error");
+  });
+  await page.fill("#message-input", "Describe the pasted image");
+  await page.press("#message-input", "Enter");
+  await page.waitForSelector(".message.user .message-images img");
+  await page.waitForSelector(".message.assistant .turn-action");
+  if (!requests[0]?.messages[0]?.content?.some(part => part.type === "image_url" && part.image_url.url.startsWith("data:image/png;base64,"))) {
+    throw new Error("clipboard image did not use the existing image payload");
   }
 }
 

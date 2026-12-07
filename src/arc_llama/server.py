@@ -20,6 +20,8 @@ ships with the install.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import collections
 import copy
 import io
@@ -30,7 +32,7 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -62,6 +64,7 @@ from arc_llama.agent.harness import (
     run_hermes,
     run_opencode,
 )
+from arc_llama.agent.harness.opencode import context_limit
 from arc_llama.agent.harness_history import (
     NativeHistoryError,
     get_native_session,
@@ -72,9 +75,11 @@ from arc_llama.agent.profiles import PROFILE_ID, ProfileStore
 from arc_llama.agent.questions import clean_answers
 from arc_llama.agent.repo_map import SemanticIndex
 from arc_llama.agent.sessions import SESSION_ID, SessionStore
+from arc_llama.api.attachments import register_attachment_routes
 from arc_llama.api.context_budget import register_context_budget_route
 from arc_llama.api.integration import register_integration_route
 from arc_llama.api.library import register_library_routes
+from arc_llama.api.runtime import register_runtime_routes
 from arc_llama.api.updates import register_update_routes
 from arc_llama.api.work import ensure_work, register_work_routes
 from arc_llama.api_keys import ApiKeyStore
@@ -82,7 +87,7 @@ from arc_llama.benchmark import BENCHMARK_HEADER
 from arc_llama.chat_store import Chat, ChatMessage, ChatStore, validate_compaction
 from arc_llama.config import Config, default_config_path, load_config
 from arc_llama.failures import StartupFailureError
-from arc_llama.gguf_meta import gguf_total_bytes
+from arc_llama.gguf_meta import gguf_total_bytes, read_gguf_meta
 from arc_llama.harness_install import (
     HarnessInstallError,
     HarnessInstallManager,
@@ -273,12 +278,32 @@ def client_allowed(request: Request) -> bool:
     if store is None or not store:
         return True
     provided = _bearer(request)
+    if not provided and request.url.path == "/v1/messages":
+        provided = request.headers.get("x-api-key", "").strip()
     if not provided:
         return False
     token = request.app.state.cfg.server.admin_token
     if token and secrets.compare_digest(provided, token):
         return True
     return store.verify(provided) is not None
+
+
+def _idle_busy(app: FastAPI, *, now: float | None = None) -> bool:
+    """Protect whole turns and sweeps, including pauses between HTTP requests."""
+    state = app.state
+    now = time.monotonic() if now is None else now
+    state.idle_holds = {
+        key: value for key, value in state.idle_holds.items() if value[1] > now
+    }
+    tuner = getattr(state, "tuner", None)
+    work = getattr(state, "work", None)
+    return bool(
+        state.idle_holds
+        or (tuner and tuner.is_sweep_running)
+        or state.cfg.model_saved_settings
+        or any(state.active_harness_runs.values())
+        or (work and work.active is not None)
+    )
 
 
 def create_app(
@@ -334,6 +359,7 @@ def create_app(
         app.state.pending_questions = {}
         app.state.work_runs = {}
         app.state.active_harness_runs = collections.Counter()
+        app.state.idle_holds = {}
         app.state.harness_installs = HarnessInstallManager(cfg, config_path or default_config_path())
         app.state.work_profiles = ProfileStore((state_dir / "work-profiles.json") if state_dir else Path(".arc_llama_work_profiles.json"))
         app.state.work_sessions = SessionStore((state_dir / "work-sessions") if state_dir else Path(".arc_llama_work_sessions"))
@@ -368,11 +394,30 @@ def create_app(
                 cfg, app.state.router, version=__version__, on_save=_save_cfg
             )
             app.state.tuner = tuner
+        async def idle_loop() -> None:
+            while True:
+                await asyncio.sleep(15)
+                try:
+                    if any(m.idle_unload_minutes for m in cfg.models):
+                        await app.state.router.unload_idle(lambda: _idle_busy(app))
+                except Exception:
+                    log.exception("idle unload check failed")
+
+        idle_task = asyncio.create_task(idle_loop())
+        watchdog = getattr(app.state.router, "watchdog", None)
+        if watchdog is not None:
+            watchdog.busy = lambda: bool(tuner and tuner.is_sweep_running)
+            watchdog.start()
         try:
             await app.state.mcp_manager.start()
             await startup_plugins(app_plugins, app)
             yield
         finally:
+            idle_task.cancel()
+            try:
+                await idle_task
+            except asyncio.CancelledError:
+                pass
             for tracker in app.state.work_runs.values():
                 tracker.close()
             if getattr(app.state, "work", None) is not None:
@@ -472,6 +517,10 @@ def create_app(
     @app.middleware("http")
     async def require_client_key(request: Request, call_next):
         if request.url.path.startswith(_CLIENT_PROTECTED_PREFIXES) and not client_allowed(request):
+            if request.url.path == "/v1/messages":
+                from arc_llama.messages_api import error_response
+
+                return error_response("An API key is required for remote access. Send x-api-key or Authorization: Bearer <key>.", 401)
             return JSONResponse(
                 status_code=401,
                 content={
@@ -694,6 +743,7 @@ def create_app(
                     "metadata": {
                         "display_name": m.display_name,
                         "path": m.path,
+                        "missing": not os.path.exists(m.path),
                         "model_file_mb": getattr(m, "model_file_mb", None),
                         "gpu_pci_slot": m.gpu_pci_slot,
                         "loaded": bool(srv and srv.is_running and srv.ready),
@@ -739,6 +789,19 @@ def create_app(
     async def chat_or_completions(request: Request):
         return await _proxy_post(request, request.url.path)
 
+    @app.post("/v1/messages")
+    async def messages_api(request: Request):
+        from arc_llama.messages_api import error_response, from_openai, to_openai
+
+        try:
+            body = await _read_json_body(request)
+            payload = to_openai(body)
+            request._body = json.dumps(payload).encode("utf-8")  # type: ignore[attr-defined]
+            response = await _proxy_post(request, "/v1/chat/completions")
+            return await from_openai(response, body["model"])
+        except HTTPException as exc:
+            return error_response(str(exc.detail), exc.status_code)
+
     @app.post("/v1/rerank")
     async def rerank(request: Request):
         """Rank documents against a query with a reranker model.
@@ -779,10 +842,11 @@ def create_app(
         body = await _read_json_body(request)
         messages = body.get("messages")
         if not isinstance(messages, list):
-            raise HTTPException(
-                status_code=400, detail="Ollama chat requests require a messages array"
-            )
-        payload = _ollama_to_openai(body, messages=messages)
+            return JSONResponse({"error": "Ollama chat requests require a messages array"}, status_code=400)
+        try:
+            payload = _ollama_to_openai(body, messages=messages)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         request._body = json.dumps(payload).encode("utf-8")  # type: ignore[attr-defined]
         response = await _proxy_post(request, "/v1/chat/completions")
         return _openai_response_as_ollama(response, body.get("model", ""), generate=False)
@@ -792,15 +856,50 @@ def create_app(
         body = await _read_json_body(request)
         prompt = body.get("prompt", "")
         if not isinstance(prompt, str):
-            raise HTTPException(
-                status_code=400, detail="Ollama generate requests require a string prompt"
-            )
-        payload = _ollama_to_openai(body, messages=[{"role": "user", "content": prompt}])
-        payload.pop("messages")
-        payload["prompt"] = prompt
+            return JSONResponse({"error": "Ollama generate requests require a string prompt"}, status_code=400)
+        if not prompt:
+            return JSONResponse({"error": "Load-only requests are not supported; use Arc Llama's model load controls"}, status_code=400)
+        messages = []
+        if "system" in body:
+            messages.append({"role": "system", "content": body["system"]})
+        messages.append({"role": "user", "content": prompt, "images": body.get("images", [])})
+        try:
+            payload = _ollama_to_openai(body, messages=messages, generate=True)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         request._body = json.dumps(payload).encode("utf-8")  # type: ignore[attr-defined]
-        response = await _proxy_post(request, "/v1/completions")
+        response = await _proxy_post(request, "/v1/chat/completions")
         return _openai_response_as_ollama(response, body.get("model", ""), generate=True)
+
+    @app.post("/api/show")
+    async def ollama_show(request: Request):
+        body = await _read_json_body(request)
+        query = body.get("model")
+        if not isinstance(query, str) or not query:
+            return JSONResponse({"error": "model must be a nonempty string"}, status_code=400)
+        if body.get("verbose"):
+            return JSONResponse({"error": "Only basic library metadata is available; verbose tokenizer metadata is unsupported"}, status_code=400)
+        model = next((m for m in request.app.state.router.all_models() if query in [m.name, *m.aliases]), None)
+        if model is None:
+            return JSONResponse({"error": "No local model metadata for that name"}, status_code=404)
+        return await asyncio.to_thread(_ollama_model_info, model)
+
+    @app.get("/api/ps")
+    async def ollama_ps(request: Request):
+        router = request.app.state.router
+        loaded = []
+        for model in router.all_models():
+            server = router._servers.get(model.name)
+            if not (server and server.is_running and server.ready):
+                continue
+            info = await asyncio.to_thread(_ollama_model_info, model)
+            entry: dict[str, Any] = {"name": model.name, "model": model.name, "details": info["details"]}
+            try:
+                entry["size"] = await asyncio.to_thread(gguf_total_bytes, model.path)
+            except OSError:
+                pass
+            loaded.append(entry)
+        return {"models": loaded}
 
     @app.post("/v1/agent")
     async def agent_endpoint(request: Request):
@@ -912,10 +1011,10 @@ def create_app(
             if not isinstance(command_arguments, str) or len(command_arguments) > 20000:
                 raise HTTPException(status_code=400, detail="arguments must be a string")
         if harness != "builtin":
-            if not experimental_enabled():
+            if not experimental_enabled(cfg):
                 raise HTTPException(
                     status_code=403,
-                    detail="External harnesses are experimental. Set ARC_LLAMA_EXPERIMENTAL_AGENT=1 to enable them.",
+                    detail="External harnesses are experimental. Enable Work in System settings or set ARC_LLAMA_EXPERIMENTAL_AGENT=1.",
                 )
             # A harness can read the project and run tools; keep it behind the admin token when one is set.
             await _require_admin(request)
@@ -1012,6 +1111,10 @@ def create_app(
             if tracker is not None:
                 await asyncio.to_thread(tracker.begin)
             if harness == "opencode":
+                local_model = cfg.find_model(model)
+                backend = request.app.state.router._servers.get(local_model.name) if local_model else None
+                context_argv = (backend.plan.argv if backend else
+                                local_model.launch_recipe().to_argv() if local_model else [])
                 runner = run_opencode(
                     task=prompt,
                     model=model,
@@ -1026,6 +1129,7 @@ def create_app(
                     tool_profile=tool_profile,
                     session_title=task,
                     binary=cfg.agent.opencode_bin,
+                    context_tokens=context_limit(context_argv),
                 )
             elif harness == "hermes":
                 runner = run_hermes(
@@ -1141,8 +1245,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"harness must be one of {list(HARNESSES)}")
         if harness in ("builtin", "hermes"):
             return {"commands": []}
-        if not experimental_enabled():
-            raise HTTPException(status_code=403, detail="External harnesses are experimental. Set ARC_LLAMA_EXPERIMENTAL_AGENT=1 to enable them.")
+        if not experimental_enabled(cfg):
+            raise HTTPException(status_code=403, detail="External harnesses are experimental. Enable Work in System settings or set ARC_LLAMA_EXPERIMENTAL_AGENT=1.")
         folder = Path(root).expanduser() if root else Path.home()
         if not folder.is_absolute():
             folder = Path.home() / folder
@@ -1164,8 +1268,8 @@ def create_app(
     @app.get("/v1/agent/capabilities")
     async def agent_capabilities(request: Request, root: str = "", _auth: None = Depends(_require_admin)) -> dict[str, Any]:
         """What a tool profile can switch on or off for a project: MCP servers, skills and web tools."""
-        if not experimental_enabled():
-            raise HTTPException(status_code=403, detail="External harnesses are experimental. Set ARC_LLAMA_EXPERIMENTAL_AGENT=1 to enable them.")
+        if not experimental_enabled(cfg):
+            raise HTTPException(status_code=403, detail="External harnesses are experimental. Enable Work in System settings or set ARC_LLAMA_EXPERIMENTAL_AGENT=1.")
         folder = Path(root).expanduser() if root else Path.home()
         if not folder.is_absolute():
             folder = Path.home() / folder
@@ -1206,7 +1310,7 @@ def create_app(
         """Saved Work conversations and native harness history, newest first."""
         sessions = await asyncio.to_thread(request.app.state.work_sessions.list)
         warnings: list[str] = []
-        if experimental_enabled():
+        if experimental_enabled(cfg):
             native, warnings = await asyncio.to_thread(list_native_sessions)
             saved_ids = {item["id"] for item in sessions}
             represented_ids = set(saved_ids)
@@ -1225,7 +1329,7 @@ def create_app(
             record = await asyncio.to_thread(request.app.state.work_sessions.get, session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if record is None and experimental_enabled():
+        if record is None and experimental_enabled(cfg):
             try:
                 record = await asyncio.to_thread(get_native_session, session_id)
             except NativeHistoryError as exc:
@@ -1279,6 +1383,20 @@ def create_app(
             "install": harness_offer(cfg, name),
         }
 
+    @app.put("/admin/settings")
+    async def admin_settings(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        body = await _read_json_body(request)
+        if set(body) != {"work_mode"} or type(body["work_mode"]) is not bool:
+            raise HTTPException(status_code=400, detail="work_mode must be a boolean")
+        previous = cfg.server.work_mode
+        cfg.server.work_mode = body["work_mode"]
+        try:
+            cfg.save(config_path or default_config_path())
+        except OSError as exc:
+            cfg.server.work_mode = previous
+            raise HTTPException(status_code=500, detail="Could not save Work setting") from exc
+        return {"work_mode": cfg.server.work_mode, "experimental": experimental_enabled(cfg)}
+
     @app.get("/admin/harnesses/jobs")
     async def harness_install_jobs(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
         manager: HarnessInstallManager = request.app.state.harness_installs
@@ -1286,8 +1404,8 @@ def create_app(
 
     @app.post("/admin/harnesses/{name}/install")
     async def harness_install_start(name: str, request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
-        if not experimental_enabled():
-            raise HTTPException(status_code=403, detail="External harnesses are experimental. Set ARC_LLAMA_EXPERIMENTAL_AGENT=1 to enable them.")
+        if not experimental_enabled(cfg):
+            raise HTTPException(status_code=403, detail="External harnesses are experimental. Enable Work in System settings or set ARC_LLAMA_EXPERIMENTAL_AGENT=1.")
         try:
             body = await request.json()
         except ValueError:
@@ -1325,9 +1443,10 @@ def create_app(
     @app.get("/v1/agent/info")
     async def agent_info(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
         """What the Work view can offer on this server."""
-        experimental = experimental_enabled()
+        experimental = experimental_enabled(cfg)
         return {
             "experimental": experimental,
+            "work_mode": cfg.server.work_mode,
             "root": str(Path(cfg.agent.root).expanduser().resolve()),
             "home": str(Path.home()),
             # Present only on servers whose adapter keeps destructive commands asking under auto-approve.
@@ -1467,6 +1586,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="Body must be a JSON object")
+        if "thinking_enabled" in body and not isinstance(body["thinking_enabled"], bool):
+            raise HTTPException(status_code=400, detail="thinking_enabled must be a boolean")
         return body
 
     def _chat_messages(body: dict[str, Any]) -> list[ChatMessage]:
@@ -1526,7 +1647,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="folder must be a string")
         store: ChatStore = request.app.state.chat_store
         try:
-            chat = store.create(chat_id, title, folder=folder)
+            chat = store.create(chat_id, title, folder=folder, thinking_enabled=body.get("thinking_enabled", True))
         except FileExistsError:
             raise HTTPException(status_code=409, detail=f"Chat already exists: {chat_id}") from None
         except ValueError as exc:
@@ -1572,10 +1693,33 @@ def create_app(
         }
 
     @app.get("/v1/chats/export")
-    async def export_chats(request: Request) -> dict[str, Any]:
-        """Export every chat as a portable JSON document."""
+    async def export_chats(
+        request: Request, chat_id: str | None = None, format: str = "json"
+    ) -> Any:
+        """Export JSON, or one saved chat's transcript as Markdown."""
         store: ChatStore = request.app.state.chat_store
-        return {"version": 1, "exported_at": time.time(), "chats": store.export_all()}
+        if format not in {"json", "markdown"}:
+            raise HTTPException(status_code=400, detail="format must be json or markdown")
+        try:
+            chat = store.get(chat_id) if chat_id else None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid chat_id") from exc
+        if chat_id and chat is None:
+            raise HTTPException(status_code=404, detail="Chat not found")
+        if format == "markdown":
+            if chat is None:
+                raise HTTPException(status_code=400, detail="chat_id is required for Markdown")
+            parts = [f"# {' '.join(chat.title.splitlines())}"]
+            safe_id = re.sub("[^A-Za-z0-9_-]", "_", chat.id)[:100]
+            for message in chat.messages:
+                parts.append(f"## {message.role.capitalize()}\n\n{message.content}")
+                if message.images:
+                    parts.append(f"[{len(message.images)} image attachment(s) omitted from Markdown.]")
+            return Response(
+                "\n\n".join(parts) + "\n", media_type="text/markdown",
+                headers={"Content-Disposition": f'attachment; filename="arc-llama-chat-{safe_id}.md"'},
+            )
+        return {"version": 1, "exported_at": time.time(), "chats": [chat.to_dict()] if chat else store.export_all()}
 
     @app.post("/v1/chats/import")
     async def import_chats(request: Request) -> dict[str, Any]:
@@ -1621,6 +1765,8 @@ def create_app(
 
         if "title" in body:
             chat.title = str(body["title"])
+        if "thinking_enabled" in body:
+            chat.thinking_enabled = body["thinking_enabled"]
         if "messages" in body:
             chat.messages = _chat_messages(body)
             # A replacement transcript invalidates an old summary unless the
@@ -1657,6 +1803,8 @@ def create_app(
 
         if "title" in body:
             chat.title = str(body["title"])
+        if "thinking_enabled" in body:
+            chat.thinking_enabled = body["thinking_enabled"]
         if "folder" in body and body["folder"] is not None:
             chat.folder = str(body["folder"])
         if "messages" in body:
@@ -1739,7 +1887,7 @@ def create_app(
                 else None
             )
             fit_info = await asyncio.to_thread(
-                model_vram_fit_info, m, c.find_gpu(m.gpu_pci_slot), vram_cache
+                model_vram_fit_info, m, c.find_gpu(m.gpu_pci_slot), vram_cache, c
             )
             if fit_info and not c.server.single_resident:
                 fit_info["headroom_mb"] = None
@@ -1780,6 +1928,7 @@ def create_app(
                     "ubatch_size": r.get("ubatch_size"),
                     "batch_size": r.get("batch_size"),
                     "kv_class": m.kv_class,
+                    "idle_unload_minutes": m.idle_unload_minutes,
                     "aliases": list(m.aliases),
                     "capabilities": model_capabilities(m),
                     "mmproj": r.get("mmproj"),
@@ -1787,8 +1936,12 @@ def create_app(
                     "tune_state": m.tune_state,
                     "tuned_at": m.tuned_at,
                     "tune_error": m.tune_error,
+                    "watchdog_error": (
+                        rt.watchdog.error(m.name) if hasattr(rt, "watchdog") else None
+                    ),
                     "tune_fingerprint": m.tune_fingerprint,
                     "vram_estimate": fit_info,
+                    "correctness_check": rt.correctness.warning(m.name) if hasattr(rt, "correctness") else None,
                 }
             )
         gpus = [
@@ -1824,14 +1977,27 @@ def create_app(
             "upstreams": mgr.upstreams_status(),
         }
 
+    @app.get("/admin/network")
+    async def admin_network(request: Request, _auth: None = Depends(_require_admin)) -> dict:
+        from arc_llama.network_info import local_addresses, network_payload
+
+        server = request.app.state.cfg.server
+        result = network_payload(server, [])
+        if not result["enabled"]:
+            return result
+        return network_payload(server, await asyncio.to_thread(local_addresses))
+
     register_work_routes(app, require_admin=_require_admin, read_json_body=_read_json_body)
     from arc_llama.api.onboarding import register_onboarding_routes
     register_onboarding_routes(app, require_admin=_require_admin,
                                read_json_body=_read_json_body,
                                config_path=config_path or default_config_path())
     register_context_budget_route(app)
+    register_attachment_routes(app, require_admin=_require_admin)
     register_integration_route(app, require_admin=_require_admin)
     register_update_routes(app, require_admin=_require_admin)
+    register_runtime_routes(app, require_admin=_require_admin, read_json_body=_read_json_body,
+                            config_path=config_path or default_config_path())
 
     @app.get("/admin/plugins")
     async def admin_plugins(
@@ -1941,6 +2107,29 @@ def create_app(
         # the accurate claim here; is_running would also report a server that
         # crashed between readiness and this line.
         return {"name": model.name, "loaded": bool(srv.is_running and srv.ready)}
+
+    @app.post("/admin/idle-hold/{name}")
+    async def admin_idle_hold(
+        name: str, request: Request, _auth: None = Depends(_require_admin)
+    ) -> dict:
+        if request.app.state.cfg.find_model(name) is None:
+            raise HTTPException(status_code=404, detail="Unknown model")
+        body = await _read_json_body(request)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Body must be an object")
+        holds = request.app.state.idle_holds
+        identity = body.get("id")
+        if identity is not None and (not isinstance(identity, str) or identity not in holds):
+            raise HTTPException(status_code=404, detail="Idle hold expired or unknown")
+        if identity is not None and holds[identity][0] != name:
+            raise HTTPException(status_code=400, detail="Idle hold belongs to another model")
+        identity = identity or secrets.token_hex(16)
+        if body.get("release"):
+            holds.pop(identity, None)
+        else:
+            holds[identity] = (name, time.monotonic() + 120)
+        request.app.state.router.last_activity = time.time()
+        return {"id": identity}
 
     @app.post("/admin/stop/{name}")
     async def admin_stop(
@@ -2128,6 +2317,11 @@ def create_app(
         }
         recipe = dict(model.recipe or {})
         changed: list[str] = []
+        idle_minutes = body.get("idle_unload_minutes", model.idle_unload_minutes)
+        if isinstance(idle_minutes, bool) or not isinstance(idle_minutes, int) or not 0 <= idle_minutes <= 10080:
+            raise HTTPException(status_code=400, detail="idle_unload_minutes must be 0..10080")
+        if "idle_unload_minutes" in body:
+            changed.append("idle_unload_minutes")
         runtime_binary = body.get("llama_server", model.llama_server)
         runtime_env = body.get("env", model.env)
         try:
@@ -2428,8 +2622,21 @@ def create_app(
             changed.append("split_mode")
         if not changed:
             raise HTTPException(status_code=400, detail="no recognised fields to edit")
+        if body.get("preview") is True:
+            # Validate through the same edit path, then estimate a copy without saving or stopping.
+            draft = copy.deepcopy(model)
+            draft.recipe, draft.kv_class = recipe, kv_class
+            cache = getattr(request.app.state, "vram_estimate_cache", None)
+            if cache is None:
+                cache = request.app.state.vram_estimate_cache = {}
+            fit = await asyncio.to_thread(model_vram_fit_info, draft, c.find_gpu(model.gpu_pci_slot), cache)
+            if fit and not c.server.single_resident:
+                fit.update(headroom_mb=None, fit=None,
+                           detail="Per-model estimate; available memory depends on co-resident models.")
+            return {"name": name, "preview": True, "vram_estimate": fit}
         previous_recipe, previous_kv_class = model.recipe, model.kv_class
         previous_runtime = model.llama_server, model.env
+        previous_idle = model.idle_unload_minutes
         saved_settings = c.model_saved_settings.get(name)
         persist = body.get("persist", True) is not False
         if not persist and saved_settings is None:
@@ -2439,6 +2646,7 @@ def create_app(
             })
         model.recipe, model.kv_class = recipe, kv_class
         model.llama_server, model.env = runtime_binary, dict(runtime_env)
+        model.idle_unload_minutes = idle_minutes
         try:
             # Auto-tune trials send persist=false: only its final pick is saved.
             if persist:
@@ -2454,6 +2662,7 @@ def create_app(
             # that silently un-applies later is not.
             model.recipe, model.kv_class = previous_recipe, previous_kv_class
             model.llama_server, model.env = previous_runtime
+            model.idle_unload_minutes = previous_idle
             if saved_settings is not None:
                 c.model_saved_settings[name] = saved_settings
             log.warning("edit %s: persist failed: %s", name, e)
@@ -2479,6 +2688,18 @@ def create_app(
             "rebuilt": rebuilt,
             "reloading": reloading,
         }
+
+    @app.post("/admin/models/reload")
+    async def admin_models_reload(request: Request, _auth: None = Depends(_require_admin)) -> dict:
+        """Pick up models another process (``arc-llama add``) saved to config.toml."""
+        c: Config = request.app.state.cfg
+        fresh = await asyncio.to_thread(load_config, config_path or default_config_path())
+        known = {m.name for m in c.models}
+        added = [m for m in fresh.models if m.name not in known]
+        if added:
+            c.models.extend(added)
+            request.app.state.router._build_servers()  # type: ignore[attr-defined]
+        return {"added": [m.name for m in added]}
 
     @app.post("/admin/scan")
     async def admin_scan(request: Request, _auth: None = Depends(_require_admin)) -> dict:
@@ -2527,11 +2748,16 @@ def create_app(
     # ------------------------------------------------------------------
     static_dir = Path(__file__).parent / "static"
 
+    @app.get("/manifest.webmanifest")
+    async def web_manifest() -> Response:
+        return FileResponse(static_dir / "manifest.webmanifest", media_type="application/manifest+json",
+                            headers={"Cache-Control": "no-cache"})
+
     @app.get("/ui-flags.js")
     async def ui_flags() -> Response:
         # Read synchronously before the page shell builds its navigation, so
         # a disabled feature never flashes into view and then disappears.
-        flags = {"work": experimental_enabled()}
+        flags = {"work": experimental_enabled(cfg)}
         return Response(
             f"window.ARC_UI_FLAGS = {json.dumps(flags)};\n",
             media_type="text/javascript",
@@ -2566,117 +2792,301 @@ async def _read_json_body(request: Request) -> dict[str, Any]:
     return body
 
 
-def _ollama_to_openai(body: dict[str, Any], *, messages: list[Any]) -> dict[str, Any]:
-    raw_options = body.get("options")
-    options: dict[str, Any] = raw_options if isinstance(raw_options, dict) else {}
-    payload: dict[str, Any] = {
-        "model": body.get("model", ""),
-        "messages": messages,
-        "stream": bool(body.get("stream", True)),
+def _ollama_model_info(model: Any) -> dict[str, Any]:
+    meta = read_gguf_meta(model.path)
+    details: dict[str, Any] = {"format": "gguf"}
+    model_info = {}
+    arch = meta.get("architecture")
+    if arch:
+        details.update(family=arch, families=[arch])
+        model_info["general.architecture"] = arch
+        for key in ("context_length", "block_count", "embedding_length", "attention.head_count", "attention.head_count_kv"):
+            if key in meta:
+                model_info[f"{arch}.{key}"] = meta[key]
+    result: dict[str, Any] = {
+        "details": details, "model_info": model_info,
+        "capabilities": [c for c in model_capabilities(model) if c in {"completion", "embedding", "vision"}],
     }
-    for ollama_key, openai_key in (
-        ("temperature", "temperature"),
-        ("top_p", "top_p"),
-        ("stop", "stop"),
-    ):
-        if ollama_key in options:
-            payload[openai_key] = options[ollama_key]
-    if "num_predict" in options:
-        payload["max_tokens"] = options["num_predict"]
+    ctx = (model.recipe or {}).get("ctx")
+    if ctx is not None:
+        result["parameters"] = f"num_ctx {ctx}"
+    return result
+
+
+def _ollama_messages(messages: list[Any]) -> list[dict[str, Any]]:
+    if not messages:
+        raise ValueError("Load-only requests are not supported; use Arc Llama's model load controls")
+    result = []
+    pending: list[tuple[str, str]] = []
+    call_index = 0
+    for original in messages:
+        if not isinstance(original, dict):
+            raise ValueError("Every message must be an object")
+        unknown = set(original) - {"role", "content", "images", "tool_calls", "tool_name", "tool_call_id", "thinking"}
+        if unknown:
+            raise ValueError(f"Unsupported message fields: {', '.join(sorted(unknown))}")
+        role = original.get("role")
+        if not isinstance(role, str) or role not in {"system", "user", "assistant", "tool"}:
+            raise ValueError("Message role must be system, user, assistant or tool")
+        content = original.get("content", "")
+        if content is None and role == "assistant" and original.get("tool_calls"):
+            content = ""
+        if not isinstance(content, str):
+            raise ValueError("Message content must be a string")
+        message: dict[str, Any] = {"role": role, "content": content}
+        if original.get("thinking") is not None:
+            if not isinstance(original["thinking"], str):
+                raise ValueError("Message thinking must be a string")
+            message["reasoning_content"] = original["thinking"]
+        images = original.get("images", [])
+        if not isinstance(images, list):
+            raise ValueError("Message images must be an array of base64 strings")
+        if images:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": content}]
+            for encoded in images:
+                try:
+                    image = base64.b64decode(encoded, validate=True) if isinstance(encoded, str) else b""
+                except (ValueError, binascii.Error):
+                    raise ValueError("Images must contain valid base64-encoded image bytes") from None
+                mime = (
+                    "image/png" if image.startswith(b"\x89PNG\r\n\x1a\n") else
+                    "image/jpeg" if image.startswith(b"\xff\xd8\xff") else
+                    "image/gif" if image.startswith((b"GIF87a", b"GIF89a")) else
+                    "image/webp" if image.startswith(b"RIFF") and image[8:12] == b"WEBP" else None
+                )
+                if mime is None:
+                    raise ValueError("Supported image encodings are PNG, JPEG, GIF and WebP")
+                parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+            message["content"] = parts
+        calls = original.get("tool_calls", [])
+        if not isinstance(calls, list) or (calls and role != "assistant"):
+            raise ValueError("tool_calls must be an array on an assistant message")
+        if calls:
+            converted = []
+            for call in calls:
+                function = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not function["name"]:
+                    raise ValueError("Tool calls require a function name")
+                arguments = function.get("arguments", {})
+                if not isinstance(arguments, dict):
+                    raise ValueError("Ollama tool-call arguments must be a JSON object")
+                call_id = call.get("id") or f"call_{call_index}"
+                if not isinstance(call_id, str) or any(call_id == item[0] for item in pending):
+                    raise ValueError("Tool-call ids must be unique strings")
+                call_index += 1
+                converted.append({"id": call_id, "type": "function", "function": {
+                    "name": function["name"], "arguments": json.dumps(arguments),
+                }})
+                pending.append((call_id, function["name"]))
+            message["tool_calls"] = converted
+        if role == "tool":
+            call_id, name = original.get("tool_call_id"), original.get("tool_name")
+            matches = [item for item in pending if (item[0] == call_id if call_id else item[1] == name if name else len(pending) == 1)]
+            if not matches:
+                raise ValueError("Tool results must match a preceding tool call; provide tool_name when needed")
+            matched = matches[0]
+            message["tool_call_id"] = matched[0]
+            pending.remove(matched)
+        elif original.get("tool_name") or original.get("tool_call_id"):
+            raise ValueError("tool_name and tool_call_id belong only on tool result messages")
+        result.append(message)
+    return result
+
+
+def _ollama_to_openai(body: dict[str, Any], *, messages: list[Any], generate: bool = False) -> dict[str, Any]:
+    allowed = {"model", "stream", "options", "format", "keep_alive", "think"} | (
+        {"prompt", "system", "images", "raw"} if generate else {"messages", "tools"}
+    )
+    unknown = {key for key, value in body.items() if key not in allowed and value is not None}
+    if unknown:
+        raise ValueError(f"Unsupported Ollama fields: {', '.join(sorted(unknown))}; configure model lifetime/context in Arc Llama")
+    if "raw" in body and not isinstance(body["raw"], bool):
+        raise ValueError("raw must be a boolean")
+    if body.get("raw"):
+        raise ValueError("raw prompt templates cannot be mapped to the chat API")
+    if not isinstance(body.get("model"), str) or not body["model"].strip():
+        raise ValueError("model must be a nonempty string")
+    if "stream" in body and not isinstance(body["stream"], bool):
+        raise ValueError("stream must be a boolean")
+    options = body.get("options")
+    if options is None:
+        options = {}
+    if not isinstance(options, dict):
+        raise ValueError("options must be an object")
+    mapping = {"temperature": "temperature", "top_p": "top_p", "stop": "stop", "num_predict": "max_tokens",
+               "seed": "seed", "top_k": "top_k", "min_p": "min_p", "repeat_penalty": "repeat_penalty"}
+    # These are commonly sent by clients; Arc Llama's model config owns the
+    # runtime settings. keep_alive and think above are likewise not forwarded.
+    load_options = {"num_ctx", "num_batch", "num_gpu", "main_gpu", "num_thread", "numa",
+                    "low_vram", "f16_kv", "logits_all", "vocab_only", "use_mmap", "use_mlock", "num_gqa"}
+    unknown_options = set(options) - mapping.keys() - load_options
+    if unknown_options:
+        raise ValueError(f"Unsupported Ollama options: {', '.join(sorted(unknown_options))}")
+    payload: dict[str, Any] = {
+        "model": body["model"], "messages": _ollama_messages(messages), "stream": body.get("stream", True),
+        **{mapping[key]: value for key, value in options.items() if key in mapping},
+    }
+    if body.get("format") is not None:
+        fmt = body["format"]
+        if fmt == "json":
+            payload["response_format"] = {"type": "json_object"}
+        elif isinstance(fmt, dict):
+            payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "ollama_response", "schema": fmt}}
+        else:
+            raise ValueError("format must be 'json' or a JSON schema object")
+    if "tools" in body:
+        tools = body["tools"]
+        if not isinstance(tools, list) or any(
+            not isinstance(tool, dict) or tool.get("type") != "function" or
+            not isinstance(tool.get("function"), dict) or not isinstance(tool["function"].get("name"), str) or not tool["function"]["name"]
+            for tool in tools
+        ):
+            raise ValueError("tools must be an array of named function tools")
+        payload["tools"] = tools
     return payload
+
+
+def _ollama_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted = []
+    for call in calls:
+        function = call.get("function", {})
+        arguments = function.get("arguments", "{}")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except (ValueError, TypeError):
+                raise ValueError("Upstream tool-call arguments are not valid JSON") from None
+        if not isinstance(arguments, dict) or not isinstance(function.get("name"), str) or not function["name"]:
+            raise ValueError("Upstream tool calls require a function name and JSON object arguments")
+        converted.append({"function": {"name": function["name"], "arguments": arguments}})
+    return converted
+
+
+def _ollama_usage(obj: dict[str, Any]) -> dict[str, int]:
+    usage = obj.get("usage") or {}
+    return {dest: usage[source] for source, dest in (("prompt_tokens", "prompt_eval_count"), ("completion_tokens", "eval_count"))
+            if type(usage.get(source)) is int}
+
+
+async def _ollama_events(response: StreamingResponse) -> AsyncGenerator[dict[str, Any], None]:
+    buffer = b""
+    data: list[bytes] = []
+    try:
+        async for chunk in response.body_iterator:
+            buffer += chunk.encode() if isinstance(chunk, str) else bytes(chunk)
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                line = line.rstrip(b"\r")
+                if line.startswith(b"data:"):
+                    data.append(line[5:].lstrip())
+                elif not line and data:
+                    raw = b"\n".join(data)
+                    data.clear()
+                    if raw.strip() == b"[DONE]":
+                        return
+                    try:
+                        value = json.loads(raw)
+                    except ValueError:
+                        raise ValueError("Invalid JSON in upstream completion stream") from None
+                    if not isinstance(value, dict):
+                        raise ValueError("Upstream completion event must be an object")
+                    yield value
+        raise ValueError("Upstream completion stream ended before [DONE]")
+    finally:
+        close = getattr(response.body_iterator, "aclose", None)
+        if close is not None:
+            await close()
 
 
 def _openai_response_as_ollama(response: Response, model: str, *, generate: bool):
     if response.status_code >= 400:
+        if isinstance(response, StreamingResponse):
+            return response
         try:
             body = json.loads(bytes(response.body))
         except (TypeError, json.JSONDecodeError):
             body = {}
-        # Structured startup failures carry their readable message under
-        # "error.message"; flat errors keep using "detail". Either way the
-        # Ollama-compat client sees one plain string, never nested JSON.
-        if isinstance(body, dict):
-            error_obj = body.get("error")
-            if isinstance(error_obj, dict) and isinstance(error_obj.get("message"), str):
-                detail = error_obj["message"]
-            else:
-                detail = str(body.get("detail", "Upstream request failed"))
-        else:
-            detail = "Upstream request failed"
-        return JSONResponse({"error": str(detail)}, status_code=response.status_code)
+        error = body.get("error", body.get("detail", "Upstream request failed")) if isinstance(body, dict) else "Upstream request failed"
+        if isinstance(error, dict):
+            error = error.get("message", "Upstream request failed")
+        return JSONResponse({"error": str(error)}, status_code=response.status_code)
+
+    def envelope(done: bool = False) -> dict[str, Any]:
+        return {"model": model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "done": done}
+
+    def message_result(message: dict[str, Any]) -> dict[str, Any]:
+        if message.get("content") is not None and not isinstance(message["content"], str):
+            raise ValueError("Upstream message content must be text")
+        if message.get("reasoning_content") is not None and not isinstance(message["reasoning_content"], str):
+            raise ValueError("Upstream thinking content must be text")
+        if generate:
+            result = {"response": message.get("content") or ""}
+            if message.get("reasoning_content"):
+                result["thinking"] = message["reasoning_content"]
+            return result
+        return {"message": {"role": "assistant", "content": message.get("content") or "",
+                            **({"thinking": message["reasoning_content"]} if message.get("reasoning_content") else {})}}
+
     if isinstance(response, StreamingResponse):
-
         async def stream() -> AsyncIterator[bytes]:
-            buffer = b""
-            async for chunk in response.body_iterator:  # type: ignore[attr-defined]
-                buffer += chunk.encode() if isinstance(chunk, str) else bytes(chunk)
-                while b"\n\n" in buffer:
-                    raw, buffer = buffer.split(b"\n\n", 1)
-                    for line in raw.splitlines():
-                        if not line.startswith(b"data:"):
-                            continue
-                        text = line[5:].strip()
-                        if text == b"[DONE]":
-                            continue
-                        try:
-                            obj = json.loads(text)
-                        except json.JSONDecodeError:
-                            continue
-                        choice = (obj.get("choices") or [{}])[0]
-                        delta = choice.get("delta") or {}
-                        value = delta.get("content") if not generate else choice.get("text", "")
-                        if value:
-                            yield (
-                                json.dumps(
-                                    {
-                                        "model": model,
-                                        "created_at": time.strftime(
-                                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-                                        ),
-                                        "message": {"role": "assistant", "content": value},
-                                        "response": value if generate else "",
-                                        "done": False,
-                                    }
-                                )
-                                + "\n"
-                            ).encode()
-                        if choice.get("finish_reason"):
-                            yield (
-                                json.dumps(
-                                    {
-                                        "model": model,
-                                        "created_at": time.strftime(
-                                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-                                        ),
-                                        "done": True,
-                                        "done_reason": choice["finish_reason"],
-                                    }
-                                )
-                                + "\n"
-                            ).encode()
-
-        return StreamingResponse(stream(), media_type="application/x-ndjson")
+            calls: dict[int, dict[str, Any]] = {}
+            usage: dict[str, int] = {}
+            finish = None
+            events = _ollama_events(response)
+            try:
+                async for obj in events:
+                    if obj.get("error"):
+                        error = obj["error"]
+                        raise ValueError(error.get("message", "Upstream stream failed") if isinstance(error, dict) else str(error))
+                    usage.update(_ollama_usage(obj))
+                    choice = (obj.get("choices") or [{}])[0]
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content") or choice.get("text", "")
+                    thinking = delta.get("reasoning_content") or delta.get("reasoning")
+                    if content or thinking:
+                        packet = {**envelope(), **message_result({"content": content, "reasoning_content": thinking})}
+                        yield (json.dumps(packet) + "\n").encode()
+                    for call in delta.get("tool_calls") or []:
+                        index = call.get("index", 0)
+                        if type(index) is not int or index < 0:
+                            raise ValueError("Invalid upstream tool-call index")
+                        function = call.get("function") or {}
+                        part = calls.setdefault(index, {"function": {"name": "", "arguments": ""}})["function"]
+                        for key in ("name", "arguments"):
+                            value = function.get(key, "")
+                            if not isinstance(value, str):
+                                raise ValueError("Upstream streamed tool fields must be strings")
+                            part[key] += value
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+                if calls:
+                    if generate:
+                        raise ValueError("Tool calls cannot be represented by /api/generate; use /api/chat")
+                    packet = {**envelope(), "message": {"role": "assistant", "content": "",
+                              "tool_calls": _ollama_tool_calls([calls[i] for i in sorted(calls)])}}
+                    yield (json.dumps(packet) + "\n").encode()
+                final = {**envelope(True), **message_result({}), **usage,
+                         "done_reason": "stop" if finish == "tool_calls" else finish}
+                yield (json.dumps(final) + "\n").encode()
+            except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError) as exc:
+                yield (json.dumps({"error": str(exc)}) + "\n").encode()
+            finally:
+                await events.aclose()
+        return _LocalStreamingResponse(stream(), status_code=response.status_code,
+                                       media_type="application/x-ndjson", background=response.background)
     try:
         obj = json.loads(bytes(response.body))
-    except (TypeError, json.JSONDecodeError):
-        return response
-    choice = (obj.get("choices") or [{}])[0]
-    message = choice.get("message") or {}
-    content = choice.get("text", "") if generate else message.get("content", "")
-    result: dict[str, Any] = {
-        "model": model,
-        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "done": True,
-        "done_reason": choice.get("finish_reason"),
-    }
-    if generate:
-        result["response"] = content
-    else:
-        result["message"] = {"role": message.get("role", "assistant"), "content": content}
-        if message.get("reasoning_content"):
-            result["message"]["thinking"] = message["reasoning_content"]
+        choice = obj["choices"][0]
+        message = choice.get("message") or {"content": choice.get("text", "")}
+        result = {**envelope(True), **message_result(message), **_ollama_usage(obj),
+                  "done_reason": "stop" if choice.get("finish_reason") == "tool_calls" else choice.get("finish_reason")}
+        if message.get("tool_calls"):
+            if generate:
+                raise ValueError("Tool calls cannot be represented by /api/generate; use /api/chat")
+            result["message"]["tool_calls"] = _ollama_tool_calls(message["tool_calls"])
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        return JSONResponse({"error": f"Invalid upstream completion: {exc}"}, status_code=502)
     return JSONResponse(result, status_code=response.status_code)
-
 
 _IMAGE_PART_TYPES = {"image_url", "input_image", "image"}
 

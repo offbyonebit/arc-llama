@@ -17,7 +17,7 @@ Top-level commands:
   arc-llama systemd    Print a systemd --user service unit for `arc-llama serve`.
 
 The agent/coding-assistant commands (`agent`, `code`, `agent-tui`) are
-experimental and only appear when ARC_LLAMA_EXPERIMENTAL_AGENT=1 is set.
+experimental and appear when server.work_mode or ARC_LLAMA_EXPERIMENTAL_AGENT is enabled.
 
 A small static web UI is bundled and served at `/` on the same port as
 `arc-llama serve` — open it in a browser for a model-picker + load/stop view.
@@ -42,6 +42,7 @@ from rich.table import Table
 from arc_llama import __version__
 from arc_llama import benchmark as benchmark_mod
 from arc_llama.arch import Arch, Backend, aot_arch_for
+from arc_llama.autostart import register_autostart_commands
 from arc_llama.binary import detect_backends, detect_llama_server_backend
 from arc_llama.cli_agent import register_agent_commands
 from arc_llama.cli_diagnostics import register_diagnostic_commands
@@ -168,7 +169,29 @@ def _configured_runtime(cfg: Config) -> Path | None:
 # ===========================================================================
 
 
-@click.group()
+class _WorkGroup(click.Group):
+    """Resolve opt-in at invocation time, including an explicit --config path."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        # --help is eager: retain the config option before its callback lists commands.
+        options, _, _ = self.make_parser(ctx).parse_args(list(args))
+        value = options.get("config_path")
+        ctx.meta["work_config_path"] = Path(value) if value else None
+        return super().parse_args(ctx, args)
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        commands = super().list_commands(ctx)
+        if not _experimental_agent_enabled(ctx.meta.get("work_config_path")):
+            commands = [name for name in commands if name not in ("agent", "code", "agent-tui")]
+        return commands
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        if cmd_name in ("agent", "code", "agent-tui") and not _experimental_agent_enabled(ctx.meta.get("work_config_path")):
+            return None
+        return super().get_command(ctx, cmd_name)
+
+
+@click.group(cls=_WorkGroup)
 @click.version_option(__version__)
 @click.option("-v", "--verbose", is_flag=True, help="Verbose logging.")
 @click.option(
@@ -783,11 +806,13 @@ def _print_run_readiness(cfg: Config, model: ModelConfig) -> bool:
     recipe = model.launch_recipe()
     estimate: int | None = None
     try:
+        from arc_llama.launcher import model_backend
         from arc_llama.router import _estimate_model_vram_mb, estimate_model_vram_quick_mb
 
-        estimate = estimate_model_vram_quick_mb(model)
+        backend = model_backend(cfg, model, gpu).value if gpu else None
+        estimate = estimate_model_vram_quick_mb(model, backend=backend)
         if estimate is None:
-            estimate = _estimate_model_vram_mb(model)
+            estimate = _estimate_model_vram_mb(model, backend=backend)
     except Exception as exc:  # noqa: BLE001 - readiness is useful even without an estimate
         logging.getLogger("arc_llama.cli").debug("VRAM readiness estimate failed: %s", exc)
 
@@ -1282,24 +1307,14 @@ def serve(
 
 
 def _lan_addresses() -> list[str]:
-    """Best-guess LAN IPv4 addresses (no packets are sent)."""
-    import socket
+    """LAN IPv4 addresses from local interfaces, without DNS or route probes."""
+    from urllib.parse import urlsplit
 
-    found: list[str] = []
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("192.0.2.1", 9))  # TEST-NET-1: routing lookup only
-            found.append(sock.getsockname()[0])
-    except OSError:
-        pass
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            addr = str(info[4][0])
-            if not addr.startswith("127.") and addr not in found:
-                found.append(addr)
-    except OSError:
-        pass
-    return found
+    from arc_llama.config import ServerConfig
+    from arc_llama.network_info import local_addresses, network_payload
+
+    rows = network_payload(ServerConfig(host="0.0.0.0"), local_addresses())["addresses"]
+    return [host for row in rows if (host := urlsplit(row["url"]).hostname)]
 
 
 def _prepare_lan(cfg: Config, port: int, assume_yes: bool) -> None:
@@ -1459,6 +1474,7 @@ _runtime_command_exports = register_runtime_commands(
 )
 runtime_group = _runtime_command_exports["runtime_group"]
 register_harness_commands(cli, console=console, load_config=lambda path: load_config(path))
+register_autostart_commands(cli, is_windows=lambda: _IS_WINDOWS)
 _installed_runtimes = _runtime_command_exports["_installed_runtimes"]
 runtime_list_cmd = _runtime_command_exports["runtime_list_cmd"]
 runtime_use_cmd = _runtime_command_exports["runtime_use_cmd"]
@@ -1493,8 +1509,8 @@ def mtp_info_cmd(path: Path) -> None:
 
 
 @cli.command("systemd")
-@click.option("--service-name", default="arc-llama.service")
-@click.option("--description", default="arc-llama OpenAI-compatible router")
+@click.option("--service-name", default="arc-llama.service", help="Filename for the written user service (default: arc-llama.service).")
+@click.option("--description", default="arc-llama OpenAI-compatible router", help="Description shown for the systemd service.")
 @click.option("--write", is_flag=True, help="Write the unit to ~/.config/systemd/user/")
 def systemd_unit(service_name: str, description: str, write: bool) -> None:
     """Print (or write) a systemd --user unit for `arc-llama serve`."""
@@ -1504,6 +1520,7 @@ def systemd_unit(service_name: str, description: str, write: bool) -> None:
     arc = shutil.which("arc-llama")
     if not arc:
         arc = str(Path(sys.argv[0]).resolve())
+    arc = '"' + arc.replace("\\", "\\\\").replace('"', '\\"') + '"'
     unit = f"""[Unit]
 Description={description}
 After=network.target
@@ -1522,7 +1539,7 @@ WantedBy=default.target
         return
     target = Path.home() / ".config" / "systemd" / "user" / service_name
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(unit)
+    target.write_text(unit, encoding="utf-8")
     console.print(f"[green]Wrote {target}[/green]")
     console.print(
         "Enable with: [bold]systemctl --user daemon-reload && "
@@ -1568,13 +1585,13 @@ def arcllama_main(
     base_url: str | None,
 ) -> None:
     """Entry point for the `arcllama` command."""
-    if not _experimental_agent_enabled():
+    cfg = load_config()
+    if not _experimental_agent_enabled(cfg):
         console.print(
             "[red]The arcllama agent TUI is experimental. "
-            "Set ARC_LLAMA_EXPERIMENTAL_AGENT=1 to enable it.[/red]"
+            "Enable Work in System settings or set ARC_LLAMA_EXPERIMENTAL_AGENT=1.[/red]"
         )
         sys.exit(1)
-    cfg = load_config()
     try:
         from arc_llama.agent_tui import run_agent_tui
 
@@ -1618,15 +1635,10 @@ def tui_cmd(ctx: click.Context, server_url: str | None) -> None:
     run_tui(server_url)
 
 
-def _experimental_agent_enabled() -> bool:
-    """Return True if the experimental coding-agent commands should be exposed."""
-    return os.environ.get("ARC_LLAMA_EXPERIMENTAL_AGENT", "").lower() in ("1", "true", "yes")
+def _experimental_agent_enabled(config: Config | Path | None = None) -> bool:
+    from arc_llama.agent.harness import experimental_enabled
 
-
-# Hide the experimental agent commands unless the user explicitly opts in.
-if not _experimental_agent_enabled():
-    for _experimental_agent_cmd in ("agent", "code", "agent-tui"):
-        cli.commands.pop(_experimental_agent_cmd, None)
+    return experimental_enabled(config if isinstance(config, Config) else load_config(config))
 
 
 def main() -> None:

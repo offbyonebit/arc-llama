@@ -19,7 +19,9 @@ import json
 import logging
 import math
 import statistics
+import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,15 +30,20 @@ from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import (
     estimate_weight_vram_bytes,
     gguf_total_bytes,
+    kv_bytes_f16_at_ctx,
     kv_bytes_per_token_f16,
+    max_layer_kv_bytes_f16_per_token,
+    mtp_draft_kv_bytes,
     override_tensor_saved_bytes,
+    recurrent_state_bytes,
     scan_weight_tensors,
     weight_tensor_table,
 )
-from arc_llama.launcher import LlamaServer, build_plan, resolve_split_gpus
+from arc_llama.launcher import LlamaServer, build_plan, model_backend, resolve_split_gpus
 from arc_llama.platform_checks import sycl_runtime_error_hint
 from arc_llama.preflight import preflight_launch
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
+from arc_llama.runtime_correctness import RuntimeCorrectness
 
 log = logging.getLogger("arc_llama.router")
 
@@ -45,9 +52,14 @@ BACKEND_HOST = "127.0.0.1"
 client, and binding them to ``server.host`` exposed every backend port,
 unauthenticated, whenever the router itself was bound to the network."""
 
+
+def _vram_safety_margin_mb() -> int:
+    return 768 if sys.platform == "win32" else 256
+
+
 # Rough overhead budgets for VRAM estimation (MiB).
 _VRAM_COMPUTE_BUFFER_MB = 768
-_VRAM_SAFETY_MARGIN_MB = 256
+_VRAM_SAFETY_MARGIN_MB = _vram_safety_margin_mb()
 
 
 def _quantile(sorted_values: list[float], q: float) -> float | None:
@@ -182,7 +194,48 @@ class ModelTimings:
         return out
 
 
-def estimate_model_vram_quick_mb(model: ModelConfig) -> int | None:
+def _kv_f16_bytes_per_token_at_ctx(model: ModelConfig, ctx: int) -> int | None:
+    per_token = kv_bytes_per_token_f16(model.path)
+    if per_token is not None or ctx <= 0:
+        return per_token
+    recipe = model.recipe or {}
+    n_ubatch = int(recipe.get("ubatch_size") or 512)
+    n_seq = max(1, int(recipe.get("parallel") or 1))
+    total = kv_bytes_f16_at_ctx(model.path, ctx, n_ubatch, n_seq)
+    return (total + ctx - 1) // ctx if total is not None else None
+
+
+def _model_kv_mb(model: ModelConfig, ctx: int, kv_type: KVCacheType | None = None) -> int:
+    """Size the K and V halves independently; a trial KV type overrides both."""
+    recipe = model.recipe or {}
+    k_type = kv_type if kv_type is not None else KVCacheType(recipe.get("cache_type_k", "f16"))
+    v_type = kv_type if kv_type is not None else KVCacheType(recipe.get("cache_type_v", "f16"))
+    f16_per_token = _kv_f16_bytes_per_token_at_ctx(model, ctx)
+    kv_k = estimate_kv_bytes(ctx, k_type, model.kv_class, f16_per_token)
+    kv_v = estimate_kv_bytes(ctx, v_type, model.kv_class, f16_per_token)
+    return ((kv_k + kv_v) // 2) // 1_048_576
+
+
+def _sycl_fa_staging_mb(
+    model: ModelConfig,
+    recipe: dict[str, Any],
+    ctx: int | None = None,
+    kv_type: KVCacheType | None = None,
+    *,
+    backend: str | None = None,
+) -> int:
+    if backend != "sycl" or recipe.get("flash_attn") == "off":
+        return 0
+    k_type = kv_type if kv_type is not None else KVCacheType(recipe.get("cache_type_k", "f16"))
+    v_type = kv_type if kv_type is not None else KVCacheType(recipe.get("cache_type_v", "f16"))
+    if all(kv in (KVCacheType.F16, KVCacheType.F32) for kv in (k_type, v_type)):
+        return 0
+    per_token = max_layer_kv_bytes_f16_per_token(model.path)
+    eff_ctx = ctx if ctx is not None else int(recipe.get("ctx", 8192))
+    return eff_ctx * per_token // 1_048_576 if per_token is not None else 0
+
+
+def estimate_model_vram_quick_mb(model: ModelConfig, *, backend: str | None = None) -> int | None:
     """Conservative constant-time fit estimate for a launch-plan preview.
 
     Dense GGUF weight storage is already packed in the representation loaded
@@ -191,6 +244,8 @@ def estimate_model_vram_quick_mb(model: ModelConfig) -> int | None:
     resident weight set and deliberately falls back to the exact estimator.
     The router's admission guard continues to use ``_estimate_model_vram_mb``;
     this helper only removes a multi-second scan from user-facing setup.
+    Pass a known backend to include its SYCL flash-attention staging buffer;
+    unknown backends leave the base estimate unchanged.
     """
     recipe = model.recipe or {}
     if recipe.get("n_cpu_moe") or recipe.get("override_tensor"):
@@ -201,23 +256,33 @@ def estimate_model_vram_quick_mb(model: ModelConfig) -> int | None:
     mib = 1_048_576
     weight_mb = (size + mib - 1) // mib
     ctx = int(recipe.get("ctx", 8192))
-    kv_type = KVCacheType(recipe.get("cache_type_k", "f16"))
-    kv_mb = (
-        estimate_kv_bytes(
-            ctx,
-            kv_type,
-            model.kv_class,
-            kv_bytes_per_token_f16(model.path),
-        )
-        // mib
-    )
+    kv_mb = _model_kv_mb(model, ctx)
     return (
         weight_mb
         + kv_mb
         + mmproj_vram_mb(recipe)
+        + _recurrent_state_mb(model)
+        + _mtp_draft_kv_mb(model, ctx)
         + _VRAM_COMPUTE_BUFFER_MB
         + _VRAM_SAFETY_MARGIN_MB
+        + _sycl_fa_staging_mb(model, recipe, ctx, backend=backend)
     )
+
+
+# llama.cpp b12243 need_n_rs_seq(): these draft types keep spec-draft-n-max
+# (default 3) rollback rows per sequence on top of the live recurrent cell.
+_RS_ROLLBACK_SPEC_TYPES = {"draft-mtp", "draft-eagle3", "draft-dflash", "draft-dspark"}
+
+
+def _recurrent_state_mb(model: ModelConfig) -> int:
+    recipe = model.recipe or {}
+    parallel = max(1, int(recipe.get("parallel") or 1))
+    rollback = 0
+    if {t.strip() for t in str(recipe.get("spec_type") or "").split(",")} & _RS_ROLLBACK_SPEC_TYPES:
+        n_max = recipe.get("spec_draft_n_max")
+        rollback = max(0, int(n_max if n_max is not None else 3))
+    rows = parallel * (1 + rollback)
+    return (recurrent_state_bytes(model.path, n_seq=rows) or 0) // 1_048_576
 
 
 def mmproj_vram_mb(recipe: dict[str, Any]) -> int:
@@ -234,6 +299,14 @@ def mmproj_vram_mb(recipe: dict[str, Any]) -> int:
     return int(size * 1.25) // 1_048_576
 
 
+def _mtp_draft_kv_mb(model: ModelConfig, ctx: int) -> int:
+    recipe = model.recipe or {}
+    if "draft-mtp" not in (recipe.get("spec_type") or "").split(","):
+        return 0
+    path = recipe.get("spec_draft_model") or model.path
+    return (mtp_draft_kv_bytes(path, ctx) or 0) // 1_048_576
+
+
 def _estimate_model_vram_mb(
     model: ModelConfig,
     *,
@@ -242,6 +315,7 @@ def _estimate_model_vram_mb(
     n_cpu_moe: int | None = None,
     override_tensor: list[str] | None = None,
     compute_buffer_mb: int | None = None,
+    backend: str | None = None,
 ) -> int | None:
     """Rough VRAM footprint for one model instance, or None when it cannot
     be estimated.
@@ -317,15 +391,13 @@ def _estimate_model_vram_mb(
             )
     weight_mb = weight_bytes // (1_048_576)
     eff_ctx = ctx if ctx is not None else int(recipe.get("ctx", 8192))
-    eff_kv = kv_type if kv_type is not None else KVCacheType(recipe.get("cache_type_k", "f16"))
-    kv_mb = estimate_kv_bytes(
-        eff_ctx,
-        eff_kv,
-        model.kv_class,
-        kv_bytes_per_token_f16(model.path),
-    ) // (1_048_576)
+    kv_mb = _model_kv_mb(model, eff_ctx, kv_type)
     buffer_mb = compute_buffer_mb if compute_buffer_mb is not None else _VRAM_COMPUTE_BUFFER_MB
-    return weight_mb + kv_mb + mmproj_vram_mb(recipe) + buffer_mb + _VRAM_SAFETY_MARGIN_MB
+    return (
+        weight_mb + kv_mb + mmproj_vram_mb(recipe) + _recurrent_state_mb(model) + _mtp_draft_kv_mb(model, eff_ctx)
+        + buffer_mb + _VRAM_SAFETY_MARGIN_MB
+        + _sycl_fa_staging_mb(model, recipe, eff_ctx, kv_type, backend=backend)
+    )
 
 
 _VRAM_ESTIMATE_CACHE_TTL_SECONDS = 120.0
@@ -370,6 +442,7 @@ def model_vram_fit_info(
     model: ModelConfig,
     gpu: GPUConfig | None,
     cache: dict[str, tuple[float, int | None]] | None = None,
+    cfg: Config | None = None,
 ) -> dict[str, Any] | None:
     """Admin-status VRAM fit preview for one model on its configured GPU.
 
@@ -390,6 +463,10 @@ def model_vram_fit_info(
         confidence = "estimated_from_tensor_table" if estimated is not None else None
     if estimated is None:
         return None
+    # Cache the backend-neutral base; add staging with the current GPU so a
+    # backend change cannot reuse the other backend's staging allowance.
+    backend = (model_backend(cfg, model, gpu).value if cfg else gpu.backend) if gpu else None
+    estimated += _sycl_fa_staging_mb(model, model.recipe or {}, backend=backend)
     info: dict[str, Any] = {
         "estimated_mb": estimated,
         "confidence": confidence,
@@ -442,14 +519,8 @@ def min_moe_offload_layers(
         return None
     recipe = model.recipe or {}
     eff_ctx = ctx if ctx is not None else int(recipe.get("ctx", 8192))
-    eff_kv = kv_type if kv_type is not None else KVCacheType(recipe.get("cache_type_k", "f16"))
-    kv_mb = estimate_kv_bytes(
-        eff_ctx,
-        eff_kv,
-        model.kv_class,
-        kv_bytes_per_token_f16(model.path),
-    ) // (1_048_576)
-    fixed_mb = kv_mb + _VRAM_COMPUTE_BUFFER_MB + _VRAM_SAFETY_MARGIN_MB
+    kv_mb = _model_kv_mb(model, eff_ctx, kv_type)
+    fixed_mb = kv_mb + _recurrent_state_mb(model) + _mtp_draft_kv_mb(model, eff_ctx) + _VRAM_COMPUTE_BUFFER_MB + _VRAM_SAFETY_MARGIN_MB
     n_layers = max(expert_by_layer) + 1
     # Saved bytes grow monotonically with N, so a linear scan from 0 finds
     # the minimum; MoE layer counts are at most ~100 and each step here is
@@ -468,6 +539,7 @@ class Router:
 
     def __init__(self, cfg: Config, log_dir: Path | None = None):
         self.cfg = cfg
+        self.correctness = RuntimeCorrectness(cfg)
         self.log_dir = log_dir
         self.resources: Any = None
         # Optional plugin_api.EventBus; set by the server lifespan.
@@ -503,6 +575,10 @@ class Router:
         # scheme marked the model only after the bounded drain slept, which
         # let a concurrent arrival acquire and restart the teardown clock.
         self._stopping: set[str] = set()
+        self._idle_unloaded: set[str] = set()
+        from arc_llama.watchdog import ServerWatchdog
+
+        self.watchdog = ServerWatchdog(self)
         self._build_servers()
 
     def _emit(self, event: str, **payload: Any) -> None:
@@ -516,6 +592,7 @@ class Router:
         self.model_inflight[name] = self.model_inflight.get(name, 0) + 1
 
     def release_model(self, name: str) -> None:
+        self.last_activity = time.time()
         current = self.model_inflight.get(name, 0)
         if current <= 1:
             self.model_inflight.pop(name, None)
@@ -813,12 +890,18 @@ class Router:
                     )
                     raise failure
                 self.metrics["loads"] += 1
+                self.watchdog.loaded(target_model.name)
                 self.metrics["last_load_at"] = time.time()
+                self.last_activity = time.time()
                 self.metrics["last_error"] = None
                 self.timings.record_cold_start(
                     target_model.name, time.monotonic() - load_started_at
                 )
+                await self.correctness.after_load(target_model, target_srv.plan.backend_url)
                 self._emit("model_loaded", model=target_model.name, gpu=target_gpu.pci_slot)
+                if target_model.name in self._idle_unloaded:
+                    self._idle_unloaded.discard(target_model.name)
+                    log.info("reloaded %s after idle unload", target_model.name)
                 result = (target_model, target_srv)
                 future.set_result(result)
                 if acquire:
@@ -890,6 +973,9 @@ class Router:
                 target.name,
             )
             return
+        target_mb += _sycl_fa_staging_mb(
+            target, target.recipe or {}, backend=model_backend(self.cfg, target, target_gpu).value
+        )
         used_mb = target_mb
         for name, srv in self._servers.items():
             if name == target.name or not srv.is_running:
@@ -908,6 +994,9 @@ class Router:
                 )
                 continue
             used_mb += other_mb
+            used_mb += _sycl_fa_staging_mb(
+                other, other.recipe or {}, backend=model_backend(self.cfg, other, target_gpu).value
+            )
         if used_mb > capacity_mb:
             message = (
                 f"model {target.name!r} needs ~{target_mb} MiB on GPU "
@@ -953,7 +1042,7 @@ class Router:
             if name == target.name:
                 continue
             if not srv.is_running:
-                if getattr(srv, "process", None) is not None:
+                if srv.ready or getattr(srv, "process", None) is not None:
                     await srv.astop()  # release ownership retained until exit
                 continue
             other_model = next((m for m in self.cfg.models if m.name == name), None)
@@ -1065,21 +1154,52 @@ class Router:
                 details={"inflight": busy},
             )
 
-    async def stop_one(self, name: str, *, force: bool = False) -> bool:
+    async def unload_idle(self, busy: Callable[[], bool]) -> int:
+        """Reuse Stop for idle models, rechecking safety under the swap lock."""
+        stopped = 0
+        for model in self.cfg.models:
+            def eligible(model: ModelConfig = model) -> bool:
+                srv = self._servers.get(model.name)
+                return bool(
+                    model.idle_unload_minutes > 0
+                    and time.time() - self.last_activity >= model.idle_unload_minutes * 60
+                    and not self.inflight and not self.model_inflight
+                    and not self._loading_futures
+                    and not (self.resources and self.resources.active_leases)
+                    and srv is not None and srv.ready
+                    and not busy()
+                )
+
+            if model.idle_unload_minutes and await self.stop_one(model.name, idle_check=eligible):
+                self._idle_unloaded.add(model.name)
+                log.info("idle-unloaded %s after %d minutes", model.name, model.idle_unload_minutes)
+                stopped += 1
+        return stopped
+
+    async def stop_one(
+        self, name: str, *, force: bool = False, idle_check: Callable[[], bool] | None = None
+    ) -> bool:
         """Stop a single model's llama-server. Returns True if it was running.
 
         Refuses with ``model_busy`` while the model is serving requests, unless ``force``."""
         async with self._lock:
+            if idle_check is not None and not idle_check():
+                return False
             srv = self._servers.get(name)
             if srv is None:
                 return False
             if not force and srv.is_running:
                 self._refuse_if_busy([name])
+            self.watchdog.forget(name)
             if not srv.is_running:
-                if getattr(srv, "process", None) is not None:
+                if srv.ready or getattr(srv, "process", None) is not None:
                     await srv.astop()
                 return False
-            await srv.astop()
+            self._stopping.add(name)
+            try:
+                await srv.astop()
+            finally:
+                self._stopping.discard(name)
             self.metrics["stops"] += 1
             self._emit("model_stopped", model=name, reason="stopped")
             return True
@@ -1091,11 +1211,12 @@ class Router:
         async with self._lock:
             if not force:
                 self._refuse_if_busy([n for n, s in self._servers.items() if s.is_running])
+            self.watchdog.states.clear()
             stopped = 0
             failure = None
             for name, srv in self._servers.items():
                 running = srv.is_running
-                if running or getattr(srv, "process", None) is not None:
+                if running or srv.ready or getattr(srv, "process", None) is not None:
                     try:
                         await srv.astop()
                     except StartupFailureError as exc:
@@ -1126,6 +1247,7 @@ class Router:
         """
         async with self._lock:
             old = self._servers.get(name)
+            self.watchdog.forget(name)
             was_running = bool(old and old.is_running)
             if old is not None and old.is_running:
                 drain = (
@@ -1168,6 +1290,7 @@ class Router:
             return True, was_running
 
     async def shutdown(self) -> None:
+        await self.watchdog.close()
         async with self._lock:
             for srv in self._servers.values():
                 await srv.astop()

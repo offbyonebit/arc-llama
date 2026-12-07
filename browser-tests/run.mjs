@@ -1,9 +1,16 @@
+import { testChatQueueAutoSend, testChatQueueStopRestores, testChatQueueSwitchRestores, testChatQueueRemove, testChatQueueErrorRestores } from "./queue-cases.mjs";
+import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload } from "./settings-preview-cases.mjs";
+import { testOfficeTextAttachment } from "./office-attachment-cases.mjs";
+import { testKnownBadRuntimeRefusal } from "./onboarding-cases.mjs";
+import { testRuntimeCorrectnessWarning } from "./correctness-cases.mjs";
+import { testSpeechLocalOnlyAndToggle, testSpeechNoLocalVoice, testSpeechVoicePickerAndReplacement, testSpeechVoicesChangingNeverFallback, testSpeechBlockedPreferenceStorage } from "./speech-cases.mjs";
 import { testGuidedDynamicCatalogStates, testGuidedFirstAnswer, testGuidedPauseRetryAndErrors, testGuidedHardwareAndSmallScreen, testWelcomePreservesDraftAndDoesNotClaimFailureAsSuccess, testWelcomeNeedsCompleteNonemptyReply, testGuidedHidesEmptyLibraryUntilSetupAnswers, testGuidedLibraryReturnsWhenSetupStatusFails, testChatWithoutModelsPointsToSetup, testWorkNavHiddenWhenWorkIsOff, testWorkNavShownWhenWorkIsOn } from "./onboarding-cases.mjs";
 import { testChatSseFraming, testChatSseErrorsKeepPartial } from "./streaming-cases.mjs";
-import { testWorkAgentInstallFlow, testWorkAgentInstallCancelKeepsSelection, testWorkOffersManagedCopyBesideOwnOpenCode, testSystemAgentsPanel, testSystemAgentsOffWithoutExperimental } from "./harness-install-cases.mjs";
-import { testPaperPickerListVisibility, testPaperDiscoverNavigation, testPaperShellAndModelPicker, testPaperMobileSheets, testPaperRealClaimsAndContext, testPaperModelLoadStop, testPaperModelDelete, testPaperSystemSectionsAligned, testPaperWorkModelPicker } from "./paper-cases.mjs";
+import { testWorkAgentInstallFlow, testWorkAgentInstallCancelKeepsSelection, testWorkOffersManagedCopyBesideOwnOpenCode, testSystemAgentsPanel, testSystemAgentsOffWithoutExperimental, testSystemWorkSetting } from "./harness-install-cases.mjs";
+import { testPaperPickerListVisibility, testPaperDiscoverNavigation, testPaperShellAndModelPicker, testPaperMobileSheets, testPaperRealClaimsAndContext, testPaperModelLoadStop, testPaperModelDelete, testPaperSystemSectionsAligned, testPaperWorkModelPicker, testThanksgivingTurkeyOnce, testDownloadCancel, testAmbientOnce } from "./paper-cases.mjs";
 import { testChatPollKeepsExactBudget, testChatPollKeepsSettingsOpen, testModelPanelKeepsFocusAcrossPolls, testActionResultSurvivesNextPoll, testWorkClockKeepsApprovalFocus } from "./smooth-cases.mjs";
-import { testPerModelRuntimeSettings, testRuntimeOverridesSurviveUnrelatedEdits, testModelThinkingBudgetSettings } from "./runtime-cases.mjs";
+import { testPerModelRuntimeSettings, testRuntimeOverridesSurviveUnrelatedEdits, testModelThinkingBudgetSettings, testRuntimeRollback, testWatchdogRecoveryWarning, testPhoneNetworkAndManifest } from "./runtime-cases.mjs";
+import { testChatBasicsSearch, testChatBasicsCopy, testChatBasicsMarkdownExport } from "./chat-basics-cases.mjs";
 // Browser regression runner. Importing shared harness/cases starts no browser or server.
 import { chromium } from "playwright";
 import { installApiMocks, recordSessionTokenCalls, startStaticServer } from "./harness.mjs";
@@ -11,7 +18,13 @@ import {
   testChatSingleReplyLifecycle,
   testChatSelection,
   testChatHistoryComponents,
+  testChatRename,
+  testPasteImage,
   testChatSend,
+  testThinkToggle,
+  testKeyboardHistoryAndDeleteConfirmation,
+  testMobileComposerFont,
+  testReplyReadyAnnouncement,
   testStructuredLoadFailure,
   testRefreshPreservesEdits,
   testKeyboardNavigation,
@@ -65,6 +78,7 @@ import {
   testDashboardFitAndEmptyMeasurements,
   testDashboardPluginLayoutController,
   testFrontendIntegrationController,
+  testFrontendRecipes,
   testDashboardGenerationTrend,
   testDashboardNavigationAndBlockedModel,
   testFirstRunJourney,
@@ -104,6 +118,23 @@ import { testInterruptedAnswerPersists, testStoppedAnswerPersists, testExactBudg
 import { testWorkProjectsJobsAndReview, testWorkManualTokenLoadsModels, testWorkAttemptSettingsAndResults } from "./workbench-cases.mjs";
 
 const TESTS = [
+  ["chat-queue-auto-send", testChatQueueAutoSend],
+  ["chat-queue-stop-restores", testChatQueueStopRestores],
+  ["chat-queue-switch-restores", testChatQueueSwitchRestores],
+  ["chat-queue-remove", testChatQueueRemove],
+  ["chat-queue-error-restores", testChatQueueErrorRestores],
+  ["settings-live-preview", testSettingsLivePreview],
+  ["settings-pending-reload", testSettingsPendingReload],
+  ["settings-unloaded-no-reload", testSettingsUnloadedNoReload],
+  ["settings-automatic-reload", testSettingsAutomaticReload],
+  ["office-text-attachment", testOfficeTextAttachment],
+  ["known-bad-runtime-refusal", testKnownBadRuntimeRefusal],
+  ["runtime-correctness-warning", testRuntimeCorrectnessWarning],
+  ["speech-local-only-toggle", testSpeechLocalOnlyAndToggle],
+  ["speech-no-local-voice", testSpeechNoLocalVoice],
+  ["speech-picker-replacement", testSpeechVoicePickerAndReplacement],
+  ["speech-voices-change", testSpeechVoicesChangingNeverFallback],
+  ["speech-blocked-storage", testSpeechBlockedPreferenceStorage],
   ["guided-dynamic-catalog", testGuidedDynamicCatalogStates],
   ["guided-first-answer", testGuidedFirstAnswer],
   ["guided-hides-empty-library", testGuidedHidesEmptyLibraryUntilSetupAnswers],
@@ -126,16 +157,22 @@ const TESTS = [
   ["work-hermes-unavailable", testWorkHermesUnavailable],
   ["work-live-activity-full-prompt", testWorkLiveActivityAndFullPrompt],
   ["chat-single-reply-lifecycle", testChatSingleReplyLifecycle],
+  ["chat-basics-search", testChatBasicsSearch],
+  ["chat-basics-copy", testChatBasicsCopy],
+  ["chat-basics-markdown-export", testChatBasicsMarkdownExport],
   ["chat-live-activity", testChatLiveActivity],
   ["work-resume-visible-context", testWorkResumeAndVisibleContext],
   ["work-context-stale-budgets", testWorkContextIgnoresStaleBudgets],
   ["paper-picker-list-visibility", testPaperPickerListVisibility],
   ["paper-discover-navigation", testPaperDiscoverNavigation],
   ["paper-shell-model-picker", testPaperShellAndModelPicker],
+  ["thanksgiving-turkey-once", testThanksgivingTurkeyOnce],
+  ["ambient-once", testAmbientOnce],
   ["paper-mobile-sheets", testPaperMobileSheets],
   ["paper-claims-context", testPaperRealClaimsAndContext],
   ["paper-model-load-stop", testPaperModelLoadStop],
   ["paper-model-delete", testPaperModelDelete],
+  ["download-cancel", testDownloadCancel],
   ["paper-system-sections-aligned", testPaperSystemSectionsAligned],
   ["paper-work-model-picker", testPaperWorkModelPicker],
   ["work-attempt-settings-and-results", testWorkAttemptSettingsAndResults],
@@ -166,14 +203,23 @@ const TESTS = [
   ["first-run-blockers", testFirstRunBlockers],
   ["chat-selection", testChatSelection],
   ["chat-history-components", testChatHistoryComponents],
+  ["chat-rename", testChatRename],
+  ["paste-image", testPasteImage],
   ["chat-send", testChatSend],
+  ["think-toggle", testThinkToggle],
+  ["keyboard-history-delete-confirmation", testKeyboardHistoryAndDeleteConfirmation],
+  ["mobile-composer-font", testMobileComposerFont],
+  ["reply-ready-announcement", testReplyReadyAnnouncement],
   ["structured-load-failure", testStructuredLoadFailure],
   ["refresh-preserves-edits", testRefreshPreservesEdits],
   ["keyboard-navigation", testKeyboardNavigation],
   ["settings-survive-status-poll", testSettingsSurviveStatusPoll],
   ["per-model-runtime-settings", testPerModelRuntimeSettings],
   ["model-thinking-budget-settings", testModelThinkingBudgetSettings],
+  ["runtime-rollback", testRuntimeRollback],
   ["per-model-runtime-unrelated-edits", testRuntimeOverridesSurviveUnrelatedEdits],
+  ["watchdog-recovery-warning", testWatchdogRecoveryWarning],
+  ["phone-network-and-manifest", testPhoneNetworkAndManifest],
   ["retry-original-turn-once", testRetrySendsOriginalTurnOnce],
   ["dashboard-measurements", testDashboardMeasurements],
   ["package-update-notice", testPackageUpdateNotice],
@@ -190,6 +236,7 @@ const TESTS = [
   ["discover-waits-for-admin-token", testDiscoverWaitsForAdminToken],
   ["dashboard-plugin-layout-controller", testDashboardPluginLayoutController],
   ["frontend-integration-controller", testFrontendIntegrationController],
+  ["frontend-recipes", testFrontendRecipes],
   ["regenerate-and-edit", testRegenerateAndEdit],
   ["stop-keeps-partial-answer", testStopKeepsPartialAnswer],
   ["budget-before-sending", testBudgetShownBeforeSending],
@@ -226,6 +273,7 @@ const TESTS = [
   ["work-agent-install-cancel", testWorkAgentInstallCancelKeepsSelection],
   ["work-agent-install-beside-own", testWorkOffersManagedCopyBesideOwnOpenCode],
   ["system-agents-panel", testSystemAgentsPanel],
+  ["system-work-setting", testSystemWorkSetting],
   ["system-agents-off-without-experimental", testSystemAgentsOffWithoutExperimental],
 ];
 

@@ -61,7 +61,7 @@ def test_benchmark_rejects_unknown_model(monkeypatch, tmp_path, cli_runner):
         ["--config", str(config_file), "benchmark", "not-a-model"],
     )
     assert result.exit_code == 1
-    assert "not registered" in result.output
+    assert "No models are registered yet. Add one with arc-llama add." in result.output
 
 
 def _bench_config(tmp_path: Path) -> Config:
@@ -99,7 +99,7 @@ def test_bench_runs_on_the_loaded_model_and_prints_plain_text(monkeypatch, tmp_p
     monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary, **_: "b12243 (abc1234)")
     seen = {}
 
-    async def fake_depths(url, model, depths, *, gen_tokens, headers=None):
+    async def fake_depths(url, model, depths, *, gen_tokens, headers=None, idle_unload_minutes=0):
         seen.update(model=model, depths=depths)
         return [
             benchmark.DepthResult(depth=d, measured_depth=d, prompt_eval_tok_s=900.0,

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +14,26 @@ from rich.table import Table
 
 from arc_llama.arch import Backend
 from arc_llama.binary import detect_llama_server_backend
-from arc_llama.config import Config
+from arc_llama.cli_support import unknown_model_message
+from arc_llama.config import (
+    Config,
+    GPUConfig,
+    ModelConfig,
+    _filter_fields,
+    _toml_load,
+    migrate_config,
+    validate_config,
+)
+from arc_llama.gguf_meta import (
+    estimate_weight_vram_bytes,
+    gguf_total_bytes,
+    kv_bytes_per_token_f16,
+    missing_shards,
+    trained_context_length,
+)
 from arc_llama.models import parse_hf_spec, scan_models
+from arc_llama.recipes import KV_PER_TOKEN_F16_BYTES, KVCacheType, estimate_kv_bytes, suggest_ctx
+from arc_llama.router import estimate_model_vram_quick_mb
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
 
 
@@ -132,8 +152,169 @@ def register_model_commands(
             )
 
     # ===========================================================================
+    # context
+    # ===========================================================================
+
+    @cli.command("context")
+    @click.argument("model")
+    @click.option("--json", "as_json", is_flag=True, help="Print the context report as JSON.")
+    @click.option(
+        "--n-cpu-moe",
+        type=click.IntRange(min=0),
+        default=None,
+        help="Preview N expert layers on CPU (default: the model recipe).",
+    )
+    @click.pass_context
+    def context_cmd(
+        ctx: click.Context, model: str, as_json: bool, n_cpu_moe: int | None
+    ) -> None:
+        """Estimate MODEL's KV cost and the context that fits its configured GPU."""
+        # The normal loader persists a missing admin token; this report must not.
+        cfg = Config()
+        config_path: Path = ctx.obj["config_path"]
+        if config_path.exists():
+            with config_path.open("rb") as stream:
+                raw = migrate_config(_toml_load(stream))
+            validate_config(raw)
+            cfg = Config(
+                models=[ModelConfig(**_filter_fields(ModelConfig, m)) for m in raw.get("models", [])],
+                gpus=[GPUConfig(**_filter_fields(GPUConfig, g)) for g in raw.get("gpus", [])],
+            )
+        selected = cfg.find_model(model)
+        if selected is None:
+            raise click.ClickException(f"Unknown model: {model}")
+        missing = missing_shards(Path(selected.path).expanduser())
+        if missing:
+            raise click.ClickException(
+                f"Model file missing: {missing[0]}. "
+                "Re-download it or remove the model with arc-llama remove."
+            )
+        recipe = selected.recipe or {}
+        configured_ctx = int(recipe.get("ctx", 8192))
+        configured_kv = KVCacheType(recipe.get("cache_type_k", "f16"))
+        parallel = max(1, int(recipe.get("parallel") or 1))
+        if n_cpu_moe is None:
+            n_cpu_moe = max(0, int(recipe.get("n_cpu_moe") or 0))
+        weights_offloaded_mib: float | None = 0
+        if n_cpu_moe > 0:
+            full_weights = estimate_weight_vram_bytes(selected.path)
+            weight_bytes = estimate_weight_vram_bytes(selected.path, n_cpu_moe=n_cpu_moe)
+            weights_offloaded_mib = (
+                (full_weights - weight_bytes) / 1_048_576
+                if full_weights is not None and weight_bytes is not None
+                else None
+            )
+        else:
+            weight_bytes = gguf_total_bytes(selected.path)
+        f16_per_token = kv_bytes_per_token_f16(selected.path)
+        source = "gguf_metadata" if f16_per_token is not None else "family_estimate"
+        if f16_per_token is None:
+            f16_per_token = KV_PER_TOKEN_F16_BYTES.get(
+                selected.kv_class, KV_PER_TOKEN_F16_BYTES["default"]
+            )
+        trained_ctx = trained_context_length(selected.path)
+        gpu = cfg.find_gpu(selected.gpu_pci_slot)
+        vram_mb = gpu.vram_mb if gpu else None
+        max_ctx: dict[str, int] | None = None
+        if vram_mb and weight_bytes is not None:
+            model_file_mb = (weight_bytes + 1_048_575) // 1_048_576
+            max_ctx = {
+                kv.value: suggest_ctx(
+                    vram_mb=vram_mb,
+                    model_file_mb=model_file_mb,
+                    kv_type=kv,
+                    kv_class=selected.kv_class,
+                    parallel=parallel,
+                    ctx_cap=trained_ctx if trained_ctx is not None else 262144,
+                    trained_ctx=trained_ctx,
+                    f16_bytes_per_token=f16_per_token,
+                )
+                for kv in (KVCacheType.Q8_0, KVCacheType.Q4_0)
+            }
+        report: dict[str, Any] = {
+            "model": selected.name,
+            "kv_source": source,
+            "kv_class": selected.kv_class,
+            "kv_kib_per_token": {
+                kv.value: estimate_kv_bytes(1, kv, selected.kv_class, f16_per_token) / 1024
+                for kv in (KVCacheType.F16, KVCacheType.Q8_0, KVCacheType.Q4_0)
+            },
+            "configured_ctx": configured_ctx,
+            "configured_kv_type": configured_kv.value,
+            "configured_kv_mib": estimate_kv_bytes(
+                configured_ctx, configured_kv, selected.kv_class, f16_per_token
+            ) / 1_048_576,
+            "parallel": parallel,
+            "n_cpu_moe": n_cpu_moe,
+            "weights_offloaded_mib": weights_offloaded_mib,
+            "trained_ctx": trained_ctx,
+            "estimated_vram_mb": estimate_model_vram_quick_mb(
+                replace(selected, recipe={**recipe, "n_cpu_moe": n_cpu_moe})
+            ),
+            "gpu_vram_mb": vram_mb,
+            "estimated_max_ctx": max_ctx,
+        }
+        if as_json:
+            click.echo(json.dumps(report))
+            return
+        click.echo(f"Model: {selected.name}")
+        click.echo(f"KV source: {source} (family: {selected.kv_class})")
+        for kv_type, kib in report["kv_kib_per_token"].items():
+            click.echo(f"KV per token ({kv_type}): {kib:g} KiB")
+        click.echo(f"Configured context: {configured_ctx}; KV type: {configured_kv.value}")
+        click.echo(f"KV at configured context: {report['configured_kv_mib']:g} MiB")
+        click.echo(f"Parallel: {parallel}; trained context: {trained_ctx or 'unknown'}")
+        if weights_offloaded_mib is None:
+            click.echo(f"Expert layers on CPU: {n_cpu_moe} (offload size unknown)")
+        else:
+            click.echo(
+                f"Expert layers on CPU: {n_cpu_moe} (frees {weights_offloaded_mib:g} MiB)"
+            )
+            if n_cpu_moe > 0 and weights_offloaded_mib == 0:
+                click.echo("--n-cpu-moe has no effect on this model.")
+        estimate = report["estimated_vram_mb"]
+        click.echo(f"VRAM estimate: {str(estimate) + ' MiB' if estimate is not None else 'unknown'}")
+        click.echo(f"Card VRAM: {str(vram_mb) + ' MiB' if vram_mb else 'unknown'}")
+        if max_ctx is not None:
+            for kv_type, tokens in max_ctx.items():
+                click.echo(f"Largest context that fits ({kv_type}, estimate): {tokens}")
+
+    # ===========================================================================
     # add
     # ===========================================================================
+
+    @cli.command("import")
+    @click.option("--from", "source", type=click.Choice(["ollama", "lmstudio"]), required=True, help="App to import models from.")
+    @click.option("--root", type=click.Path(path_type=Path, exists=True, file_okay=False), default=None,
+                  help="Override the other app's models folder.")
+    @click.option("--dry-run", is_flag=True, help="List candidates without changing config or files.")
+    @click.option("--gpu", default=None, help="Configured GPU PCI slot (default: first enabled GPU).")
+    @click.pass_context
+    def import_models_cmd(ctx: click.Context, source: str, root: Path | None, dry_run: bool, gpu: str | None) -> None:
+        """Import other apps' GGUFs without downloading or copying weights."""
+        from arc_llama.model_import import discover, import_models
+
+        candidates, skipped = discover(source, [root] if root else None)
+        for reason in skipped:
+            console.print(f"Skipped: {reason}", markup=False)
+        for candidate in candidates:
+            console.print(f"{'Would import' if dry_run else 'Found'}: {candidate.name} -> {candidate.path}", markup=False)
+        if dry_run:
+            console.print(f"Dry run: {len(candidates)} candidate(s); no config or file changes.")
+            return
+        if not candidates:
+            console.print("No importable GGUF models found.")
+            return
+        path = ctx.obj["config_path"]
+        cfg = load_config(path)
+        try:
+            added = import_models(cfg, source, candidates, gpu)
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        save_or_die(cfg, path)
+        for model in added:
+            console.print(f"Imported: {model.name} -> {model.path}", markup=False)
+        console.print(f"Added {len(added)} model(s); existing entries reused. Imported files are protected from library deletion.")
 
     @cli.command("add")
     @click.argument("source")
@@ -353,6 +534,7 @@ def register_model_commands(
                         f"but {bin_path} appears to be a '{bin_backend.value}' binary.[/yellow]"
                     )
         save_or_die(cfg, cfg_path)
+        _tell_running_server(cfg)
         recipe = mc.launch_recipe()
         ctx_info = f"ctx={recipe.ctx}"
         batch_info = ""
@@ -364,6 +546,17 @@ def register_model_commands(
             f"[green]Registered {mc.name}[/green] on {gpu_pci_slot}, port {mc.port} "
             f"({ctx_info}{batch_info})"
         )
+
+    def _tell_running_server(cfg: Config) -> None:
+        """Best effort: a running server loads the new entry without a restart."""
+        from arc_llama.integration import client_host
+
+        headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+        url = f"http://{client_host(cfg.server.host)}:{cfg.server.port}/admin/models/reload"
+        try:
+            httpx_module.post(url, timeout=2.0, headers=headers).raise_for_status()
+        except Exception:
+            pass  # not running (it reads config.toml at start) or started with other host/port/token
 
     def _slugify_for_name(parent: str, file: str) -> str:
         import re
@@ -392,7 +585,7 @@ def register_model_commands(
         cfg = load_config(ctx.obj["config_path"])
         model = cfg.find_model(name)
         if model is None:
-            raise click.ClickException(f"unknown model {name!r}")
+            raise click.ClickException(unknown_model_message(cfg, name))
         binary = "" if reset else model.llama_server
         env = {} if reset else dict(model.env)
         if llama_server is not None:
