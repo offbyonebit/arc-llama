@@ -118,6 +118,23 @@ class TestMtpDraftKvBytes:
         path = self._write(tmp_path, arch=arch, nextn=0, layers=2)
         assert mtp_draft_kv_bytes(path, 32768) == 32768 * 2 * 4096
 
+    def test_qwen4exp_indexer_adds_k_only_row(self, tmp_path):
+        # llama.cpp gives the MTP layer a K-only indexer cache at the attention key size.
+        path = tmp_path / "qwen4exp.gguf"
+        writer = gguf.GGUFWriter(str(path), "qwen4exp")
+        for key, value in {
+            "block_count": 41, "nextn_predict_layers": 1, "attention.head_count_kv": 2,
+            "attention.key_length": 256, "attention.value_length": 256,
+            "attention.indexer.head_count": 4,
+        }.items():
+            writer.add_uint32(f"qwen4exp.{key}", value)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        # Qwen4 35B-A3B at 131k: llama.cpp logs 256 MiB K+V plus 64 MiB indexer K.
+        assert mtp_draft_kv_bytes(path, 131072) == 320 * 1024**2
+
     def test_only_last_layers_use_per_layer_geometry(self, tmp_path, monkeypatch):
         path = self._write(tmp_path)
         monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
@@ -463,6 +480,12 @@ class TestKvBytesPerToken:
             },
         )
         assert result == 2 * 8 * (64 + 64) * 2
+
+    def test_qwen4exp_indexer_adds_k_only_row_per_attention_layer(self, tmp_path, monkeypatch):
+        meta = {"architecture": "qwen4exp", "block_count": 8, "attention.head_count_kv": 2,
+                "attention.key_length": 256, "attention.value_length": 256,
+                "full_attention_interval": 4, "attention.indexer.head_count": 4}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 2 * (2 * (256 + 256) + 256) * 2
 
     def test_explicit_key_and_value_lengths_win(self, tmp_path, monkeypatch):
         result = self._estimate(
