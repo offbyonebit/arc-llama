@@ -254,7 +254,7 @@ class TestRecurrentStateBytes:
         writer.close()
         assert recurrent_state_bytes(path) == 65863680
 
-    @pytest.mark.parametrize("arch", ["qwen35", "qwen35moe", "qwen3next"])
+    @pytest.mark.parametrize("arch", ["qwen35", "qwen35moe", "qwen3next", "qwen4exp"])
     def test_array_overrides_interval_and_excludes_mtp(self, tmp_path, monkeypatch, arch):
         meta = {**self._meta(), "architecture": arch, "block_count": 9,
                 "nextn_predict_layers": 1, "full_attention_interval": 1,
@@ -426,6 +426,17 @@ class TestKvBytesPerToken:
     def test_max_attention_layer_unknown_metadata(self):
         assert max_layer_kv_bytes_f16_per_token("/nonexistent.gguf") is None
 
+    @pytest.mark.parametrize(
+        "layout",
+        [{"attention.recurrent_layers": [1, 1, 1, 0, 1, 1, 1, 0]}, {"full_attention_interval": 4}],
+        ids=["recurrent-layers", "full-attention-interval"],
+    )
+    def test_scalar_heads_count_only_full_attention_layers(self, tmp_path, monkeypatch, layout):
+        # qwen4exp: one scalar KV-head count, KV only on every fourth layer.
+        meta = {"architecture": "qwen4exp", "block_count": 8, "attention.head_count_kv": 2,
+                "attention.key_length": 256, "attention.value_length": 256, **layout}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 2 * 2 * (256 + 256) * 2
+
     def test_scalar_transformer_geometry(self, tmp_path, monkeypatch):
         # 32 layers × 8 KV heads × (128 K + 128 V) × 2-byte f16.
         result = self._estimate(
@@ -530,7 +541,7 @@ class TestKvBytesPerToken:
             == 65536
         )
 
-    @pytest.mark.parametrize("architecture", ["qwen35", "qwen35moe", "qwen3next"])
+    @pytest.mark.parametrize("architecture", ["qwen35", "qwen35moe", "qwen3next", "qwen4exp"])
     def test_recurrent_array_overrides_interval(self, tmp_path, monkeypatch, architecture):
         assert (
             self._estimate(

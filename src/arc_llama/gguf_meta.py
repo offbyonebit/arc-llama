@@ -428,6 +428,10 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
     return meta
 
 
+# Gated-delta-net hybrids: KV only on full-attention layers, plus f32 recurrent state.
+_QWEN_HYBRID_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen3next", "qwen4exp"})
+
+
 def _per_layer_values(value: object, layers: int) -> list[int] | None:
     if isinstance(value, int):
         return [value] * layers
@@ -462,7 +466,7 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
 
     raw_kv_heads = meta.get("attention.head_count_kv")
     architecture = str(meta.get("architecture", "")).lower()
-    if architecture in {"qwen35", "qwen35moe", "qwen3next"}:
+    if architecture in _QWEN_HYBRID_ARCHS:
         return _hybrid_kv_bytes_per_token_f16(meta, layers)
     kv_heads = _per_layer_values(raw_kv_heads, layers)
     if kv_heads is None:
@@ -502,7 +506,7 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
 def recurrent_state_bytes(path: Path | str, n_seq: int = 1) -> int | None:
     """Qwen hybrid f32 state; n_seq is state rows (sequences x (1 + rollback snapshots))."""
     meta = read_gguf_meta(path)
-    if str(meta.get("architecture", "")).lower() not in {"qwen35", "qwen35moe", "qwen3next"}:
+    if str(meta.get("architecture", "")).lower() not in _QWEN_HYBRID_ARCHS:
         return None
     try:
         layers = int(meta["block_count"])
@@ -659,7 +663,7 @@ def max_layer_kv_bytes_f16_per_token(path: Path | str) -> int | None:
     if kv_heads is None:
         return None
     attention_layers = list(range(main_layers))
-    if meta.get("architecture") in {"qwen35", "qwen35moe", "qwen3next"}:
+    if meta.get("architecture") in _QWEN_HYBRID_ARCHS:
         recurrent = meta.get("attention.recurrent_layers")
         if recurrent is not None:
             if not isinstance(recurrent, list) or len(recurrent) != layers:
