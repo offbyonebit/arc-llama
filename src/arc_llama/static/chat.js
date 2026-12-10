@@ -689,6 +689,7 @@ async function fetchModels() {
     for (const m of local) {
       m.ctx = m.ctx ?? m.metadata?.ctx;
       m.capabilities = m.metadata?.capabilities || [];
+      m.loaded = !!m.metadata?.loaded;
     }
     models = local;
     renderModelPicker();
@@ -755,11 +756,25 @@ function refreshPaperJobs() {
     .finally(() => { paperJobsRequest = null; });
 }
 
+// A phone on an API key cannot read /admin/status; /v1/models also says what is loaded.
+async function refreshLoadedFromModels() {
+  try {
+    const r = await fetch("/v1/models");
+    if (!r.ok) return;
+    const loaded = new Map(((await r.json()).data || []).map(m => [m.id, !!m.metadata?.loaded]));
+    for (const m of models) if (loaded.has(m.id)) m.loaded = loaded.get(m.id);
+    updatePickerStatus();
+  } catch (_) {}
+}
+
 async function fetchStatus() {
   refreshPaperJobs();
   try {
     const r = await fetch("/admin/status", { headers: authHeaders() });
-    if (!r.ok) return;
+    if (!r.ok) {
+      if (!adminToken) await refreshLoadedFromModels();
+      return;
+    }
     const data = await r.json();
     const modelMap = new Map((data.models || []).map(m => [m.name, m]));
     const waiting = document.querySelector(".load-wait-card .content");
@@ -942,6 +957,12 @@ async function ensureModelLoaded(signal) {
   const m = models.find(m => m.id === selectedModel);
   if (!m) throw new Error("No model selected");
   if (m.loaded || (m.owned_by && m.owned_by.startsWith("upstream:"))) return;
+  // Loading is an admin action, so a phone chats only with a model already loaded.
+  if (!adminToken) {
+    await refreshLoadedFromModels();
+    if (m.loaded) return;
+    throw new Error(`${m.id} is not loaded. Load it on the computer running Arc Llama, then send again.`);
+  }
   loadingModel = selectedModel;
   updateStatus("loading");
   try {
