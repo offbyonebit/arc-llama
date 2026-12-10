@@ -137,3 +137,42 @@ def test_lan_cli_reuses_local_address_discovery(monkeypatch):
     monkeypatch.setattr(network, "local_addresses", lambda: ADDRESSES)
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("DNS must not be used"))
     assert _lan_addresses() == ["192.168.1.8", "192.168.1.9", "100.101.102.103"]
+
+
+def test_host_only_virtual_adapters_are_skipped():
+    values = [("vEthernet (WSL (Hyper-V firewall))", "172.20.0.1"), ("vEthernet (Default Switch)", "172.21.0.1"),
+              ("docker0", "172.17.0.1"), ("Wi-Fi", "192.168.1.9")]
+    payload = network.network_payload(ServerConfig(host="0.0.0.0", port=1), values)
+    assert [item["url"] for item in payload["addresses"]] == ["http://192.168.1.9:1/chat"]
+
+
+async def test_qr_carries_a_saved_key_that_signs_a_remote_phone_in(tmp_path, monkeypatch):
+    from test_server import FakeUpstreamManager
+
+    import arc_llama.server as server
+    from arc_llama.api_keys import ApiKeyStore
+
+    monkeypatch.setattr(server, "Router", ConfigRouter)
+    monkeypatch.setattr(server, "UpstreamManager", FakeUpstreamManager)
+    monkeypatch.setattr(network, "local_addresses", lambda: ADDRESSES)
+    cfg = Config(server=ServerConfig(host="0.0.0.0", admin_token="private-admin-value"), tune=TuneConfig(auto=False))
+    cfg.paths.state_dir = str(tmp_path)
+    store = ApiKeyStore.for_state_dir(tmp_path)
+    store.create("lan")
+    admin = {"Authorization": "Bearer private-admin-value"}
+    app = server.create_app(cfg, plugins=[])
+    async with app.router.lifespan_context(app):
+        local = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test")
+        phone = httpx.AsyncClient(transport=httpx.ASGITransport(app, client=("192.168.1.50", 5000)), base_url="http://test")
+        async with local, phone:
+            first = (await local.get("/admin/network", headers=admin)).json()
+            key = first["login_key"]
+            assert key.startswith("arc_") and all("#" not in item["url"] for item in first["addresses"])
+            assert (await local.get("/admin/network", headers=admin)).json()["login_key"] == key
+            assert (await phone.get("/v1/models")).status_code == 401
+            assert (await phone.get("/v1/models", headers={"Authorization": f"Bearer {key}"})).status_code == 200
+            qr = [k for k in store.list() if k["name"] == "qr"]
+            assert len(qr) == 1 and store.revoke(qr[0]["id"])
+            fresh = (await local.get("/admin/network", headers=admin)).json()["login_key"]
+            assert fresh != key and [k["name"] for k in store.list()].count("qr") == 1
+            assert (await phone.get("/v1/models", headers={"Authorization": f"Bearer {key}"})).status_code == 401

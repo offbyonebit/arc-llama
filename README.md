@@ -1074,10 +1074,14 @@ on Linux and Windows are still required before shipping this feature.
 Run `arc-llama serve --lan` and open **System → Use Chat from your phone** on
 this computer. The panel shows addresses for the actual bind interface and a QR
 code for each address. It includes a Tailscale adapter when one is present.
-The code contains only the chat address: no API/admin key, query parameter or
-login token. `--lan` keeps its existing one-time key creation; enter that key in
-Chat on the phone when prompted. Create another with `arc-llama keys create NAME`
-if needed. Connect the phone to the same LAN or Tailscale network.
+Once API keys are on (`--lan` creates one), each code also carries a key named
+`qr` after the `#`, which the browser never sends to the server. Scanning opens
+Chat signed in; the phone keeps the key and clears it from the address bar.
+Anyone who can see the code can sign in too, so treat it like the key itself.
+`arc-llama keys revoke` on the `qr` key signs those phones out, and the next
+code gets a fresh key. The admin token is never in the code. Connect the phone
+to the same LAN or Tailscale network. Virtual adapters for WSL, Hyper-V and
+Docker are left out because a phone cannot reach them.
 
 Address discovery reads local adapter configuration (Linux interface ioctl and
 `/proc/net/if_inet6`, or Windows `Get-NetIPAddress`); it does not send probes or

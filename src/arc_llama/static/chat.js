@@ -265,6 +265,13 @@ function storedApiKey() {
 function rememberApiKey(key) {
   try { if (key) localStorage.setItem(API_KEY_STORAGE, key); else localStorage.removeItem(API_KEY_STORAGE); } catch (_) {}
 }
+// A scanned System tab QR opens /chat#key=...; keep the key, clear the address bar.
+function takeKeyFromLink() {
+  const key = new URLSearchParams(location.hash.slice(1)).get("key");
+  if (!key) return;
+  rememberApiKey(key.trim());
+  try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
+}
 function isClientApiPath(input) {
   const url = typeof input === "string" ? input : (input && input.url) || "";
   return url.startsWith("/v1/") || url.startsWith("/api/");
@@ -1963,6 +1970,7 @@ function restoreDraft() {
 }
 
 (async function init() {
+  takeKeyFromLink();
   await initAdminToken();
   installClientAuth();
   renderingComponent.start();

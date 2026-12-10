@@ -7,6 +7,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ## [Unreleased]
 
+### Changed
+- LAN mode: the System tab QR now signs the phone in with one scan, so nobody has to type the
+  API key. The QR also skips WSL, Hyper-V and Docker adapters that a phone cannot reach.
+
 ## [1.2.0] - 2026-11-19
 
 ### Added

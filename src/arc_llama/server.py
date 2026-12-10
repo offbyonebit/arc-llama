@@ -1985,7 +1985,12 @@ def create_app(
         result = network_payload(server, [])
         if not result["enabled"]:
             return result
-        return network_payload(server, await asyncio.to_thread(local_addresses))
+        result = network_payload(server, await asyncio.to_thread(local_addresses))
+        store: ApiKeyStore | None = request.app.state.api_keys
+        # With keys on, the QR carries one so a scan signs the phone in.
+        if result["addresses"] and store:
+            result["login_key"] = store.qr_key()
+        return result
 
     register_work_routes(app, require_admin=_require_admin, read_json_body=_read_json_body)
     from arc_llama.api.onboarding import register_onboarding_routes

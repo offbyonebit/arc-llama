@@ -75,6 +75,9 @@ def network_payload(server: ServerConfig, addresses: list[tuple[str, str]]) -> d
                 continue
             if not bound.is_unspecified and address != bound:
                 continue
+            # Host-only virtual adapters (WSL, Hyper-V, Docker) never reach a phone.
+            if any(name in interface.casefold() for name in ("wsl", "default switch", "docker")):
+                continue
             host = f"[{address}]" if address.version == 6 else str(address)
             url = f"http://{host}:{server.port}/chat"
             if url in seen:
@@ -83,7 +86,7 @@ def network_payload(server: ServerConfig, addresses: list[tuple[str, str]]) -> d
             tailscale = "tailscale" in interface.casefold()
             urls.append({"url": url, "interface": interface, "kind": "tailscale" if tailscale else "lan"})
     return {"enabled": enabled, "addresses": urls, "hint": (
-        "Connect your phone to this LAN or Tailscale, then scan an address. Enter the existing LAN API key in Chat if asked."
+        "Connect your phone to this LAN or Tailscale, then scan an address. The scan signs the phone in."
         if urls else "No address was found for this bind interface. Check its local adapter configuration."
         if enabled else "Run arc-llama serve --lan to enable phone access."
     )}
