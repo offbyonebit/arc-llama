@@ -1,0 +1,21 @@
+Make a 30-40 second promo trailer for Arc Llama 1.3, a free app that runs local AI models on Intel Arc GPUs. I'm attaching 9 real screenshots of the app. They are the only UI you may show.
+
+Hard rules:
+- Use the screenshots exactly as the app's screens. You can crop, zoom, pan, and add a highlight box or arrow on something that's already there. Do not draw new screens, buttons, menus, charts or text inside the app, and do not redesign or restyle it.
+- No speed numbers, benchmarks, percentages, prices, or "faster than" claims.
+- Don't show a version number on any app screen. "1.3" only appears in your own title cards.
+- In 07-lan-qr.png, blur or crop out the IP address text. Keep the QR code and the heading.
+- Only say what the captions below say. Don't add features.
+
+Scenes (caption on screen, keep each 3-5 seconds):
+1. 01-chat.png: "Arc Llama 1.3. Local AI on your Intel Arc."
+2. 04-model-library.png, then 04b-model-picker.png: "Your models, one place. Bring yours over from Ollama or LM Studio, no copies."
+3. 05-model-settings.png, then 06-fit-report.png (zoom on the memory fit line): "Change settings and see if it fits before you load."
+4. 03-thinking-toggle.png (highlight the Think switch): "Thinking on or off, per chat."
+5. 02-queued-messages.png (highlight the one queued message): "Queue your next message while it's still answering."
+6. 08-file-attached.png: "Drop in Word, Excel and PowerPoint files."
+7. 07-lan-qr.png (address blurred): "Scan it and chat from your phone."
+8. Plain text card, no screenshot: "Works with Ollama and Messages API apps. Setup recipes for Continue, Cline, Zed, SillyTavern, AnythingLLM and Jan."
+9. End card: "Arc Llama 1.3. Free and open source. pip install arc-llama"
+
+Style: clean, calm, light background to match the app's paper-like look, simple cuts or gentle zooms, no fake typing animations inside the app, no stock footage, no people. Text cards in a plain sans-serif. Optional soft background music.
