@@ -2629,7 +2629,7 @@ def create_app(
             cache = getattr(request.app.state, "vram_estimate_cache", None)
             if cache is None:
                 cache = request.app.state.vram_estimate_cache = {}
-            fit = await asyncio.to_thread(model_vram_fit_info, draft, c.find_gpu(model.gpu_pci_slot), cache)
+            fit = await asyncio.to_thread(model_vram_fit_info, draft, c.find_gpu(model.gpu_pci_slot), cache, c)
             if fit and not c.server.single_resident:
                 fit.update(headroom_mb=None, fit=None,
                            detail="Per-model estimate; available memory depends on co-resident models.")

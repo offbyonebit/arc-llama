@@ -582,11 +582,12 @@ def build_plan(
         ceiling = trained_ctx
         if recipe.rope_scaling == "yarn" and recipe.rope_scale is not None and recipe.rope_scale > 1:
             ceiling = int(trained_ctx * recipe.rope_scale)
-        if recipe.ctx > ceiling:
+        slot_ctx = recipe.ctx // max(1, recipe.parallel)  # llama.cpp checks each slot's share
+        if slot_ctx > ceiling:
             log.warning(
                 '[%s] ctx %d is above the model\'s trained context %d; llama.cpp will serve %d. '
                 'Set rope_scaling = "yarn" and rope_scale in the recipe to go past it.',
-                model.name, recipe.ctx, ceiling, ceiling,
+                model.name, slot_ctx, ceiling, ceiling,
             )
 
     # 3. Launch policy: only verified adjustments (e.g. Vulkan q8 needs
@@ -617,17 +618,15 @@ def build_plan(
     # path. Resolve only at launch so renames/path moves have one authority.
     draft_name = (model.recipe or {}).get("spec_draft_name")
     if draft_name:
-        draft = cfg.find_model(str(draft_name))
-        if draft is None or draft.name == model.name:
+        recipe.spec_draft_model = cfg.with_spec_draft(model).recipe["spec_draft_model"]
+        if recipe.spec_draft_model is None:
             log.warning(
                 "[%s] registered speculative draft %r is unavailable; disabling speculation",
                 model.name,
                 draft_name,
             )
             recipe.spec_type = None
-            recipe.spec_draft_model = None
         else:
-            recipe.spec_draft_model = draft.path
             recipe.spec_type = recipe.spec_type or "draft-simple"
 
     if recipe.spec_type and not caps.supports_speculative:

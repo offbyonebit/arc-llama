@@ -46,7 +46,7 @@ import secrets
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -360,6 +360,8 @@ class ModelConfig:
             or not 0 <= self.idle_unload_minutes <= 10080
         ):
             raise ValueError("idle_unload_minutes must be an integer from 0 to 10080")
+
+    def _check_yarn(self) -> None:
         recipe = self.recipe or {}
         if recipe.get("rope_scaling") is not None and recipe["rope_scaling"] != "yarn":
             raise ValueError("recipe.rope_scaling must be 'yarn'")
@@ -379,6 +381,12 @@ class ModelConfig:
 
     def launch_recipe(self) -> LaunchRecipe:
         r = self.recipe or {}
+        try:
+            self._check_yarn()
+        except ValueError as exc:
+            # Like reasoning_budget: one bad value must not stop the whole app.
+            logging.getLogger("arc_llama.config").warning("[%s] ignoring YaRN settings: %s", self.name, exc)
+            r = {k: v for k, v in r.items() if k not in ("rope_scaling", "rope_scale", "yarn_orig_ctx")}
         budget = r.get("reasoning_budget")
         try:
             if budget is not None:
@@ -533,6 +541,18 @@ class Config:
             if any(ql in h for h in haystacks):
                 return m
         return None
+
+    def with_spec_draft(self, model: ModelConfig) -> ModelConfig:
+        """*model* with its registered ``spec_draft_name`` resolved into
+        ``spec_draft_model``, or speculation off when that draft is missing.
+        Launch and VRAM estimates share this one resolution."""
+        name = (model.recipe or {}).get("spec_draft_name")
+        if not name:
+            return model
+        draft = self.find_model(str(name))
+        if draft is None or draft.name == model.name:
+            return replace(model, recipe={**model.recipe, "spec_draft_model": None, "spec_type": None})
+        return replace(model, recipe={**model.recipe, "spec_draft_model": draft.path})
 
     def model_llama_server(self, model: ModelConfig) -> str:
         """Resolve the selected executable using this model's PATH, without executing it."""

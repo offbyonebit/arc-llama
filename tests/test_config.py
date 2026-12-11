@@ -194,21 +194,19 @@ def test_yarn_recipe_toml_round_trip(tmp_path):
         ("yarn_orig_ctx", "262144.0"),
     ],
 )
-def test_yarn_recipe_rejects_invalid_config(tmp_path, key, value):
+def test_yarn_recipe_ignores_invalid_config(tmp_path, caplog, key, value):
     path = tmp_path / "config.toml"
     path.write_text(
         'version = 1\n[[models]]\nname = "qwen"\npath = "model.gguf"\n'
         'port = 18080\ngpu_pci_slot = "gpu"\n[models.recipe]\n'
-        f"{key} = {value}\n",
+        f"{key} = {value}\nctx = 4096\n",
         encoding="utf-8",
     )
-    message = (
-        r"^recipe\.yarn_orig_ctx must be a positive whole number$"
-        if key == "yarn_orig_ctx"
-        else key
-    )
-    with pytest.raises(ValueError, match=message):
-        load_config(path)
+    with caplog.at_level("WARNING", logger="arc_llama.config"):
+        recipe = load_config(path).models[0].launch_recipe()
+    assert (recipe.rope_scaling, recipe.rope_scale, recipe.yarn_orig_ctx) == (None, None, None)
+    assert recipe.ctx == 4096
+    assert "[qwen] ignoring YaRN settings" in caplog.text
 
 
 def test_windows_default_paths_use_appdata(monkeypatch):
