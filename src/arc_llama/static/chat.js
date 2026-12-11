@@ -718,7 +718,9 @@ function findModelForLink(requested) {
   const want = String(requested || "").trim().toLowerCase();
   if (!want) return null;
   const bare = id => String(id || "").toLowerCase().split("/").pop();
-  const names = m => [m.id, m.metadata?.display_name, ...(m.metadata?.aliases || [])].filter(Boolean).map(n => String(n).toLowerCase());
+  // Upstream metadata arrives as supplied, so aliases may not be a list.
+  const aliases = m => Array.isArray(m.metadata?.aliases) ? m.metadata.aliases : [];
+  const names = m => [m.id, m.metadata?.display_name, ...aliases(m)].filter(Boolean).map(n => String(n).toLowerCase());
   return models.find(m => m.id.toLowerCase() === want)
     || models.find(m => names(m).includes(want))
     || models.find(m => bare(m.id) === bare(want) || names(m).some(n => bare(n) === bare(want)))

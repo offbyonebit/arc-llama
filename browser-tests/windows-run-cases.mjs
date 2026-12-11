@@ -25,6 +25,18 @@ export async function testChatModelLinkMatchesNames({ page, origin }) {
   assert.deepEqual(await pickedFor(page, origin, 'nope'), ['qwen', 'qwen']);
 }
 
+// Upstream models pass their metadata through as supplied; a non-list
+// aliases value must not break picking a local model by display name.
+export async function testChatModelLinkSkipsMalformedAliases({ page, origin }) {
+  const odd = { id: 'upstream/odd', object: 'model', owned_by: 'upstream', created: 4,
+    metadata: { display_name: 'Odd upstream', aliases: { first: 'odd' } } };
+  await page.route('**/v1/models', route => route.fulfill(json({ object: 'list', data: [odd, ...MODELS.data] })));
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  assert.deepEqual(await pickedFor(page, origin, 'Qwen 3'), ['qwen', 'qwen']);
+  assert.deepEqual(errors, []);
+}
+
 export async function testChatSettingsFieldsDoNotOverlap({ page, origin }) {
   for (const [width, height] of [[1366, 768], [1093, 614]]) {
     await page.setViewportSize({ width, height });

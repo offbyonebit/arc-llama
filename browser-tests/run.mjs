@@ -13,7 +13,7 @@ import { testPerModelRuntimeSettings, testRuntimeOverridesSurviveUnrelatedEdits,
 import { testChatBasicsSearch, testChatBasicsCopy, testChatBasicsMarkdownExport } from "./chat-basics-cases.mjs";
 // Browser regression runner. Importing shared harness/cases starts no browser or server.
 import { chromium } from "playwright";
-import { testChatModelLinkMatchesNames, testChatSettingsFieldsDoNotOverlap, testDashboardFitHasNoStrayDot } from "./windows-run-cases.mjs";
+import { testChatModelLinkMatchesNames, testChatModelLinkSkipsMalformedAliases, testChatSettingsFieldsDoNotOverlap, testDashboardFitHasNoStrayDot } from "./windows-run-cases.mjs";
 import { installApiMocks, recordSessionTokenCalls, startStaticServer } from "./harness.mjs";
 import {
   testChatSingleReplyLifecycle,
@@ -126,6 +126,7 @@ const TESTS = [
   ["chat-queue-error-restores", testChatQueueErrorRestores],
   ["chat-queue-stop-restores-all", testChatQueueStopRestoresAll],
   ["chat-model-link-matches-names", testChatModelLinkMatchesNames],
+  ["chat-model-link-skips-malformed-aliases", testChatModelLinkSkipsMalformedAliases],
   ["chat-settings-fields-do-not-overlap", testChatSettingsFieldsDoNotOverlap],
   ["dashboard-fit-has-no-stray-dot", testDashboardFitHasNoStrayDot],
   ["settings-live-preview", testSettingsLivePreview],
