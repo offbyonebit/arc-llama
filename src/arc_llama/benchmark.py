@@ -912,14 +912,18 @@ def print_sweep_table(results: list[BenchmarkResult]) -> None:
 BENCH_DEPTHS = (512, 16384)
 
 
-def llama_cpp_build(binary: str) -> str | None:
-    """``b12243 (abc1234)`` from ``llama-server --version``, or None."""
+def llama_cpp_build(binary: str, *, oneapi_setvars: str | None = None) -> str | None:
+    """``b12243 (abc1234)`` from ``llama-server --version``, or None.
+
+    *oneapi_setvars* is the configured ``paths.oneapi_setvars``; a failed probe retries with it.
+    """
     import subprocess
 
+    from arc_llama.platform_checks import sycl_runtime_error_hint
     from arc_llama.server_caps import _env_with_oneapi
 
     env = None
-    for _ in range(2):
+    for attempt in range(2):
         try:
             out = subprocess.run(
                 [binary, "--version"], capture_output=True, text=True,
@@ -933,8 +937,16 @@ def llama_cpp_build(binary: str) -> str | None:
         if m:
             return f"b{m.group(1)} ({m.group(2)})"
         # A SYCL build outside a oneAPI shell can't load its libraries; source setvars once.
-        env = _env_with_oneapi(None) if "error while loading shared libraries" in text else None
+        hint = sycl_runtime_error_hint(text)
+        if attempt == 1:
+            if hint:
+                log.warning("%s", hint)
+            return None
+        env = (_env_with_oneapi(None, force=True, oneapi_setvars=oneapi_setvars) if hint else
+               _env_with_oneapi(None, oneapi_setvars=oneapi_setvars) if "error while loading shared libraries" in text else None)
         if env is None:
+            if hint:
+                log.warning("%s", hint)
             return None
     return None
 
@@ -953,7 +965,7 @@ def bench_lines(
     gpu = next((g for g in cfg.gpus if g.pci_slot == model.gpu_pci_slot), None)
     backend = model_backend(cfg, model, gpu).value if gpu else "unknown"
     binary = model.llama_server or cfg.paths.llama_server
-    build = (llama_cpp_build(binary) if binary else None) or f"unknown (pinned {LLAMA_CPP_BUILD})"
+    build = (llama_cpp_build(binary, oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None)) if binary else None) or f"unknown (pinned {LLAMA_CPP_BUILD})"
     kv = f"{recipe.get('cache_type_k', 'f16')}/{recipe.get('cache_type_v', 'f16')}"
     spec = recipe.get("spec_type") or "off"
     lines = [
