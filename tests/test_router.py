@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 from helpers import FakeServer, sparse_file
@@ -57,6 +58,11 @@ def test_mtp_draft_kv_uses_sidecar_path(tmp_path, monkeypatch):
     monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", metadata)
     model = ModelConfig(name="mtp", path=str(main), port=18080, gpu_pci_slot="gpu",
                         recipe={"spec_type": "draft-mtp", "spec_draft_model": str(draft)})
+    assert router_mod._mtp_draft_kv_mb(model, 32768) == 128
+    # The sidecar's own weights load on the GPU too, unless -ngld 0 keeps them on the host.
+    monkeypatch.setattr(router_mod, "gguf_total_bytes", lambda _path: 300 * 1_048_576)
+    assert router_mod._mtp_draft_kv_mb(model, 32768) == 128 + 300
+    model.recipe["spec_draft_ngl"] = 0
     assert router_mod._mtp_draft_kv_mb(model, 32768) == 128
     model.recipe.pop("spec_draft_model")
     assert router_mod._mtp_draft_kv_mb(model, 32768) == 0
@@ -803,6 +809,27 @@ def test_min_moe_offload_layers_zero_and_unknown(tmp_path, monkeypatch):
     monkeypatch.setattr("arc_llama.router.scan_weight_tensors", lambda _p: None)
     assert min_moe_offload_layers(model, 24576) is None
     assert min_moe_offload_layers(model, None) is None
+
+
+def test_min_moe_offload_layers_counts_sycl_staging(tmp_path, monkeypatch):
+    """The add-time offload suggestion includes the SYCL flash-attention staging
+    buffer, so it agrees with the load-time guard on quantized KV."""
+    from arc_llama.models import _suggest_moe_offload
+    from arc_llama.recipes import KVCacheType
+    from arc_llama.router import min_moe_offload_layers
+
+    model = _moe_config(tmp_path, n_cpu_moe=None).find_model("qwen")
+    scan = _fake_scan(28, 1024, 16)
+    monkeypatch.setattr("arc_llama.router.scan_weight_tensors", lambda _p: scan)
+    # 8192 tokens x 128 KiB per token = 1 GiB of staging, one more expert layer.
+    monkeypatch.setattr(router_mod, "max_layer_kv_bytes_f16_per_token", lambda _p: 128 * 1024)
+    vram = 25000 + router_mod._VRAM_SAFETY_MARGIN_MB - 256
+    q8 = KVCacheType.Q8_0
+    assert min_moe_offload_layers(model, vram, ctx=8192, kv_type=q8, backend="vulkan") == 5
+    assert min_moe_offload_layers(model, vram, ctx=8192, kv_type=q8, backend="sycl") == 6
+    suggest = {"vram_mb": vram, "recipe_dict": model.recipe, "kv_class": model.kv_class}
+    assert _suggest_moe_offload(Path(model.path), **suggest, backend="vulkan") == 5
+    assert _suggest_moe_offload(Path(model.path), **suggest, backend="sycl") == 6
 
 
 def test_model_size_fixture_is_sparse_on_both_platforms(tmp_path):

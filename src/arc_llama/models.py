@@ -47,6 +47,7 @@ def _suggest_moe_offload(
     vram_mb: int,
     recipe_dict: dict[str, Any],
     kv_class: str,
+    backend: str | None = None,
 ) -> int | None:
     """Smallest ``--n-cpu-moe`` layer count estimated to fit the card, or None.
 
@@ -70,7 +71,7 @@ def _suggest_moe_offload(
         kv_class=kv_class,
         recipe=dict(recipe_dict),
     )
-    n = min_moe_offload_layers(probe, vram_mb)
+    n = min_moe_offload_layers(probe, vram_mb, backend=backend)
     return n if n and n > 0 else None
 
 
@@ -215,6 +216,7 @@ def add_local_model(
             vram_mb=gpu.vram_mb or 8192,
             recipe_dict=recipe_dict,
             kv_class=kv_class,
+            backend=backend.value,
         )
         if n_cpu:
             recipe_dict["n_cpu_moe"] = n_cpu
@@ -771,6 +773,7 @@ def register_discovered(
                 vram_mb=gpu.vram_mb or 8192,
                 recipe_dict=recipe_dict,
                 kv_class=kv_class,
+                backend=backend.value,
             )
             if n_cpu:
                 recipe_dict["n_cpu_moe"] = n_cpu
