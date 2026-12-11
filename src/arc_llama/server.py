@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -1364,13 +1365,17 @@ def create_app(
         configured = getattr(cfg.agent, f"{name}_bin")
         env_value = os.environ.get("ARC_LLAMA_OPENCODE_BIN" if name == "opencode" else "ARC_LLAMA_HERMES_BIN")
         found = (find_binary if name == "opencode" else find_hermes_binary)(configured)
+        # Label the copy by the candidate that resolved, not by which settings exist:
+        # a configured binary that was removed falls back to $ENV or PATH.
+        configured_found = shutil.which(configured) if configured else None
+        env_found = shutil.which(env_value) if env_value else None
         if found is None:
             source = "missing"
-        elif configured and is_managed(cfg, found):
+        elif configured_found and is_managed(cfg, found):
             source = "managed"
-        elif configured:
+        elif configured_found:
             source = "config"
-        elif env_value:
+        elif env_found:
             source = "env"
         else:
             source = "path"
@@ -1379,6 +1384,7 @@ def create_app(
             "available": found is not None,
             "source": source,
             "path": found,
+            "configured_missing": configured if configured and not configured_found else None,
             "managed": [{k: m.get(k) for k in ("version", "tested", "path", "installed_at")} for m in managed],
             "install": harness_offer(cfg, name),
         }
