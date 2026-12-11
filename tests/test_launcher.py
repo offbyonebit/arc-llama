@@ -189,6 +189,20 @@ class TestBuildPlan:
             assert plan.argv[plan.argv.index("--rope-scaling") + 1] == scaling
             assert plan.argv[plan.argv.index("--rope-scale") + 1] == str(scale)
 
+    @pytest.mark.parametrize("ctx,parallel,warned", [
+        (524288, 2, False),
+        (1048576, 2, True),
+        (524288, 1, True),
+    ])
+    def test_context_ceiling_warning_checks_each_slot(self, monkeypatch, caplog, ctx, parallel, warned):
+        monkeypatch.setattr("arc_llama.launcher.trained_context_length", lambda _path: 262144)
+        monkeypatch.setattr("arc_llama.launcher.build_model_env", lambda *args: {})
+        model = ModelConfig(name="m", path="/m.gguf", port=18080, gpu_pci_slot="00:00.0",
+            recipe={"ctx": ctx, "parallel": parallel})
+        with caplog.at_level("WARNING", logger="arc_llama.launcher"):
+            build_plan(Config(), model, _gpu())
+        assert ("llama.cpp will serve" in caplog.text) is warned
+
     def test_includes_model_and_port(self):
         cfg = Config(paths=type("P", (), {"llama_server": "/bin/llama-server"})())
         model = ModelConfig(name="m", path="/m.gguf", port=18080, gpu_pci_slot="00:00.0")
