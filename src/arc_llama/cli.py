@@ -1520,7 +1520,7 @@ def systemd_unit(service_name: str, description: str, write: bool) -> None:
     arc = shutil.which("arc-llama")
     if not arc:
         arc = str(Path(sys.argv[0]).resolve())
-    arc = '"' + arc.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    arc = '"' + arc.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
     unit = f"""[Unit]
 Description={description}
 After=network.target
