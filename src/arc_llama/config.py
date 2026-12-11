@@ -360,6 +360,8 @@ class ModelConfig:
             or not 0 <= self.idle_unload_minutes <= 10080
         ):
             raise ValueError("idle_unload_minutes must be an integer from 0 to 10080")
+
+    def _check_yarn(self) -> None:
         recipe = self.recipe or {}
         if recipe.get("rope_scaling") is not None and recipe["rope_scaling"] != "yarn":
             raise ValueError("recipe.rope_scaling must be 'yarn'")
@@ -379,6 +381,12 @@ class ModelConfig:
 
     def launch_recipe(self) -> LaunchRecipe:
         r = self.recipe or {}
+        try:
+            self._check_yarn()
+        except ValueError as exc:
+            # Like reasoning_budget: one bad value must not stop the whole app.
+            logging.getLogger("arc_llama.config").warning("[%s] ignoring YaRN settings: %s", self.name, exc)
+            r = {k: v for k, v in r.items() if k not in ("rope_scaling", "rope_scale", "yarn_orig_ctx")}
         budget = r.get("reasoning_budget")
         try:
             if budget is not None:
