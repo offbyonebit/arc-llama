@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 import pytest
@@ -165,7 +166,8 @@ def test_agent_info_does_not_show_a_removed_configured_opencode(tmp_path, monkey
     configured.unlink()
     card = _opencode_card(tmp_path, monkeypatch, str(configured))
     # The PATH copy is what Work will run, so it is labelled as such and the stale path is flagged.
-    assert card["source"] == "path" and card["path"] == str(on_path)
+    # Windows' which() can return the PATHEXT spelling (opencode.CMD).
+    assert card["source"] == "path" and os.path.normcase(card["path"]) == os.path.normcase(str(on_path))
     assert card["configured_missing"] == str(configured)
 
     on_path.unlink()
