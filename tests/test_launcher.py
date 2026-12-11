@@ -1359,3 +1359,15 @@ class TestBuildPlanLoadMode:
         )
         assert "--no-mmap" in plan.argv
         assert "--load-mode" not in plan.argv
+
+
+def test_cold_load_budget_covers_slow_windows_loads():
+    """A 106 s cold load on Windows hit the old 120 s budget and returned 504."""
+    import inspect
+
+    from arc_llama import launcher
+
+    assert launcher.DEFAULT_HEALTH_TIMEOUT == 300
+    signature = inspect.signature(launcher.LlamaServer.wait_ready)
+    assert signature.parameters["timeout"].default == launcher.DEFAULT_HEALTH_TIMEOUT
+

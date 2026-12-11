@@ -350,18 +350,26 @@ function allowChatChange() {
 }
 // Abort handle for the generation in flight; the send button stops it.
 let activeAbort = null;
-let queuedMessage = null;
+// Messages typed while a reply streams, sent in order after each reply.
+let queuedMessages = [];
 
 function renderQueuedMessage() {
-  $("#queued-message").hidden = !queuedMessage;
-  $("#queued-message-text").textContent = queuedMessage ? `Queued: ${queuedMessage.text}` : "";
+  const count = queuedMessages.length;
+  $("#queued-message").hidden = !count;
+  $("#queued-message-text").textContent = !count ? "" : count === 1 ? `Queued: ${queuedMessages[0].text}` : `Queued (${count}): ${queuedMessages.map(m => m.text).join(" · ")}`;
+  $("#queued-message-remove").textContent = count > 1 ? "Remove all" : "Remove";
+  $("#queued-message-remove").setAttribute("aria-label", count > 1 ? "Remove queued messages" : "Remove queued message");
   if (generating && activeAbort) setStopMode(true);
 }
 
-function restoreQueuedMessage(message = queuedMessage) {
-  if (!message) return;
-  if (message === queuedMessage) queuedMessage = null;
-  input.value = input.value && input.value !== message.text ? `${message.text}\n\n${input.value}` : message.text;
+// Put queued text back in the composer, oldest first, so nothing typed is lost.
+function restoreQueuedMessage(messages = queuedMessages) {
+  const list = Array.isArray(messages) ? messages : [messages];
+  if (!list.length) return;
+  const restored = new Set(list);
+  queuedMessages = queuedMessages.filter(m => !restored.has(m));
+  const text = list.map(m => m.text).join("\n\n");
+  input.value = input.value && input.value !== text ? `${text}\n\n${input.value}` : text;
   renderQueuedMessage();
   input.dispatchEvent(new Event("input"));
 }
@@ -373,8 +381,7 @@ function queueMessage() {
     showError("Queue text only. Send attachments after the current reply.");
     return;
   }
-  // One slot: sending another message replaces the queued text.
-  queuedMessage = { text, chatId: currentChatId, model: selectedModel };
+  queuedMessages.push({ text, chatId: currentChatId, model: selectedModel });
   input.value = "";
   input.dispatchEvent(new Event("input"));
   renderQueuedMessage();
@@ -705,6 +712,19 @@ function renderNoModelsHint(empty) {
   }
 }
 
+// /chat?model= links name a model in many ways: the id, the id without its
+// "org/repo:" prefix, the display name or an alias. Match any, ignoring case.
+function findModelForLink(requested) {
+  const want = String(requested || "").trim().toLowerCase();
+  if (!want) return null;
+  const bare = id => String(id || "").toLowerCase().split("/").pop();
+  const names = m => [m.id, m.metadata?.display_name, ...(m.metadata?.aliases || [])].filter(Boolean).map(n => String(n).toLowerCase());
+  return models.find(m => m.id.toLowerCase() === want)
+    || models.find(m => names(m).includes(want))
+    || models.find(m => bare(m.id) === bare(want) || names(m).some(n => bare(n) === bare(want)))
+    || null;
+}
+
 function renderModelPicker() {
   const requested = new URLSearchParams(window.location.search).get("model");
   const current = requested || selectedModel || sessionStorage.getItem("arc-llama-selected-model") || modelSelect.value;
@@ -726,9 +746,10 @@ function renderModelPicker() {
     opt.textContent = m.id;
     modelSelect.appendChild(opt);
   }
-  if (current && models.some(m => m.id === current)) {
-    modelSelect.value = current;
-    selectedModel = current;
+  const match = requested && findModelForLink(requested) || (current && models.find(m => m.id === current));
+  if (match) {
+    modelSelect.value = match.id;
+    selectedModel = match.id;
   } else {
     selectedModel = models[0].id;
     modelSelect.value = selectedModel;
@@ -1153,7 +1174,7 @@ function offerBudgetChoices(budget, retry) {
 function setStopMode(on) {
   const queue = on && !!input.value.trim();
   sendButton.classList.toggle("stop", on && !queue);
-  sendButton.setAttribute("aria-label", queue ? (queuedMessage ? "Replace queued message" : "Queue message") : on ? "Stop generating" : "Send");
+  sendButton.setAttribute("aria-label", queue ? "Queue message" : on ? "Stop generating" : "Send");
   sendButton.title = queue ? "Send after this reply" : on ? "Stop generating" : "";
   $("#stop-reply").hidden = !on;
   if (on) sendButton.disabled = false;
@@ -1538,17 +1559,21 @@ function finishGeneration(succeeded = false) {
     }
   }
   input.focus();
-  const queued = queuedMessage;
-  if (queued) {
-    queuedMessage = null;
-    renderQueuedMessage();
+  if (queuedMessages.length) {
     if (succeeded) {
-      // The parent send releases its persistence lock before this next turn starts.
+      // Send the oldest; its own reply sends the next. The parent send releases
+      // its persistence lock before this next turn starts.
       setTimeout(() => {
-        if (chatBusy() || document.body.classList.contains("work-mode") || currentChatId !== queued.chatId || selectedModel !== queued.model) restoreQueuedMessage(queued);
-        else sendMessage(queued.text);
+        const queued = queuedMessages[0];
+        if (!queued) return;
+        if (chatBusy() || document.body.classList.contains("work-mode") || currentChatId !== queued.chatId || selectedModel !== queued.model) restoreQueuedMessage();
+        else {
+          queuedMessages.shift();
+          renderQueuedMessage();
+          sendMessage(queued.text);
+        }
       }, 0);
-    } else restoreQueuedMessage(queued);
+    } else restoreQueuedMessage();
   }
 }
 
@@ -1938,7 +1963,7 @@ input.addEventListener("input", () => {
 });
 
 $("#stop-reply").addEventListener("click", () => activeAbort?.abort());
-$("#queued-message-remove").addEventListener("click", () => { queuedMessage = null; renderQueuedMessage(); });
+$("#queued-message-remove").addEventListener("click", () => { queuedMessages = []; renderQueuedMessage(); });
 
 // Draft persistence: an unsent composer draft survives a page refresh, per
 // model, so a reload never eats what the user already typed. Cleared on a

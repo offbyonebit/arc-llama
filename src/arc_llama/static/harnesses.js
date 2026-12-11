@@ -172,11 +172,13 @@
     });
 
     function describe(h) {
-      if (!h.available) return "Not installed.";
+      // A configured binary that was removed is named once, so the card never shows it as current.
+      const gone = h.configured_missing ? ` The configured copy is gone: ${h.configured_missing}.` : "";
+      if (!h.available) return `Not installed.${gone}`;
       const managed = (h.managed || []).find((m) => m.path === h.path);
       if (h.source === "managed" && managed) return `Installed by Arc Llama: ${managed.version}${managed.tested ? "" : " (untested)"}.`;
       const where = { path: "found on PATH", env: "set by an environment variable", config: "set in the config" }[h.source] || "found";
-      return `Your own copy, ${where}: ${h.path}`;
+      return `Your own copy, ${where}: ${h.path}.${gone}`;
     }
 
     async function remove(h, version) {
