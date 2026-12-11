@@ -455,6 +455,8 @@ def model_vram_fit_info(
     nothing at all can be estimated, so callers omit the block rather than
     render a made-up answer.
     """
+    if cfg is not None:
+        model = cfg.with_spec_draft(model)
     estimated = estimate_model_vram_quick_mb(model)
     confidence: str | None = "estimated_from_file_size"
     if estimated is None:
@@ -964,7 +966,7 @@ class Router:
             # Weights and KV spread across every split GPU; admission is
             # against their combined memory.
             capacity_mb = sum(g.vram_mb or 0 for g in split)
-        target_mb = _estimate_model_vram_mb(target)
+        target_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(target))
         if target_mb is None:
             # Expert offload is in force but its bytes cannot be accounted.
             # Refusing here would silently disable expert offload (the model
@@ -988,7 +990,7 @@ class Router:
             other = next((m for m in self.cfg.models if m.name == name), None)
             if other is None or other.gpu_pci_slot != target_gpu.pci_slot:
                 continue
-            other_mb = _estimate_model_vram_mb(other)
+            other_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(other))
             if other_mb is None:
                 log.warning(
                     "VRAM estimate for co-resident %s unavailable; not "

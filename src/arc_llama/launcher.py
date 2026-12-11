@@ -618,17 +618,15 @@ def build_plan(
     # path. Resolve only at launch so renames/path moves have one authority.
     draft_name = (model.recipe or {}).get("spec_draft_name")
     if draft_name:
-        draft = cfg.find_model(str(draft_name))
-        if draft is None or draft.name == model.name:
+        recipe.spec_draft_model = cfg.with_spec_draft(model).recipe["spec_draft_model"]
+        if recipe.spec_draft_model is None:
             log.warning(
                 "[%s] registered speculative draft %r is unavailable; disabling speculation",
                 model.name,
                 draft_name,
             )
             recipe.spec_type = None
-            recipe.spec_draft_model = None
         else:
-            recipe.spec_draft_model = draft.path
             recipe.spec_type = recipe.spec_type or "draft-simple"
 
     if recipe.spec_type and not caps.supports_speculative:

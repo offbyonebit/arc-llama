@@ -46,7 +46,7 @@ import secrets
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -541,6 +541,18 @@ class Config:
             if any(ql in h for h in haystacks):
                 return m
         return None
+
+    def with_spec_draft(self, model: ModelConfig) -> ModelConfig:
+        """*model* with its registered ``spec_draft_name`` resolved into
+        ``spec_draft_model``, or speculation off when that draft is missing.
+        Launch and VRAM estimates share this one resolution."""
+        name = (model.recipe or {}).get("spec_draft_name")
+        if not name:
+            return model
+        draft = self.find_model(str(name))
+        if draft is None or draft.name == model.name:
+            return replace(model, recipe={**model.recipe, "spec_draft_model": None, "spec_type": None})
+        return replace(model, recipe={**model.recipe, "spec_draft_model": draft.path})
 
     def model_llama_server(self, model: ModelConfig) -> str:
         """Resolve the selected executable using this model's PATH, without executing it."""

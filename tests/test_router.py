@@ -68,6 +68,40 @@ def test_mtp_draft_kv_uses_sidecar_path(tmp_path, monkeypatch):
     assert router_mod._mtp_draft_kv_mb(model, 32768) == 0
 
 
+def test_named_mtp_draft_counts_like_direct_path(tmp_path, monkeypatch):
+    """A draft picked by registered name resolves the same way launch does,
+    so the estimate matches the same draft given as a direct path."""
+    from arc_llama.config import Config
+
+    main = tmp_path / "main.gguf"
+    draft = tmp_path / "draft.gguf"
+    main.write_bytes(b"GGUF")
+    draft.write_bytes(b"GGUF")
+
+    def metadata(path):
+        return {
+            "architecture": "qwen35_mtp" if str(path) == str(draft) else "qwen35",
+            "block_count": 1, "nextn_predict_layers": 0,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 256, "attention.value_length": 256,
+        }
+
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", metadata)
+    monkeypatch.setattr(router_mod, "gguf_total_bytes", lambda _path: 300 * 1_048_576)
+    direct = ModelConfig(name="mtp", path=str(main), port=18080, gpu_pci_slot="gpu",
+                         recipe={"spec_type": "draft-mtp", "spec_draft_model": str(draft)})
+    named = ModelConfig(name="mtp", path=str(main), port=18080, gpu_pci_slot="gpu",
+                        recipe={"spec_type": "draft-mtp", "spec_draft_name": "sidecar"})
+    sidecar = ModelConfig(name="sidecar", path=str(draft), port=18081, gpu_pci_slot="gpu")
+    cfg = Config(models=[named, sidecar])
+    assert router_mod._mtp_draft_kv_mb(direct, 32768) == 128 + 300
+    assert router_mod._mtp_draft_kv_mb(cfg.with_spec_draft(named), 32768) == 128 + 300
+    # A missing named draft turns speculation off, as launch does.
+    cfg.models.remove(sidecar)
+    assert router_mod._mtp_draft_kv_mb(cfg.with_spec_draft(named), 32768) == 0
+    assert named.recipe == {"spec_type": "draft-mtp", "spec_draft_name": "sidecar"}
+
+
 def test_quick_vram_estimate_uses_file_kv_and_fixed_overhead(tmp_path, monkeypatch):
     model_file = tmp_path / "dense.gguf"
     model_file.write_bytes(b"x" * (1_048_576 + 1))
