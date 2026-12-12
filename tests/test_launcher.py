@@ -1385,3 +1385,53 @@ def test_cold_load_budget_covers_slow_windows_loads():
     signature = inspect.signature(launcher.LlamaServer.wait_ready)
     assert signature.parameters["timeout"].default == launcher.DEFAULT_HEALTH_TIMEOUT
 
+
+def _slow_health_server(monkeypatch, ready_after: float):
+    """A running server whose /health answers 503 until a fake clock passes ready_after."""
+    import types
+
+    import httpx
+
+    from arc_llama import launcher
+
+    clock = {"now": 1000.0}
+    start = clock["now"]
+
+    def fake_time() -> float:
+        clock["now"] += 5.0
+        return clock["now"]
+
+    async def fake_get(self, url):
+        ok = clock["now"] - start >= ready_after
+        return types.SimpleNamespace(status_code=200 if ok else 503, json=lambda: {"status": "ok"})
+
+    monkeypatch.setattr(launcher, "time", types.SimpleNamespace(time=fake_time))
+    monkeypatch.setattr(launcher, "HEALTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(launcher, "host_memory_pressure", lambda: None)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    srv = LlamaServer(LaunchPlan(argv=["unused"], env={}, health_url="http://127.0.0.1:1/health"))
+    srv.process = types.SimpleNamespace(poll=lambda: None, pid=1)
+    return srv
+
+
+@pytest.mark.asyncio
+async def test_long_first_load_says_it_is_compiling_gpu_kernels_once(monkeypatch, caplog):
+    from arc_llama.launcher import FIRST_LOAD_COMPILE_HINT
+
+    srv = _slow_health_server(monkeypatch, ready_after=90.0)
+    with caplog.at_level("INFO", logger="arc_llama.launcher"):
+        assert await srv._wait_ready_health(timeout=300.0) is True
+    hints = [r.getMessage() for r in caplog.records if FIRST_LOAD_COMPILE_HINT in r.getMessage()]
+    assert len(hints) == 1
+    assert "compiles GPU kernels" in hints[0]
+    hints[0].encode("ascii")  # plain text for any Windows console
+
+
+@pytest.mark.asyncio
+async def test_quick_load_skips_the_compile_hint(monkeypatch, caplog):
+    from arc_llama.launcher import FIRST_LOAD_COMPILE_HINT
+
+    srv = _slow_health_server(monkeypatch, ready_after=10.0)
+    with caplog.at_level("INFO", logger="arc_llama.launcher"):
+        assert await srv._wait_ready_health(timeout=300.0) is True
+    assert FIRST_LOAD_COMPILE_HINT not in caplog.text
