@@ -19,6 +19,10 @@ from arc_llama.model_compatibility import runtime_identity
 log = logging.getLogger(__name__)
 PROMPTS = (("What is 2 + 2? Reply with only the digit.", "4"),
            ("Repeat only this word: lantern", "lantern"))
+# A first SYCL inference after a cold start pays about 20 s of kernel compile
+# (docs/gpu-setup.md), so a good runtime needs room for it before a timeout warns.
+REQUEST_TIMEOUT = 60
+CHECK_TIMEOUT = 90
 
 
 def _path(cfg: Config) -> Path:
@@ -108,7 +112,7 @@ class RuntimeCorrectness:
         build = "build not reported"
         try:
             build = await asyncio.wait_for(asyncio.to_thread(_build, self.cfg, model), 5)
-            failures = await asyncio.wait_for(self._check(model, backend_url), 12)
+            failures = await asyncio.wait_for(self._check(model, backend_url), CHECK_TIMEOUT)
             detail = "; ".join(failures)
         except Exception as exc:
             failures = ["check could not complete"]
@@ -122,7 +126,7 @@ class RuntimeCorrectness:
 
     async def _check(self, model: ModelConfig, backend_url: str) -> list[str]:
         failures = []
-        async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False) as client:
             for prompt, expected in PROMPTS:
                 response = await client.post(backend_url + "/v1/chat/completions", json={
                     "model": model.name, "messages": [{"role": "user", "content": prompt}],

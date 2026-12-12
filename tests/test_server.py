@@ -2140,7 +2140,7 @@ def test_model_edit_preview_validates_estimates_without_mutation(monkeypatch, tm
     before = copy.deepcopy(cfg.models[0])
     seen = []
 
-    def estimate(model, gpu, cache):
+    def estimate(model, gpu, cache, cfg):
         seen.append((model.recipe, model.kv_class, gpu.pci_slot))
         return {"estimated_mb": 7000, "headroom_mb": 17576, "fit": True}
 

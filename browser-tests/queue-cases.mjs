@@ -43,19 +43,24 @@ async function fixture(page, origin) {
 async function queue(page,text='Follow-up question',keyboard=false) {
   await page.fill('#message-input',text);
   if (keyboard) await page.press('#message-input','Enter');
-  else await page.getByRole('button',{name:/^(Queue message|Replace queued message)$/}).click();
+  else await page.getByRole('button',{name:'Queue message',exact:true}).click();
   await page.waitForFunction(text=>!document.querySelector('#queued-message').hidden && document.querySelector('#queued-message-text').textContent.includes(text),text);
   assert.equal(await page.inputValue('#message-input'),'');
 }
 
 export async function testChatQueueAutoSend({page,origin}) {
-  await fixture(page,origin); await queue(page,'Old queued text',true); await queue(page,'Replacement follow-up');
+  // Two queued messages are both kept and sent in order, one after each reply.
+  await fixture(page,origin); await queue(page,'First follow-up',true); await queue(page,'Second follow-up');
+  assert.match(await page.locator('#queued-message-text').textContent(),/Queued \(2\): First follow-up · Second follow-up/);
+  assert.equal(await page.getByRole('button',{name:'Queue message'}).count(),0);
   await page.fill('#message-input','Draft for later');
   await page.evaluate(()=>window.__finishQueuedReply());
-  await page.waitForFunction(()=>window.__queuedRequests.length===2 && !generating && !sendingMessage);
+  await page.waitForFunction(()=>window.__queuedRequests.length===3 && !generating && !sendingMessage);
   const requests=await page.evaluate(()=>window.__queuedRequests);
-  assert.equal(requests[1].messages.at(-1).content,'Replacement follow-up');
+  assert.equal(requests[1].messages.at(-1).content,'First follow-up');
   assert.equal(requests[1].messages.at(-2).content,'Partial first answer');
+  assert.equal(requests[2].messages.at(-1).content,'Second follow-up');
+  assert.equal(requests[2].messages.at(-3).content,'First follow-up');
   assert.equal(await page.inputValue('#message-input'),'Draft for later');
   assert.equal(await page.locator('#queued-message').isVisible(),false);
 }
@@ -96,5 +101,12 @@ export async function testChatQueueErrorRestores({page,origin}) {
   await page.evaluate(()=>window.__finishQueuedReply(true));
   await page.waitForFunction(()=>!generating && !sendingMessage);
   assert.equal(await page.inputValue('#message-input'),'Follow-up question');
+  assert.equal(await page.evaluate(()=>window.__queuedRequests.length),1);
+}
+export async function testChatQueueStopRestoresAll({page,origin}) {
+  await fixture(page,origin); await queue(page,'One'); await queue(page,'Two');
+  await page.getByRole('button',{name:'Stop reply',exact:true}).click();
+  await page.waitForFunction(()=>!generating && !sendingMessage);
+  assert.equal(await page.inputValue('#message-input'),'One\n\nTwo');
   assert.equal(await page.evaluate(()=>window.__queuedRequests.length),1);
 }

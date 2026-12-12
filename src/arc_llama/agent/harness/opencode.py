@@ -202,10 +202,11 @@ def build_config(
         "autoupdate": False,
     }
     if type(context_tokens) is int and context_tokens > 1:
-        # No Work output-token setting exists. Reserve at most 2048 tokens, or a quarter
-        # of small windows, leaving room for the prompt. Unknown/automatic context stays unset.
+        # OpenCode sends limit.output as max_tokens on every request, so a small cap cuts
+        # thinking models off mid-reply. Use a quarter of the window, up to OpenCode's own
+        # 32000 default. Unknown/automatic context stays unset.
         config["provider"][PROVIDER_ID]["models"][model]["limit"] = {
-            "context": context_tokens, "output": min(2048, max(1, context_tokens // 4)),
+            "context": context_tokens, "output": min(32000, max(1, context_tokens // 4)),
         }
     if profile:
         rules = config["permission"]

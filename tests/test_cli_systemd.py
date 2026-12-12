@@ -15,6 +15,7 @@ from arc_llama.cli import cli
     [
         ("/home/me/My Apps/venv/bin/arc-llama", '"/home/me/My Apps/venv/bin/arc-llama"'),
         (r'/home/me/My "Apps"\venv/bin/arc-llama', r'"/home/me/My \"Apps\"\\venv/bin/arc-llama"'),
+        ("/home/me/100%/bin/arc-llama", '"/home/me/100%%/bin/arc-llama"'),
     ],
 )
 def test_systemd_print_quotes_executable(monkeypatch, tmp_path, executable, quoted):
