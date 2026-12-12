@@ -86,6 +86,72 @@ def register_model_commands(
         console.print(table)
 
     # ===========================================================================
+    # stop
+    # ===========================================================================
+
+    @cli.command("stop")
+    @click.argument("name", required=False)
+    @click.option(
+        "--force",
+        is_flag=True,
+        help="Stop even if a model is still answering a request.",
+    )
+    @click.pass_context
+    def stop_models(ctx: click.Context, name: str | None, force: bool) -> None:
+        """Unload NAME (or every model) from the running server so the GPU is free.
+
+        The server itself keeps running; the next request loads a model again.
+        """
+        from arc_llama.integration import client_host
+
+        cfg = load_config(ctx.obj["config_path"])
+        base = f"http://{client_host(cfg.server.host)}:{cfg.server.port}"
+        path = f"/admin/stop/{name}" if name else "/admin/stop-all"
+        headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+        try:
+            r = httpx_module.post(
+                base + path,
+                params={"force": "true"} if force else None,
+                headers=headers,
+                timeout=60.0,
+            )
+        except Exception:
+            console.print(
+                f"[dim]No arc-llama server answered on port {cfg.server.port}, "
+                "so nothing is loaded. Nothing to stop.[/dim]"
+            )
+            return
+        if r.status_code in (401, 403):
+            console.print(
+                "[red]The server refused the admin token in your config.[/red] "
+                "Was it started with a different --admin-token?"
+            )
+            sys.exit(1)
+        if r.status_code >= 400:
+            try:
+                body = r.json()
+            except Exception:
+                body = {}
+            error = body.get("error") if isinstance(body.get("error"), dict) else {}
+            detail = body.get("detail") or error.get("message") or r.text
+            console.print(f"[red]Could not stop:[/red] {detail}")
+            if error.get("category") == "model_busy" or r.status_code == 409:
+                console.print("[dim]A request is still running. Use --force to stop anyway.[/dim]")
+            sys.exit(1)
+        data = r.json()
+        if name:
+            if data.get("was_running"):
+                console.print(f"[green]Stopped {name}.[/green]")
+            else:
+                console.print(f"[dim]{name} wasn't loaded. Nothing to stop.[/dim]")
+        else:
+            count = int(data.get("stopped", 0))
+            if count:
+                console.print(f"[green]Stopped {count} model(s). The GPU is free.[/green]")
+            else:
+                console.print("[dim]No model was loaded. Nothing to stop.[/dim]")
+
+    # ===========================================================================
     # list
     # ===========================================================================
 
