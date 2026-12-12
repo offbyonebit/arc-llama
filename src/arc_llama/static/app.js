@@ -1127,8 +1127,11 @@ async function fetchNetworkInfo() {
       link.textContent = url.href;
       const code = document.createElement("div");
       code.className = "network-qr";
+      // The key rides in the fragment, which browsers never send to the server.
+      const scan = new URL(url.href);
+      if (typeof data.login_key === "string" && data.login_key) scan.hash = `key=${encodeURIComponent(data.login_key)}`;
       const qr = window.qrcode(0, "M");
-      qr.addData(url.href, "Byte");
+      qr.addData(scan.href, "Byte");
       qr.make();
       code.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
       code.firstElementChild?.setAttribute("aria-label", `QR code for ${url.href}`);

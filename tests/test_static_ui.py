@@ -826,7 +826,7 @@ def test_vision_composer_flow_under_stubbed_dom():
         // chat endpoint again, unchanged. A loaded local model and chat
         // persistence responses keep the normal path moving far enough to
         // reach the completions request.
-        responses = [{{ ok: true, status: 200, body: {{ data: [{{ id: "llama-test", object: "model", owned_by: "local", loaded: true }}] }} }}];
+        responses = [{{ ok: true, status: 200, body: {{ data: [{{ id: "llama-test", object: "model", owned_by: "local", metadata: {{ loaded: true }} }}] }} }}];
         await fetchModels();
         calls.length = 0;
         responses = [

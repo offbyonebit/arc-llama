@@ -13,7 +13,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Chat: a Think toggle per chat, follow-up messages queued while a reply streams (sent in order),
   .docx, .xlsx and .pptx attachments, pasted images, history search, rename, copy reply, Markdown
   export and read-aloud with on-device browser voices.
-- Chat from a phone on your network: the dashboard shows local addresses with a QR code.
+- Chat from a phone on your network: the dashboard shows local addresses with a QR code, and
+  once API keys are on, one scan signs the phone in so nobody types the key.
 - `arc-llama import --from ollama|lmstudio` registers existing GGUFs without copying them.
 - A wider Ollama API (`/api/chat`, `/api/generate`, `/api/tags`) and a Messages API at `/v1/messages`.
 - Copy-paste setup recipes for Continue, Cline, Zed, SillyTavern, AnythingLLM and Jan.
