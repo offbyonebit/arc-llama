@@ -88,6 +88,30 @@ async def test_bad_or_unavailable_answers_warn_without_stopping(rig, reply, requ
     await rig.router.shutdown()
 
 
+async def test_check_leaves_room_for_a_slow_first_sycl_answer(rig, monkeypatch):
+    # A first SYCL inference takes about 20 s; the old 5 s/12 s limits warned after a good update.
+    seen = []
+    real_client, real_wait = checks.httpx.AsyncClient, checks.asyncio.wait_for
+
+    def client(**kwargs):
+        seen.append(("request", kwargs["timeout"]))
+        return real_client(**kwargs)
+
+    async def wait_for(awaitable, timeout):
+        if getattr(awaitable, "__name__", "") == "_check":
+            seen.append(("check", timeout))
+        return await real_wait(awaitable, timeout)
+
+    monkeypatch.setattr(checks.httpx, "AsyncClient", client)
+    monkeypatch.setattr(checks.asyncio, "wait_for", wait_for)
+    checks.mark_runtime_changed(rig.cfg)
+    await rig.router.ensure_active("m")
+    assert checks.read_checks(rig.cfg)["m"]["status"] == "passed"
+    assert dict(seen) == {"request": checks.REQUEST_TIMEOUT, "check": checks.CHECK_TIMEOUT}
+    assert 20 < checks.REQUEST_TIMEOUT < checks.CHECK_TIMEOUT
+    await rig.router.shutdown()
+
+
 async def test_backend_change_checks_but_recipe_reload_does_not(rig):
     await rig.router.ensure_active("m")
     await rig.router.stop_one("m")

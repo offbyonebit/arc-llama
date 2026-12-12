@@ -162,8 +162,7 @@ button:disabled { cursor: not-allowed; opacity: .48; }
 .system-readiness-action .secondary { padding: 5px 10px; font-size: 12px; }
 .system-readiness-action .chat-action { display: inline-flex; align-items: center; min-height: 30px; padding: 5px 11px; border: 1px solid var(--border); border-radius: var(--radius-small); background: var(--surface-raised); color: var(--text); text-decoration: none; font-size: 12px; font-weight: 650; }
 .system-readiness-action .chat-action:hover { border-color: #555; background: #222; }
-.metric strong.tone-ok::before, .metric strong.tone-warn::before, .metric strong.tone-error::before { margin-right: 6px; }
-.metric strong.tone-ok::before { content: "·"; color: var(--text-muted); }
+.metric strong.tone-warn::before, .metric strong.tone-error::before { margin-right: 6px; }
 .metric strong.tone-warn::before { content: "!"; color: var(--text); }
 .metric strong.tone-error::before { content: "!"; color: var(--red); }
 

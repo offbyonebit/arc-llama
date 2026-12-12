@@ -837,9 +837,10 @@ def _print_run_readiness(cfg: Config, model: ModelConfig) -> bool:
         from arc_llama.router import _estimate_model_vram_mb, estimate_model_vram_quick_mb
 
         backend = model_backend(cfg, model, gpu).value if gpu else None
-        estimate = estimate_model_vram_quick_mb(model, backend=backend)
+        launched = cfg.with_spec_draft(model)
+        estimate = estimate_model_vram_quick_mb(launched, backend=backend)
         if estimate is None:
-            estimate = _estimate_model_vram_mb(model, backend=backend)
+            estimate = _estimate_model_vram_mb(launched, backend=backend)
     except Exception as exc:  # noqa: BLE001 - readiness is useful even without an estimate
         logging.getLogger("arc_llama.cli").debug("VRAM readiness estimate failed: %s", exc)
 
@@ -1547,7 +1548,7 @@ def systemd_unit(service_name: str, description: str, write: bool) -> None:
     arc = shutil.which("arc-llama")
     if not arc:
         arc = str(Path(sys.argv[0]).resolve())
-    arc = '"' + arc.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    arc = '"' + arc.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
     unit = f"""[Unit]
 Description={description}
 After=network.target

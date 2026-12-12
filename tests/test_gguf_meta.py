@@ -118,6 +118,23 @@ class TestMtpDraftKvBytes:
         path = self._write(tmp_path, arch=arch, nextn=0, layers=2)
         assert mtp_draft_kv_bytes(path, 32768) == 32768 * 2 * 4096
 
+    def test_qwen4exp_indexer_adds_k_only_row(self, tmp_path):
+        # llama.cpp gives the MTP layer a K-only indexer cache at the attention key size.
+        path = tmp_path / "qwen4exp.gguf"
+        writer = gguf.GGUFWriter(str(path), "qwen4exp")
+        for key, value in {
+            "block_count": 41, "nextn_predict_layers": 1, "attention.head_count_kv": 2,
+            "attention.key_length": 256, "attention.value_length": 256,
+            "attention.indexer.head_count": 4,
+        }.items():
+            writer.add_uint32(f"qwen4exp.{key}", value)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        # Qwen4 35B-A3B at 131k: llama.cpp logs 256 MiB K+V plus 64 MiB indexer K.
+        assert mtp_draft_kv_bytes(path, 131072) == 320 * 1024**2
+
     def test_only_last_layers_use_per_layer_geometry(self, tmp_path, monkeypatch):
         path = self._write(tmp_path)
         monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
@@ -254,7 +271,7 @@ class TestRecurrentStateBytes:
         writer.close()
         assert recurrent_state_bytes(path) == 65863680
 
-    @pytest.mark.parametrize("arch", ["qwen35", "qwen35moe", "qwen3next"])
+    @pytest.mark.parametrize("arch", ["qwen35", "qwen35moe", "qwen3next", "qwen4exp"])
     def test_array_overrides_interval_and_excludes_mtp(self, tmp_path, monkeypatch, arch):
         meta = {**self._meta(), "architecture": arch, "block_count": 9,
                 "nextn_predict_layers": 1, "full_attention_interval": 1,
@@ -426,6 +443,17 @@ class TestKvBytesPerToken:
     def test_max_attention_layer_unknown_metadata(self):
         assert max_layer_kv_bytes_f16_per_token("/nonexistent.gguf") is None
 
+    @pytest.mark.parametrize(
+        "layout",
+        [{"attention.recurrent_layers": [1, 1, 1, 0, 1, 1, 1, 0]}, {"full_attention_interval": 4}],
+        ids=["recurrent-layers", "full-attention-interval"],
+    )
+    def test_scalar_heads_count_only_full_attention_layers(self, tmp_path, monkeypatch, layout):
+        # qwen4exp: one scalar KV-head count, KV only on every fourth layer.
+        meta = {"architecture": "qwen4exp", "block_count": 8, "attention.head_count_kv": 2,
+                "attention.key_length": 256, "attention.value_length": 256, **layout}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 2 * 2 * (256 + 256) * 2
+
     def test_scalar_transformer_geometry(self, tmp_path, monkeypatch):
         # 32 layers × 8 KV heads × (128 K + 128 V) × 2-byte f16.
         result = self._estimate(
@@ -452,6 +480,12 @@ class TestKvBytesPerToken:
             },
         )
         assert result == 2 * 8 * (64 + 64) * 2
+
+    def test_qwen4exp_indexer_adds_k_only_row_per_attention_layer(self, tmp_path, monkeypatch):
+        meta = {"architecture": "qwen4exp", "block_count": 8, "attention.head_count_kv": 2,
+                "attention.key_length": 256, "attention.value_length": 256,
+                "full_attention_interval": 4, "attention.indexer.head_count": 4}
+        assert self._estimate(tmp_path, monkeypatch, meta) == 2 * (2 * (256 + 256) + 256) * 2
 
     def test_explicit_key_and_value_lengths_win(self, tmp_path, monkeypatch):
         result = self._estimate(
@@ -530,7 +564,7 @@ class TestKvBytesPerToken:
             == 65536
         )
 
-    @pytest.mark.parametrize("architecture", ["qwen35", "qwen35moe", "qwen3next"])
+    @pytest.mark.parametrize("architecture", ["qwen35", "qwen35moe", "qwen3next", "qwen4exp"])
     def test_recurrent_array_overrides_interval(self, tmp_path, monkeypatch, architecture):
         assert (
             self._estimate(

@@ -33,6 +33,30 @@ def test_addresses_match_bound_interface_and_family(host, expected):
         assert payload["addresses"][-1]["kind"] == "tailscale"
 
 
+def test_wildcard_bind_skips_wsl_default_switch_and_docker_adapters():
+    addresses = [
+        ("vEthernet (WSL (Hyper-V firewall))", "172.31.255.1"), ("vEthernet (WSL)", "172.18.0.1"),
+        ("vEthernet (Default Switch)", "172.19.0.1"), ("vEthernet (DockerNAT)", "10.0.75.1"),
+        ("docker0", "172.17.0.1"), ("br-0123456789ab", "172.20.0.1"), ("veth1a2b3c", "172.21.0.1"),
+        ("Ethernet", "192.168.1.8"), ("Tailscale", "100.101.102.103"),
+    ]
+    payload = network.network_payload(ServerConfig(host="0.0.0.0", port=12345), addresses)
+    assert [item["url"] for item in payload["addresses"]] == [
+        "http://192.168.1.8:12345/chat", "http://100.101.102.103:12345/chat"]
+    # Binding a WSL address on purpose still shows it.
+    explicit = network.network_payload(ServerConfig(host="172.31.255.1", port=12345), addresses)
+    assert [item["url"] for item in explicit["addresses"]] == ["http://172.31.255.1:12345/chat"]
+
+
+@pytest.mark.parametrize("name,host_only", [
+    ("vEthernet (WSL)", True), ("vEthernet (Default Switch)", True), ("docker0", True),
+    ("br-0123456789ab", True), ("Ethernet", False), ("Wi-Fi", False), ("wlan0", False),
+    ("br0", False), ("Tailscale", False), ("vEthernet (External Switch)", False),
+])
+def test_host_only_adapter_names(name, host_only):
+    assert network.is_host_only_adapter(name) is host_only
+
+
 def test_unavailable_or_invalid_addresses_are_quiet_and_unique():
     server = ServerConfig(host="192.168.1.8")
     assert network.network_payload(server, []) == {"enabled": True, "addresses": [], "hint": "No address was found for this bind interface. Check its local adapter configuration."}

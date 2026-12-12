@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 from helpers import FakeServer, sparse_file
@@ -58,8 +59,47 @@ def test_mtp_draft_kv_uses_sidecar_path(tmp_path, monkeypatch):
     model = ModelConfig(name="mtp", path=str(main), port=18080, gpu_pci_slot="gpu",
                         recipe={"spec_type": "draft-mtp", "spec_draft_model": str(draft)})
     assert router_mod._mtp_draft_kv_mb(model, 32768) == 128
+    # The sidecar's own weights load on the GPU too, unless -ngld 0 keeps them on the host.
+    monkeypatch.setattr(router_mod, "gguf_total_bytes", lambda _path: 300 * 1_048_576)
+    assert router_mod._mtp_draft_kv_mb(model, 32768) == 128 + 300
+    model.recipe["spec_draft_ngl"] = 0
+    assert router_mod._mtp_draft_kv_mb(model, 32768) == 128
     model.recipe.pop("spec_draft_model")
     assert router_mod._mtp_draft_kv_mb(model, 32768) == 0
+
+
+def test_named_mtp_draft_counts_like_direct_path(tmp_path, monkeypatch):
+    """A draft picked by registered name resolves the same way launch does,
+    so the estimate matches the same draft given as a direct path."""
+    from arc_llama.config import Config
+
+    main = tmp_path / "main.gguf"
+    draft = tmp_path / "draft.gguf"
+    main.write_bytes(b"GGUF")
+    draft.write_bytes(b"GGUF")
+
+    def metadata(path):
+        return {
+            "architecture": "qwen35_mtp" if str(path) == str(draft) else "qwen35",
+            "block_count": 1, "nextn_predict_layers": 0,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 256, "attention.value_length": 256,
+        }
+
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", metadata)
+    monkeypatch.setattr(router_mod, "gguf_total_bytes", lambda _path: 300 * 1_048_576)
+    direct = ModelConfig(name="mtp", path=str(main), port=18080, gpu_pci_slot="gpu",
+                         recipe={"spec_type": "draft-mtp", "spec_draft_model": str(draft)})
+    named = ModelConfig(name="mtp", path=str(main), port=18080, gpu_pci_slot="gpu",
+                        recipe={"spec_type": "draft-mtp", "spec_draft_name": "sidecar"})
+    sidecar = ModelConfig(name="sidecar", path=str(draft), port=18081, gpu_pci_slot="gpu")
+    cfg = Config(models=[named, sidecar])
+    assert router_mod._mtp_draft_kv_mb(direct, 32768) == 128 + 300
+    assert router_mod._mtp_draft_kv_mb(cfg.with_spec_draft(named), 32768) == 128 + 300
+    # A missing named draft turns speculation off, as launch does.
+    cfg.models.remove(sidecar)
+    assert router_mod._mtp_draft_kv_mb(cfg.with_spec_draft(named), 32768) == 0
+    assert named.recipe == {"spec_type": "draft-mtp", "spec_draft_name": "sidecar"}
 
 
 def test_quick_vram_estimate_uses_file_kv_and_fixed_overhead(tmp_path, monkeypatch):
@@ -820,6 +860,27 @@ def test_min_moe_offload_layers_zero_and_unknown(tmp_path, monkeypatch):
     assert min_moe_offload_layers(model, None) is None
 
 
+def test_min_moe_offload_layers_counts_sycl_staging(tmp_path, monkeypatch):
+    """The add-time offload suggestion includes the SYCL flash-attention staging
+    buffer, so it agrees with the load-time guard on quantized KV."""
+    from arc_llama.models import _suggest_moe_offload
+    from arc_llama.recipes import KVCacheType
+    from arc_llama.router import min_moe_offload_layers
+
+    model = _moe_config(tmp_path, n_cpu_moe=None).find_model("qwen")
+    scan = _fake_scan(28, 1024, 16)
+    monkeypatch.setattr("arc_llama.router.scan_weight_tensors", lambda _p: scan)
+    # 8192 tokens x 128 KiB per token = 1 GiB of staging, one more expert layer.
+    monkeypatch.setattr(router_mod, "max_layer_kv_bytes_f16_per_token", lambda _p: 128 * 1024)
+    vram = 25000 + router_mod._VRAM_SAFETY_MARGIN_MB - 256
+    q8 = KVCacheType.Q8_0
+    assert min_moe_offload_layers(model, vram, ctx=8192, kv_type=q8, backend="vulkan") == 5
+    assert min_moe_offload_layers(model, vram, ctx=8192, kv_type=q8, backend="sycl") == 6
+    suggest = {"vram_mb": vram, "recipe_dict": model.recipe, "kv_class": model.kv_class}
+    assert _suggest_moe_offload(Path(model.path), **suggest, backend="vulkan") == 5
+    assert _suggest_moe_offload(Path(model.path), **suggest, backend="sycl") == 6
+
+
 def test_model_size_fixture_is_sparse_on_both_platforms(tmp_path):
     import os
     import stat
@@ -913,3 +974,30 @@ def test_recurrent_state_counts_spec_rollback_rows(
         recipe={"parallel": parallel, "spec_type": spec_type, "spec_draft_n_max": n_max},
     )
     assert router_mod._recurrent_state_mb(model) == state_mb
+
+
+def test_qwen4exp_prod_config_fits_b60(tmp_path, monkeypatch):
+    # Qwen4 35B-A3B UD-IQ4_XS, 131k q8_0 KV, FA, MTP on a 24 GiB B60. llama.cpp
+    # logged weights 19221 MiB, KV 1360 + indexer 340 on 10 attention layers and
+    # MTP 256 + 64; the xe driver measured a 23144 MiB peak at a 31K-token prompt.
+    path = tmp_path / "qwen4exp.gguf"
+    path.write_bytes(b"GGUF")
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+        "architecture": "qwen4exp", "block_count": 41, "nextn_predict_layers": 1,
+        "attention.head_count_kv": 2, "attention.key_length": 256, "attention.value_length": 256,
+        "attention.recurrent_layers": [(i + 1) % 4 != 0 for i in range(40)] + [False],
+        "full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.inner_size": 4096,
+        "ssm.state_size": 128, "ssm.group_count": 16, "attention.indexer.head_count": 4,
+    })
+    monkeypatch.setattr(router_mod, "estimate_weight_vram_bytes", lambda *_a, **_k: 19221 * 1024**2)
+    monkeypatch.setattr(router_mod, "_VRAM_SAFETY_MARGIN_MB", 256)
+    recipe = {"ctx": 131072, "cache_type_k": "q8_0", "cache_type_v": "q8_0", "flash_attn": "on",
+              "spec_type": "draft-mtp", "spec_draft_n_max": 3}
+    model = ModelConfig(name="qwen4", path=str(path), port=18080, gpu_pci_slot="gpu", recipe=recipe)
+    assert router_mod._model_kv_mb(model, 131072) == 1360 + 340
+    assert router_mod._mtp_draft_kv_mb(model, 131072) == 256 + 64
+    total = router_mod._estimate_model_vram_mb(model) + router_mod._sycl_fa_staging_mb(
+        model, recipe, backend="sycl"
+    )
+    assert total <= 24576
+    assert abs(total - 23144) / 23144 < 0.03
