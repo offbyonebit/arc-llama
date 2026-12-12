@@ -365,7 +365,7 @@ class ArcLlamaTUI(App):
             self._last_status.get("server") if self._last_status else None, f"loading {name}…"
         )
         try:
-            r = await self._client.post(f"/admin/load/{name}", timeout=180.0)
+            r = await self._client.post(f"/admin/load/{name}", timeout=330.0)
             r.raise_for_status()
         except httpx.HTTPError as e:
             bar.update_status(

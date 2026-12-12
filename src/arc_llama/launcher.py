@@ -76,7 +76,10 @@ async def _await_cleanup(future: asyncio.Future[Any]) -> Any:
     return result
 
 
-DEFAULT_HEALTH_TIMEOUT = 120  # seconds — generous for cold-start SYCL JIT
+# seconds. A first load on a fresh install compiles GPU kernels (SYCL JIT),
+# which took 89 s of a 107 s load on a B60 under Windows; 120 s left too
+# little room. A crashed llama-server still fails fast (process exit check).
+DEFAULT_HEALTH_TIMEOUT = 300
 # Only used while a model starts. A refused connection or llama-server's 503
 # costs nothing, and a 1.5 s interval added 0.75 s to the average load.
 HEALTH_POLL_INTERVAL = 0.25

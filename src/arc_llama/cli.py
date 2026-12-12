@@ -134,16 +134,19 @@ def _save_or_die(cfg: Config, path: Path) -> None:
         sys.exit(1)
 
 
-def _resolve_llama_server(explicit: str | None) -> str:
+def _resolve_llama_server(explicit: str | None, previous: str | None = None) -> str:
     """Find a usable llama-server binary, in order of preference.
 
     If the user explicitly passed a path, preserve it even when it does not
     exist so the caller can report the exact location in an error.
+    ``previous`` is the runtime an existing config already points at (for
+    example one ``install-runtime`` just saved), so ``init --force`` keeps it.
     """
     if explicit:
         return explicit
     candidates = [
         os.environ.get("ARC_LLAMA_SERVER", ""),
+        previous or "",
         shutil.which("llama-server") or "",
         "/usr/local/bin/llama-server",
         "/usr/bin/llama-server",
@@ -260,6 +263,7 @@ def _gather_workload_profile(
     context: str | None,
     style: str | None,
     priority: str | None,
+    ask: bool = True,
 ) -> None:
     """Record the three workload answers into cfg.workload.
 
@@ -275,7 +279,7 @@ def _gather_workload_profile(
         # checker can narrow v to str on the fallthrough.
         return "" if v is None or v == "not-sure" else v
 
-    if sys.stdin.isatty():
+    if ask and sys.stdin.isatty():
         if context is None:
             context = click.prompt(
                 "Typical conversation length? (short <8k / long ~32k / very_long 100k+)",
@@ -306,7 +310,12 @@ def _gather_workload_profile(
     default=None,
     help="Path to your built llama-server binary (SYCL or Vulkan backend).",
 )
-@click.option("--force", is_flag=True, help="Overwrite an existing config.")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Overwrite an existing config without asking anything. Keeps its llama-server "
+    "and workload answers unless flags say otherwise.",
+)
 @click.option(
     "--scan/--no-scan",
     default=True,
@@ -357,6 +366,14 @@ def init(
         console.print(f"[yellow]Config already exists at {config_path}[/yellow]")
         console.print("Use --force to overwrite, or edit it directly.")
         sys.exit(1)
+    previous: Config | None = None
+    if config_path.exists():
+        # --force rewrites the config, but the runtime install-runtime saved
+        # and the workload answers are still the user's choices: keep them.
+        try:
+            previous = load_config(config_path)
+        except Exception:
+            previous = None
     gpus = detect_gpus()
     if not gpus:
         if _IS_WINDOWS:
@@ -368,7 +385,10 @@ def init(
             console.print("[red]No Intel GPUs detected.[/red]")
             console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
         sys.exit(2)
-    server_path = _resolve_llama_server(llama_server)
+    kept_runtime = _configured_runtime(previous) if previous is not None else None
+    server_path = _resolve_llama_server(
+        llama_server, str(kept_runtime) if kept_runtime is not None else None
+    )
     server_bin = Path(server_path).expanduser()
     runtime_missing = not server_bin.exists()
     if runtime_missing and llama_server is not None:
@@ -405,7 +425,14 @@ def init(
             gpu_cfg.backend = bin_backend.value
     if scan_paths:
         cfg.paths.scan_paths = list(scan_paths)
-    _gather_workload_profile(cfg, workload_context, workload_style, workload_priority)
+    if previous is not None:
+        old = previous.workload
+        workload_context = workload_context or old.context_length or None
+        workload_style = workload_style or old.style or None
+        workload_priority = workload_priority or old.priority or None
+    _gather_workload_profile(
+        cfg, workload_context, workload_style, workload_priority, ask=not force
+    )
     _save_or_die(cfg, config_path)
     console.print(f"[green]Wrote config to {config_path}[/green]")
     _print_gpu_table(gpus)
