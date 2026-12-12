@@ -30,6 +30,7 @@ from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import (
     estimate_weight_vram_bytes,
     gguf_total_bytes,
+    gguf_weight_bytes,
     kv_bytes_f16_at_ctx,
     kv_bytes_per_token_f16,
     max_layer_kv_bytes_f16_per_token,
@@ -252,7 +253,7 @@ def estimate_model_vram_quick_mb(model: ModelConfig, *, backend: str | None = No
         return None
     if not Path(model.path).exists():
         return None
-    size = gguf_total_bytes(model.path)
+    size = gguf_weight_bytes(model.path)
     mib = 1_048_576
     weight_mb = (size + mib - 1) // mib
     ctx = int(recipe.get("ctx", 8192))
