@@ -974,3 +974,30 @@ def test_recurrent_state_counts_spec_rollback_rows(
         recipe={"parallel": parallel, "spec_type": spec_type, "spec_draft_n_max": n_max},
     )
     assert router_mod._recurrent_state_mb(model) == state_mb
+
+
+def test_qwen4exp_prod_config_fits_b60(tmp_path, monkeypatch):
+    # Qwen4 35B-A3B UD-IQ4_XS, 131k q8_0 KV, FA, MTP on a 24 GiB B60. llama.cpp
+    # logged weights 19221 MiB, KV 1360 + indexer 340 on 10 attention layers and
+    # MTP 256 + 64; the xe driver measured a 23144 MiB peak at a 31K-token prompt.
+    path = tmp_path / "qwen4exp.gguf"
+    path.write_bytes(b"GGUF")
+    monkeypatch.setattr("arc_llama.gguf_meta.read_gguf_meta", lambda _path: {
+        "architecture": "qwen4exp", "block_count": 41, "nextn_predict_layers": 1,
+        "attention.head_count_kv": 2, "attention.key_length": 256, "attention.value_length": 256,
+        "attention.recurrent_layers": [(i + 1) % 4 != 0 for i in range(40)] + [False],
+        "full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.inner_size": 4096,
+        "ssm.state_size": 128, "ssm.group_count": 16, "attention.indexer.head_count": 4,
+    })
+    monkeypatch.setattr(router_mod, "estimate_weight_vram_bytes", lambda *_a, **_k: 19221 * 1024**2)
+    monkeypatch.setattr(router_mod, "_VRAM_SAFETY_MARGIN_MB", 256)
+    recipe = {"ctx": 131072, "cache_type_k": "q8_0", "cache_type_v": "q8_0", "flash_attn": "on",
+              "spec_type": "draft-mtp", "spec_draft_n_max": 3}
+    model = ModelConfig(name="qwen4", path=str(path), port=18080, gpu_pci_slot="gpu", recipe=recipe)
+    assert router_mod._model_kv_mb(model, 131072) == 1360 + 340
+    assert router_mod._mtp_draft_kv_mb(model, 131072) == 256 + 64
+    total = router_mod._estimate_model_vram_mb(model) + router_mod._sycl_fa_staging_mb(
+        model, recipe, backend="sycl"
+    )
+    assert total <= 24576
+    assert abs(total - 23144) / 23144 < 0.03
