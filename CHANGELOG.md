@@ -7,9 +7,44 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ## [Unreleased]
 
+### Added
+- Model settings preview the memory fit of unsaved changes, and the selected model card shows how
+  much VRAM headroom is left.
+- Chat: a Think toggle per chat, follow-up messages queued while a reply streams (sent in order),
+  .docx, .xlsx and .pptx attachments, pasted images, history search, rename, copy reply, Markdown
+  export and read-aloud with on-device browser voices.
+- Chat from a phone on your network: the dashboard shows local addresses with a QR code, and
+  once API keys are on, one scan signs the phone in so nobody types the key.
+- `arc-llama import --from ollama|lmstudio` registers existing GGUFs without copying them.
+- A wider Ollama API (`/api/chat`, `/api/generate`, `/api/tags`) and a Messages API at `/v1/messages`.
+- Copy-paste setup recipes for Continue, Cline, Zed, SillyTavern, AnythingLLM and Jan.
+- `arc-llama context <model>` shows a read-only context report with an expert-offload preview, and
+  recipes can opt in to YaRN context settings.
+- Runtime history with a guarded rollback on the System page. Known-bad llama.cpp builds are
+  blocked unless overridden, and a short answer check runs once after a runtime or backend change.
+- An opt-in idle unload, a watchdog that restarts an unhealthy idle server, download cancel and
+  `doctor --json`. `doctor` also warns about slow PCIe links and old Windows Arc drivers.
+- Windows: `arc-llama autostart` starts Arc Llama at login with no console windows.
+
 ### Changed
-- LAN mode: the System tab QR now signs the phone in with one scan, so nobody has to type the
-  API key. The QR also skips WSL, Hyper-V and Docker adapters that a phone cannot reach.
+- The daily update check is off unless you turn it on.
+- VRAM estimates now count MTP drafts and their sidecar weights, SYCL staging, mixed and
+  sliding-window KV caches and Qwen recurrent state, with a larger safety margin on Windows.
+- Cold loads get 300 seconds before timing out (was 120).
+- Work gives OpenCode a real context limit and room for long replies: a quarter of the context,
+  up to 32000 tokens.
+- Config saves keep your TOML comments.
+
+### Fixed
+- `/chat?model=` preselects the model, and the LAN QR code no longer offers WSL, Hyper-V or
+  Docker addresses.
+- A bad YaRN setting in one model's recipe skips that setting instead of stopping the app.
+- The context warning no longer fires falsely with more than one parallel slot.
+- A `%` in the install path no longer breaks the systemd unit.
+- Missing model files are flagged and hidden from pickers, and unknown model names suggest real ones.
+- Models added from the command line load without a restart.
+- The runtime check after a change allows for the slow first SYCL answer, so a good update no
+  longer suggests a rollback.
 
 ## [1.2.0] - 2026-11-19
 

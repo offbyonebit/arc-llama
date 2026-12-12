@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -136,6 +138,42 @@ def test_agent_info_reports_flag_and_harnesses(tmp_path, monkeypatch):
     monkeypatch.setenv("ARC_LLAMA_EXPERIMENTAL_AGENT", "1")
     with TestClient(_app(tmp_path, monkeypatch)) as client:
         assert client.get("/v1/agent/info").json()["experimental"] is True
+
+
+def _fake_exe(folder, name="opencode"):
+    folder.mkdir(parents=True, exist_ok=True)
+    exe = folder / (name + (".cmd" if sys.platform == "win32" else ""))
+    exe.write_text("@echo off\n" if sys.platform == "win32" else "#!/bin/sh\n")
+    exe.chmod(0o755)
+    return exe
+
+
+def _opencode_card(tmp_path, monkeypatch, configured):
+    app = _app(tmp_path, monkeypatch)
+    app.state.cfg.agent.opencode_bin = configured
+    with TestClient(app) as client:
+        return {h["id"]: h for h in client.get("/v1/agent/info").json()["harnesses"]}["opencode"]
+
+
+def test_agent_info_does_not_show_a_removed_configured_opencode(tmp_path, monkeypatch):
+    monkeypatch.delenv("ARC_LLAMA_OPENCODE_BIN", raising=False)
+    on_path = _fake_exe(tmp_path / "bin")
+    configured = _fake_exe(tmp_path / "custom")
+    monkeypatch.setenv("PATH", str(on_path.parent))
+    card = _opencode_card(tmp_path, monkeypatch, str(configured))
+    assert card["source"] == "config" and card["path"] == str(configured) and card["configured_missing"] is None
+
+    configured.unlink()
+    card = _opencode_card(tmp_path, monkeypatch, str(configured))
+    # The PATH copy is what Work will run, so it is labelled as such and the stale path is flagged.
+    # Windows' which() can return the PATHEXT spelling (opencode.CMD).
+    assert card["source"] == "path" and os.path.normcase(card["path"]) == os.path.normcase(str(on_path))
+    assert card["configured_missing"] == str(configured)
+
+    on_path.unlink()
+    card = _opencode_card(tmp_path, monkeypatch, str(configured))
+    assert card["available"] is False and card["source"] == "missing" and card["path"] is None
+    assert card["configured_missing"] == str(configured)
 
 
 def test_agent_info_requires_admin_token(tmp_path, monkeypatch):

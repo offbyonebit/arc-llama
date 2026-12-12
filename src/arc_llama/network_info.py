@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import socket
 import struct
 import subprocess
@@ -56,6 +57,17 @@ def local_addresses() -> list[tuple[str, str]]:
     return found
 
 
+# Host-only virtual switches a phone on the LAN cannot reach: WSL's and Hyper-V's
+# "Default Switch" NAT adapters on Windows, and Docker's bridges everywhere.
+_HOST_ONLY_ADAPTER = re.compile(
+    r"\bwsl\b|default switch|docker|^br-[0-9a-f]{12}$|^veth[0-9a-f]+$", re.IGNORECASE
+)
+
+
+def is_host_only_adapter(interface: str) -> bool:
+    return bool(_HOST_ONLY_ADAPTER.search(interface.strip()))
+
+
 def network_payload(server: ServerConfig, addresses: list[tuple[str, str]]) -> dict:
     try:
         bound = ipaddress.ip_address(server.host.strip("[]"))
@@ -75,8 +87,7 @@ def network_payload(server: ServerConfig, addresses: list[tuple[str, str]]) -> d
                 continue
             if not bound.is_unspecified and address != bound:
                 continue
-            # Host-only virtual adapters (WSL, Hyper-V, Docker) never reach a phone.
-            if any(name in interface.casefold() for name in ("wsl", "default switch", "docker")):
+            if bound.is_unspecified and is_host_only_adapter(interface):
                 continue
             host = f"[{address}]" if address.version == 6 else str(address)
             url = f"http://{host}:{server.port}/chat"

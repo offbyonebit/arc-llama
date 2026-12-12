@@ -613,6 +613,7 @@ async def tune_model(
                 seed_vram,
                 ctx=int(base_state.get("ctx", 8192)),
                 kv_type=KVCacheType(str(base_state.get("cache_type_k", "f16"))),
+                backend=backend,
             )
             if n0 is not None and n0 > current_offload:
                 log.info(
@@ -758,6 +759,7 @@ async def tune_model(
                 offload_info.vram_mb,
                 ctx=eff_ctx,
                 kv_type=kv_winner,
+                backend=backend,
             )
             if n_min is None:
                 report.steps.append(

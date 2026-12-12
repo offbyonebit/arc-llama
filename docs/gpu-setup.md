@@ -64,7 +64,7 @@ with a `SIGSEGV` in `PersistentDeviceCodeCache::getItemFromDisc` using
 `libsycl.so.9` from oneAPI 2026.0. So every fresh launch pays the compile
 again. A model that stays loaded pays it once.
 
-Arc Llama's cold-start budget is 120 seconds by default, so a 20 second warm-up
+Arc Llama's cold-start budget is 300 seconds by default, so a 20 second warm-up
 does not trigger a timeout. `arc-llama benchmark` reports it separately as
 `Warm-up ... (SYCL JIT)` so it does not skew your tokens-per-second numbers.
 
