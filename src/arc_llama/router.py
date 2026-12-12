@@ -304,7 +304,10 @@ def _mtp_draft_kv_mb(model: ModelConfig, ctx: int) -> int:
     if "draft-mtp" not in (recipe.get("spec_type") or "").split(","):
         return 0
     path = recipe.get("spec_draft_model") or model.path
-    return (mtp_draft_kv_bytes(path, ctx) or 0) // 1_048_576
+    # A sidecar draft's weights load on the GPU too unless -ngld 0 keeps them on the host.
+    sidecar = recipe.get("spec_draft_model") and recipe.get("spec_draft_ngl") != 0
+    weights = gguf_total_bytes(path) if sidecar else 0
+    return ((mtp_draft_kv_bytes(path, ctx) or 0) + weights) // 1_048_576
 
 
 def _estimate_model_vram_mb(
@@ -453,6 +456,8 @@ def model_vram_fit_info(
     nothing at all can be estimated, so callers omit the block rather than
     render a made-up answer.
     """
+    if cfg is not None:
+        model = cfg.with_spec_draft(model)
     estimated = estimate_model_vram_quick_mb(model)
     confidence: str | None = "estimated_from_file_size"
     if estimated is None:
@@ -495,6 +500,7 @@ def min_moe_offload_layers(
     *,
     ctx: int | None = None,
     kv_type: KVCacheType | None = None,
+    backend: str | None = None,
 ) -> int | None:
     """Smallest ``--n-cpu-moe`` layer count at which *model* is estimated to fit.
 
@@ -521,6 +527,7 @@ def min_moe_offload_layers(
     eff_ctx = ctx if ctx is not None else int(recipe.get("ctx", 8192))
     kv_mb = _model_kv_mb(model, eff_ctx, kv_type)
     fixed_mb = kv_mb + _recurrent_state_mb(model) + _mtp_draft_kv_mb(model, eff_ctx) + _VRAM_COMPUTE_BUFFER_MB + _VRAM_SAFETY_MARGIN_MB
+    fixed_mb += _sycl_fa_staging_mb(model, recipe, eff_ctx, kv_type, backend=backend)
     n_layers = max(expert_by_layer) + 1
     # Saved bytes grow monotonically with N, so a linear scan from 0 finds
     # the minimum; MoE layer counts are at most ~100 and each step here is
@@ -961,7 +968,7 @@ class Router:
             # Weights and KV spread across every split GPU; admission is
             # against their combined memory.
             capacity_mb = sum(g.vram_mb or 0 for g in split)
-        target_mb = _estimate_model_vram_mb(target)
+        target_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(target))
         if target_mb is None:
             # Expert offload is in force but its bytes cannot be accounted.
             # Refusing here would silently disable expert offload (the model
@@ -985,7 +992,7 @@ class Router:
             other = next((m for m in self.cfg.models if m.name == name), None)
             if other is None or other.gpu_pci_slot != target_gpu.pci_slot:
                 continue
-            other_mb = _estimate_model_vram_mb(other)
+            other_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(other))
             if other_mb is None:
                 log.warning(
                     "VRAM estimate for co-resident %s unavailable; not "

@@ -1800,3 +1800,9 @@ body.work-mode .queued-message { display: none; }
 
 .s-field label small { display: block; font-size: 10px; font-weight: normal; opacity: .7; text-transform: none; }
 .s-hint { font-size: 11px; color: var(--fg-mute); margin: 2px 0 5px; line-height: 1.4; }
+/* Settings fields stack with room between them: an input never touches or
+   overlaps the next field's label, whatever the platform's input height. */
+#s-fields { display: flex; flex-direction: column; gap: 16px; }
+#s-fields .s-field { flex: none; min-width: 0; }
+#s-fields .s-field label { display: block; line-height: 1.3; }
+#s-fields .s-field input, #s-fields .s-field select { box-sizing: border-box; width: 100%; min-height: 34px; line-height: normal; }

@@ -98,12 +98,11 @@ def test_find_binary(monkeypatch, tmp_path):
     assert find_binary() == str(FAKE)
 
 
-@pytest.mark.parametrize("context", [2, 1024, 8192, 65536])
-def test_config_reports_real_context_and_smaller_output(context):
+@pytest.mark.parametrize("context,output", [(2, 1), (1024, 256), (8192, 2048), (65536, 16384), (262144, 32000)])
+def test_config_reports_real_context_and_smaller_output(context, output):
+    # OpenCode sends limit.output as max_tokens; the old 2048 cap cut Work replies short.
     model = build_config("http://local", "m", context_tokens=context)["provider"]["arc-llama"]["models"]["m"]
-    assert model["limit"]["context"] == context
-    assert 0 < model["limit"]["output"] < context
-    assert model["limit"]["output"] <= 2048
+    assert model["limit"] == {"context": context, "output": output}
 
 
 @pytest.mark.parametrize("context", [None, 0, -1, True])
@@ -175,7 +174,7 @@ async def test_run_end_to_end_auto_confirm(tmp_path, monkeypatch):
     assert boot["argv"][:1] == ["serve"] and "127.0.0.1" in boot["argv"]
     assert Path(boot["cwd"]).resolve() == tmp_path.resolve()
     cfg = json.loads(boot["env"]["OPENCODE_CONFIG_CONTENT"])
-    assert cfg["provider"]["arc-llama"]["models"]["m"]["limit"] == {"context": 32768, "output": 2048}
+    assert cfg["provider"]["arc-llama"]["models"]["m"]["limit"] == {"context": 32768, "output": 8192}
     assert cfg["enabled_providers"] == ["arc-llama"] and boot["env"]["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
     prompt = next(e for e in log if "prompt_async" in e.get("path", ""))
     assert prompt["body"]["model"] == {"providerID": "arc-llama", "modelID": "m"} and prompt["auth"]
