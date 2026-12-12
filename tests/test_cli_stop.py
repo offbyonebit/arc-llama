@@ -86,3 +86,59 @@ def test_stop_reports_rejected_token(monkeypatch, config_file):
     assert result.exit_code == 1
     assert "admin token" in result.output
     assert "secret-token" not in result.output
+
+
+def test_stop_honors_arc_llama_port(monkeypatch, config_file):
+    monkeypatch.setenv("ARC_LLAMA_PORT", "11500")
+    calls = _capture(monkeypatch, _Resp(200, {"stopped": 0}))
+    result = CliRunner().invoke(cli, ["--config", str(config_file), "stop"])
+    assert result.exit_code == 0, result.output
+    assert calls[0]["url"] == "http://127.0.0.1:11500/admin/stop-all"
+
+
+def test_stop_server_option_beats_env(monkeypatch, config_file):
+    monkeypatch.setenv("ARC_LLAMA_PORT", "11500")
+    calls = _capture(monkeypatch, _Resp(200, {"name": "ornith", "was_running": True}))
+    result = CliRunner().invoke(
+        cli,
+        ["--config", str(config_file), "stop", "ornith", "--server", "http://127.0.0.1:9000/"],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls[0]["url"] == "http://127.0.0.1:9000/admin/stop/ornith"
+
+
+def test_stop_rejects_a_bad_port_variable(monkeypatch, config_file):
+    monkeypatch.setenv("ARC_LLAMA_PORT", "eleven")
+    _capture(monkeypatch, AssertionError("must not call the server"))
+    result = CliRunner().invoke(cli, ["--config", str(config_file), "stop"])
+    assert result.exit_code == 2
+    assert "ARC_LLAMA_PORT must be a port number" in result.output
+
+
+def test_list_shows_loaded_model_on_env_port(monkeypatch, tmp_path):
+    from arc_llama.config import ModelConfig
+
+    path = tmp_path / "config.toml"
+    cfg = Config()
+    cfg.server.host = "0.0.0.0"
+    cfg.server.admin_token = "secret-token"
+    cfg.models = [
+        ModelConfig(name="ornith", path=str(tmp_path / "m.gguf"), port=11500, gpu_pci_slot="0000:03:00.0")
+    ]
+    cfg.save(path)
+    monkeypatch.setenv("ARC_LLAMA_PORT", "11500")
+    seen: list[str] = []
+
+    def fake_get(url, **kwargs):
+        seen.append(url)
+        return httpx.Response(
+            200,
+            json={"models": [{"name": "ornith", "loaded": True}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    result = CliRunner().invoke(cli, ["--config", str(path), "list"])
+    assert result.exit_code == 0, result.output
+    assert seen == ["http://127.0.0.1:11500/admin/status"]
+    assert "loaded" in result.output

@@ -14,15 +14,13 @@ from rich.table import Table
 
 from arc_llama.arch import Backend
 from arc_llama.binary import detect_llama_server_backend
-from arc_llama.cli_support import unknown_model_message
+from arc_llama.cli_support import local_server_url, unknown_model_message
 from arc_llama.config import (
     Config,
     GPUConfig,
     ModelConfig,
     _filter_fields,
-    _toml_load,
-    migrate_config,
-    validate_config,
+    read_config_file,
 )
 from arc_llama.gguf_meta import (
     estimate_weight_vram_bytes,
@@ -96,16 +94,23 @@ def register_model_commands(
         is_flag=True,
         help="Stop even if a model is still answering a request.",
     )
+    @click.option(
+        "--server",
+        "server_url",
+        default=None,
+        help="Base URL of the running `arc-llama serve` (default: ARC_LLAMA_PORT, then the config).",
+    )
     @click.pass_context
-    def stop_models(ctx: click.Context, name: str | None, force: bool) -> None:
+    def stop_models(
+        ctx: click.Context, name: str | None, force: bool, server_url: str | None
+    ) -> None:
         """Unload NAME (or every model) from the running server so the GPU is free.
 
         The server itself keeps running; the next request loads a model again.
+        Ctrl+C in the window running `arc-llama serve` shuts the server down.
         """
-        from arc_llama.integration import client_host
-
         cfg = load_config(ctx.obj["config_path"])
-        base = f"http://{client_host(cfg.server.host)}:{cfg.server.port}"
+        base = local_server_url(cfg, server_url)
         path = f"/admin/stop/{name}" if name else "/admin/stop-all"
         headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
         try:
@@ -117,7 +122,7 @@ def register_model_commands(
             )
         except Exception:
             console.print(
-                f"[dim]No arc-llama server answered on port {cfg.server.port}, "
+                f"[dim]No arc-llama server answered at {base}, "
                 "so nothing is loaded. Nothing to stop.[/dim]"
             )
             return
@@ -156,8 +161,14 @@ def register_model_commands(
     # ===========================================================================
 
     @cli.command("list")
+    @click.option(
+        "--server",
+        "server_url",
+        default=None,
+        help="Base URL of the running `arc-llama serve` (default: ARC_LLAMA_PORT, then the config).",
+    )
     @click.pass_context
-    def list_models(ctx: click.Context) -> None:
+    def list_models(ctx: click.Context, server_url: str | None) -> None:
         """List registered models and which one is currently loaded."""
         cfg = load_config(ctx.obj["config_path"])
         if not cfg.models:
@@ -168,7 +179,7 @@ def register_model_commands(
 
         loaded: set[str] = set()
         status_connected = False
-        status_url = f"http://{cfg.server.host}:{cfg.server.port}/admin/status"
+        status_url = local_server_url(cfg, server_url) + "/admin/status"
         headers = {}
         if cfg.server.admin_token:
             headers["Authorization"] = f"Bearer {cfg.server.admin_token}"
@@ -239,9 +250,7 @@ def register_model_commands(
         cfg = Config()
         config_path: Path = ctx.obj["config_path"]
         if config_path.exists():
-            with config_path.open("rb") as stream:
-                raw = migrate_config(_toml_load(stream))
-            validate_config(raw)
+            raw = read_config_file(config_path)
             cfg = Config(
                 models=[ModelConfig(**_filter_fields(ModelConfig, m)) for m in raw.get("models", [])],
                 gpus=[GPUConfig(**_filter_fields(GPUConfig, g)) for g in raw.get("gpus", [])],
