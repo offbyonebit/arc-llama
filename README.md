@@ -1,6 +1,8 @@
 # Arc Llama
 
-![Arc Llama 1.2 trailer: service start drops from 66.8 to 6.1 seconds and a first model load from 21.0 to 10.8 seconds on an Arc Pro B60, a 27B model streams at 23.5 tokens per second with MTP drafting, arc-llama start picks the Arc card, a thinking budget caps how long a model thinks, and Arc Pro B50, B65 and B70 cards are recognised](https://raw.githubusercontent.com/offbyonebit/arc-llama/637b173adb8db3e38a6160112f8d923ff841eba2/docs/media/trailer-1.2.webp)
+[![Arc Llama 1.3 trailer: the chat model picker lists your models, model settings show whether a change fits in memory before you load, thinking turns on or off per chat, a follow-up message queues while a reply streams, Word, Excel and PowerPoint files drop into chat, a QR code opens Chat on your phone, and setup recipes cover Continue, Cline, Zed, SillyTavern, AnythingLLM and Jan](https://raw.githubusercontent.com/offbyonebit/arc-llama/322978a18b54d95a4820525c251121abd8e2007b/docs/media/trailer-1.3.webp)](https://github.com/offbyonebit/arc-llama/blob/322978a18b54d95a4820525c251121abd8e2007b/docs/media/trailer-1.3.mp4)
+
+<sub>Click for the version with sound. Music: "Dear Mr Super Computer" by HoliznaCC0, via [Free Music Archive](https://freemusicarchive.org/music/holiznacc0/power-pop/dear-mr-super-computer/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).</sub>
 
 > Run local LLMs on your Intel Arc GPU with one command.
 
@@ -230,7 +232,9 @@ curl http://127.0.0.1:11437/v1/chat/completions \
 
 ### Updating llama.cpp safely
 
-New portable installs default to llama.cpp **b12986**.
+New portable installs default to llama.cpp **b12986**. If you stay on oneAPI 2026.1 for SYCL, use `--runtime-version b12243`.
+Linux SYCL needs the oneAPI 2026.2 runtime: install the versioned 2026.2 packages beside 2026.1, then point `paths.oneapi_setvars` at its `setvars.sh` if your shell already sources 2026.1.
+Windows needs nothing extra; update the Arc driver to 32.0.101.8826 or newer if SYCL shows no device.
 `arc-llama runtime update` installs the newest llama.cpp release beside your
 current one and switches only after it passes two checks: its flags cover
 every recipe you have registered, and a canary launch of your smallest model
