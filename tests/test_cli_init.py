@@ -195,3 +195,52 @@ def test_workload_questions_skipped_when_not_asking(monkeypatch):
     _gather_workload_profile(cfg, None, "conversational", None, ask=False)
     assert cfg.workload.context_length == ""
     assert cfg.workload.style == "conversational"
+
+
+def test_plain_init_carries_on_after_install_runtime(monkeypatch, tmp_path, cli_runner):
+    """install-runtime on a fresh machine saves a config with only the runtime;
+    plain init (no --force) finishes setup from it and keeps that runtime."""
+    config_file = tmp_path / "config.toml"
+    runtime = tmp_path / "runtime" / "llama-server.exe"
+    runtime.parent.mkdir()
+    runtime.write_bytes(b"")
+    installed = Config()
+    installed.paths.llama_server = str(runtime)
+    installed.save(config_file)
+
+    fresh = _make_test_config(tmp_path)
+    monkeypatch.delenv("ARC_LLAMA_SERVER", raising=False)
+    monkeypatch.setattr("arc_llama.cli.shutil.which", lambda name: None)
+    monkeypatch.setattr("arc_llama.cli.detect_gpus", lambda: fresh.gpus)
+    seen: dict[str, object] = {}
+
+    def fake_init(gpus, llama_server_path):
+        seen["runtime"] = llama_server_path
+        return fresh
+
+    monkeypatch.setattr("arc_llama.cli.init_config_from_detection", fake_init)
+    monkeypatch.setattr("arc_llama.cli.detect_llama_server_backend", lambda path: None)
+    monkeypatch.setattr("arc_llama.cli._print_gpu_table", lambda gpus: None)
+
+    result = cli_runner.invoke(cli, ["--config", str(config_file), "init", "--no-scan"])
+
+    assert result.exit_code == 0, result.output
+    assert "Config already exists" not in result.output
+    assert seen["runtime"] == str(runtime.resolve())
+
+
+def test_plain_init_still_protects_a_set_up_config(monkeypatch, tmp_path, cli_runner):
+    config_file = tmp_path / "config.toml"
+    existing = _make_test_config(tmp_path)
+    existing.server.admin_token = "kept-token"  # loading writes a missing one
+    existing.save(config_file)
+    before = config_file.read_bytes()
+    monkeypatch.setattr(
+        "arc_llama.cli.detect_gpus", lambda: (_ for _ in ()).throw(AssertionError("no detection"))
+    )
+
+    result = cli_runner.invoke(cli, ["--config", str(config_file), "init", "--no-scan"])
+
+    assert result.exit_code == 1
+    assert "Config already exists" in result.output
+    assert config_file.read_bytes() == before

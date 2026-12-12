@@ -51,10 +51,11 @@ from arc_llama.cli_models import register_model_commands
 from arc_llama.cli_performance import register_performance_commands
 from arc_llama.cli_recipes import register_recipe_commands
 from arc_llama.cli_runtime import register_runtime_commands
-from arc_llama.cli_support import register_support_commands
+from arc_llama.cli_support import local_server_url, register_support_commands
 from arc_llama.cli_upstream import register_upstream_commands
 from arc_llama.config import (
     Config,
+    ConfigError,
     ModelConfig,
     default_config_path,
     init_config_from_detection,
@@ -192,6 +193,13 @@ class _WorkGroup(click.Group):
         if cmd_name in ("agent", "code", "agent-tui") and not _experimental_agent_enabled(ctx.meta.get("work_config_path")):
             return None
         return super().get_command(ctx, cmd_name)
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except ConfigError as exc:
+            # A broken config.toml gets one clear line, not a traceback.
+            raise click.ClickException(str(exc)) from exc
 
 
 @click.group(cls=_WorkGroup)
@@ -362,18 +370,21 @@ def init(
 ) -> None:
     """Detect GPUs and write a starter config; auto-register any GGUFs found."""
     config_path: Path = ctx.obj["config_path"]
-    if config_path.exists() and not force:
-        console.print(f"[yellow]Config already exists at {config_path}[/yellow]")
-        console.print("Use --force to overwrite, or edit it directly.")
-        sys.exit(1)
     previous: Config | None = None
     if config_path.exists():
-        # --force rewrites the config, but the runtime install-runtime saved
-        # and the workload answers are still the user's choices: keep them.
+        # A rewrite keeps the runtime install-runtime saved and the workload
+        # answers: they are still the user's choices.
         try:
             previous = load_config(config_path)
         except Exception:
             previous = None
+    # install-runtime on a fresh machine saves a config with no GPUs or models;
+    # that is not a setup to protect, so plain init carries on from it.
+    initialized = previous is None or bool(previous.gpus or previous.models)
+    if config_path.exists() and initialized and not force:
+        console.print(f"[yellow]Config already exists at {config_path}[/yellow]")
+        console.print("Use --force to overwrite, or edit it directly.")
+        sys.exit(1)
     gpus = detect_gpus()
     if not gpus:
         if _IS_WINDOWS:
@@ -1379,8 +1390,7 @@ def _prepare_lan(cfg: Config, port: int, assume_yes: bool) -> None:
 def _server_url_from(ctx: click.Context, server_url: str | None) -> str:
     if server_url:
         return server_url.rstrip("/")
-    cfg = load_config(ctx.obj["config_path"])
-    return f"http://{cfg.server.host}:{cfg.server.port}"
+    return local_server_url(load_config(ctx.obj["config_path"]))
 
 
 def _emit_recipe_submission(ctx: click.Context, cfg: Any, report: Any) -> None:
@@ -1651,9 +1661,7 @@ def arcllama_main(
 @click.pass_context
 def tui_cmd(ctx: click.Context, server_url: str | None) -> None:
     """Launch the terminal UI against a running `arc-llama serve`."""
-    if server_url is None:
-        cfg = load_config(ctx.obj["config_path"])
-        server_url = f"http://{cfg.server.host}:{cfg.server.port}"
+    server_url = _server_url_from(ctx, server_url)
     try:
         from arc_llama.tui import run_tui
     except SystemExit as e:
@@ -1666,7 +1674,12 @@ def tui_cmd(ctx: click.Context, server_url: str | None) -> None:
 def _experimental_agent_enabled(config: Config | Path | None = None) -> bool:
     from arc_llama.agent.harness import experimental_enabled
 
-    return experimental_enabled(config if isinstance(config, Config) else load_config(config))
+    if not isinstance(config, Config):
+        try:
+            config = load_config(config)
+        except ConfigError:
+            return False  # the command itself reports the broken config
+    return experimental_enabled(config)
 
 
 def main() -> None:

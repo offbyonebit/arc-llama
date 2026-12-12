@@ -56,10 +56,12 @@ if sys.version_info >= (3, 11):
     import tomllib  # noqa: F401
 
     _toml_load = tomllib.load  # type: ignore[attr-defined]
+    _toml_loads = tomllib.loads  # type: ignore[attr-defined]
 else:
     import tomli  # type: ignore[import-not-found]
 
     _toml_load = tomli.load
+    _toml_loads = tomli.loads
 
 from arc_llama.arch import Arch, Backend
 from arc_llama.recipes import KVCacheType, LaunchRecipe
@@ -640,7 +642,7 @@ class Config:
             try:
                 # Read under the same lock as the replace, including edits made
                 # since load_config. A malformed file must not be overwritten.
-                doc = tomlkit.parse(path.read_text(encoding="utf-8")) if path.exists() else tomlkit.document()
+                doc = tomlkit.parse(path.read_text(encoding="utf-8-sig")) if path.exists() else tomlkit.document()
                 _update_toml(doc, self.to_toml_dict())
                 with open(tmp, "w", encoding="utf-8", newline="") as f:
                     tomlkit.dump(doc, f)
@@ -978,16 +980,40 @@ def _resolve_admin_token(cfg: Config, path: Path, *, persist: bool) -> None:
     )
 
 
+class ConfigError(ValueError):
+    """config.toml exists but can't be read; the message says how to fix it."""
+
+
+def read_config_file(path: Path) -> dict[str, Any]:
+    """Parse, migrate and check config.toml, tolerating a UTF-8 BOM.
+
+    Windows editors (Notepad, PowerShell's Set-Content) often save UTF-8 with
+    a byte-order mark, which TOML parsers reject as a stray character.
+    """
+    try:
+        raw = _toml_loads(path.read_bytes().decode("utf-8-sig"))
+        raw = migrate_config(raw)
+        validate_config(raw)
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            f"Config at {path} isn't UTF-8 text ({exc.reason}). Save it as UTF-8, "
+            "or delete it and run `arc-llama init`."
+        ) from exc
+    except ValueError as exc:
+        raise ConfigError(
+            f"Config at {path} is broken: {exc}. Fix that line, or delete the file "
+            "and run `arc-llama init`."
+        ) from exc
+    return raw
+
+
 def load_config(path: Path | None = None) -> Config:
     path = path or default_config_path()
     if not path.exists():
         cfg = Config()
         _resolve_admin_token(cfg, path, persist=False)
         return cfg
-    with open(path, "rb") as f:
-        raw = _toml_load(f)
-    raw = migrate_config(raw)
-    validate_config(raw)
+    raw = read_config_file(path)
     unknown = _unknown_keys(raw)
     top = _filter_fields(Config, raw)
     cfg = Config(
