@@ -231,7 +231,9 @@ def test_plain_init_carries_on_after_install_runtime(monkeypatch, tmp_path, cli_
 
 def test_plain_init_still_protects_a_set_up_config(monkeypatch, tmp_path, cli_runner):
     config_file = tmp_path / "config.toml"
-    _make_test_config(tmp_path).save(config_file)
+    existing = _make_test_config(tmp_path)
+    existing.server.admin_token = "kept-token"  # loading writes a missing one
+    existing.save(config_file)
     before = config_file.read_bytes()
     monkeypatch.setattr(
         "arc_llama.cli.detect_gpus", lambda: (_ for _ in ()).throw(AssertionError("no detection"))
