@@ -1,8 +1,8 @@
-"""Login startup runs arc-llama under pythonw.exe, which has no console.
+"""Windows llama-server children run in their own hidden console.
 
-Children started from there get a visible console of their own unless
-CREATE_NO_WINDOW is set (closing it kills the model), and CTRL_BREAK can't
-reach them, so a stop must go straight to taskkill instead of sitting out
+That keeps a stray window from killing the model, and lets stop send Ctrl+C
+to just that child so llama-server shuts down on its own. If Ctrl+C can't be
+sent, or the exit gets stuck, stop goes to taskkill instead of sitting out
 the whole drain. These run on any OS by faking the Windows pieces.
 """
 from __future__ import annotations
@@ -36,8 +36,7 @@ def _server():
     return LlamaServer(plan)
 
 
-def _start_flags(monkeypatch, tmp_path, has_console):
-    monkeypatch.setattr(launcher_mod, "_has_console", lambda: has_console)
+def _start_flags(monkeypatch, tmp_path):
     srv = _server()
     seen = {}
 
@@ -60,15 +59,12 @@ def _start_flags(monkeypatch, tmp_path, has_console):
     return seen["creationflags"]
 
 
-def test_no_console_parent_hides_child_console(win, tmp_path):
-    assert _start_flags(win, tmp_path, has_console=False) == NEW_GROUP | NO_WINDOW
+def test_child_gets_its_own_hidden_console_and_keeps_ctrl_c(win, tmp_path):
+    # No new process group: that would switch Ctrl+C off in llama-server.
+    assert _start_flags(win, tmp_path) == NO_WINDOW
 
 
-def test_console_parent_keeps_shared_console_for_ctrl_break(win, tmp_path):
-    assert _start_flags(win, tmp_path, has_console=True) == NEW_GROUP
-
-
-def _stop(monkeypatch, *, break_fails, drain=30.0):
+def _stop(monkeypatch, *, ctrl_c_ok, exits_on_ctrl_c=False, drain=30.0):
     calls = []
 
     class FakeProc:
@@ -78,11 +74,6 @@ def _stop(monkeypatch, *, break_fails, drain=30.0):
         def poll(self):
             return 0 if self.dead else None
 
-        def send_signal(self, sig):
-            calls.append(("signal", sig))
-            if break_fails:
-                raise OSError(6, "The handle is invalid")
-
         def wait(self, timeout):
             calls.append(("wait", timeout))
             if not self.dead:
@@ -90,20 +81,33 @@ def _stop(monkeypatch, *, break_fails, drain=30.0):
 
     proc = FakeProc()
 
+    def fake_ctrl_c(pid):
+        calls.append(("ctrl_c", pid))
+        if ctrl_c_ok and exits_on_ctrl_c:
+            proc.dead = True
+        return ctrl_c_ok
+
     def fake_run(cmd, **kwargs):
         calls.append(("run", cmd, kwargs.get("creationflags")))
         proc.dead = True
         return subprocess.CompletedProcess(cmd, 0)
 
     srv = _server()
+    monkeypatch.setattr(launcher_mod, "_send_ctrl_c", fake_ctrl_c)
     monkeypatch.setattr(subprocess, "run", fake_run)
     srv.process = proc
     srv.stop(drain_seconds=drain)
     return calls
 
 
-def test_failed_ctrl_break_skips_the_drain_and_hides_taskkill(win):
-    calls = _stop(win, break_fails=True, drain=30.0)
+def test_clean_ctrl_c_exit_needs_no_taskkill(win):
+    calls = _stop(win, ctrl_c_ok=True, exits_on_ctrl_c=True)
+    assert calls[0] == ("ctrl_c", 4242)
+    assert not [c for c in calls if c[0] == "run"], calls
+
+
+def test_failed_ctrl_c_skips_the_wait_and_hides_taskkill(win):
+    calls = _stop(win, ctrl_c_ok=False, drain=30.0)
     waits = [c for c in calls if c[0] == "wait"]
     assert waits[0] == ("wait", 0), calls
     runs = [c for c in calls if c[0] == "run"]
@@ -111,14 +115,30 @@ def test_failed_ctrl_break_skips_the_drain_and_hides_taskkill(win):
     assert runs[0][2] == NO_WINDOW
 
 
-def test_delivered_ctrl_break_still_gets_the_full_drain(win):
-    calls = _stop(win, break_fails=False, drain=30.0)
-    assert ("wait", 30.0) in calls, calls
+def test_stuck_shutdown_waits_short_not_the_full_grace(win):
+    # Dec 12: a 60 s wait on a stuck exit made `arc-llama stop` give up.
+    calls = _stop(win, ctrl_c_ok=True, drain=60.0)
+    assert ("wait", launcher_mod.WINDOWS_EXIT_WAIT_SECONDS) in calls, calls
+    assert [c for c in calls if c[0] == "run"], calls
 
 
-def test_has_console_defaults_true_off_windows(monkeypatch):
-    # No ctypes.windll on Linux/macOS: never add CREATE_NO_WINDOW there.
-    import ctypes
+def test_ctrl_c_helper_runs_detached_and_reports_failure(monkeypatch):
+    seen = {}
 
-    monkeypatch.delattr(ctypes, "windll", raising=False)
-    assert launcher_mod._has_console() is True
+    def fake_run(cmd, **kwargs):
+        seen.update(kwargs, cmd=cmd)
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(subprocess, "DETACHED_PROCESS", 0x8, raising=False)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert launcher_mod._send_ctrl_c(4242) is False
+    assert seen["cmd"][-1] == "4242"
+    assert seen["creationflags"] == 0x8
+
+
+def test_ctrl_c_helper_survives_a_missing_python(monkeypatch):
+    def boom(cmd, **kwargs):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert launcher_mod._send_ctrl_c(4242) is False

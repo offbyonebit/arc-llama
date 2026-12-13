@@ -768,12 +768,10 @@ class TestLogHandling:
 
 
 class TestWindowsLifecycle:
-    def test_start_uses_create_new_process_group(self, monkeypatch, tmp_path):
+    def test_start_uses_hidden_console_without_new_group(self, monkeypatch, tmp_path):
         from arc_llama import launcher as launcher_mod
 
         monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
-        # Pin a console parent: a CI runner without one would add CREATE_NO_WINDOW.
-        monkeypatch.setattr(launcher_mod, "_has_console", lambda: True)
         plan = build_plan(
             Config(paths=type("P", (), {"llama_server": "/bin/llama-server"})()),
             ModelConfig(name="m", path="/m.gguf", port=18080, gpu_pci_slot="00:00.0"),
@@ -799,7 +797,7 @@ class TestWindowsLifecycle:
         try:
             srv.start(log_dir=log_dir)
             assert called["kwargs"]["creationflags"] == getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                subprocess, "CREATE_NO_WINDOW", 0
             )
             assert "preexec_fn" not in called["kwargs"]
         finally:
@@ -808,7 +806,7 @@ class TestWindowsLifecycle:
             srv.process = None
             srv.stop()
 
-    def test_stop_sends_ctrl_break_then_force_kills_tree_on_timeout(self, monkeypatch):
+    def test_stop_sends_ctrl_c_then_force_kills_tree_on_timeout(self, monkeypatch):
         from arc_llama import launcher as launcher_mod
 
         monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
@@ -825,9 +823,6 @@ class TestWindowsLifecycle:
 
             def poll(self):
                 return None
-
-            def send_signal(self, sig):
-                calls.append(("send_signal", sig))
 
             def wait(self, timeout):
                 if not any(c[0] == "taskkill" for c in calls):
@@ -838,13 +833,14 @@ class TestWindowsLifecycle:
             return subprocess.CompletedProcess(cmd, 0)
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
+        monkeypatch.setattr(launcher_mod, "_send_ctrl_c", lambda pid: calls.append(("ctrl_c", pid)) or True)
         srv.process = FakeProc()
         srv.stop(drain_seconds=0.1)
-        assert calls[0] == ("send_signal", launcher_mod._CTRL_BREAK_EVENT)
+        assert calls[0] == ("ctrl_c", 12345)
         assert calls[1][0] == "taskkill"
         assert calls[1][1] == ["taskkill", "/F", "/T", "/PID", "12345"]
 
-    def test_stop_skips_force_kill_when_ctrl_break_succeeds(self, monkeypatch):
+    def test_stop_skips_force_kill_when_ctrl_c_succeeds(self, monkeypatch):
         from arc_llama import launcher as launcher_mod
 
         monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
@@ -862,9 +858,6 @@ class TestWindowsLifecycle:
             def poll(self):
                 return None
 
-            def send_signal(self, sig):
-                calls.append(("send_signal", sig))
-
             def wait(self, timeout):
                 return None
 
@@ -873,9 +866,10 @@ class TestWindowsLifecycle:
             return subprocess.CompletedProcess(cmd, 0)
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
+        monkeypatch.setattr(launcher_mod, "_send_ctrl_c", lambda pid: calls.append(("ctrl_c", pid)) or True)
         srv.process = FakeProc()
         srv.stop(drain_seconds=0.1)
-        assert calls == [("send_signal", launcher_mod._CTRL_BREAK_EVENT)]
+        assert calls == [("ctrl_c", 12345)]
 
 
 class TestBuildPlanFlashAttn:
