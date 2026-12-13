@@ -847,6 +847,12 @@ class LlamaServer:
             # can send Ctrl+C to just this child (see _send_ctrl_c). No new
             # process group, because that turns Ctrl+C off in the child.
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # Children inherit "ignore Ctrl+C" from us (set by `start /b` or a
+            # new process group). Clear it so the child takes stop's Ctrl+C.
+            try:
+                ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # type: ignore[attr-defined]
+            except (AttributeError, OSError):
+                pass
         else:
             popen_kwargs["preexec_fn"] = _preexec_isolate_and_pdeathsig
         try:

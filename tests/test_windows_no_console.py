@@ -36,7 +36,7 @@ def _server():
     return LlamaServer(plan)
 
 
-def _start_flags(monkeypatch, tmp_path):
+def _start_flags(monkeypatch, tmp_path, order=None):
     srv = _server()
     seen = {}
 
@@ -48,6 +48,8 @@ def _start_flags(monkeypatch, tmp_path):
 
     def fake_popen(*args, **kwargs):
         seen.update(kwargs)
+        if order is not None:
+            order.append(("popen",))
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
@@ -61,6 +63,30 @@ def _start_flags(monkeypatch, tmp_path):
 
 def test_child_gets_its_own_hidden_console_and_keeps_ctrl_c(win, tmp_path):
     # No new process group: that would switch Ctrl+C off in llama-server.
+    assert _start_flags(win, tmp_path) == NO_WINDOW
+
+
+def test_start_turns_ctrl_c_back_on_before_the_child_inherits_it(win, tmp_path):
+    # Dec 13 Windows check: a router started with Ctrl+C ignored passed that
+    # to llama-server, so every stop waited out the timeout and taskkill.
+    import ctypes
+
+    order = []
+
+    class Kernel32:
+        def SetConsoleCtrlHandler(self, handler, add):  # noqa: N802 - Win32 name
+            order.append(("ctrl_handler", handler, add))
+            return 1
+
+    win.setattr(ctypes, "windll", type("W", (), {"kernel32": Kernel32()})(), raising=False)
+    _start_flags(win, tmp_path, order)
+    assert order == [("ctrl_handler", None, False), ("popen",)]
+
+
+def test_start_without_windll_still_launches(win, tmp_path):
+    import ctypes
+
+    win.delattr(ctypes, "windll", raising=False)
     assert _start_flags(win, tmp_path) == NO_WINDOW
 
 
