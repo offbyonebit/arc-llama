@@ -148,7 +148,7 @@ curl http://127.0.0.1:11437/v1/chat/completions \
 
 New portable installs default to llama.cpp **b12986**. If you stay on oneAPI 2026.1 for SYCL, use `--runtime-version b12243`.
 Linux SYCL needs the oneAPI 2026.2 runtime: install the versioned 2026.2 packages beside 2026.1, then point `paths.oneapi_setvars` at its `setvars.sh` if your shell already sources 2026.1.
-Windows needs nothing extra; update the Arc driver to 32.0.101.8826 or newer if SYCL shows no device.
+Windows needs nothing extra beyond a current Arc driver: 32.0.101.8860 or newer (Arc Pro driver: 32.0.101.8976 or newer). Older drivers often still work, but update first if SYCL shows no device.
 `arc-llama runtime update` installs the newest llama.cpp release beside your
 current one and switches only after it passes two checks: its flags cover
 every recipe you have registered, and a canary launch of your smallest model
@@ -171,6 +171,35 @@ roll back another build. The admin endpoints require the configured admin token.
 
 Stop `arc-llama serve` first if it has a model loaded; the canary respects the
 single-resident GPU lock.
+
+### Builds Arc Llama won't install
+
+Arc Llama carries a short list of llama.cpp builds that are known to break on
+Arc. It won't download one, and `arc-llama doctor` warns if you already run one.
+Right now the list is:
+
+- **Windows SYCL b13039 and newer.** MoE models such as Ornith and Qwen 35B-A3B
+  crash while they warm up ([llama.cpp #34214](https://github.com/ggml-org/llama.cpp/issues/34214),
+  reported on an Arc B580, no fix yet). Arc Llama blocks these builds on every
+  Arc card to be safe. Until it's fixed, `arc-llama runtime update` and
+  `--runtime-version latest` on Windows SYCL stop with an error instead of
+  installing one, and your current runtime stays as it is. The pinned default
+  build, Vulkan and Linux aren't affected.
+- **Windows SYCL b12244 to b12299.** These ran on the CPU without saying so.
+
+To try a blocked build anyway, add `--allow-known-bad` to `runtime update`:
+
+```bash
+arc-llama runtime update --backend sycl --allow-known-bad
+```
+
+It still has to pass the flag check and the canary before it switches, and
+`arc-llama runtime rollback` undoes it. The canary uses your smallest model, so
+a pass doesn't prove MoE models load. `install-runtime` has no override.
+
+The list ships inside Arc Llama and is never fetched online. Once llama.cpp
+fixes the crash, a later Arc Llama release lifts the block: run
+`pip install -U arc-llama`, then `arc-llama runtime update`.
 
 ## Thinking models
 
