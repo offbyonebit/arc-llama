@@ -25,6 +25,8 @@ log = logging.getLogger("arc_llama.api_keys")
 
 KEY_PREFIX = "arc_"
 FILE_NAME = "api-keys.json"
+QR_FILE_NAME = "qr-login-key"
+QR_KEY_NAME = "qr"
 _FLUSH_INTERVAL_SECONDS = 30.0
 
 
@@ -167,6 +169,30 @@ class ApiKeyStore:
                 return False
             self._save_locked()
             return True
+
+    def qr_key(self) -> str:
+        """Plaintext of the key the System tab QR carries, kept 0600 beside the hashes.
+
+        Minted once and reused across restarts. Revoking it logs those phones
+        out; the next QR then mints a fresh one.
+        """
+        path = self.path.with_name(QR_FILE_NAME)
+        try:
+            saved = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            saved = ""
+        with self._lock:
+            self._refresh_locked()
+            if saved and any(k.sha256 == _digest(saved) for k in self._keys.values()):
+                return saved
+            stale = [k.id for k in self._keys.values() if k.name == QR_KEY_NAME]
+        for key_id in stale:
+            self.revoke(key_id)
+        _key, plaintext = self.create(QR_KEY_NAME)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(plaintext + "\n")
+        return plaintext
 
     def verify(self, presented: str) -> ApiKey | None:
         """Return the matching key and record its use, or None."""

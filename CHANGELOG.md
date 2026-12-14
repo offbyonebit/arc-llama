@@ -13,7 +13,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Chat: a Think toggle per chat, follow-up messages queued while a reply streams (sent in order),
   .docx, .xlsx and .pptx attachments, pasted images, history search, rename, copy reply, Markdown
   export and read-aloud with on-device browser voices.
-- Chat from a phone on your network: the dashboard shows local addresses with a QR code.
+- Chat from a phone on your network: the dashboard shows local addresses with a QR code, and
+  once API keys are on, one scan signs the phone in so nobody types the key.
 - Qwen4 GGUFs such as Qwen4-35B-A3B load on the new pinned llama.cpp b12986.
 - The daily update check is off unless you turn it on.
 - `arc-llama import --from ollama|lmstudio` registers existing GGUFs without copying them.

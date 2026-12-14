@@ -186,7 +186,7 @@ export async function testPhoneNetworkAndManifest({ page, origin }) {
     };
   });
   payload = { enabled: true, hint: 'Connect your phone to this LAN or Tailscale.',
-    admin_token: 'never-render-this-key', addresses: [
+    admin_token: 'never-render-this-key', login_key: 'arc_qr-login', addresses: [
       { url: 'http://192.168.1.8:11437/chat', kind: 'lan', interface: 'Ethernet' },
       { url: 'http://100.101.102.103:11437/chat', kind: 'tailscale', interface: 'Tailscale' },
       { url: 'http://192.168.1.8:11437/chat?api_key=never-render-this-key', kind: 'lan' },
@@ -195,9 +195,11 @@ export async function testPhoneNetworkAndManifest({ page, origin }) {
   await page.locator('.network-qr svg').nth(1).waitFor();
   const links = await page.locator('.network-address a').evaluateAll(nodes => nodes.map(n => n.href));
   const inputs = await page.evaluate(() => window.qrInputs);
-  if (JSON.stringify(links) !== JSON.stringify(inputs) || inputs.length !== 2) throw new Error('QR input differed from clean address');
-  if (inputs.some(value => value.includes('?') || value.includes('key'))) throw new Error('QR contains credentials');
-  if ((await page.locator('body').innerText()).includes('never-render-this-key')) throw new Error('Network panel rendered a key');
+  if (JSON.stringify(links.map(link => `${link}#key=arc_qr-login`)) !== JSON.stringify(inputs) || inputs.length !== 2) throw new Error('QR input was not the clean address plus the login key');
+  if (inputs.some(value => value.includes('?') || value.includes('never-render'))) throw new Error('QR contains the admin token');
+  if (links.some(value => value.includes('key'))) throw new Error('Visible link carries the login key');
+  const text = await page.locator('body').innerText();
+  if (text.includes('never-render-this-key') || text.includes('arc_qr-login')) throw new Error('Network panel rendered a key');
   if (!headers.every(value => value === 'Bearer browser-test-token')) throw new Error('Network request happened before token initialization');
   const manifest = await page.evaluate(async () => {
     const link = document.querySelector('link[rel="manifest"]');
@@ -207,6 +209,8 @@ export async function testPhoneNetworkAndManifest({ page, origin }) {
   if (!manifest.type.includes('application/manifest+json') || manifest.body.start_url !== '/chat' || manifest.body.display !== 'standalone') throw new Error('App manifest missing/wrong');
   await page.setViewportSize({width:390,height:844});
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Phone panel overflowed');
-  await page.goto(`${origin}/chat`);
+  await page.goto(`${origin}/chat#key=arc_qr-login`);
+  await page.waitForFunction(() => location.hash === '');
+  if (await page.evaluate(() => localStorage.getItem('arc-llama-api-key')) !== 'arc_qr-login') throw new Error('Scanned QR key was not kept');
   if (await page.locator('link[rel="manifest"]').count() !== 1 || await page.locator('link[rel="apple-touch-icon"]').count() !== 1) throw new Error('Chat lacks install metadata');
 }

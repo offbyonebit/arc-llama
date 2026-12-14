@@ -674,3 +674,22 @@ export async function testChatSingleReplyLifecycle({page,origin}) {
     if(requests.length!==2 || requests[1].messages.filter(m=>m.role==='user').length!==2)throw new Error('duplicate generation or user turn');
   } finally {releaseLoad();releaseReply();}
 }
+
+// A phone signed in with an API key has no admin token: it chats with a model
+// already loaded without calling /admin/load, and an unloaded one points at the PC.
+export async function testPhoneChatWithoutAdmin({ page, origin }) {
+  const loads = [];
+  const adminOnly = route => route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ detail: "Admin token required" }) });
+  await page.route("**/admin/session-token", route => route.fulfill({ status: 403, contentType: "application/json", body: "{}" }));
+  await page.route("**/admin/status", adminOnly);
+  await page.route("**/admin/load/**", route => { loads.push(route.request().url()); return adminOnly(route); });
+  await openChat(page, origin);
+  await page.fill("#message-input", "hi from the phone");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelector("#chat-log .message.assistant .content")?.textContent.includes("Hello from arc-llama"), null, { timeout: 5000 });
+  await openChat(page, origin, { model: "gemma" });
+  await page.fill("#message-input", "and this one");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelector(".message.error .content")?.textContent.includes("gemma is not loaded"), null, { timeout: 5000 });
+  if (loads.length) throw new Error(`phone called the admin load route: ${loads.join(", ")}`);
+}
