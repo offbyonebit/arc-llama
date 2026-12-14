@@ -872,11 +872,27 @@ class TestWindowsLifecycle:
         assert calls == [("ctrl_c", 12345)]
 
 
+def test_build_plan_probe_uses_configured_oneapi_setvars(monkeypatch):
+    # The serve-start probe must source the configured setvars, as the launch does, or SYCL b12395+ exits 127.
+    from arc_llama.server_caps import ServerCaps
+
+    seen = []
+    monkeypatch.setattr(
+        "arc_llama.launcher.probe_server_caps", lambda path, **kw: seen.append(kw) or ServerCaps(probed=True)
+    )
+    cfg = Config()
+    cfg.paths.llama_server = "/bin/llama-server"
+    cfg.paths.oneapi_setvars = "/opt/oneapi-2026.2/setvars.sh"
+    model = ModelConfig(name="m", path="/m.gguf", port=18080, gpu_pci_slot="00:00.0")
+    build_plan(cfg, model, GPUConfig(pci_slot="00:00.0", sycl_index=0, arch="battlemage"))
+    assert seen == [{"env": None, "oneapi_setvars": "/opt/oneapi-2026.2/setvars.sh"}]
+
+
 class TestBuildPlanFlashAttn:
     def _plan(self, recipe, caps, monkeypatch):
         from arc_llama.server_caps import ServerCaps
 
-        monkeypatch.setattr("arc_llama.launcher.probe_server_caps", lambda path: ServerCaps(**caps))
+        monkeypatch.setattr("arc_llama.launcher.probe_server_caps", lambda path, **_kw: ServerCaps(**caps))
         cfg = Config(paths=type("P", (), {"llama_server": "/bin/llama-server"})())
         model = ModelConfig(
             name="m",

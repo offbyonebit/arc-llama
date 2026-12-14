@@ -132,6 +132,21 @@ def test_missing_capability_rejects_before_canary(tmp_path) -> None:
     assert "--mmproj" in result.problems[0]
 
 
+def test_default_probe_uses_configured_oneapi_setvars(tmp_path, monkeypatch) -> None:
+    # A SYCL build on oneAPI 2026.2 only runs with the configured setvars; the 1.2 -> 1.3 upgrade probed without it.
+    cfg = _cfg(tmp_path)
+    cfg.paths.oneapi_setvars = "/opt/oneapi-2026.2/setvars.sh"
+    seen = []
+    monkeypatch.setattr(
+        "arc_llama.runtime_update.probe_server_caps",
+        lambda binary, **kw: seen.append((binary, kw)) or FULL_CAPS,
+    )
+    new = tmp_path / "new" / "llama-server"
+    result = update_runtime(cfg, tmp_path / "config.toml", installer=_installer(new), canary=False, dry_run=True)
+    assert seen == [(str(new), {"oneapi_setvars": "/opt/oneapi-2026.2/setvars.sh"})]
+    assert result.problems == []
+
+
 def test_same_binary_is_up_to_date(tmp_path) -> None:
     cfg = _cfg(tmp_path)
     result = update_runtime(

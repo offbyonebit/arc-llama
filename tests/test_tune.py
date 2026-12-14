@@ -367,7 +367,7 @@ async def test_probe_server_caps_does_not_block_event_loop(cfg, monkeypatch):
 
     probe_start = probe_end = None
 
-    def slow_probe(path):
+    def slow_probe(path, **_kw):
         nonlocal probe_start, probe_end
         probe_start = time.monotonic()
         time.sleep(0.25)
@@ -673,7 +673,7 @@ class TestBaselineErrorGuard:
         )
         monkeypatch.setattr(
             "arc_llama.server_caps.probe_server_caps",
-            lambda path: type(
+            lambda path, **_kw: type(
                 "C", (), {"supports_flash_attn": True, "flash_attn_takes_value": True}
             )(),
         )
@@ -723,7 +723,7 @@ class TestOverrideTensorViability:
         )
         monkeypatch.setattr(
             "arc_llama.server_caps.probe_server_caps",
-            lambda path: type(
+            lambda path, **_kw: type(
                 "C", (), {"supports_flash_attn": False, "flash_attn_takes_value": True}
             )(),
         )

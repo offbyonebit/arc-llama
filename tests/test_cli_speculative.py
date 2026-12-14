@@ -58,7 +58,7 @@ def test_speculative_auto_rolls_back_when_draft_is_slower(tmp_path, monkeypatch)
     monkeypatch.setattr("arc_llama.cli.load_config", lambda _path: cfg)
     monkeypatch.setattr(
         "arc_llama.server_caps.probe_server_caps",
-        lambda _path: ServerCaps(
+        lambda _path, **_kw: ServerCaps(
             probed=True,
             supports_speculative=True,
             supports_draft_model=True,

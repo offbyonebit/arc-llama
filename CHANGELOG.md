@@ -52,6 +52,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Config saves keep your TOML comments.
 
 ### Fixed
+- Linux: `arc-llama runtime update` from b12243 to b12986 no longer refuses the new build with
+  "--help did not run". Its flag check, and the one at serve start, now use `paths.oneapi_setvars`.
 - `/chat?model=` preselects the model, and the LAN QR code no longer offers WSL, Hyper-V or
   Docker addresses.
 - A bad YaRN setting in one model's recipe skips that setting instead of stopping the app.

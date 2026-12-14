@@ -294,7 +294,7 @@ def update_runtime(
     allow_known_bad: bool = False,
     installer: Installer | None = None,
     canary_runner: Canary | None = None,
-    caps_probe: Callable[[str], ServerCaps] = probe_server_caps,
+    caps_probe: Callable[[str], ServerCaps] | None = None,
 ) -> UpdateResult:
     """Install a candidate runtime beside the current one and switch if it passes."""
     from arc_llama.known_bad_runtimes import known_bad_reason
@@ -330,7 +330,12 @@ def update_runtime(
         result.status = "up_to_date"
         return result
 
-    result.problems = capability_problems(caps_probe(str(candidate)), cfg)
+    if caps_probe is None:
+        # Probe the way launches run it: with the configured setvars, or a SYCL build on 2026.2 exits 127.
+        caps = probe_server_caps(str(candidate), oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None))
+    else:
+        caps = caps_probe(str(candidate))
+    result.problems = capability_problems(caps, cfg)
     if result.problems:
         return result
 
