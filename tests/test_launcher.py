@@ -60,6 +60,25 @@ class TestBuildEnv:
         assert env["SYCL_CACHE_PERSISTENT"] == "0"
         assert env["ZES_ENABLE_SYSMAN"] == "1"
 
+    @pytest.mark.parametrize("windows,inherited,expected", [
+        (True, {}, "0"),
+        (True, {"GGML_SYCL_BMG_VRAM_CHECK": "1"}, "1"),
+        (False, {}, None),
+    ])
+    def test_bmg_vram_check_off_on_windows_only(
+        self, monkeypatch: pytest.MonkeyPatch, windows: bool, inherited: dict[str, str], expected: str | None
+    ):
+        """b12986 reads 0 MiB free on Windows and refuses every model buffer."""
+        monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin", **inherited})
+        monkeypatch.setattr("arc_llama.launcher._IS_WINDOWS", windows)
+        monkeypatch.setattr("arc_llama.launcher.oneapi_runtime_env_needed", lambda: False)
+        from arc_llama.arch import profile_for
+
+        profile = profile_for(Arch.BATTLEMAGE)
+        assert build_env(profile, _gpu()).get("GGML_SYCL_BMG_VRAM_CHECK") == expected
+        if not inherited:
+            assert "GGML_SYCL_BMG_VRAM_CHECK" not in build_env(profile, _gpu(backend=Backend.VULKAN))
+
     def test_vulkan_uses_visible_devices(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
         from arc_llama.arch import profile_for
