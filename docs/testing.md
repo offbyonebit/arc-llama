@@ -189,8 +189,9 @@ explicit fallbacks, validation, deadlines, and lease cleanup. Browser cases in
 model-change races, and download destination/retry persistence.
 
 The published-wheel workflow runs on published releases, weekly, or manually.
-Release runs install the GitHub release wheel; scheduled/manual runs install the
-latest PyPI wheel. Its Python 3.12+ helper `scripts/published_smoke.py` downloads a
+Release runs install the GitHub release wheel, or the exact tagged version from PyPI
+when the release has no wheel attached; scheduled/manual runs install the latest
+PyPI wheel. Its Python 3.12+ helper `scripts/published_smoke.py` downloads a
 checksum-pinned llama.cpp b11381 CPU runtime and Qwen2.5 0.5B Q4_K_M model, creates
 isolated config/state, and verifies real JSON/SSE inference plus installed HTML
 script/style references. It never allocates GPU layers. This validates package
