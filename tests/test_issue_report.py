@@ -60,15 +60,15 @@ def test_redact_removes_tokens_and_home(monkeypatch):
 def test_redact_removes_windows_home_in_every_spelling(monkeypatch):
     from pathlib import PureWindowsPath
 
-    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: PureWindowsPath("C:/Users/Sam")))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: PureWindowsPath("C:/Users/Jdoe")))
     monkeypatch.setattr(sys, "platform", "win32")
     text = (
-        "loading c:\\users\\sam\\models\\x.gguf\n"
-        "config C:/Users/Sam/AppData/arc.toml\n"
-        "No such file: 'C:\\\\Users\\\\Sam\\\\models\\\\y.gguf'"
+        "loading c:\\users\\jdoe\\models\\x.gguf\n"
+        "config C:/Users/Jdoe/AppData/arc.toml\n"
+        "No such file: 'C:\\\\Users\\\\Jdoe\\\\models\\\\y.gguf'"
     )
     out = redact(text)
-    assert "sam" not in out.lower()
+    assert "jdoe" not in out.lower()
     assert out.count("$HOME") == 3
 
 
