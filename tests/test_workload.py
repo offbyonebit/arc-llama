@@ -379,7 +379,7 @@ def _stub_init(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cfg: Config) -> 
     )
     monkeypatch.setattr(
         "arc_llama.cli._resolve_llama_server",
-        lambda explicit: str(tmp_path / "no-such-llama-server"),
+        lambda explicit, previous=None: str(tmp_path / "no-such-llama-server"),
     )
     monkeypatch.setattr("arc_llama.cli._print_gpu_table", lambda gpus: None)
     return config_file

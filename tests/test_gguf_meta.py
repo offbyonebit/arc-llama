@@ -19,6 +19,7 @@ from arc_llama.gguf_meta import (
     expert_count,
     expert_tensor_bytes_by_layer,
     gguf,
+    gguf_weight_bytes,
     has_mtp_heads,
     is_hybrid_ssm,
     is_moe,
@@ -27,11 +28,13 @@ from arc_llama.gguf_meta import (
     max_layer_kv_bytes_f16_per_token,
     mtp_draft_kv_bytes,
     mtp_info,
+    override_tensor_saved_bytes,
     read_gguf_meta,
     recurrent_state_bytes,
     scan_weight_tensors,
     tokenizer_fingerprint,
     trained_context_length,
+    validate_override_patterns,
 )
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
 
@@ -900,6 +903,37 @@ def _fused_moe_tensors() -> list[_FakeTensor]:
         _FakeTensor("blk.0.ffn_gate_inp.weight", 30),  # router: excluded
         _FakeTensor("blk.0.ffn_up_shexp.weight", 60),  # shared expert: excluded
     ]
+
+
+class TestHostOnlyInputTensors:
+    """llama.cpp keeps per_layer_token_embd in host RAM; in Qwen4-35B-A3B it is 11 GB."""
+
+    TENSORS = [
+        _FakeTensor("token_embd.weight", 1000),
+        _FakeTensor("per_layer_token_embd.weight", 50_000),
+        _FakeTensor("blk.0.ffn_up_exps.weight", 300),
+    ]
+
+    def test_scan_leaves_the_table_out(self, tmp_path, monkeypatch):
+        f = tmp_path / "qwen4.gguf"
+        f.write_bytes(b"x")
+        _patch_reader(monkeypatch, self.TENSORS, arch="qwen4exp")
+        assert scan_weight_tensors(f) == (1300, {0: 300})
+
+    def test_an_old_override_for_it_is_valid_but_saves_nothing(self):
+        table = {t.name: t.n_bytes for t in self.TENSORS}
+        assert validate_override_patterns(table, ["per_layer_token_embd"]) == (True, "")
+        assert override_tensor_saved_bytes(table, ["per_layer_token_embd"]) == 0
+
+    def test_weight_bytes_scan_only_models_with_per_layer_inputs(self, tmp_path, monkeypatch):
+        f = tmp_path / "qwen4.gguf"
+        f.write_bytes(b"x" * 64_000)
+        _patch_reader(monkeypatch, self.TENSORS, arch="qwen4exp")
+        assert gguf_weight_bytes(f) == 64_000
+        monkeypatch.setattr(
+            "arc_llama.gguf_meta.read_gguf_meta", lambda _p: {"embedding_length_per_layer_input": 128}
+        )
+        assert gguf_weight_bytes(f) == 1300
 
 
 class TestFusedExpertProjections:
