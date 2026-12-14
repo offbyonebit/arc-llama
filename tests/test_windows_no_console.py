@@ -69,25 +69,35 @@ def test_child_gets_its_own_hidden_console_and_keeps_ctrl_c(win, tmp_path):
 def test_start_turns_ctrl_c_back_on_before_the_child_inherits_it(win, tmp_path):
     # Dec 13 Windows check: a router started with Ctrl+C ignored passed that
     # to llama-server, so every stop waited out the timeout and taskkill.
+    order = []
+    win.setattr(launcher_mod, "_allow_ctrl_c_in_children", lambda: order.append(("allow_ctrl_c",)))
+    _start_flags(win, tmp_path, order)
+    assert order == [("allow_ctrl_c",), ("popen",)]
+
+
+def test_allow_ctrl_c_clears_the_inherited_flag(monkeypatch):
     import ctypes
 
-    order = []
+    calls = []
 
     class Kernel32:
         def SetConsoleCtrlHandler(self, handler, add):  # noqa: N802 - Win32 name
-            order.append(("ctrl_handler", handler, add))
+            calls.append((handler, add))
             return 1
 
-    win.setattr(ctypes, "windll", type("W", (), {"kernel32": Kernel32()})(), raising=False)
-    _start_flags(win, tmp_path, order)
-    assert order == [("ctrl_handler", None, False), ("popen",)]
+    # Swap windll only around this one call: real Windows code elsewhere uses it.
+    monkeypatch.setattr(ctypes, "windll", type("W", (), {"kernel32": Kernel32()})(), raising=False)
+    launcher_mod._allow_ctrl_c_in_children()
+    monkeypatch.undo()
+    assert calls == [(None, False)]
 
 
-def test_start_without_windll_still_launches(win, tmp_path):
+def test_allow_ctrl_c_is_a_no_op_without_windll(monkeypatch):
     import ctypes
 
-    win.delattr(ctypes, "windll", raising=False)
-    assert _start_flags(win, tmp_path) == NO_WINDOW
+    monkeypatch.delattr(ctypes, "windll", raising=False)
+    launcher_mod._allow_ctrl_c_in_children()  # must not raise
+    monkeypatch.undo()
 
 
 def _stop(monkeypatch, *, ctrl_c_ok, exits_on_ctrl_c=False, drain=30.0):

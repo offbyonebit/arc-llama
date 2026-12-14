@@ -150,6 +150,15 @@ _CTRL_C_HELPER = (
 WINDOWS_EXIT_WAIT_SECONDS = 15.0
 
 
+def _allow_ctrl_c_in_children() -> None:
+    """Children inherit "ignore Ctrl+C" from us (set by `start /b` or a new
+    process group). Clear it so a child takes stop's Ctrl+C."""
+    try:
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        pass
+
+
 def _send_ctrl_c(pid: int) -> bool:
     """Ask a Windows llama-server to shut down as if Ctrl+C was pressed."""
     try:
@@ -847,12 +856,7 @@ class LlamaServer:
             # can send Ctrl+C to just this child (see _send_ctrl_c). No new
             # process group, because that turns Ctrl+C off in the child.
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            # Children inherit "ignore Ctrl+C" from us (set by `start /b` or a
-            # new process group). Clear it so the child takes stop's Ctrl+C.
-            try:
-                ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # type: ignore[attr-defined]
-            except (AttributeError, OSError):
-                pass
+            _allow_ctrl_c_in_children()
         else:
             popen_kwargs["preexec_fn"] = _preexec_isolate_and_pdeathsig
         try:
