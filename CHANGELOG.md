@@ -30,6 +30,7 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - VRAM estimates now count MTP drafts and their sidecar weights, SYCL staging, mixed and
   sliding-window KV caches and Qwen recurrent state, with a larger safety margin on Windows.
 - Cold loads get 300 seconds before timing out (was 120).
+- A long first load says it is compiling GPU kernels, in the terminal, the dashboard and first-run setup.
 - Work gives OpenCode a real context limit and room for long replies: a quarter of the context,
   up to 32000 tokens.
 - Config saves keep your TOML comments.

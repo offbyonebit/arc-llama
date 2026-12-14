@@ -48,7 +48,7 @@ window.ArcDashboard.createOnboardingController = function ({ document: doc, requ
     $("title").textContent = phase === "ready" ? "Ready for your first question"
       : phase === "error" ? "Let’s finish your setup"
       : phase === "paused" ? "Setup paused" : "Let’s get your first answer";
-    const labels = { idle: "Download and start", checking: "Checking the current model files…", runtime: "Preparing the runtime…", downloading: "Downloading your model…", registering: "Adding your model…", loading: "Loading your model…", ready: "Your model is loaded. Open Chat and ask a question.", paused: "The current step finished safely. Continue whenever you’re ready.", error: "Setup stopped. Check the message below, then retry." };
+    const labels = { idle: "Download and start", checking: "Checking the current model files…", runtime: "Preparing the runtime…", downloading: "Downloading your model…", registering: "Adding your model…", loading: "Loading your model… The first load compiles GPU kernels, so it can take a couple of minutes.", ready: "Your model is loaded. Open Chat and ask a question.", paused: "The current step finished safely. Continue whenever you’re ready.", error: "Setup stopped. Check the message below, then retry." };
     $("status").textContent = (!online || !statusKnown) ? "Connection lost. Setup may still be running; reconnect before continuing."
       : data.pause_requested && busy() ? "Pausing after this step. The current download or load will finish; no question will be sent."
       : labels[phase] || "Checking setup…";

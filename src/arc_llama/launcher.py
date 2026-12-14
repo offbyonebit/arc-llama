@@ -80,6 +80,13 @@ DEFAULT_HEALTH_TIMEOUT = 300  # seconds: cold loads with SYCL JIT and slow disks
 # Only used while a model starts. A refused connection or llama-server's 503
 # costs nothing, and a 1.5 s interval added 0.75 s to the average load.
 HEALTH_POLL_INTERVAL = 0.25
+# A new runtime compiles its GPU kernels on the first load (87-92 s of a
+# 100-107 s load on a B60 under Windows). Say so once when a load runs long.
+COMPILE_HINT_AFTER = 30.0
+FIRST_LOAD_COMPILE_HINT = (
+    "The first load after installing or updating the runtime compiles GPU kernels. "
+    "This can take a minute or two; later loads skip it."
+)
 
 # Log rotation for llama-server subprocess logs.
 _MAX_LOG_BYTES = 50 * 1024 * 1024
@@ -957,6 +964,7 @@ class LlamaServer:
         deadline = time.time() + timeout
         last_progress = time.time()
         progress_interval = 15.0  # log every 15 s so the terminal isn't silent
+        hinted = False
         async with httpx.AsyncClient(timeout=2.0) as client:
             while time.time() < deadline:
                 if not self.is_running:
@@ -981,6 +989,9 @@ class LlamaServer:
                         timeout - remaining,
                         remaining,
                     )
+                    if not hinted and timeout - remaining >= COMPILE_HINT_AFTER:
+                        log.info("[%s] %s", self.name, FIRST_LOAD_COMPILE_HINT)
+                        hinted = True
                     last_progress = now
                 await asyncio.sleep(HEALTH_POLL_INTERVAL)
         log.warning("[%s] health-check timed out after %.0fs", self.name, timeout)
