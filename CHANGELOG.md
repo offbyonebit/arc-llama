@@ -40,6 +40,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - A bad YaRN setting in one model's recipe skips that setting instead of stopping the app.
 - The context warning no longer fires falsely with more than one parallel slot.
 - A `%` in the install path no longer breaks the systemd unit.
+- Windows: stopping, unloading or switching a model sends llama-server the Ctrl+C it listens for
+  instead of Ctrl+Break, which it ignored. It now shuts down cleanly instead of hanging for about a
+  minute before being force-killed, and the next load in the same server is no longer about twice as
+  slow. A stuck shutdown is force-killed after 15 seconds instead of 60.
 - Missing model files are flagged and hidden from pickers, and unknown model names suggest real ones.
 - Models added from the command line load without a restart.
 - The runtime check after a change allows for the slow first SYCL answer, so a good update no

@@ -135,17 +135,44 @@ def startup_device_summary(log_text: str) -> str | None:
 
 
 _IS_WINDOWS = sys.platform == "win32"
-# Not defined on POSIX. Fallback lets the Windows code path stay import-safe
-# when exercised under tests that monkeypatch _IS_WINDOWS on a Linux runner.
-_CTRL_BREAK_EVENT = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
+# llama-server only handles CTRL_C_EVENT. CTRL_BREAK fell through to
+# Windows' default ExitProcess, which sat ~60 s in GPU teardown before
+# taskkill, and the next load in that server ran about 2x slower. A child's
+# console can only be signalled from inside it, so a throwaway helper attaches
+# to it (attaching here would detach the router from its own console).
+_CTRL_C_HELPER = (
+    "import ctypes,sys;k=ctypes.windll.kernel32;k.FreeConsole();"
+    "ok=k.AttachConsole(int(sys.argv[1])) and k.SetConsoleCtrlHandler(None,1)"
+    " and k.GenerateConsoleCtrlEvent(0,0);sys.exit(0 if ok else 1)"
+)
+# A clean exit after Ctrl+C takes a few seconds; llama-server drops in-flight
+# requests on Ctrl+C anyway, so past this taskkill beats a stuck teardown.
+WINDOWS_EXIT_WAIT_SECONDS = 15.0
 
 
-def _has_console() -> bool:
-    """False under pythonw.exe, where children would get their own console."""
+def _allow_ctrl_c_in_children() -> None:
+    """Children inherit "ignore Ctrl+C" from us (set by `start /b` or a new
+    process group). Clear it so a child takes stop's Ctrl+C."""
     try:
-        return bool(ctypes.windll.kernel32.GetConsoleWindow())  # type: ignore[attr-defined]
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # type: ignore[attr-defined]
     except (AttributeError, OSError):
-        return True
+        pass
+
+
+def _send_ctrl_c(pid: int) -> bool:
+    """Ask a Windows llama-server to shut down as if Ctrl+C was pressed."""
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _CTRL_C_HELPER, str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
 
 
 # Linux prctl(2) constant. We don't import a real binding — one syscall.
@@ -825,14 +852,11 @@ class LlamaServer:
         log.info("[%s] starting: %s", self.name, " ".join(self.plan.argv))
         popen_kwargs: dict[str, Any] = {}
         if _IS_WINDOWS:
-            # A new process group lets us terminate the whole subtree cleanly
-            # without Unix-specific killpg. The constant is only defined on
-            # Windows; the getattr guard keeps tests on Linux valid.
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            if not _has_console():
-                # pythonw/login startup: without this Windows opens a visible
-                # console for the child, and closing it kills the model.
-                popen_kwargs["creationflags"] |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # Its own hidden console: no window to close by mistake, and stop
+            # can send Ctrl+C to just this child (see _send_ctrl_c). No new
+            # process group, because that turns Ctrl+C off in the child.
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            _allow_ctrl_c_in_children()
         else:
             popen_kwargs["preexec_fn"] = _preexec_isolate_and_pdeathsig
         try:
@@ -1015,20 +1039,16 @@ class LlamaServer:
         assert proc is not None
         log.info("[%s] stopping pid=%s", self.name, proc.pid)
         if _IS_WINDOWS:
-            # proc.terminate()/kill() both just call TerminateProcess on Windows —
-            # there's no graceful/forceful distinction, and neither touches child
-            # processes. CTRL_BREAK_EVENT goes to the whole CREATE_NEW_PROCESS_GROUP
-            # (the closest equivalent to SIGTERM here); taskkill /T kills the whole
-            # subtree, mirroring killpg on the Linux side below.
-            grace = drain_seconds
-            try:
-                proc.send_signal(_CTRL_BREAK_EVENT)
-            except (ProcessLookupError, OSError):
-                grace = 0  # no shared console, so the break never arrived
+            # proc.terminate()/kill() both just call TerminateProcess on Windows
+            # and skip llama-server's own shutdown. Ctrl+C runs it; taskkill /T
+            # kills the whole subtree, mirroring killpg on the Linux side below.
+            grace = min(drain_seconds, WINDOWS_EXIT_WAIT_SECONDS)
+            if not _send_ctrl_c(proc.pid):
+                grace = 0  # Ctrl+C never arrived, so don't wait for it
             try:
                 proc.wait(timeout=grace)
             except subprocess.TimeoutExpired:
-                log.warning("[%s] CTRL_BREAK timed out, force-killing process tree", self.name)
+                log.warning("[%s] Ctrl+C timed out, force-killing process tree", self.name)
                 try:
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)],

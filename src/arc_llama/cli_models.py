@@ -29,6 +29,7 @@ from arc_llama.gguf_meta import (
     missing_shards,
     trained_context_length,
 )
+from arc_llama.launcher import default_stop_grace
 from arc_llama.models import parse_hf_spec, scan_models
 from arc_llama.recipes import KV_PER_TOKEN_F16_BYTES, KVCacheType, estimate_kv_bytes, suggest_ctx
 from arc_llama.router import estimate_model_vram_quick_mb
@@ -118,8 +119,16 @@ def register_model_commands(
                 base + path,
                 params={"force": "true"} if force else None,
                 headers=headers,
-                timeout=60.0,
+                # The server may wait out its stop grace twice (signal, then
+                # force kill), so outlast that instead of giving up first.
+                timeout=httpx_module.Timeout(2 * default_stop_grace() + 30.0, connect=5.0),
             )
+        except httpx_module.ReadTimeout:
+            console.print(
+                f"[yellow]The server at {base} is still stopping the model.[/yellow] "
+                "Run `arc-llama list` in a minute to check."
+            )
+            sys.exit(1)
         except Exception:
             console.print(
                 f"[dim]No arc-llama server answered at {base}, "
