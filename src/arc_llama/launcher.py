@@ -471,6 +471,10 @@ def build_env(
     env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:" + ",".join(
         str(g.sycl_index) for g in [gpu, *(extra_gpus or [])]
     )
+    # llama.cpp's Battlemage VRAM check reads 0 MiB free on Windows and refuses
+    # every model buffer. A value the user sets still wins.
+    if _IS_WINDOWS:
+        env.setdefault("GGML_SYCL_BMG_VRAM_CHECK", "0")
 
     # If the current environment is missing the oneAPI runtime libraries, try to
     # source a setvars.sh automatically. This helps tarball/custom-prefix installs
