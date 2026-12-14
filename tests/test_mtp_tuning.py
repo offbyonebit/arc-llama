@@ -255,7 +255,7 @@ def test_dry_run_never_contacts_server(monkeypatch, tmp_path):
     path = tmp_path / "custom.toml"
     cfg.save(path)
     before = path.read_bytes()
-    monkeypatch.setattr("arc_llama.server_caps.probe_server_caps", lambda path: CAPS)
+    monkeypatch.setattr("arc_llama.server_caps.probe_server_caps", lambda path, **_kw: CAPS)
     monkeypatch.setattr(mtp, "has_mtp_heads", lambda path: True)
     outcome = CliRunner().invoke(
         cli, ["--config", str(path), "speculative", "target", "--tune-mtp", "--dry-run"]

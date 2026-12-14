@@ -559,10 +559,11 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
 
     binary = cfg.model_llama_server(model)
     gpu = cfg.find_gpu(model.gpu_pci_slot)
+    setvars = getattr(cfg.paths, "oneapi_setvars", None)
     if model.env:
         env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
-        return probe(binary, env=env)
-    return probe(binary)
+        return probe(binary, env=env, oneapi_setvars=setvars)
+    return probe(binary, oneapi_setvars=setvars)
 
 
 def build_plan(
@@ -635,7 +636,8 @@ def build_plan(
         model_name=model.name,
     )
 
-    caps = probe_server_caps(binary, env=env) if model.env else probe_server_caps(binary)
+    setvars = getattr(cfg.paths, "oneapi_setvars", None)
+    caps = probe_server_caps(binary, env=env if model.env else None, oneapi_setvars=setvars)
     if recipe.spec_draft_p_min is not None and caps.probed and not caps.supports_draft_confidence:
         log.warning("[%s] runtime has no confidence flag; omitting typed confidence", model.name)
         recipe.spec_draft_p_min = None
