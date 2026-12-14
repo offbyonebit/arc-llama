@@ -4,6 +4,39 @@ This map explains where existing behavior belongs. Use it to keep feature work
 and structural refactors small, with explicit dependencies and unchanged public
 interfaces. It is not a second feature roadmap.
 
+## Request flow
+
+```
+┌──────────────────────┐
+│  OpenAI client       │  Open WebUI, OpenCode, curl, ...
+│  (port 11437)        │
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  arc-llama serve     │  FastAPI, /v1/chat/completions etc.
+│   (router + state)   │
+└──────────┬───────────┘
+           │ ensure_active(model)
+           ▼
+┌──────────────────────┐
+│  Router              │  swaps llama-server subprocesses per request
+│  (single/multi-res)  │  applies arch SYCL env, picks safe ctx/KV
+└──────────┬───────────┘
+           │ subprocess.Popen
+           ▼
+┌──────────────────────┐
+│  llama-server (SYCL) │  one per registered model, on demand
+│  bound to GPU N      │
+└──────────────────────┘
+```
+
+The router serialises swaps with an `asyncio.Lock`, so concurrent requests for
+the same model fan out to one warm backend. Health is polled at
+`{backend_url}/health`; cold-start budget is 300 s by default to absorb the
+SYCL JIT recompile that plain `llama.cpp` pays on each fresh launch (see
+[GPU setup](gpu-setup.md) to remove it with an AOT build).
+
 ## Entry points and feature owners
 
 Paths below are relative to `src/arc_llama/`.
