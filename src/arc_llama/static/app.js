@@ -468,7 +468,7 @@ function renderReadiness() {
   }
   const note = document.createElement("p");
   note.className = "readiness-note";
-  note.textContent = model.state === "loading" ? "This model is loading. Chat will wait until it is ready."
+  note.textContent = model.state === "loading" ? "This model is loading. Chat will wait until it is ready. The first load after installing or updating the runtime compiles GPU kernels, which can take a couple of minutes."
     : model.state === "draining" ? "This model is stopping. A new message will wait for it to finish."
     : model.loaded ? "This model is loaded now."
     : fileState.available === false ? "Fix the file problem before loading this model."

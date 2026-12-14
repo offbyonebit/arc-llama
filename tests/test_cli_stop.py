@@ -71,6 +71,25 @@ def test_stop_with_no_server_running_is_not_an_error(monkeypatch, config_file):
     assert "Nothing to stop" in " ".join(result.output.split())
 
 
+def test_stop_outlasts_the_server_stop_grace(monkeypatch, config_file):
+    # Dec 12: a 60 s client timeout gave up while the server was still stopping.
+    monkeypatch.setenv("ARC_LLAMA_STOP_GRACE", "60")
+    calls = _capture(monkeypatch, _Resp(200, {"stopped": 1}))
+    result = CliRunner().invoke(cli, ["--config", str(config_file), "stop"])
+    assert result.exit_code == 0, result.output
+    timeout = calls[0]["timeout"]
+    assert timeout.read > 120 and timeout.connect <= 5
+
+
+def test_slow_stop_is_not_reported_as_no_server(monkeypatch, config_file):
+    _capture(monkeypatch, httpx.ReadTimeout("slow"))
+    result = CliRunner().invoke(cli, ["--config", str(config_file), "stop"])
+    out = " ".join(result.output.split())
+    assert result.exit_code == 1
+    assert "still stopping" in out
+    assert "Nothing to stop" not in out
+
+
 def test_stop_busy_model_points_at_force(monkeypatch, config_file):
     body = {"error": {"category": "model_busy", "message": "ornith is answering a request"}}
     _capture(monkeypatch, _Resp(409, body))

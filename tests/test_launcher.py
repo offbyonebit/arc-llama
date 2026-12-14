@@ -768,12 +768,10 @@ class TestLogHandling:
 
 
 class TestWindowsLifecycle:
-    def test_start_uses_create_new_process_group(self, monkeypatch, tmp_path):
+    def test_start_uses_hidden_console_without_new_group(self, monkeypatch, tmp_path):
         from arc_llama import launcher as launcher_mod
 
         monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
-        # Pin a console parent: a CI runner without one would add CREATE_NO_WINDOW.
-        monkeypatch.setattr(launcher_mod, "_has_console", lambda: True)
         plan = build_plan(
             Config(paths=type("P", (), {"llama_server": "/bin/llama-server"})()),
             ModelConfig(name="m", path="/m.gguf", port=18080, gpu_pci_slot="00:00.0"),
@@ -799,7 +797,7 @@ class TestWindowsLifecycle:
         try:
             srv.start(log_dir=log_dir)
             assert called["kwargs"]["creationflags"] == getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                subprocess, "CREATE_NO_WINDOW", 0
             )
             assert "preexec_fn" not in called["kwargs"]
         finally:
@@ -808,7 +806,7 @@ class TestWindowsLifecycle:
             srv.process = None
             srv.stop()
 
-    def test_stop_sends_ctrl_break_then_force_kills_tree_on_timeout(self, monkeypatch):
+    def test_stop_sends_ctrl_c_then_force_kills_tree_on_timeout(self, monkeypatch):
         from arc_llama import launcher as launcher_mod
 
         monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
@@ -825,9 +823,6 @@ class TestWindowsLifecycle:
 
             def poll(self):
                 return None
-
-            def send_signal(self, sig):
-                calls.append(("send_signal", sig))
 
             def wait(self, timeout):
                 if not any(c[0] == "taskkill" for c in calls):
@@ -838,13 +833,14 @@ class TestWindowsLifecycle:
             return subprocess.CompletedProcess(cmd, 0)
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
+        monkeypatch.setattr(launcher_mod, "_send_ctrl_c", lambda pid: calls.append(("ctrl_c", pid)) or True)
         srv.process = FakeProc()
         srv.stop(drain_seconds=0.1)
-        assert calls[0] == ("send_signal", launcher_mod._CTRL_BREAK_EVENT)
+        assert calls[0] == ("ctrl_c", 12345)
         assert calls[1][0] == "taskkill"
         assert calls[1][1] == ["taskkill", "/F", "/T", "/PID", "12345"]
 
-    def test_stop_skips_force_kill_when_ctrl_break_succeeds(self, monkeypatch):
+    def test_stop_skips_force_kill_when_ctrl_c_succeeds(self, monkeypatch):
         from arc_llama import launcher as launcher_mod
 
         monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
@@ -862,9 +858,6 @@ class TestWindowsLifecycle:
             def poll(self):
                 return None
 
-            def send_signal(self, sig):
-                calls.append(("send_signal", sig))
-
             def wait(self, timeout):
                 return None
 
@@ -873,9 +866,10 @@ class TestWindowsLifecycle:
             return subprocess.CompletedProcess(cmd, 0)
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
+        monkeypatch.setattr(launcher_mod, "_send_ctrl_c", lambda pid: calls.append(("ctrl_c", pid)) or True)
         srv.process = FakeProc()
         srv.stop(drain_seconds=0.1)
-        assert calls == [("send_signal", launcher_mod._CTRL_BREAK_EVENT)]
+        assert calls == [("ctrl_c", 12345)]
 
 
 class TestBuildPlanFlashAttn:
@@ -1385,3 +1379,53 @@ def test_cold_load_budget_covers_slow_windows_loads():
     signature = inspect.signature(launcher.LlamaServer.wait_ready)
     assert signature.parameters["timeout"].default == launcher.DEFAULT_HEALTH_TIMEOUT
 
+
+def _slow_health_server(monkeypatch, ready_after: float):
+    """A running server whose /health answers 503 until a fake clock passes ready_after."""
+    import types
+
+    import httpx
+
+    from arc_llama import launcher
+
+    clock = {"now": 1000.0}
+    start = clock["now"]
+
+    def fake_time() -> float:
+        clock["now"] += 5.0
+        return clock["now"]
+
+    async def fake_get(self, url):
+        ok = clock["now"] - start >= ready_after
+        return types.SimpleNamespace(status_code=200 if ok else 503, json=lambda: {"status": "ok"})
+
+    monkeypatch.setattr(launcher, "time", types.SimpleNamespace(time=fake_time))
+    monkeypatch.setattr(launcher, "HEALTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(launcher, "host_memory_pressure", lambda: None)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    srv = LlamaServer(LaunchPlan(argv=["unused"], env={}, health_url="http://127.0.0.1:1/health"))
+    srv.process = types.SimpleNamespace(poll=lambda: None, pid=1)
+    return srv
+
+
+@pytest.mark.asyncio
+async def test_long_first_load_says_it_is_compiling_gpu_kernels_once(monkeypatch, caplog):
+    from arc_llama.launcher import FIRST_LOAD_COMPILE_HINT
+
+    srv = _slow_health_server(monkeypatch, ready_after=90.0)
+    with caplog.at_level("INFO", logger="arc_llama.launcher"):
+        assert await srv._wait_ready_health(timeout=300.0) is True
+    hints = [r.getMessage() for r in caplog.records if FIRST_LOAD_COMPILE_HINT in r.getMessage()]
+    assert len(hints) == 1
+    assert "compiles GPU kernels" in hints[0]
+    hints[0].encode("ascii")  # plain text for any Windows console
+
+
+@pytest.mark.asyncio
+async def test_quick_load_skips_the_compile_hint(monkeypatch, caplog):
+    from arc_llama.launcher import FIRST_LOAD_COMPILE_HINT
+
+    srv = _slow_health_server(monkeypatch, ready_after=10.0)
+    with caplog.at_level("INFO", logger="arc_llama.launcher"):
+        assert await srv._wait_ready_health(timeout=300.0) is True
+    assert FIRST_LOAD_COMPILE_HINT not in caplog.text

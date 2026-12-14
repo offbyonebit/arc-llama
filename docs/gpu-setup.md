@@ -143,3 +143,46 @@ they do not run it.
 
 Both backends need Resizable BAR (ReBAR) enabled in the BIOS. Without it,
 llama.cpp falls back to slow paths on Arc. `doctor` reports the ReBAR state.
+
+## Requirements
+
+### Linux
+
+- Kernel **6.14+ recommended** for Battlemage (`xe` driver; 6.8 is the minimum
+  where `xe` exists, but 6.14+ is stable for BMG) or 5.17+ for Alchemist
+  (`i915`). This matches the threshold `arc-llama doctor` warns on.
+- User in the `render` and `video` groups (`arc-llama doctor` will tell you;
+  see [Device permissions](#device-permissions-linux) for the fix).
+
+### Windows
+
+- Windows 10/11 with Intel Arc graphics drivers installed.
+- For SYCL: runtime libraries compatible with the selected llama-server build.
+  Building it yourself also requires the oneAPI compiler/toolkit.
+- `arc-llama doctor` will report which tools and runtime libraries it finds.
+- The `systemd` command is not available on Windows; use Task Scheduler or run
+  `arc-llama serve` manually.
+
+### Both platforms
+
+- ReBAR enabled in BIOS; without it llama.cpp falls back to slow paths on Arc.
+- A `llama-server` built with the SYCL or Vulkan backend.
+
+For a SYCL build on Linux, the supported path is:
+```bash
+source /opt/intel/oneapi/setvars.sh
+cmake -B build -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx
+cmake --build build --config Release -j
+```
+
+If you installed oneAPI to a non-standard prefix (tarball install, relocated
+`/opt/intel`, etc.), arc-llama detects `setvars.sh` (Linux) or `setvars.bat`
+(Windows) from `$ONEAPI_ROOT`, `$CMPLR_ROOT`, and common prefixes, and sources
+it automatically when the runtime libraries are not visible to the system
+loader. You can also pin the path in `config.toml`:
+
+```toml
+[paths]
+oneapi_setvars = "/your/prefix/oneapi/setvars.sh"   # Linux
+# oneapi_setvars = "C:\\Program Files (x86)\\Intel\\oneAPI\\setvars.bat"  # Windows
+```

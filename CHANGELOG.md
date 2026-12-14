@@ -15,6 +15,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   export and read-aloud with on-device browser voices.
 - Chat from a phone on your network: the dashboard shows local addresses with a QR code, and
   once API keys are on, one scan signs the phone in so nobody types the key.
+- Qwen4 GGUFs such as Qwen4-35B-A3B load on the new pinned llama.cpp b12986.
+- The daily update check is off unless you turn it on.
 - `arc-llama import --from ollama|lmstudio` registers existing GGUFs without copying them.
 - A wider Ollama API (`/api/chat`, `/api/generate`, `/api/tags`) and a Messages API at `/v1/messages`.
 - Copy-paste setup recipes for Continue, Cline, Zed, SillyTavern, AnythingLLM and Jan.
@@ -25,12 +27,27 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - An opt-in idle unload, a watchdog that restarts an unhealthy idle server, download cancel and
   `doctor --json`. `doctor` also warns about slow PCIe links and old Windows Arc drivers.
 - Windows: `arc-llama autostart` starts Arc Llama at login with no console windows.
+- `arc-llama stop` unloads every model from the running server so the GPU is free, and
+  `arc-llama stop NAME` unloads one. The server keeps running, `--force` stops a model that is
+  still answering, and no running server is not an error.
 
 ### Changed
-- The daily update check is off unless you turn it on.
+- New portable installs default to llama.cpp b12986. On Linux its SYCL build needs the oneAPI
+  2026.2 runtime packages, which can sit beside 2026.1; `--runtime-version b12243` stays on 2026.1.
+  Windows needs no extra runtime. The update nudge now suggests `arc-llama runtime update`, which
+  keeps the current runtime if the new one fails its check.
+- `arc-llama init --force` asks no questions. It keeps the llama-server your existing config points
+  at, such as the one `install-runtime` just saved, and your workload answers, unless flags say
+  otherwise.
+- Windows SYCL llama.cpp b13039 and later are on the known-bad list, because MoE models crash
+  while warming up on them (llama.cpp issue #34214). On Windows SYCL, `runtime update` and
+  `--runtime-version latest` now stop with an error instead of installing one, and
+  `runtime update --allow-known-bad` overrides. The block comes off in a later Arc Llama release
+  once llama.cpp fixes it.
 - VRAM estimates now count MTP drafts and their sidecar weights, SYCL staging, mixed and
   sliding-window KV caches and Qwen recurrent state, with a larger safety margin on Windows.
 - Cold loads get 300 seconds before timing out (was 120).
+- A long first load says it is compiling GPU kernels, in the terminal, the dashboard and first-run setup.
 - Work gives OpenCode a real context limit and room for long replies: a quarter of the context,
   up to 32000 tokens.
 - Config saves keep your TOML comments.
@@ -41,10 +58,28 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - A bad YaRN setting in one model's recipe skips that setting instead of stopping the app.
 - The context warning no longer fires falsely with more than one parallel slot.
 - A `%` in the install path no longer breaks the systemd unit.
+- Windows: stopping, unloading or switching a model sends llama-server the Ctrl+C it listens for
+  instead of Ctrl+Break, which it ignored. It now shuts down cleanly instead of hanging for about a
+  minute before being force-killed, and the next load in the same server is no longer about twice as
+  slow. A stuck shutdown is force-killed after 15 seconds instead of 60.
 - Missing model files are flagged and hidden from pickers, and unknown model names suggest real ones.
 - Models added from the command line load without a restart.
 - The runtime check after a change allows for the slow first SYCL answer, so a good update no
   longer suggests a rollback.
+- Plain `arc-llama init` works right after `install-runtime` on a fresh machine instead of asking
+  for `--force`, and keeps the runtime it saved.
+- `stop`, `list`, `benchmark`, `tune` and `tui` find a server started on another port: they honor
+  `ARC_LLAMA_HOST` and `ARC_LLAMA_PORT` like `serve` does, reach a `0.0.0.0` server through
+  loopback, and `stop` and `list` take `--server`.
+- A `config.toml` saved with a UTF-8 byte-order mark, as Notepad and PowerShell do, loads. A broken
+  or non-UTF-8 config prints one line saying how to fix it instead of a traceback.
+- Loading a model from the terminal UI waits out the 300 second cold-load budget instead of giving
+  up at 180 seconds.
+- Qwen4 35B-A3B VRAM estimates treat it like the other Qwen hybrids and count its indexer cache,
+  so 1.3 no longer refuses a config that 1.2 runs.
+- Install, doctor, bench and the library compatibility probes use the oneAPI `setvars` script set
+  in your config, like launch does, and a SYCL runtime mismatch shows the oneAPI 2026.2 fix instead
+  of "Compatibility unknown".
 
 ## [1.2.0] - 2026-11-19
 

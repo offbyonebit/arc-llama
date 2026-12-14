@@ -19,15 +19,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install released wheel or latest PyPI wheel
+      - name: Install released wheel, tagged PyPI wheel, or latest PyPI wheel
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           python -m venv "$RUNNER_TEMP/smoke-env"
           if [ -n "$RELEASE_TAG" ]; then
-            gh release download "$RELEASE_TAG" --pattern '*.whl' --dir "$RUNNER_TEMP/released-wheel"
-            "$RUNNER_TEMP/smoke-env/bin/python" -m pip install "$RUNNER_TEMP"/released-wheel/*.whl
+            if gh release download "$RELEASE_TAG" --pattern '*.whl' --dir "$RUNNER_TEMP/released-wheel"; then
+              "$RUNNER_TEMP/smoke-env/bin/python" -m pip install "$RUNNER_TEMP"/released-wheel/*.whl
+            else
+              # No wheel on the GitHub release: test the exact tagged version from PyPI.
+              for attempt in 1 2 3 4 5; do
+                "$RUNNER_TEMP/smoke-env/bin/python" -m pip install --no-cache-dir --only-binary=:all: "arc-llama==${RELEASE_TAG#v}" && break
+                [ "$attempt" = 5 ] && exit 1
+                sleep 30
+              done
+            fi
           else
             "$RUNNER_TEMP/smoke-env/bin/python" -m pip install --only-binary=:all: arc-llama
           fi
