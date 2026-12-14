@@ -510,7 +510,7 @@ async def benchmark_model(
     )
     headers[BENCHMARK_HEADER] = "1"
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=300.0, headers=headers) as client,
+        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
         # Ensure model is loaded
@@ -623,7 +623,7 @@ async def benchmark_sweep(
         {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
     )
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=300.0, headers=headers) as client,
+        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
         for ctx in ctx_values:

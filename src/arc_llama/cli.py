@@ -51,10 +51,11 @@ from arc_llama.cli_models import register_model_commands
 from arc_llama.cli_performance import register_performance_commands
 from arc_llama.cli_recipes import register_recipe_commands
 from arc_llama.cli_runtime import register_runtime_commands
-from arc_llama.cli_support import register_support_commands
+from arc_llama.cli_support import local_server_url, register_support_commands
 from arc_llama.cli_upstream import register_upstream_commands
 from arc_llama.config import (
     Config,
+    ConfigError,
     ModelConfig,
     default_config_path,
     init_config_from_detection,
@@ -134,16 +135,19 @@ def _save_or_die(cfg: Config, path: Path) -> None:
         sys.exit(1)
 
 
-def _resolve_llama_server(explicit: str | None) -> str:
+def _resolve_llama_server(explicit: str | None, previous: str | None = None) -> str:
     """Find a usable llama-server binary, in order of preference.
 
     If the user explicitly passed a path, preserve it even when it does not
     exist so the caller can report the exact location in an error.
+    ``previous`` is the runtime an existing config already points at (for
+    example one ``install-runtime`` just saved), so ``init --force`` keeps it.
     """
     if explicit:
         return explicit
     candidates = [
         os.environ.get("ARC_LLAMA_SERVER", ""),
+        previous or "",
         shutil.which("llama-server") or "",
         "/usr/local/bin/llama-server",
         "/usr/bin/llama-server",
@@ -189,6 +193,13 @@ class _WorkGroup(click.Group):
         if cmd_name in ("agent", "code", "agent-tui") and not _experimental_agent_enabled(ctx.meta.get("work_config_path")):
             return None
         return super().get_command(ctx, cmd_name)
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except ConfigError as exc:
+            # A broken config.toml gets one clear line, not a traceback.
+            raise click.ClickException(str(exc)) from exc
 
 
 @click.group(cls=_WorkGroup)
@@ -260,6 +271,7 @@ def _gather_workload_profile(
     context: str | None,
     style: str | None,
     priority: str | None,
+    ask: bool = True,
 ) -> None:
     """Record the three workload answers into cfg.workload.
 
@@ -275,7 +287,7 @@ def _gather_workload_profile(
         # checker can narrow v to str on the fallthrough.
         return "" if v is None or v == "not-sure" else v
 
-    if sys.stdin.isatty():
+    if ask and sys.stdin.isatty():
         if context is None:
             context = click.prompt(
                 "Typical conversation length? (short <8k / long ~32k / very_long 100k+)",
@@ -306,7 +318,12 @@ def _gather_workload_profile(
     default=None,
     help="Path to your built llama-server binary (SYCL or Vulkan backend).",
 )
-@click.option("--force", is_flag=True, help="Overwrite an existing config.")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Overwrite an existing config without asking anything. Keeps its llama-server "
+    "and workload answers unless flags say otherwise.",
+)
 @click.option(
     "--scan/--no-scan",
     default=True,
@@ -353,7 +370,18 @@ def init(
 ) -> None:
     """Detect GPUs and write a starter config; auto-register any GGUFs found."""
     config_path: Path = ctx.obj["config_path"]
-    if config_path.exists() and not force:
+    previous: Config | None = None
+    if config_path.exists():
+        # A rewrite keeps the runtime install-runtime saved and the workload
+        # answers: they are still the user's choices.
+        try:
+            previous = load_config(config_path)
+        except Exception:
+            previous = None
+    # install-runtime on a fresh machine saves a config with no GPUs or models;
+    # that is not a setup to protect, so plain init carries on from it.
+    initialized = previous is None or bool(previous.gpus or previous.models)
+    if config_path.exists() and initialized and not force:
         console.print(f"[yellow]Config already exists at {config_path}[/yellow]")
         console.print("Use --force to overwrite, or edit it directly.")
         sys.exit(1)
@@ -368,7 +396,10 @@ def init(
             console.print("[red]No Intel GPUs detected.[/red]")
             console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
         sys.exit(2)
-    server_path = _resolve_llama_server(llama_server)
+    kept_runtime = _configured_runtime(previous) if previous is not None else None
+    server_path = _resolve_llama_server(
+        llama_server, str(kept_runtime) if kept_runtime is not None else None
+    )
     server_bin = Path(server_path).expanduser()
     runtime_missing = not server_bin.exists()
     if runtime_missing and llama_server is not None:
@@ -405,7 +436,14 @@ def init(
             gpu_cfg.backend = bin_backend.value
     if scan_paths:
         cfg.paths.scan_paths = list(scan_paths)
-    _gather_workload_profile(cfg, workload_context, workload_style, workload_priority)
+    if previous is not None:
+        old = previous.workload
+        workload_context = workload_context or old.context_length or None
+        workload_style = workload_style or old.style or None
+        workload_priority = workload_priority or old.priority or None
+    _gather_workload_profile(
+        cfg, workload_context, workload_style, workload_priority, ask=not force
+    )
     _save_or_die(cfg, config_path)
     console.print(f"[green]Wrote config to {config_path}[/green]")
     _print_gpu_table(gpus)
@@ -1352,8 +1390,7 @@ def _prepare_lan(cfg: Config, port: int, assume_yes: bool) -> None:
 def _server_url_from(ctx: click.Context, server_url: str | None) -> str:
     if server_url:
         return server_url.rstrip("/")
-    cfg = load_config(ctx.obj["config_path"])
-    return f"http://{cfg.server.host}:{cfg.server.port}"
+    return local_server_url(load_config(ctx.obj["config_path"]))
 
 
 def _emit_recipe_submission(ctx: click.Context, cfg: Any, report: Any) -> None:
@@ -1624,9 +1661,7 @@ def arcllama_main(
 @click.pass_context
 def tui_cmd(ctx: click.Context, server_url: str | None) -> None:
     """Launch the terminal UI against a running `arc-llama serve`."""
-    if server_url is None:
-        cfg = load_config(ctx.obj["config_path"])
-        server_url = f"http://{cfg.server.host}:{cfg.server.port}"
+    server_url = _server_url_from(ctx, server_url)
     try:
         from arc_llama.tui import run_tui
     except SystemExit as e:
@@ -1639,7 +1674,12 @@ def tui_cmd(ctx: click.Context, server_url: str | None) -> None:
 def _experimental_agent_enabled(config: Config | Path | None = None) -> bool:
     from arc_llama.agent.harness import experimental_enabled
 
-    return experimental_enabled(config if isinstance(config, Config) else load_config(config))
+    if not isinstance(config, Config):
+        try:
+            config = load_config(config)
+        except ConfigError:
+            return False  # the command itself reports the broken config
+    return experimental_enabled(config)
 
 
 def main() -> None:
