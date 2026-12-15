@@ -39,12 +39,24 @@ _TOKENIZER_IDENTITY_KEYS = (
 # ---------------------------------------------------------------------------
 
 _KV_METADATA_SUFFIXES = (
+    "ssm.conv_kernel",
+    "ssm.inner_size",
+    "ssm.state_size",
+    "ssm.group_count",
     "embedding_length",
     "attention.head_count",
     "attention.head_count_kv",
     "attention.key_length",
     "attention.value_length",
     "attention.sliding_window",
+    "full_attention_interval",
+    "attention.recurrent_layers",
+    "attention.indexer.head_count",
+    "attention.sliding_window_pattern",
+    "attention.key_length_swa",
+    "attention.value_length_swa",
+    "attention.shared_kv_layers",
+    "embedding_length_per_layer_input",  # marks per-layer input embeddings
 )
 
 
@@ -351,6 +363,12 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
             return {}
 
     meta: dict[str, Any] = {}
+    split_count = reader.get_field("split.count")
+    if split_count is not None:
+        try:
+            meta["split_count"] = int(split_count.contents())
+        except (TypeError, ValueError):
+            pass
     arch_field = reader.get_field(gguf.Keys.General.ARCHITECTURE)
     if arch_field is not None:
         meta["architecture"] = str(arch_field.contents())
@@ -412,6 +430,10 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
     return meta
 
 
+# Gated-delta-net hybrids: KV only on full-attention layers, plus f32 recurrent state.
+_QWEN_HYBRID_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen3next", "qwen4exp"})
+
+
 def _per_layer_values(value: object, layers: int) -> list[int] | None:
     if isinstance(value, int):
         return [value] * layers
@@ -446,11 +468,8 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
 
     raw_kv_heads = meta.get("attention.head_count_kv")
     architecture = str(meta.get("architecture", "")).lower()
-    if architecture.startswith("qwen35") and isinstance(raw_kv_heads, int):
-        # Qwen 3.5-family GGUFs can report one scalar KV-head count even though
-        # only a subset of their GDN/attention hybrid layers allocate KV. A
-        # scalar broadcast would multiply the cache by every recurrent layer.
-        return None
+    if architecture in _QWEN_HYBRID_ARCHS:
+        return _hybrid_kv_bytes_per_token_f16(meta, layers)
     kv_heads = _per_layer_values(raw_kv_heads, layers)
     if kv_heads is None:
         return None
@@ -486,6 +505,78 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
     return total_elements * 2 if total_elements > 0 else None
 
 
+def recurrent_state_bytes(path: Path | str, n_seq: int = 1) -> int | None:
+    """Qwen hybrid f32 state; n_seq is state rows (sequences x (1 + rollback snapshots))."""
+    meta = read_gguf_meta(path)
+    if str(meta.get("architecture", "")).lower() not in _QWEN_HYBRID_ARCHS:
+        return None
+    try:
+        layers = int(meta["block_count"])
+        main_layers = layers - int(meta.get("nextn_predict_layers", 0))
+        conv = int(meta["ssm.conv_kernel"])
+        inner = int(meta["ssm.inner_size"])
+        state = int(meta["ssm.state_size"])
+        groups = int(meta["ssm.group_count"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not 0 < main_layers <= layers or n_seq <= 0 or min(conv, inner, state, groups) < 0:
+        return None
+    recurrent = meta.get("attention.recurrent_layers")
+    if recurrent is not None:
+        if not isinstance(recurrent, list) or len(recurrent) != layers:
+            return None
+        n_recurrent = sum(bool(value) for value in recurrent[:main_layers])
+    else:
+        try:
+            interval = int(meta.get("full_attention_interval", 4))
+        except (TypeError, ValueError):
+            return None
+        if interval <= 0:
+            return None
+        n_recurrent = sum((i + 1) % interval != 0 for i in range(main_layers))
+    n_embd_r = max(conv - 1, 0) * (inner + 2 * groups * state)
+    n_embd_s = state * inner
+    return n_recurrent * (n_embd_r + n_embd_s) * 4 * n_seq
+
+
+def _hybrid_kv_bytes_per_token_f16(meta: dict[str, Any], layers: int) -> int | None:
+    """Count only main-model attention layers, excluding recurrent and MTP KV."""
+    kv_heads = _per_layer_values(meta.get("attention.head_count_kv"), layers)
+    key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
+    value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
+    if kv_heads is None or key_lengths is None or value_lengths is None:
+        return None
+    try:
+        main_layers = layers - int(meta.get("nextn_predict_layers", 0))
+    except (TypeError, ValueError):
+        return None
+    if not 0 < main_layers <= layers:
+        return None
+    recurrent = meta.get("attention.recurrent_layers")
+    if recurrent is not None:
+        if not isinstance(recurrent, list) or len(recurrent) != layers:
+            return None
+        attention_layers = [i for i in range(main_layers) if not recurrent[i]]
+    else:
+        try:
+            interval = int(meta.get("full_attention_interval", 4))
+        except (TypeError, ValueError):
+            return None
+        if interval <= 0:
+            return None
+        attention_layers = [i for i in range(main_layers) if (i + 1) % interval == 0]
+    total_elements = 0
+    for i in attention_layers:
+        if kv_heads[i] < 0 or key_lengths[i] <= 0 or value_lengths[i] <= 0:
+            return None
+        total_elements += kv_heads[i] * (key_lengths[i] + value_lengths[i])
+        if meta.get("attention.indexer.head_count"):
+            # qwen4exp lightning indexer: llama.cpp adds a K-only cache, one
+            # attention-key-sized row per token, on every attention layer.
+            total_elements += key_lengths[i]
+    return total_elements * 2 if total_elements > 0 else None
+
+
 def kv_bytes_per_token_f16(path: Path | str) -> int | None:
     """Calculate f16 KV bytes/token from GGUF attention geometry when safe.
 
@@ -500,6 +591,117 @@ def kv_bytes_per_token_f16(path: Path | str) -> int | None:
     except OSError:
         return None
     return _kv_bytes_per_token_f16_cached(resolved, stat.st_size, stat.st_mtime_ns)
+
+
+def kv_bytes_f16_at_ctx(
+    path: Path | str, ctx: int, n_ubatch: int = 512, n_seq: int = 1
+) -> int | None:
+    """Calculate the f16 KV allocation at *ctx*, including supported SWA caches.
+
+    With ``n_seq`` > 1 (``--parallel``, non-unified KV) llama.cpp gives each
+    sequence its own SWA window, so the SWA cells scale with ``n_seq``.
+    """
+    if ctx <= 0 or n_ubatch < 0 or n_seq <= 0:
+        return None
+    meta = read_gguf_meta(path)
+    arch = str(meta.get("architecture", "")).lower()
+    if arch not in {"gemma3", "gemma4", "gpt-oss"}:
+        per_token = kv_bytes_per_token_f16(path)
+        return per_token * ctx if per_token is not None else None
+    try:
+        layers = int(meta["block_count"])
+        window = int(meta["attention.sliding_window"])
+        shared = int(meta.get("attention.shared_kv_layers", 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if layers <= 0 or window <= 0 or shared != 0:
+        return None
+    pattern = meta.get("attention.sliding_window_pattern", {"gemma3": 6, "gpt-oss": 2}.get(arch))
+    if isinstance(pattern, list) and len(pattern) == layers:
+        swa_layers = [bool(value) for value in pattern]
+    elif isinstance(pattern, int) and pattern >= 0:
+        swa_layers = [pattern == 0 or i % pattern < pattern - 1 for i in range(layers)]
+    else:
+        return None
+    kv_heads = _per_layer_values(meta.get("attention.head_count_kv"), layers)
+    key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
+    value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
+    swa_key_lengths = _per_layer_values(
+        meta.get("attention.key_length_swa") if arch == "gemma4" else meta.get("attention.key_length"),
+        layers,
+    )
+    swa_value_lengths = _per_layer_values(
+        meta.get("attention.value_length_swa") if arch == "gemma4" else meta.get("attention.value_length"),
+        layers,
+    )
+    if kv_heads is None or key_lengths is None or value_lengths is None:
+        return None
+    if swa_key_lengths is None or swa_value_lengths is None:
+        return None
+    seq_ctx = ctx if n_seq == 1 else ((ctx // n_seq + 255) // 256) * 256
+    swa_cells = ((min(seq_ctx, window + n_ubatch) + 255) // 256) * 256 * n_seq
+    ctx = seq_ctx * n_seq
+    total = 0
+    for i, is_swa in enumerate(swa_layers):
+        key_length = swa_key_lengths[i] if is_swa else key_lengths[i]
+        value_length = swa_value_lengths[i] if is_swa else value_lengths[i]
+        if kv_heads[i] < 0 or key_length <= 0 or value_length <= 0:
+            return None
+        total += kv_heads[i] * (key_length + value_length) * 2 * (swa_cells if is_swa else ctx)
+    return total if total > 0 else None
+
+
+def max_layer_kv_bytes_f16_per_token(path: Path | str) -> int | None:
+    """Largest main attention layer's f16 K+V bytes/token, or unknown."""
+    meta = read_gguf_meta(path)
+    try:
+        layers = int(meta["block_count"])
+        main_layers = layers - int(meta.get("nextn_predict_layers", 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not 0 < main_layers <= layers:
+        return None
+    kv_heads = _per_layer_values(meta.get("attention.head_count_kv"), layers)
+    keys = _per_layer_values(meta.get("attention.key_length"), layers)
+    values = _per_layer_values(meta.get("attention.value_length"), layers)
+    heads = _per_layer_values(meta.get("attention.head_count"), layers)
+    embeddings = _per_layer_values(meta.get("embedding_length"), layers)
+    if kv_heads is None:
+        return None
+    attention_layers = list(range(main_layers))
+    if meta.get("architecture") in _QWEN_HYBRID_ARCHS:
+        recurrent = meta.get("attention.recurrent_layers")
+        if recurrent is not None:
+            if not isinstance(recurrent, list) or len(recurrent) != layers:
+                return None
+            attention_layers = [i for i in attention_layers if not recurrent[i]]
+        else:
+            try:
+                interval = int(meta.get("full_attention_interval", 4))
+            except (TypeError, ValueError):
+                return None
+            if interval <= 0:
+                return None
+            attention_layers = [i for i in attention_layers if (i + 1) % interval == 0]
+    sizes = []
+    for i in attention_layers:
+        if kv_heads[i] < 0:
+            return None
+        if kv_heads[i] == 0:
+            continue
+        key = keys[i] if keys is not None else None
+        value = values[i] if values is not None else None
+        if key is None or value is None:
+            if heads is None or embeddings is None or heads[i] <= 0:
+                return None
+            if embeddings[i] <= 0 or embeddings[i] % heads[i]:
+                return None
+            key = key if key is not None else embeddings[i] // heads[i]
+            value = value if value is not None else embeddings[i] // heads[i]
+        if key <= 0 or value <= 0:
+            return None
+        sizes.append(kv_heads[i] * (key + value) * 2)
+    return max(sizes, default=None)
 
 
 def _hash_metadata_value(digest: Any, value: Any) -> None:
@@ -533,6 +735,38 @@ def _hash_metadata_value(digest: Any, value: Any) -> None:
         _hash_metadata_value(digest, tolist())
         return
     digest.update(f"{type(value).__name__}:{value}".encode("utf-8", errors="replace"))
+
+
+def mtp_draft_kv_bytes(path: Path | str, ctx: int) -> int | None:
+    """Size the full-context f16 KV cache for embedded or standalone MTP layers."""
+    meta = read_gguf_meta(path)
+    if not meta or ctx < 0:
+        return None
+    sidecar = meta.get("architecture") in {"qwen35_mtp", "qwen35moe_mtp"}
+    try:
+        n_mtp = int(meta.get("nextn_predict_layers", 0))
+        if not sidecar and n_mtp == 0:
+            return 0
+        layers = int(meta["block_count"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if sidecar:
+        n_mtp = layers
+    if layers <= 0 or not 0 < n_mtp <= layers:
+        return None
+    kv_heads = _per_layer_values(meta.get("attention.head_count_kv"), layers)
+    key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
+    value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
+    if kv_heads is None or key_lengths is None or value_lengths is None:
+        return None
+    per_token = 0
+    for i in range(layers - n_mtp, layers):
+        if kv_heads[i] < 0 or key_lengths[i] <= 0 or value_lengths[i] <= 0:
+            return None
+        per_token += kv_heads[i] * (key_lengths[i] + value_lengths[i]) * 2
+        if meta.get("attention.indexer.head_count"):
+            per_token += key_lengths[i] * 2  # K-only indexer cache, as above
+    return ctx * per_token
 
 
 def tokenizer_fingerprint(path: Path | str) -> str | None:
@@ -805,7 +1039,11 @@ def override_tensor_saved_bytes(table: dict[str, int], patterns: list[str]) -> i
             compiled.append(re.compile(pat))
         except re.error as exc:
             raise ValueError(f"invalid override-tensor regex {pat!r}: {exc}") from exc
-    return sum(nbytes for name, nbytes in table.items() if any(c.search(name) for c in compiled))
+    return sum(
+        nbytes
+        for name, nbytes in table.items()
+        if not _is_host_only_tensor(name) and any(c.search(name) for c in compiled)
+    )
 
 
 def validate_override_patterns(
@@ -956,6 +1194,23 @@ def missing_shards(path: Path | str) -> list[Path]:
     return [shard for shard in gguf_shards(path) if not shard.exists()]
 
 
+# llama.cpp keeps input-layer tensors in host memory whatever -ngl says
+# (llama-model.cpp sets dev_input to the CPU). per_layer_token_embd is one of
+# them: small in Gemma 3n, but an 11 GB table in Qwen4-35B-A3B, so it must not
+# count as VRAM. The token_embd input tensor is still counted, as before.
+def _is_host_only_tensor(name: str) -> bool:
+    return name.startswith("per_layer_token_embd.")
+
+
+def gguf_weight_bytes(path: Path | str) -> int:
+    """Weight bytes llama.cpp puts on the GPU: the file size, or the tensor
+    scan for models with per-layer input embeddings that stay in host RAM."""
+    total = gguf_total_bytes(path)
+    if read_gguf_meta(path).get("embedding_length_per_layer_input"):
+        total = estimate_weight_vram_bytes(path) or total
+    return total
+
+
 def gguf_total_bytes(path: Path | str) -> int:
     """Combined size of every present shard (the file size for single files)."""
     total = 0
@@ -1011,9 +1266,11 @@ def _scan_weight_tensors(path: Path | str) -> tuple[int, dict[int, int]] | None:
     expert_by_layer: dict[int, int] = {}
     unmatched_expert_names: list[str] = []
     for tensor in tensors:
+        name = getattr(tensor, "name", "") or ""
+        if _is_host_only_tensor(name):
+            continue
         nbytes = _tensor_vram_bytes(tensor)
         total += nbytes
-        name = getattr(tensor, "name", "") or ""
         layer = _expert_tensor_layer(name)
         if layer is not None:
             expert_by_layer[layer] = expert_by_layer.get(layer, 0) + nbytes

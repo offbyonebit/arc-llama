@@ -22,6 +22,65 @@ _IORESOURCE_MEM = 0x00000200
 _REBAR_OFF_MAX = 512 * 1024 * 1024
 _REBAR_ON_MIN = 1024 * 1024 * 1024
 
+# Review threshold, not a claim that every older driver is incompatible.
+MIN_WINDOWS_ARC_DRIVER = "32.0.101.8735"
+
+
+def old_windows_arc_driver_warning(version: str | None) -> str | None:
+    if not version or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version.strip()):
+        return None
+    current = tuple(int(part) for part in version.strip().split("."))
+    minimum = tuple(int(part) for part in MIN_WINDOWS_ARC_DRIVER.split("."))
+    if current < minimum:
+        return f"Intel Arc driver {version.strip()} is older than recommended {MIN_WINDOWS_ARC_DRIVER}"
+    return None
+
+
+def _pci_bridge(device: Path) -> bool:
+    try:
+        return int((device / "class").read_text().strip(), 16) >> 8 == 0x0604
+    except (OSError, ValueError):
+        return False
+
+
+def pcie_link_warning(pci_slot: str, sysfs_root: Path = Path("/sys/bus/pci/devices")) -> str | None:
+    """Inspect the slot-facing link, resolving sysfs aliases past on-card switches."""
+    device = (sysfs_root / pci_slot).resolve()
+    parent = device.parent
+    # Arc's on-card downstream/upstream ports are Intel bridges. Bound the
+    # walk so a chipset switch/uplink can never become the card's slot link.
+    for _ in range(2):
+        if not (_pci_bridge(parent) and _pci_bridge(parent.parent)):
+            break
+        try:
+            if int((parent / "vendor").read_text().strip(), 16) != 0x8086:
+                break
+        except (OSError, ValueError):
+            break
+        device, parent = parent, parent.parent
+    try:
+        speed = float((device / "current_link_speed").read_text().split()[0])
+        width = int((device / "current_link_width").read_text().strip())
+        max_speed = float((device / "max_link_speed").read_text().split()[0])
+        max_width = int((device / "max_link_width").read_text().strip())
+    except (OSError, ValueError, IndexError):
+        return None
+    if not (0 < speed <= 256 and 0 < max_speed <= 256 and width > 0 and max_width > 0):
+        return None
+    # Speed alone falls at idle with ASPM; it is not evidence of a bad slot.
+    if width >= max_width:
+        return None
+    generations = {2.5: 1, 5: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7}
+
+    def label(rate: float, lanes: int) -> str:
+        generation = generations.get(rate)
+        return f"Gen{generation} x{lanes}" if generation else f"{rate:g} GT/s x{lanes}"
+
+    # Name the port that was measured; it differs from the GPU behind on-card switches.
+    walked = device != (sysfs_root / pci_slot).resolve()
+    port = f"slot port {device.name} (GPU {pci_slot})" if walked else pci_slot
+    return f"{port} running at {label(speed, width)}, card supports {label(max_speed, max_width)}"
+
 
 @dataclass
 class CheckResult:
@@ -237,6 +296,23 @@ def level_zero_loader_present() -> tuple[bool, str]:
     return False, ""
 
 
+SYCL_RUNTIME_HINT = (
+    "This llama.cpp build needs the oneAPI 2026.2 SYCL runtime (builds after b12243). "
+    "Install Intel's 2026.2 runtime packages (see docs/gpu-setup.md), or set "
+    "paths.oneapi_setvars to a 2026.2 setvars.sh, and make sure LD_LIBRARY_PATH isn't "
+    "loading 2026.1 first. To stay on 2026.1, use --runtime-version b12243."
+)
+
+
+def sycl_runtime_error_hint(output: str) -> str | None:
+    """Explain the newer SYCL ABI's loader failure without matching unrelated errors."""
+    if "symbol lookup error" not in output or not (
+        "defaultAsyncHandler" in output or "libsycl" in output
+    ):
+        return None
+    return SYCL_RUNTIME_HINT
+
+
 def oneapi_setvars_path() -> Path | None:
     """Return the path to Intel oneAPI's setvars script, if found.
 
@@ -354,7 +430,7 @@ def oneapi_runtime_env_needed() -> bool:
     return True
 
 
-def source_setvars(setvars_path: Path | str) -> dict[str, str]:
+def source_setvars(setvars_path: Path | str, *, force: bool = False) -> dict[str, str]:
     """Source a oneAPI setvars script and return the resulting environment diff.
 
     On Linux, runs the script in a bash subprocess and parses null-delimited
@@ -381,7 +457,7 @@ def source_setvars(setvars_path: Path | str) -> dict[str, str]:
                 wrapper.write("@echo off\n")
                 wrapper.write(f'cd /d "{setvars_path.parent}"\n')
                 # `call` is required so cmd resumes the wrapper after the batch.
-                wrapper.write(f'call "{setvars_path}"\n')
+                wrapper.write(f'call "{setvars_path}"' + (" --force" if force else "") + "\n")
                 wrapper.write("set\n")
             out = subprocess.run(
                 ["cmd", "/C", str(wrapper_path)],
@@ -410,7 +486,7 @@ def source_setvars(setvars_path: Path | str) -> dict[str, str]:
 
     # Use bash to source the script and dump the environment. setvars.sh is
     # a bash script, so this is the most reliable way to capture its effects.
-    script = f"source '{setvars_path}' > /dev/null 2>&1; env -0 | sort -z"
+    script = f"source '{setvars_path}'" + (" --force" if force else "") + " > /dev/null 2>&1; env -0 | sort -z"
     try:
         out = subprocess.run(
             ["bash", "-c", script],

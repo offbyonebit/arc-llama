@@ -26,7 +26,7 @@ from arc_llama.config import (
 )
 from arc_llama.gguf_meta import (
     gguf_shards,
-    gguf_total_bytes,
+    gguf_weight_bytes,
     has_mtp_heads,
     is_hybrid_ssm,
     is_moe,
@@ -47,6 +47,7 @@ def _suggest_moe_offload(
     vram_mb: int,
     recipe_dict: dict[str, Any],
     kv_class: str,
+    backend: str | None = None,
 ) -> int | None:
     """Smallest ``--n-cpu-moe`` layer count estimated to fit the card, or None.
 
@@ -70,7 +71,7 @@ def _suggest_moe_offload(
         kv_class=kv_class,
         recipe=dict(recipe_dict),
     )
-    n = min_moe_offload_layers(probe, vram_mb)
+    n = min_moe_offload_layers(probe, vram_mb, backend=backend)
     return n if n and n > 0 else None
 
 
@@ -177,7 +178,7 @@ def add_local_model(
     recipe = default_recipe(
         arch=arch,
         vram_mb=gpu.vram_mb or 8192,
-        model_file_mb=gguf_total_bytes(p) // (1024 * 1024),
+        model_file_mb=gguf_weight_bytes(p) // (1024 * 1024),
         kv_class=kv_class,
         backend=backend,
         trained_ctx=trained_ctx,
@@ -215,6 +216,7 @@ def add_local_model(
             vram_mb=gpu.vram_mb or 8192,
             recipe_dict=recipe_dict,
             kv_class=kv_class,
+            backend=backend.value,
         )
         if n_cpu:
             recipe_dict["n_cpu_moe"] = n_cpu
@@ -732,7 +734,7 @@ def register_discovered(
         recipe = default_recipe(
             arch=arch,
             vram_mb=gpu.vram_mb or 8192,
-            model_file_mb=gguf_total_bytes(rp) // (1024 * 1024),
+            model_file_mb=gguf_weight_bytes(rp) // (1024 * 1024),
             kv_class=kv_class,
             backend=backend,
             trained_ctx=trained_ctx,
@@ -771,6 +773,7 @@ def register_discovered(
                 vram_mb=gpu.vram_mb or 8192,
                 recipe_dict=recipe_dict,
                 kv_class=kv_class,
+                backend=backend.value,
             )
             if n_cpu:
                 recipe_dict["n_cpu_moe"] = n_cpu
@@ -965,6 +968,7 @@ def download_from_hf(
     token: str | None = None,
     progress: bool = True,
     revision: str | None = None,
+    staging_root: Path | None = None,
 ) -> Path:
     """Resolve a HFModelSpec to a concrete file path under `target_dir`.
 
@@ -1012,7 +1016,7 @@ def download_from_hf(
     # dropped connection or a restart resumes partial files and keeps finished
     # shards; every file is verified again before it is published.
     key = hashlib.sha256(f"{spec.repo}@{revision}".encode()).hexdigest()[:16]
-    staging = target_dir / f".arc-download-{key}"
+    staging = (staging_root or target_dir) / f".arc-download-{key}"
     staging.mkdir(parents=True, exist_ok=True)
     published: set[str] = set()
     for name in names:

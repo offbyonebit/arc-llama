@@ -7,6 +7,38 @@
     let chatCache = [];
     let currentFolder = ALL_FOLDERS;
     let folders = [];
+    const searchInput = ctx.historyPanel.querySelector("#h-search");
+    let searchMatches = null;
+    let searchEpoch = 0;
+    let searchTimer;
+    let searching = false;
+
+    function searchHistory() {
+      clearTimeout(searchTimer);
+      const epoch = ++searchEpoch;
+      const query = searchInput.value.trim();
+      searchMatches = query ? [] : null;
+      searching = !!query;
+      renderHistoryPanel();
+      if (!query) return;
+      searchTimer = setTimeout(async () => {
+        try {
+          const data = await apiRequest("/v1/chats/search", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query, limit: MAX_HISTORY }),
+          });
+          if (epoch !== searchEpoch) return;
+          searchMatches = (data.data || []).map(result => serverChatToLocal(result.chat,
+            chatCache.find(c => c.id === result.chat.id)?.model));
+          searching = false;
+          renderHistoryPanel();
+        } catch (error) {
+          if (epoch !== searchEpoch) return;
+          searching = false;
+          ctx.hList.textContent = "Could not search chats. Clear the search to show history.";
+        }
+      }, 250);
+    }
     function loadChatsFromStorage() {
       try {
         const raw = ctx.storage.getItem(HISTORY_KEY);
@@ -44,6 +76,7 @@
         messages: (data.messages || []).map(m => ({ role: m.role, content: m.content,
           ...(m.images?.length ? { images: m.images } : {}), ...(m.thinking ? { thinking: m.thinking } : {}), ...(m.status ? { status: m.status } : {}) })),
         compaction: data.compaction || null,
+        thinking_enabled: data.thinking_enabled !== false,
       };
     }
 
@@ -104,7 +137,7 @@
       const title = truncateTitle(titleHint || "New chat");
       const chatFolder = folder === ALL_FOLDERS ? "" : folder;
       try {
-        const body = { title };
+        const body = { title, thinking_enabled: ctx.thinkingEnabled };
         if (chatFolder !== undefined) body.folder = chatFolder;
         const data = await apiRequest("/v1/chats", {
           method: "POST",
@@ -125,7 +158,7 @@
         ctx.currentChatId = id;
         const now = Date.now();
         const chats = loadChats();
-        chats.unshift({ id, title, folder: chatFolder || "", model: ctx.selectedModel, messages: [], createdAt: now, updatedAt: now });
+        chats.unshift({ id, title, folder: chatFolder || "", thinking_enabled: ctx.thinkingEnabled, model: ctx.selectedModel, messages: [], createdAt: now, updatedAt: now });
         saveChats(chats);
       }
     }
@@ -186,21 +219,26 @@
     }
 
     function renderHistoryPanel() {
-      const chats = loadChats().filter(c => currentFolder === ALL_FOLDERS || c.folder === currentFolder);
+      const chats = (searchMatches || loadChats()).filter(c => currentFolder === ALL_FOLDERS || c.folder === currentFolder);
       ctx.hList.innerHTML = "";
       if (chats.length === 0) {
-        ctx.hList.innerHTML = '<div class="h-empty">No chats in this folder yet.</div>';
+        const empty = searching ? "Searching…" : searchMatches ? "No matching chats." : "No chats in this folder yet.";
+        ctx.hList.innerHTML = `<div class="h-empty">${empty}</div>`;
         return;
       }
       for (const c of chats) {
         const card = document.createElement("div");
         card.className = "h-card";
         card.dataset.id = c.id;
+        card.tabIndex = 0;
+        card.setAttribute("role", "group");
+        card.setAttribute("aria-label", `${c.title}. Enter or Space to open chat.`);
         const ICON_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>';
         card.innerHTML = `
           <div class="h-card-head">
             <div class="h-card-title">${ctx.escapeHtml(c.title)}</div>
             ${c.updatedAt ? `<time class="h-card-date" datetime="${new Date(c.updatedAt).toISOString()}" title="${ctx.escapeHtml(new Date(c.updatedAt).toLocaleString())}">${formatChatDate(c.updatedAt)}</time>` : ""}
+            <button class="h-rename" type="button">Rename</button>
           </div>
           <div class="h-card-meta">
             <span>${ctx.escapeHtml(c.model || "unknown")}</span>
@@ -210,15 +248,120 @@
         `;
         card.appendChild(buildMoveSelect(c));
         card.addEventListener("click", (e) => {
-          if (e.target.closest(".h-delete") || e.target.closest(".h-move")) return;
+          if (e.target.closest("button, input, select, .h-delete-confirm")) return;
           loadChat(c.id);
         });
+        card.addEventListener("keydown", (event) => {
+          if (event.target !== card || !["Enter", " "].includes(event.key)) return;
+          event.preventDefault();
+          loadChat(c.id);
+        });
+        card.querySelector(".h-rename").addEventListener("click", () => renameChat(c, card));
         card.querySelector(".h-delete").addEventListener("click", (e) => {
           e.stopPropagation();
-          deleteChat(c.id);
+          confirmDelete(c, card);
         });
+        const markdown = document.createElement("button");
+        markdown.type = "button";
+        markdown.className = "h-action h-export-chat";
+        markdown.textContent = "Markdown";
+        markdown.setAttribute("aria-label", "Export chat as Markdown");
+        markdown.addEventListener("click", e => { e.stopPropagation(); exportChatMarkdown(c.id); });
+        card.appendChild(markdown);
         ctx.hList.appendChild(card);
       }
+    }
+
+    function renameChat(chat, card) {
+      if (!ctx.allowChatChange()) return;
+      const title = card.querySelector(".h-card-title");
+      const button = card.querySelector(".h-rename");
+      const editor = document.createElement("input");
+      editor.className = "h-rename-input";
+      editor.value = chat.title;
+      editor.maxLength = 200;
+      editor.setAttribute("aria-label", "Chat title");
+      editor.title = "Enter to save, Escape to cancel";
+      button.disabled = true;
+      title.replaceWith(editor);
+      editor.focus();
+      editor.select();
+      function finish() {
+        editor.replaceWith(title);
+        button.disabled = false;
+        button.focus();
+      }
+      editor.addEventListener("keydown", async (event) => {
+        if (event.key !== "Enter" && event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (editor.disabled) return;
+        if (event.key === "Escape") { finish(); return; }
+        const value = editor.value.replace(/\s+/g, " ").trim();
+        editor.setCustomValidity(value ? "" : "Enter a chat title.");
+        if (!editor.reportValidity()) return;
+        editor.disabled = true;
+        try {
+          const saved = await apiRequest(`/v1/chats/${encodeURIComponent(chat.id)}`, {
+            method: "PATCH", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: value }),
+          });
+          chat.title = saved.title || value;
+          title.textContent = chat.title;
+          saveChats(loadChats());
+          finish();
+        } catch (error) {
+          editor.disabled = false;
+          editor.focus();
+          ctx.showError("Could not rename chat: " + error.message);
+        }
+      });
+      editor.addEventListener("input", () => editor.setCustomValidity(""));
+    }
+
+    function confirmDelete(chat, card) {
+      if (!ctx.allowChatChange() || card.querySelector(".h-delete-confirm")) return;
+      const trigger = card.querySelector(".h-delete");
+      const confirmation = document.createElement("div");
+      confirmation.className = "h-delete-confirm";
+      confirmation.setAttribute("role", "group");
+      confirmation.setAttribute("aria-label", `Delete ${chat.title}?`);
+      const prompt = document.createElement("span");
+      prompt.textContent = "Delete this chat?";
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "Delete chat";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.textContent = "Cancel";
+      const close = () => {
+        confirmation.remove(); card.classList.remove("confirming-delete");
+        trigger.disabled = false; trigger.focus();
+      };
+      cancel.addEventListener("click", close);
+      confirmation.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || remove.disabled) return;
+        event.stopPropagation();
+        event.preventDefault();
+        close();
+      });
+      remove.addEventListener("click", async () => {
+        const cards = Array.from(ctx.hList.querySelectorAll(".h-card"));
+        const index = cards.indexOf(card);
+        remove.disabled = cancel.disabled = true;
+        if (await deleteChat(chat.id)) {
+          const remaining = ctx.hList.querySelectorAll(".h-card");
+          (remaining[Math.min(index, remaining.length - 1)] || ctx.hNew)?.focus();
+        } else {
+          remove.disabled = cancel.disabled = false;
+          cancel.focus();
+        }
+      });
+      confirmation.append(prompt, remove, cancel);
+      card.appendChild(confirmation);
+      card.classList.add("confirming-delete");
+      trigger.disabled = true;
+      cancel.focus();
     }
 
     async function loadChat(id) {
@@ -247,6 +390,7 @@
         ctx.conversation.push(...chat.messages);
       }
       ctx.currentChatId = chat.id;
+      ctx.thinkingEnabled = chat.thinking_enabled !== false;
       ctx.compactionState = chat.compaction || null;
       ctx.chatLog.innerHTML = "";
       if (ctx.conversation.length === 0) {
@@ -281,18 +425,21 @@
     }
 
     async function deleteChat(id) {
-      if (!ctx.allowChatChange()) return;
+      if (!ctx.allowChatChange()) return false;
       try {
         await apiRequest(`/v1/chats/${encodeURIComponent(id)}`, { method: "DELETE" });
       } catch (e) {
-        console.warn("Could not delete chat on server:", e.message);
+        ctx.showError("Could not delete chat: " + e.message);
+        return false;
       }
       const chats = loadChats().filter(c => c.id !== id);
+      if (searchMatches) searchMatches = searchMatches.filter(c => c.id !== id);
       saveChats(chats);
       if (ctx.currentChatId === id) {
         ctx.currentChatId = null;
       }
       renderHistoryPanel();
+      return true;
     }
 
     function getFolderLabel(name) {
@@ -387,6 +534,22 @@
       return select;
     }
 
+    async function exportChatMarkdown(id) {
+      try {
+        const response = await ctx.request(`/v1/chats/export?chat_id=${encodeURIComponent(id)}&format=markdown`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const blob = new Blob([await response.text()], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `arc-llama-chat-${String(id).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 100)}.md`;
+        document.body.appendChild(link);
+        link.click(); link.remove(); URL.revokeObjectURL(url);
+      } catch (error) {
+        ctx.showError("Markdown export failed: " + error.message);
+      }
+    }
+
     async function exportChats() {
       try {
         const data = await apiRequest("/v1/chats/export");
@@ -440,6 +603,7 @@
     function start() {
       if (started) return;
       started = true;
+          searchInput?.addEventListener("input", searchHistory);
           chatCache = loadChatsFromStorage();
           ctx.hNew?.addEventListener("click", ctx.newChat);
           if (ctx.hFolder) ctx.hFolder.addEventListener("change", () => { currentFolder = ctx.hFolder.value; renderHistoryPanel(); });
@@ -447,7 +611,19 @@
           if (ctx.hExport) ctx.hExport.addEventListener("click", exportChats);
           if (ctx.hImport) ctx.hImport.addEventListener("click", () => ctx.hImportInput?.click());
           if (ctx.hImportInput) ctx.hImportInput.addEventListener("change", importChatsFromFile);
-          ctx.historyToggle?.addEventListener("click", async () => { const open = ctx.historyPanel.classList.toggle("open"); ctx.historyToggle.classList.toggle("open", open); if (open) { await loadFolders(); await syncChatsFromServer(); renderHistoryPanel(); } });
+          ctx.historyToggle?.addEventListener("click", async () => {
+            const open = ctx.historyPanel.classList.toggle("open");
+            ctx.historyToggle.classList.toggle("open", open);
+            if (!open) return;
+            ctx.historyPanel.setAttribute("aria-busy", "true");
+            ctx.hList.inert = true;
+            try {
+              await loadFolders(); await syncChatsFromServer(); renderHistoryPanel();
+            } finally {
+              ctx.hList.inert = false;
+              ctx.historyPanel.setAttribute("aria-busy", "false");
+            }
+          });
     }
     return {
       getChats: () => chatCache,

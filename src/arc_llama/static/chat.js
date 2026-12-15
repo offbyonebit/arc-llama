@@ -17,11 +17,15 @@ applyTheme(typeof localStorage === "undefined" ? "dark" : (localStorage.getItem(
   if (typeof ResizeObserver !== "undefined") new ResizeObserver(publish).observe(header);
 })();
 const chatLog = $("#chat-log");
+const replyAnnouncement = $("#reply-announcement");
 const emptyState = $("#empty-state");
 const modelSelect = $("#model-select");
 const modelStatus = $("#model-status");
 const statusText = $("#status-text");
 const input = $("#message-input");
+const thinkToggle = $("#think-toggle");
+let thinkingEnabled = true;
+let savingThinking = false;
 const sendButton = $("#send-button");
 const inputWrap = $("#input-wrap");
 const commandPalette = $("#command-palette");
@@ -261,6 +265,13 @@ function storedApiKey() {
 function rememberApiKey(key) {
   try { if (key) localStorage.setItem(API_KEY_STORAGE, key); else localStorage.removeItem(API_KEY_STORAGE); } catch (_) {}
 }
+// A scanned System tab QR opens /chat#key=...; keep the key, clear the address bar.
+function takeKeyFromLink() {
+  const key = new URLSearchParams(location.hash.slice(1)).get("key");
+  if (!key) return;
+  rememberApiKey(key.trim());
+  try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
+}
 function isClientApiPath(input) {
   const url = typeof input === "string" ? input : (input && input.url) || "";
   return url.startsWith("/v1/") || url.startsWith("/api/");
@@ -337,14 +348,51 @@ let compacting = false;
 let compactAbort = null;
 const compactor = window.ArcChat.compaction;
 function effectiveConversation(entries = conversation) { return compactor.effective(entries, compactionState); }
-function chatBusy() { return generating || sendingMessage || generatingImage || compacting; }
+function chatBusy() { return generating || sendingMessage || generatingImage || compacting || savingThinking; }
 function allowChatChange() {
+  restoreQueuedMessage();
   if (!chatBusy()) return true;
   showError("Finish or stop the current request before changing chats or models.");
   return false;
 }
 // Abort handle for the generation in flight; the send button stops it.
 let activeAbort = null;
+// Messages typed while a reply streams, sent in order after each reply.
+let queuedMessages = [];
+
+function renderQueuedMessage() {
+  const count = queuedMessages.length;
+  $("#queued-message").hidden = !count;
+  $("#queued-message-text").textContent = !count ? "" : count === 1 ? `Queued: ${queuedMessages[0].text}` : `Queued (${count}): ${queuedMessages.map(m => m.text).join(" · ")}`;
+  $("#queued-message-remove").textContent = count > 1 ? "Remove all" : "Remove";
+  $("#queued-message-remove").setAttribute("aria-label", count > 1 ? "Remove queued messages" : "Remove queued message");
+  if (generating && activeAbort) setStopMode(true);
+}
+
+// Put queued text back in the composer, oldest first, so nothing typed is lost.
+function restoreQueuedMessage(messages = queuedMessages) {
+  const list = Array.isArray(messages) ? messages : [messages];
+  if (!list.length) return;
+  const restored = new Set(list);
+  queuedMessages = queuedMessages.filter(m => !restored.has(m));
+  const text = list.map(m => m.text).join("\n\n");
+  input.value = input.value && input.value !== text ? `${text}\n\n${input.value}` : text;
+  renderQueuedMessage();
+  input.dispatchEvent(new Event("input"));
+}
+
+function queueMessage() {
+  const text = input.value.trim();
+  if (!text) return;
+  if (getAttachments().length) {
+    showError("Queue text only. Send attachments after the current reply.");
+    return;
+  }
+  queuedMessages.push({ text, chatId: currentChatId, model: selectedModel });
+  input.value = "";
+  input.dispatchEvent(new Event("input"));
+  renderQueuedMessage();
+}
 // DOM of the latest exchange, for Regenerate / Edit.
 let lastUserDiv = null;
 let lastAssistantDiv = null;
@@ -398,6 +446,7 @@ const attachmentsComponent = window.ArcChat.createAttachments({
   attachButton,
   pdfInput,
   inputWrap,
+  input,
   authHeaders,
   request: (...args) => fetch(...args),
   escapeHtml,
@@ -457,6 +506,8 @@ const workComponent = window.ArcChat.createWork({
 });
 
 const historyComponent = window.ArcChat.createHistory({
+  get thinkingEnabled() { return thinkingEnabled; },
+  set thinkingEnabled(value) { setThinkingEnabled(value); },
   allowChatChange,
   refreshBudget,
   get compactionState() { return compactionState; },
@@ -543,7 +594,7 @@ function openSettingsFromLink() {
 async function saveCurrentChat({ strict = false, state = compactionState } = {}) {
   if (conversation.length === 0 && !currentChatId) return;
   const firstUser = conversation.find(m => m.role === "user");
-  const savedTitle = strict ? loadChats().find(c => c.id === currentChatId)?.title : null;
+  const savedTitle = loadChats().find(c => c.id === currentChatId)?.title;
   const title = savedTitle || truncateTitle(firstUser ? firstUser.content : "New chat");
   const now = Date.now();
   if (!currentChatId) {
@@ -557,6 +608,7 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
     messages: conversation.map(m => ({ role: m.role, content: m.content,
       ...(m.images?.length ? { images: m.images } : {}), ...(m.thinking ? { thinking: m.thinking } : {}), ...(m.status ? { status: m.status } : {}) })),
     compaction: state,
+    thinking_enabled: thinkingEnabled,
     createdAt: now,
     updatedAt: now,
   };
@@ -570,6 +622,7 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
         title,
         messages: chatDoc.messages,
         compaction: state,
+        thinking_enabled: thinkingEnabled,
       }),
     });
     if (strict && (state
@@ -603,6 +656,7 @@ async function newChat() {
   lastUserDiv = null;
   lastAssistantDiv = null;
   currentChatId = null;
+  setThinkingEnabled(true);
   chatLog.innerHTML = "";
   chatLog.appendChild(emptyState);
   emptyState.style.display = "";
@@ -638,10 +692,11 @@ async function fetchModels() {
     const r = await fetch("/v1/models");
     if (!r.ok) throw new Error(`status ${r.status}`);
     const data = await r.json();
-    const local = (data.data || []).filter(m => m.object === "model" && m.owned_by !== "arc-llama-alias");
+    const local = (data.data || []).filter(m => m.object === "model" && m.owned_by !== "arc-llama-alias" && m.metadata?.missing !== true);
     for (const m of local) {
       m.ctx = m.ctx ?? m.metadata?.ctx;
       m.capabilities = m.metadata?.capabilities || [];
+      m.loaded = !!m.metadata?.loaded;
     }
     models = local;
     renderModelPicker();
@@ -665,6 +720,21 @@ function renderNoModelsHint(empty) {
   }
 }
 
+// /chat?model= links name a model in many ways: the id, the id without its
+// "org/repo:" prefix, the display name or an alias. Match any, ignoring case.
+function findModelForLink(requested) {
+  const want = String(requested || "").trim().toLowerCase();
+  if (!want) return null;
+  const bare = id => String(id || "").toLowerCase().split("/").pop();
+  // Upstream metadata arrives as supplied, so aliases may not be a list.
+  const aliases = m => Array.isArray(m.metadata?.aliases) ? m.metadata.aliases : [];
+  const names = m => [m.id, m.metadata?.display_name, ...aliases(m)].filter(Boolean).map(n => String(n).toLowerCase());
+  return models.find(m => m.id.toLowerCase() === want)
+    || models.find(m => names(m).includes(want))
+    || models.find(m => bare(m.id) === bare(want) || names(m).some(n => bare(n) === bare(want)))
+    || null;
+}
+
 function renderModelPicker() {
   const requested = new URLSearchParams(window.location.search).get("model");
   const current = requested || selectedModel || sessionStorage.getItem("arc-llama-selected-model") || modelSelect.value;
@@ -686,9 +756,10 @@ function renderModelPicker() {
     opt.textContent = m.id;
     modelSelect.appendChild(opt);
   }
-  if (current && models.some(m => m.id === current)) {
-    modelSelect.value = current;
-    selectedModel = current;
+  const match = requested && findModelForLink(requested) || (current && models.find(m => m.id === current));
+  if (match) {
+    modelSelect.value = match.id;
+    selectedModel = match.id;
   } else {
     selectedModel = models[0].id;
     modelSelect.value = selectedModel;
@@ -708,11 +779,25 @@ function refreshPaperJobs() {
     .finally(() => { paperJobsRequest = null; });
 }
 
+// A phone on an API key cannot read /admin/status; /v1/models also says what is loaded.
+async function refreshLoadedFromModels() {
+  try {
+    const r = await fetch("/v1/models");
+    if (!r.ok) return;
+    const loaded = new Map(((await r.json()).data || []).map(m => [m.id, !!m.metadata?.loaded]));
+    for (const m of models) if (loaded.has(m.id)) m.loaded = loaded.get(m.id);
+    updatePickerStatus();
+  } catch (_) {}
+}
+
 async function fetchStatus() {
   refreshPaperJobs();
   try {
     const r = await fetch("/admin/status", { headers: authHeaders() });
-    if (!r.ok) return;
+    if (!r.ok) {
+      if (!adminToken) await refreshLoadedFromModels();
+      return;
+    }
     const data = await r.json();
     const modelMap = new Map((data.models || []).map(m => [m.name, m]));
     const waiting = document.querySelector(".load-wait-card .content");
@@ -895,6 +980,12 @@ async function ensureModelLoaded(signal) {
   const m = models.find(m => m.id === selectedModel);
   if (!m) throw new Error("No model selected");
   if (m.loaded || (m.owned_by && m.owned_by.startsWith("upstream:"))) return;
+  // Loading is an admin action, so a phone chats only with a model already loaded.
+  if (!adminToken) {
+    await refreshLoadedFromModels();
+    if (m.loaded) return;
+    throw new Error(`${m.id} is not loaded. Load it on the computer running Arc Llama, then send again.`);
+  }
   loadingModel = selectedModel;
   updateStatus("loading");
   try {
@@ -981,8 +1072,42 @@ let budgetSequence = 0;
 let countedBudget = null;
 
 function budgetPayload(entries) {
-  return { model: selectedModel, messages: toApiMessages(entries), max_tokens: presetFor(selectedModel).max_tokens };
+  return { model: selectedModel, messages: toApiMessages(entries), max_tokens: presetFor(selectedModel).max_tokens, ...thinkingOptions() };
 }
+
+function thinkingOptions() {
+  return thinkingEnabled ? {} : { chat_template_kwargs: { enable_thinking: false } };
+}
+
+function setThinkingEnabled(value) {
+  thinkingEnabled = value !== false;
+  if (thinkToggle) thinkToggle.checked = thinkingEnabled;
+  refreshBudget();
+}
+
+thinkToggle?.addEventListener("change", async () => {
+  const previous = thinkingEnabled;
+  if (!allowChatChange()) { thinkToggle.checked = previous; return; }
+  setThinkingEnabled(thinkToggle.checked);
+  if (!currentChatId) return; // The first send persists the new chat's choice.
+  savingThinking = true;
+  thinkToggle.disabled = true;
+  try {
+    await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thinking_enabled: thinkingEnabled }),
+    });
+    const chats = loadChats();
+    const chat = chats.find(c => c.id === currentChatId);
+    if (chat) { chat.thinking_enabled = thinkingEnabled; saveChats(chats); }
+  } catch (error) {
+    setThinkingEnabled(previous);
+    showError("Could not save Think setting: " + error.message);
+  } finally {
+    savingThinking = false;
+    thinkToggle.disabled = false;
+  }
+});
 
 function draftEntries() {
   const attachments = buildAttachmentText();
@@ -1077,9 +1202,11 @@ function offerBudgetChoices(budget, retry) {
 }
 
 function setStopMode(on) {
-  sendButton.classList.toggle("stop", on);
-  sendButton.setAttribute("aria-label", on ? "Stop generating" : "Send");
-  sendButton.title = on ? "Stop generating" : "";
+  const queue = on && !!input.value.trim();
+  sendButton.classList.toggle("stop", on && !queue);
+  sendButton.setAttribute("aria-label", queue ? "Queue message" : on ? "Stop generating" : "Send");
+  sendButton.title = queue ? "Send after this reply" : on ? "Stop generating" : "";
+  $("#stop-reply").hidden = !on;
   if (on) sendButton.disabled = false;
 }
 
@@ -1164,11 +1291,13 @@ function renderUserImages(div, images) {
   div.appendChild(strip);
 }
 
-async function sendMessage() {
+async function sendMessage(queuedText = null) {
+  const fromQueue = typeof queuedText === "string";
+  if (generating) { queueMessage(); return; }
   if (compacting) return;
-  if (isComposerActionActive()) { sendComposerAction(); return; }
+  if (!fromQueue && isComposerActionActive()) { sendComposerAction(); return; }
   if (chatBusy()) return;
-  const text = input.value.trim();
+  const text = fromQueue ? queuedText : input.value.trim();
   if (!text && !hasReadyAttachments()) return;
   if (!selectedModel) {
     // The message stays in the composer for when a model is ready.
@@ -1177,25 +1306,27 @@ async function sendMessage() {
     if (!(last?.classList.contains("error-card") && last.textContent.includes(note))) showError(note);
     return;
   }
-  if (hasProcessingAttachments()) {
+  if (!fromQueue && hasProcessingAttachments()) {
     showError("Please wait for attachments to finish processing.");
     return;
   }
 
-  const images = getAttachments().filter(a => a.image && !a.error && !a.processing);
+  const images = fromQueue ? [] : getAttachments().filter(a => a.image && !a.error && !a.processing);
   if (images.length && !modelCanSeeImages(selectedModel)) {
     showError(`${selectedModel} cannot read images. Pick a vision model or remove the image.`);
     return;
   }
-  const attachmentText = buildAttachmentText();
+  const attachmentText = fromQueue ? "" : buildAttachmentText();
   const fullText = text
     ? attachmentText ? `${text}\n\n${attachmentText}` : text
     : attachmentText;
 
-  input.value = "";
-  input.style.height = "auto";
-  clearAttachments();
-  clearDraft();
+  if (!fromQueue) {
+    input.value = "";
+    input.style.height = "auto";
+    clearAttachments();
+    clearDraft();
+  }
   const userEntry = { role: "user", content: fullText };
   if (images.length) userEntry.images = images.map(a => a.image);
   conversation.push(userEntry);
@@ -1222,6 +1353,7 @@ async function sendMessage() {
 // here directly, so a retried send never duplicates the user turn.
 async function runSend() {
   if (generating || compacting || !selectedModel || !conversation.length) return false;
+  if (replyAnnouncement) replyAnnouncement.textContent = "";
   const retryChatId = currentChatId;
   const retryModel = selectedModel;
   const retryTranscript = conversation;
@@ -1293,6 +1425,7 @@ async function runSend() {
   let lastDisplayedContent = "";
   let currentThinking = "";
   let replyFinished = false;
+  let succeeded = false;
 
   try {
     const r = await fetch("/v1/chat/completions", {
@@ -1305,6 +1438,7 @@ async function runSend() {
         stream: true,
         max_tokens: preset.max_tokens,
         stream_options: { include_usage: true },
+        ...thinkingOptions(),
         ...(preset.temperature != null ? { temperature: preset.temperature } : {}),
       }),
     });
@@ -1387,7 +1521,11 @@ async function runSend() {
     await serverAppendMessages(currentChatId, [{ role: "assistant", content: conversation[convoIndex].content }]);
     await saveCurrentChat();
     renderTurnActions();
-    if (replyFinished) window.ArcFirstAnswer?.completed(selectedModel, finalParsed.content, m);
+    if (replyFinished) {
+      if (replyAnnouncement && finalParsed.content.trim()) replyAnnouncement.textContent = "Reply ready";
+      window.ArcFirstAnswer?.completed(selectedModel, finalParsed.content, m);
+    }
+    succeeded = replyFinished && !controller.signal.aborted;
   } catch (e) {
     const partial = parseThinking(streamRaw);
     if (partial.content.trim() || partial.thinking.trim()) {
@@ -1419,7 +1557,7 @@ async function runSend() {
     lastUsage = null;
     streamStartTime = null;
     streamTokenCount = 0;
-    finishGeneration();
+    finishGeneration(succeeded);
   }
 }
 
@@ -1432,7 +1570,7 @@ function renderResponseStatus(div, status) {
   div.appendChild(note);
 }
 
-function finishGeneration() {
+function finishGeneration(succeeded = false) {
   generating = false;
   refreshCompactionControls();
   setStopMode(false);
@@ -1451,6 +1589,22 @@ function finishGeneration() {
     }
   }
   input.focus();
+  if (queuedMessages.length) {
+    if (succeeded) {
+      // Send the oldest; its own reply sends the next. The parent send releases
+      // its persistence lock before this next turn starts.
+      setTimeout(() => {
+        const queued = queuedMessages[0];
+        if (!queued) return;
+        if (chatBusy() || document.body.classList.contains("work-mode") || currentChatId !== queued.chatId || selectedModel !== queued.model) restoreQueuedMessage();
+        else {
+          queuedMessages.shift();
+          renderQueuedMessage();
+          sendMessage(queued.text);
+        }
+      }, 0);
+    } else restoreQueuedMessage();
+  }
 }
 
 
@@ -1755,6 +1909,12 @@ $("#compact-undo").addEventListener("click", undoCompaction);
 $("#compact-cancel").addEventListener("click", () => compactAbort?.abort());
 
 input.addEventListener("keydown", async (e) => {
+  if (generating && e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    hideCommandPalette();
+    queueMessage();
+    return;
+  }
   if (commandPalette.classList.contains("open")) {
     const items = commandPalette.querySelectorAll(".command-item");
     if (e.key === "ArrowDown") {
@@ -1801,8 +1961,9 @@ input.addEventListener("keydown", async (e) => {
 });
 
 sendButton.addEventListener("click", async () => {
-  if (generating && activeAbort) {
-    activeAbort.abort();
+  if (generating) {
+    if (input.value.trim()) queueMessage();
+    else if (activeAbort) activeAbort.abort();
     return;
   }
   const text = input.value.trim();
@@ -1823,12 +1984,16 @@ sendButton.addEventListener("click", async () => {
 $("#theme-toggle").addEventListener("click", () => { const next = document.documentElement.dataset.theme === "light" ? "dark" : "light"; localStorage.setItem(THEME_KEY, next); applyTheme(next); });
 
 input.addEventListener("input", () => {
+  if (generating && activeAbort) setStopMode(true);
   refreshBudget();
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 96) + "px";
   updateCommandPalette();
   saveDraft();
 });
+
+$("#stop-reply").addEventListener("click", () => activeAbort?.abort());
+$("#queued-message-remove").addEventListener("click", () => { queuedMessages = []; renderQueuedMessage(); });
 
 // Draft persistence: an unsent composer draft survives a page refresh, per
 // model, so a reload never eats what the user already typed. Cleared on a
@@ -1853,6 +2018,7 @@ function restoreDraft() {
 }
 
 (async function init() {
+  takeKeyFromLink();
   await initAdminToken();
   installClientAuth();
   renderingComponent.start();
@@ -1860,6 +2026,8 @@ function restoreDraft() {
   settingsComponent.start();
   historyComponent.start();
   workComponent.start();
+  window.addEventListener("beforeunload", () => restoreQueuedMessage());
+  window.ArcChat.createSpeech?.({ document, chatLog, settings: $("#speech-settings") }).start();
   window.addEventListener("arc-paper-work-mode", syncPaperModels);
   $("#work-model").addEventListener("change", syncPaperModels);
   await loadPluginActions();

@@ -7,6 +7,7 @@ there (agent notes) leaked into an sdist built from the working checkout.
 from __future__ import annotations
 
 import fnmatch
+import re
 import sys
 from pathlib import Path
 
@@ -49,3 +50,17 @@ def test_sdist_excludes_local_notes_and_validation_artefacts():
         assert _excluded(path, patterns), path
     for path in ("src/arc_llama/server.py", "README.md", "docs/testing.md", "tests/test_packaging.py"):
         assert not _excluded(path, patterns), path
+
+
+def _requirement_name(spec: str) -> str:
+    return re.split(r"[\s<>=!~;\[]", spec, maxsplit=1)[0].lower().replace("_", "-")
+
+
+def test_uv_lock_matches_pyproject_version_and_dependencies():
+    """uv.lock once missed tomlkit and still said 1.1.0.dev0; `uv lock` fixes both."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    locked = next(p for p in lock["package"] if p["name"] == "arc-llama")
+    assert locked["version"] == project["version"]
+    assert {d["name"] for d in locked["dependencies"]} == {_requirement_name(d) for d in project["dependencies"]}
+

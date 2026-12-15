@@ -86,9 +86,11 @@ class FirstAnswerSetup:
         # Registration runs against the same enabled GPU used for the estimate.
         # Give Work room: Hermes refuses under 64,000 tokens and OpenCode's
         # first request is ~5K. Take the largest step the router will admit.
+        from arc_llama.launcher import model_backend
         from arc_llama.router import _estimate_model_vram_mb
 
         for model in added:
+            backend = model_backend(self.cfg, model, gpu).value
             fitted = model.recipe.get("ctx", 4096)
             model.recipe["parallel"] = 1
             # Thinking off, so a reasoning starter answers inside Chat's
@@ -101,7 +103,7 @@ class FirstAnswerSetup:
                     ctx
                     for ctx in (65536, 32768, 16384)
                     if ctx <= fitted
-                    and (need := _estimate_model_vram_mb(model, ctx=ctx)) is not None
+                    and (need := _estimate_model_vram_mb(model, ctx=ctx, backend=backend)) is not None
                     and need <= (gpu.vram_mb or 0)
                 ),
                 4096,
@@ -339,7 +341,7 @@ class FirstAnswerSetup:
                     if self._paused():
                         return
                     self._check_gpu()
-                    if self.download is None or self.download.status == "error":
+                    if self.download is None or self.download.status in {"error", "cancelled"}:
                         self.download = self.downloads.submit(
                             starter.repo,
                             starter.file,
@@ -347,12 +349,15 @@ class FirstAnswerSetup:
                             revision=starter.revision,
                         )
                     self.phase = "downloading"
-                    while self.download.status not in {"done", "error"}:
+                    while self.download.status not in {"done", "error", "cancelled"}:
                         if self._paused():
                             return  # shutdown or Pause; the download keeps its own state
                         if self.download.status == "registering":
                             self.phase = "registering"
                         await asyncio.sleep(0.2)
+                    if self.download.status == "cancelled":
+                        self.phase = "paused"
+                        return
                     if self.download.status == "error":
                         raise ValueError(
                             self.download.error
@@ -390,8 +395,7 @@ class FirstAnswerSetup:
 
     async def shutdown(self) -> None:
         # Stop waiting on the download (setup returns as paused) and let the
-        # download manager cancel its worker. A thread already writing a file
-        # finishes that write; publication only happens after verification.
+        # download manager stop its transfer process and remove partial files.
         self.pause_requested = True
         if self.discovery_task:
             self.discovery_task.cancel()

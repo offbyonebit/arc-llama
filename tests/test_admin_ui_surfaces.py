@@ -85,5 +85,6 @@ def test_dashboard_readiness_shows_memory_fit_from_status():
 
 def test_readiness_tone_classes_exist():
     css = (STATIC / "style.css").read_text(encoding="utf-8")
-    assert ".metric strong.tone-ok" in css or "tone-ok" in css
-    assert "tone-warn" in css
+    # "Fits" reads plainly: tone-ok adds no marker, only warnings and errors get "!".
+    assert "tone-ok::before" not in css
+    assert "tone-warn::before" in css and "tone-error::before" in css

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "arc-llama"
-version = "1.2.0"
+version = "1.3.0"
 description = "Run local LLMs on Intel Arc GPUs with one command. Detects your card, installs a verified llama.cpp runtime (Vulkan or SYCL), and serves OpenAI and Ollama compatible APIs."
 readme = "README.md"
 license = { text = "MIT" }
@@ -26,6 +26,7 @@ dependencies = [
     "httpx>=0.27",
     "tomli>=2.0; python_version<'3.11'",
     "tomli-w>=1.0",
+    "tomlkit>=0.15.2,<1",
     "rich>=13.0",
     "huggingface-hub>=0.20",
     "gguf>=0.10",
@@ -74,6 +75,7 @@ Issues = "https://github.com/offbyonebit/arc-llama/issues"
 packages = ["src/arc_llama"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"src/arc_llama/data/known_bad_runtimes.json" = "arc_llama/data/known_bad_runtimes.json"
 "src/arc_llama/data/recipes.json" = "src/arc_llama/data/recipes.json"
 "src/arc_llama/data/arc-llama-runtime.allowed_signers" = "src/arc_llama/data/arc-llama-runtime.allowed_signers"
 

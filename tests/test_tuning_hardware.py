@@ -68,7 +68,7 @@ def test_auto_verify_keeps_the_fastest_candidate(tmp_path, monkeypatch, speeds, 
     monkeypatch.setattr("arc_llama.cli._save_or_die", lambda c, _p: saved.append(c))
     monkeypatch.setattr(
         "arc_llama.server_caps.probe_server_caps",
-        lambda _p: ServerCaps(
+        lambda _p, **_kw: ServerCaps(
             probed=True, supports_speculative=True, supports_draft_model=True, supports_ngram=True
         ),
     )

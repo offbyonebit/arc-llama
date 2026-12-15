@@ -3,13 +3,45 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 
 import click
 from rich.console import Console
 from rich.table import Table
+
+from arc_llama.config import Config
+
+
+def unknown_model_message(cfg: Config, query: str) -> str:
+    if not cfg.models:
+        return "No models are registered yet. Add one with arc-llama add."
+    names = sorted({name for model in cfg.models for name in (model.name, *model.aliases)})
+    matches = get_close_matches(query, names, n=3, cutoff=0.6)
+    suggestion = " Did you mean " + " or ".join(repr(name) for name in matches) + "?" if matches else ""
+    return f"No model named {query!r}.{suggestion} Run arc-llama list to see your models."
+
+
+def local_server_url(cfg: Config, server_url: str | None = None) -> str:
+    """Base URL a client on this machine uses to reach `arc-llama serve`.
+
+    --server wins, then ARC_LLAMA_HOST / ARC_LLAMA_PORT (what `serve` reads),
+    then the config, so client commands find a server started on another port.
+    """
+    if server_url:
+        return server_url.rstrip("/")
+    from arc_llama.integration import client_host
+
+    host = client_host(os.environ.get("ARC_LLAMA_HOST") or cfg.server.host)
+    port = os.environ.get("ARC_LLAMA_PORT") or str(cfg.server.port)
+    if not port.isdigit():
+        raise click.UsageError(f"ARC_LLAMA_PORT must be a port number, not {port!r}.")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
 
 
 def register_support_commands(
