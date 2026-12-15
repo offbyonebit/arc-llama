@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from arc_llama.config import Config, load_config
+from arc_llama.idle import hold_model
 
 log = logging.getLogger("arc_llama.benchmark")
 
@@ -102,7 +103,7 @@ def _find_drm_card(pci_slot: str) -> Path | None:
 
 def _read_int(p: Path) -> int | None:
     try:
-        return int(p.read_text().strip())
+        return int(p.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
 
@@ -508,7 +509,10 @@ async def benchmark_model(
         {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
     )
     headers[BENCHMARK_HEADER] = "1"
-    async with httpx.AsyncClient(base_url=server_url, timeout=300.0, headers=headers) as client:
+    async with (
+        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
+        hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
+    ):
         # Ensure model is loaded
         if load:
             log.info("loading %s ...", model_name)
@@ -618,7 +622,10 @@ async def benchmark_sweep(
     headers = (
         {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
     )
-    async with httpx.AsyncClient(base_url=server_url, timeout=300.0, headers=headers) as client:
+    async with (
+        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
+        hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
+    ):
         for ctx in ctx_values:
             for kv in kv_types:
                 # Apply config
@@ -741,6 +748,7 @@ async def benchmark_depths(
     gen_tokens: int = DEFAULT_GEN_TOKENS,
     client: httpx.AsyncClient | None = None,
     headers: dict[str, str] | None = None,
+    idle_unload_minutes: int = 0,
 ) -> list[DepthResult]:
     """Measure generation speed after prefilling ``depth`` tokens.
 
@@ -754,42 +762,43 @@ async def benchmark_depths(
     http = client or httpx.AsyncClient(base_url=server_url, timeout=900.0, headers=headers)
     results: list[DepthResult] = []
     try:
-        await _warmup(http, model_name)
-        for depth in depths:
-            row = DepthResult(depth=depth)
-            prompt = _varied_prompt(depth, seed=depth) + _PROSE_LEAD if depth > 0 else "Hello"
-            try:
-                wall, obj = await _complete(
-                    http,
-                    model_name,
-                    prompt,
-                    max_tokens=gen_tokens,
-                    ignore_eos=True,
-                    cache_prompt=False,
-                    is_chat=False,
+        async with hold_model(http, model_name, enabled=bool(idle_unload_minutes)):
+            await _warmup(http, model_name)
+            for depth in depths:
+                row = DepthResult(depth=depth)
+                prompt = _varied_prompt(depth, seed=depth) + _PROSE_LEAD if depth > 0 else "Hello"
+                try:
+                    wall, obj = await _complete(
+                        http,
+                        model_name,
+                        prompt,
+                        max_tokens=gen_tokens,
+                        ignore_eos=True,
+                        cache_prompt=False,
+                        is_chat=False,
+                    )
+                except Exception as exc:  # noqa: BLE001 - report per depth, keep going
+                    row.error = str(exc)[:200]
+                    results.append(row)
+                    continue
+                timings = obj.get("timings") or {}
+                row.measured_depth = _measured_tokens(obj, "prompt_n", "prompt_tokens", depth)
+                row.generated_tokens = _measured_tokens(
+                    obj, "predicted_n", "completion_tokens", gen_tokens
                 )
-            except Exception as exc:  # noqa: BLE001 - report per depth, keep going
-                row.error = str(exc)[:200]
+                if timings.get("prompt_per_second"):
+                    row.prompt_eval_tok_s = float(timings["prompt_per_second"])
+                if timings.get("predicted_per_second"):
+                    row.generation_tok_s = float(timings["predicted_per_second"])
+                elif wall > 0 and row.generated_tokens:
+                    # Without engine timings the wall clock includes the prefill,
+                    # so this understates decode speed; flagged in the table.
+                    row.generation_tok_s = row.generated_tokens / wall
                 results.append(row)
-                continue
-            timings = obj.get("timings") or {}
-            row.measured_depth = _measured_tokens(obj, "prompt_n", "prompt_tokens", depth)
-            row.generated_tokens = _measured_tokens(
-                obj, "predicted_n", "completion_tokens", gen_tokens
-            )
-            if timings.get("prompt_per_second"):
-                row.prompt_eval_tok_s = float(timings["prompt_per_second"])
-            if timings.get("predicted_per_second"):
-                row.generation_tok_s = float(timings["predicted_per_second"])
-            elif wall > 0 and row.generated_tokens:
-                # Without engine timings the wall clock includes the prefill,
-                # so this understates decode speed; flagged in the table.
-                row.generation_tok_s = row.generated_tokens / wall
-            results.append(row)
+            return results
     finally:
         if own:
             await http.aclose()
-    return results
 
 
 def print_depth_table(model: str, results: list[DepthResult], skipped: list[int]) -> None:
@@ -903,14 +912,18 @@ def print_sweep_table(results: list[BenchmarkResult]) -> None:
 BENCH_DEPTHS = (512, 16384)
 
 
-def llama_cpp_build(binary: str) -> str | None:
-    """``b12243 (abc1234)`` from ``llama-server --version``, or None."""
+def llama_cpp_build(binary: str, *, oneapi_setvars: str | None = None) -> str | None:
+    """``b12243 (abc1234)`` from ``llama-server --version``, or None.
+
+    *oneapi_setvars* is the configured ``paths.oneapi_setvars``; a failed probe retries with it.
+    """
     import subprocess
 
+    from arc_llama.platform_checks import sycl_runtime_error_hint
     from arc_llama.server_caps import _env_with_oneapi
 
     env = None
-    for _ in range(2):
+    for attempt in range(2):
         try:
             out = subprocess.run(
                 [binary, "--version"], capture_output=True, text=True,
@@ -924,8 +937,16 @@ def llama_cpp_build(binary: str) -> str | None:
         if m:
             return f"b{m.group(1)} ({m.group(2)})"
         # A SYCL build outside a oneAPI shell can't load its libraries; source setvars once.
-        env = _env_with_oneapi(None) if "error while loading shared libraries" in text else None
+        hint = sycl_runtime_error_hint(text)
+        if attempt == 1:
+            if hint:
+                log.warning("%s", hint)
+            return None
+        env = (_env_with_oneapi(None, force=True, oneapi_setvars=oneapi_setvars) if hint else
+               _env_with_oneapi(None, oneapi_setvars=oneapi_setvars) if "error while loading shared libraries" in text else None)
         if env is None:
+            if hint:
+                log.warning("%s", hint)
             return None
     return None
 
@@ -944,7 +965,7 @@ def bench_lines(
     gpu = next((g for g in cfg.gpus if g.pci_slot == model.gpu_pci_slot), None)
     backend = model_backend(cfg, model, gpu).value if gpu else "unknown"
     binary = model.llama_server or cfg.paths.llama_server
-    build = (llama_cpp_build(binary) if binary else None) or f"unknown (pinned {LLAMA_CPP_BUILD})"
+    build = (llama_cpp_build(binary, oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None)) if binary else None) or f"unknown (pinned {LLAMA_CPP_BUILD})"
     kv = f"{recipe.get('cache_type_k', 'f16')}/{recipe.get('cache_type_v', 'f16')}"
     spec = recipe.get("spec_type") or "off"
     lines = [

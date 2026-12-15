@@ -43,7 +43,7 @@ from arc_llama.binary import (
 )
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
-from arc_llama.gguf_meta import has_mtp_heads
+from arc_llama.gguf_meta import has_mtp_heads, trained_context_length
 from arc_llama.gpu_ownership import check_gpu_ownership, host_memory_pressure
 from arc_llama.platform_checks import (
     oneapi_runtime_env_needed,
@@ -76,10 +76,17 @@ async def _await_cleanup(future: asyncio.Future[Any]) -> Any:
     return result
 
 
-DEFAULT_HEALTH_TIMEOUT = 120  # seconds — generous for cold-start SYCL JIT
+DEFAULT_HEALTH_TIMEOUT = 300  # seconds: cold loads with SYCL JIT and slow disks took 106 s on Windows
 # Only used while a model starts. A refused connection or llama-server's 503
 # costs nothing, and a 1.5 s interval added 0.75 s to the average load.
 HEALTH_POLL_INTERVAL = 0.25
+# A new runtime compiles its GPU kernels on the first load (87-92 s of a
+# 100-107 s load on a B60 under Windows). Say so once when a load runs long.
+COMPILE_HINT_AFTER = 30.0
+FIRST_LOAD_COMPILE_HINT = (
+    "The first load after installing or updating the runtime compiles GPU kernels. "
+    "This can take a minute or two; later loads skip it."
+)
 
 # Log rotation for llama-server subprocess logs.
 _MAX_LOG_BYTES = 50 * 1024 * 1024
@@ -135,9 +142,45 @@ def startup_device_summary(log_text: str) -> str | None:
 
 
 _IS_WINDOWS = sys.platform == "win32"
-# Not defined on POSIX. Fallback lets the Windows code path stay import-safe
-# when exercised under tests that monkeypatch _IS_WINDOWS on a Linux runner.
-_CTRL_BREAK_EVENT = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
+# llama-server only handles CTRL_C_EVENT. CTRL_BREAK fell through to
+# Windows' default ExitProcess, which sat ~60 s in GPU teardown before
+# taskkill, and the next load in that server ran about 2x slower. A child's
+# console can only be signalled from inside it, so a throwaway helper attaches
+# to it (attaching here would detach the router from its own console).
+_CTRL_C_HELPER = (
+    "import ctypes,sys;k=ctypes.windll.kernel32;k.FreeConsole();"
+    "ok=k.AttachConsole(int(sys.argv[1])) and k.SetConsoleCtrlHandler(None,1)"
+    " and k.GenerateConsoleCtrlEvent(0,0);sys.exit(0 if ok else 1)"
+)
+# A clean exit after Ctrl+C takes a few seconds; llama-server drops in-flight
+# requests on Ctrl+C anyway, so past this taskkill beats a stuck teardown.
+WINDOWS_EXIT_WAIT_SECONDS = 15.0
+
+
+def _allow_ctrl_c_in_children() -> None:
+    """Children inherit "ignore Ctrl+C" from us (set by `start /b` or a new
+    process group). Clear it so a child takes stop's Ctrl+C."""
+    try:
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        pass
+
+
+def _send_ctrl_c(pid: int) -> bool:
+    """Ask a Windows llama-server to shut down as if Ctrl+C was pressed."""
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _CTRL_C_HELPER, str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
 
 # Linux prctl(2) constant. We don't import a real binding — one syscall.
 _PR_SET_PDEATHSIG = 1
@@ -516,10 +559,11 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
 
     binary = cfg.model_llama_server(model)
     gpu = cfg.find_gpu(model.gpu_pci_slot)
+    setvars = getattr(cfg.paths, "oneapi_setvars", None)
     if model.env:
         env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
-        return probe(binary, env=env)
-    return probe(binary)
+        return probe(binary, env=env, oneapi_setvars=setvars)
+    return probe(binary, oneapi_setvars=setvars)
 
 
 def build_plan(
@@ -568,6 +612,19 @@ def build_plan(
                 model.name,
             )
 
+    trained_ctx = trained_context_length(model.path)
+    if trained_ctx is not None:
+        ceiling = trained_ctx
+        if recipe.rope_scaling == "yarn" and recipe.rope_scale is not None and recipe.rope_scale > 1:
+            ceiling = int(trained_ctx * recipe.rope_scale)
+        slot_ctx = recipe.ctx // max(1, recipe.parallel)  # llama.cpp checks each slot's share
+        if slot_ctx > ceiling:
+            log.warning(
+                '[%s] ctx %d is above the model\'s trained context %d; llama.cpp will serve %d. '
+                'Set rope_scaling = "yarn" and rope_scale in the recipe to go past it.',
+                model.name, slot_ctx, ceiling, ceiling,
+            )
+
     # 3. Launch policy: only verified adjustments (e.g. Vulkan q8 needs
     #    --flash-attn). Do not strip draft-mtp or auto-switch backends based
     #    on unbenchmarked arch heuristics.
@@ -579,7 +636,8 @@ def build_plan(
         model_name=model.name,
     )
 
-    caps = probe_server_caps(binary, env=env) if model.env else probe_server_caps(binary)
+    setvars = getattr(cfg.paths, "oneapi_setvars", None)
+    caps = probe_server_caps(binary, env=env if model.env else None, oneapi_setvars=setvars)
     if recipe.spec_draft_p_min is not None and caps.probed and not caps.supports_draft_confidence:
         log.warning("[%s] runtime has no confidence flag; omitting typed confidence", model.name)
         recipe.spec_draft_p_min = None
@@ -596,17 +654,15 @@ def build_plan(
     # path. Resolve only at launch so renames/path moves have one authority.
     draft_name = (model.recipe or {}).get("spec_draft_name")
     if draft_name:
-        draft = cfg.find_model(str(draft_name))
-        if draft is None or draft.name == model.name:
+        recipe.spec_draft_model = cfg.with_spec_draft(model).recipe["spec_draft_model"]
+        if recipe.spec_draft_model is None:
             log.warning(
                 "[%s] registered speculative draft %r is unavailable; disabling speculation",
                 model.name,
                 draft_name,
             )
             recipe.spec_type = None
-            recipe.spec_draft_model = None
         else:
-            recipe.spec_draft_model = draft.path
             recipe.spec_type = recipe.spec_type or "draft-simple"
 
     if recipe.spec_type and not caps.supports_speculative:
@@ -789,7 +845,7 @@ class LlamaServer:
         if self.plan.resident_lock_path is not None and fcntl is not None:
             lock_path = self.plan.resident_lock_path
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock_file = open(lock_path, "a+")
+            lock_file = open(lock_path, "a+", encoding="utf-8")
             try:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -805,10 +861,11 @@ class LlamaServer:
         log.info("[%s] starting: %s", self.name, " ".join(self.plan.argv))
         popen_kwargs: dict[str, Any] = {}
         if _IS_WINDOWS:
-            # A new process group lets us terminate the whole subtree cleanly
-            # without Unix-specific killpg. The constant is only defined on
-            # Windows; the getattr guard keeps tests on Linux valid.
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            # Its own hidden console: no window to close by mistake, and stop
+            # can send Ctrl+C to just this child (see _send_ctrl_c). No new
+            # process group, because that turns Ctrl+C off in the child.
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            _allow_ctrl_c_in_children()
         else:
             popen_kwargs["preexec_fn"] = _preexec_isolate_and_pdeathsig
         try:
@@ -909,6 +966,7 @@ class LlamaServer:
         deadline = time.time() + timeout
         last_progress = time.time()
         progress_interval = 15.0  # log every 15 s so the terminal isn't silent
+        hinted = False
         async with httpx.AsyncClient(timeout=2.0) as client:
             while time.time() < deadline:
                 if not self.is_running:
@@ -933,6 +991,9 @@ class LlamaServer:
                         timeout - remaining,
                         remaining,
                     )
+                    if not hinted and timeout - remaining >= COMPILE_HINT_AFTER:
+                        log.info("[%s] %s", self.name, FIRST_LOAD_COMPILE_HINT)
+                        hinted = True
                     last_progress = now
                 await asyncio.sleep(HEALTH_POLL_INTERVAL)
         log.warning("[%s] health-check timed out after %.0fs", self.name, timeout)
@@ -991,24 +1052,22 @@ class LlamaServer:
         assert proc is not None
         log.info("[%s] stopping pid=%s", self.name, proc.pid)
         if _IS_WINDOWS:
-            # proc.terminate()/kill() both just call TerminateProcess on Windows —
-            # there's no graceful/forceful distinction, and neither touches child
-            # processes. CTRL_BREAK_EVENT goes to the whole CREATE_NEW_PROCESS_GROUP
-            # (the closest equivalent to SIGTERM here); taskkill /T kills the whole
-            # subtree, mirroring killpg on the Linux side below.
+            # proc.terminate()/kill() both just call TerminateProcess on Windows
+            # and skip llama-server's own shutdown. Ctrl+C runs it; taskkill /T
+            # kills the whole subtree, mirroring killpg on the Linux side below.
+            grace = min(drain_seconds, WINDOWS_EXIT_WAIT_SECONDS)
+            if not _send_ctrl_c(proc.pid):
+                grace = 0  # Ctrl+C never arrived, so don't wait for it
             try:
-                proc.send_signal(_CTRL_BREAK_EVENT)
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                proc.wait(timeout=drain_seconds)
+                proc.wait(timeout=grace)
             except subprocess.TimeoutExpired:
-                log.warning("[%s] CTRL_BREAK timed out, force-killing process tree", self.name)
+                log.warning("[%s] Ctrl+C timed out, force-killing process tree", self.name)
                 try:
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                         capture_output=True,
                         timeout=drain_seconds,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     if proc.poll() is None:

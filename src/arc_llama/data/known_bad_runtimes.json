@@ -1,0 +1,16 @@
+[
+  {
+    "min_tag": "b12244",
+    "max_tag": "b12299",
+    "platform": "windows",
+    "backend": "sycl",
+    "reason": "Windows SYCL release zips b12244 through b12299 fall back to CPU (fixed in b12300 by the MKL DLL packaging)."
+  },
+  {
+    "min_tag": "b13039",
+    "max_tag": null,
+    "platform": "windows",
+    "backend": "sycl",
+    "reason": "Windows SYCL b13039 and later crash MoE models during warmup on Arc B580 (llama.cpp issue #34214, no fix yet)."
+  }
+]
