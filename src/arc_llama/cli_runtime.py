@@ -351,18 +351,31 @@ def register_runtime_commands(
         console.print(f"  llama.cpp tag:    {result.tag}")
         if result.set_as_default:
             console.print("  [dim]config paths.llama_server updated.[/dim]")
+        runtime_hint = None
         if backend == "sycl" and _platform.system() == "Linux":
+            import logging
+
             from arc_llama.platform_checks import sycl_runtime_error_hint
             from arc_llama.server_caps import probe_server_caps
 
-            caps = probe_server_caps(str(result.binary_path), oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None))
-            hint = sycl_runtime_error_hint(caps.probe_error)
+            caps_log = logging.getLogger("arc_llama.server_caps")
+            prev_disabled = caps_log.disabled
+            caps_log.disabled = True
+            try:
+                caps = probe_server_caps(
+                    str(result.binary_path),
+                    oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None),
+                )
+            finally:
+                caps_log.disabled = prev_disabled
+            runtime_hint = sycl_runtime_error_hint(caps.probe_error)
             console.print(
-                f"  [yellow]{hint}[/yellow]" if hint else
+                f"  [yellow]{runtime_hint}[/yellow]" if runtime_hint else
                 "  [yellow]SYCL on Linux needs the oneAPI runtime present at run time "
                 "(source setvars.sh). Use --backend vulkan if you don't have oneAPI.[/yellow]"
             )
-        console.print("\nNext: [bold]arc-llama serve[/bold]")
+        if not runtime_hint:
+            console.print("\nNext: [bold]arc-llama serve[/bold]")
 
     return {
         "runtime_group": runtime_group,

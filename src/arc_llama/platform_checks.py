@@ -298,7 +298,8 @@ def level_zero_loader_present() -> tuple[bool, str]:
 
 SYCL_RUNTIME_HINT = (
     "This llama.cpp build needs the oneAPI 2026.2 SYCL runtime (builds after b12243). "
-    "Install Intel's 2026.2 runtime packages (see docs/gpu-setup.md), or set "
+    "Install Intel's 2026.2 runtime packages "
+    "(see https://github.com/offbyonebit/arc-llama/blob/main/docs/gpu-setup.md), or set "
     "paths.oneapi_setvars to a 2026.2 setvars.sh, and make sure LD_LIBRARY_PATH isn't "
     "loading 2026.1 first. To stay on 2026.1, use --runtime-version b12243."
 )
@@ -357,6 +358,45 @@ def oneapi_setvars_path() -> Path | None:
     for p in candidates:
         if p.exists():
             return p
+    return None
+
+
+_ONEAPI_VERSION_RE = re.compile(r"(?:^|[^0-9])(20\d{2})\.(\d+)(?:$|[^0-9])")
+
+
+def _parse_oneapi_version(text: str) -> tuple[int, int] | None:
+    m = _ONEAPI_VERSION_RE.search(text)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def oneapi_setvars_version(setvars: Path) -> tuple[int, int] | None:
+    """Best-effort (year, minor) version for a oneAPI setvars script, or None if unknown."""
+    ver = _parse_oneapi_version(str(setvars))
+    if ver is not None:
+        return ver
+    root = setvars.parent
+    latest = root / "compiler" / "latest"
+    if latest.exists():
+        try:
+            ver = _parse_oneapi_version(latest.resolve().name)
+            if ver is not None:
+                return ver
+        except OSError:
+            pass
+    for base in (root / "compiler", root):
+        if not base.is_dir():
+            continue
+        versions: list[tuple[int, int]] = []
+        try:
+            for child in base.iterdir():
+                if child.is_dir():
+                    v = _parse_oneapi_version(child.name)
+                    if v is not None:
+                        versions.append(v)
+        except OSError:
+            continue
+        if versions:
+            return max(versions)
     return None
 
 

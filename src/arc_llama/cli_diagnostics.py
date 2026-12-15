@@ -32,6 +32,7 @@ from arc_llama.platform_checks import (
     old_mesa_vulkan_warning,
     old_windows_arc_driver_warning,
     oneapi_setvars_path,
+    oneapi_setvars_version,
     parse_kernel_version,
     pcie_link_warning,
     rebar_likely_enabled,
@@ -327,13 +328,38 @@ def register_diagnostic_commands(
                     "and re-login.[/yellow]"
                 )
 
+        llama_server: Path | None = None
+        backends: set[Backend] = set()
+        primary: Backend | None = None
+        sycl_hint: str | None = None
+        if cfg is not None:
+            llama_server = Path(shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server).expanduser()
+            if llama_server.exists():
+                backends = detect_backends(llama_server)
+                primary = detect_llama_server_backend(llama_server)
+                if Backend.SYCL in backends:
+                    from arc_llama.server_caps import probe_server_caps
+
+                    caps = probe_server_caps(
+                        str(llama_server),
+                        oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None),
+                    )
+                    sycl_hint = sycl_runtime_error_hint(caps.probe_error)
+
         # oneAPI
         console.print("\n  oneAPI:")
         configured = Path(cfg.paths.oneapi_setvars).expanduser() if cfg is not None and cfg.paths.oneapi_setvars else None
         setvars = configured if configured is not None and configured.exists() else oneapi_setvars_path()
         if setvars is not None:
-            console.print(f"    setvars:     {_doctor_marker(True)}  {setvars}")
-            report.add("oneapi_setvars", True, str(setvars))
+            setvars_version = oneapi_setvars_version(setvars)
+            if sycl_hint and (setvars_version is None or setvars_version < (2026, 2)):
+                found = f"{setvars_version[0]}.{setvars_version[1]}" if setvars_version else "version unknown"
+                detail = f"{setvars} ({found}; installed runtime needs oneAPI 2026.2)"
+                console.print(f"    setvars:     {_doctor_marker(False, 'warn')}  {detail}")
+                report.add("oneapi_setvars", False, detail, severity="warn", hint=sycl_hint)
+            else:
+                console.print(f"    setvars:     {_doctor_marker(True)}  {setvars}")
+                report.add("oneapi_setvars", True, str(setvars))
         else:
             console.print(
                 f"    setvars:     {_doctor_marker(False, 'warn')}  not found — "
@@ -349,23 +375,15 @@ def register_diagnostic_commands(
 
         # llama-server binary
         console.print("\n  llama-server binary:")
-        if cfg is not None:
-            llama_server = Path(shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server).expanduser()
+        if cfg is not None and llama_server is not None:
             if llama_server.exists():
-                backends = detect_backends(llama_server)
-                primary = detect_llama_server_backend(llama_server)
                 backend_list = (
                     ", ".join(sorted(b.value for b in backends)) if backends else "unknown"
                 )
                 console.print(f"    path:        {llama_server}")
                 console.print(f"    backends:    {backend_list}")
-                if Backend.SYCL in backends:
-                    from arc_llama.server_caps import probe_server_caps
-
-                    caps = probe_server_caps(str(llama_server), oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None))
-                    hint = sycl_runtime_error_hint(caps.probe_error)
-                    if hint:
-                        report.add("sycl_runtime", False, "SYCL runtime ABI mismatch", severity="fail", hint=hint)
+                if sycl_hint:
+                    report.add("sycl_runtime", False, "SYCL runtime ABI mismatch", severity="fail", hint=sycl_hint)
                 from arc_llama.known_bad_runtimes import installed_runtime_warning
 
                 warning = installed_runtime_warning(llama_server, "windows" if is_windows() else "linux",

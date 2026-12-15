@@ -52,7 +52,8 @@ def test_runtime_hint(output, matched):
     if matched:
         assert hint == (
             "This llama.cpp build needs the oneAPI 2026.2 SYCL runtime (builds after b12243). "
-            "Install Intel's 2026.2 runtime packages (see docs/gpu-setup.md), or set "
+            "Install Intel's 2026.2 runtime packages "
+            "(see https://github.com/offbyonebit/arc-llama/blob/main/docs/gpu-setup.md), or set "
             "paths.oneapi_setvars to a 2026.2 setvars.sh, and make sure LD_LIBRARY_PATH isn't "
             "loading 2026.1 first. To stay on 2026.1, use --runtime-version b12243."
         )
@@ -146,8 +147,48 @@ def test_linux_sycl_install_reports_the_runtime_check(tmp_path, monkeypatch, pro
     output = " ".join(result.output.split())  # Rich wraps long lines.
     if probe_error:
         assert "needs the oneAPI 2026.2 SYCL runtime" in output
+        assert "Next: arc-llama serve" not in output
     else:
         assert "source setvars.sh" in output
+        assert "Next: arc-llama serve" in output
+
+
+def test_linux_sycl_install_prints_runtime_hint_once(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from click.testing import CliRunner
+    from conftest import make_config
+
+    import arc_llama.platform_checks as checks
+    from arc_llama import runtime, server_caps
+    from arc_llama.cli import cli
+
+    config_path = tmp_path / "config.toml"
+    make_config(tmp_path).save(config_path)
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"fixture")
+    server_caps._cache.clear()
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr(checks, "oneapi_runtime_env_needed", lambda: False)
+    monkeypatch.setattr(checks, "oneapi_setvars_path", lambda: None)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 127, stdout="", stderr=SYMBOL_ERROR),
+    )
+    monkeypatch.setattr(runtime, "install_runtime", lambda **_kw: runtime.RuntimeInstallResult(
+        binary, None, "sycl", "b12986", tmp_path, False,
+    ))
+    with caplog.at_level(logging.WARNING, logger="arc_llama.server_caps"):
+        result = CliRunner().invoke(
+            cli, ["--config", str(config_path), "install-runtime", "--backend", "sycl"]
+        )
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert output.count("needs the oneAPI 2026.2 SYCL runtime") == 1
+    assert "needs the oneAPI 2026.2 SYCL runtime" not in caplog.text
+    assert "Next: arc-llama serve" not in output
+    assert not logging.getLogger("arc_llama.server_caps").disabled
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -282,3 +323,74 @@ def test_build_probe_uses_configured_setvars(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=next(outputs), stderr=""))
     assert llama_cpp_build("llama-server", oneapi_setvars=str(configured)) == "b12395 (abc1234)"
     assert sources == [configured]
+
+
+def test_oneapi_setvars_version(tmp_path):
+    from arc_llama.platform_checks import oneapi_setvars_version
+
+    plain = tmp_path / "plain" / "setvars.sh"
+    plain.parent.mkdir()
+    plain.touch()
+    assert oneapi_setvars_version(plain) is None
+
+    in_path = tmp_path / "oneapi-2026.2" / "setvars.sh"
+    in_path.parent.mkdir()
+    in_path.touch()
+    assert oneapi_setvars_version(in_path) == (2026, 2)
+
+    root = tmp_path / "oneapi"
+    (root / "compiler" / "2026.1").mkdir(parents=True)
+    setvars = root / "setvars.sh"
+    setvars.touch()
+    assert oneapi_setvars_version(setvars) == (2026, 1)
+
+    (root / "compiler" / "2026.2").mkdir()
+    (root / "compiler" / "latest").symlink_to(root / "compiler" / "2026.1")
+    assert oneapi_setvars_version(setvars) == (2026, 1)
+
+
+@pytest.mark.parametrize("layout,expected_status,expected_text", [
+    ("2026.1", "warn", "2026.1; installed runtime needs oneAPI 2026.2"),
+    ("unknown", "warn", "version unknown; installed runtime needs oneAPI 2026.2"),
+    ("2026.2", "ok", ""),
+])
+def test_doctor_warns_when_setvars_does_not_match_sycl_runtime(
+    tmp_path, monkeypatch, layout, expected_status, expected_text
+):
+    import json
+
+    from click.testing import CliRunner
+
+    import arc_llama.cli_diagnostics as diagnostics
+    import arc_llama.server_caps as caps_mod
+    from arc_llama.arch import Backend
+    from arc_llama.cli import cli
+    from arc_llama.config import Config
+
+    oneapi = tmp_path / "oneapi"
+    oneapi.mkdir()
+    setvars = oneapi / "setvars.sh"
+    setvars.touch()
+    if layout != "unknown":
+        (oneapi / "compiler" / layout).mkdir(parents=True)
+
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"fixture")
+    cfg = Config()
+    cfg.paths.llama_server = str(binary)
+    cfg_path = tmp_path / "config.toml"
+    cfg.save(cfg_path)
+    monkeypatch.setattr(diagnostics, "oneapi_setvars_path", lambda: setvars)
+    monkeypatch.setattr(diagnostics, "detect_backends", lambda _: {Backend.SYCL})
+    monkeypatch.setattr(diagnostics, "detect_llama_server_backend", lambda _: Backend.SYCL)
+    monkeypatch.setattr(caps_mod, "probe_server_caps", lambda *_a, **_k: caps_mod.ServerCaps(probe_error=SYMBOL_ERROR))
+
+    result = CliRunner().invoke(cli, ["-c", str(cfg_path), "doctor", "--json"])
+    assert result.exit_code == 2, result.output
+    data = json.loads(result.output)
+    checks = {c["name"]: c for c in data["checks"]}
+    assert checks["sycl_runtime"]["status"] == "fail"
+    assert checks["oneapi_setvars"]["status"] == expected_status
+    assert {"name", "status", "message"} <= checks["oneapi_setvars"].keys()
+    if expected_text:
+        assert expected_text in checks["oneapi_setvars"]["message"]
