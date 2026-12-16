@@ -1027,3 +1027,40 @@ async def test_timed_out_load_says_it_was_still_reading_the_model(tmp_path, monk
     assert "after 300 s" in caught.value.message
     assert "still reading the model file" in caught.value.action
     assert "server.model_load_seconds" in caught.value.action
+
+
+class LoadsUntilStoppedServer(FakeServer):
+    """A load that never finishes on its own, like a 20 GB model on a slow drive."""
+
+    async def wait_ready(self, timeout=None):
+        while self.running:
+            await asyncio.sleep(0.01)
+        return False
+
+    def tail_log(self, lines=50):
+        return ""
+
+
+@pytest.mark.parametrize("how", ["stop_one", "stop_all", "shutdown"])
+async def test_stop_ends_a_model_that_is_still_loading(tmp_path, monkeypatch, how):
+    """Stop used to wait behind the load's lock for the whole load budget."""
+    from conftest import make_config
+
+    monkeypatch.setattr(router_mod, "LlamaServer", LoadsUntilStoppedServer)
+    rt = Router(make_config(tmp_path, single_resident=False))
+    starter = asyncio.create_task(rt.ensure_active("qwen"))
+    await asyncio.sleep(0.05)
+    assert rt._servers["qwen"].is_running and "qwen" in rt._loading_futures
+
+    if how == "stop_one":
+        assert await asyncio.wait_for(rt.stop_one("qwen"), timeout=2) is True
+    elif how == "stop_all":
+        assert await asyncio.wait_for(rt.stop_all(), timeout=2) == 1
+    else:
+        await asyncio.wait_for(rt.shutdown(), timeout=2)
+
+    with pytest.raises(StartupFailureError, match="was stopped") as caught:
+        await starter
+    assert caught.value.category == "load_stopped"
+    assert not rt._servers["qwen"].is_running
+    assert not rt._loading_futures and not rt._load_stopped
