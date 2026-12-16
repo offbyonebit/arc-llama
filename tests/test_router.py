@@ -527,7 +527,7 @@ class SlowReadyServer(FakeServer):
         self.ready = False
         self.start_count += 1
 
-    async def wait_ready(self):
+    async def wait_ready(self, timeout=None):
         await asyncio.sleep(0.2)
         self.ready = True
         return True
@@ -559,7 +559,7 @@ class NeverReadyServer(FakeServer):
         self.ready = False
         self.start_count += 1
 
-    async def wait_ready(self):
+    async def wait_ready(self, timeout=None):
         await asyncio.sleep(0.05)
         return False
 
@@ -1001,3 +1001,13 @@ def test_qwen4exp_prod_config_fits_b60(tmp_path, monkeypatch):
     )
     assert total <= 24576
     assert abs(total - 23144) / 23144 < 0.03
+
+
+async def test_load_uses_configured_load_budget(tmp_path, monkeypatch):
+    """USB drives need more than 300 s; server.model_load_seconds reaches wait_ready."""
+    from helpers import fake_router
+
+    rt = fake_router(tmp_path, monkeypatch)
+    rt.cfg.server.model_load_seconds = 900.0
+    _model, srv = await rt.ensure_active("qwen")
+    assert srv.load_budget == 900.0

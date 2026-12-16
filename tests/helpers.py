@@ -62,7 +62,8 @@ class FakeServer:
         self.ready = False
         self.starts.append(self.name)
 
-    async def wait_ready(self):
+    async def wait_ready(self, timeout=None):
+        self.load_budget = timeout
         self.ready = True
         return True
 

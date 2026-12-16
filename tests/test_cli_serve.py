@@ -199,7 +199,7 @@ class NeverReadyServer:
         self.running = True
         self.ready = False
 
-    async def wait_ready(self):
+    async def wait_ready(self, timeout=None):
         await asyncio.sleep(0.01)
         return False
 
