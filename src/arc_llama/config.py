@@ -136,6 +136,9 @@ class ServerConfig:
     request wins. The default ``reject_new`` refuses the switch with an
     actionable StartupFailureError and leaves the incumbent serving."""
 
+    model_load_seconds: float = 300.0
+    """How long a model load may take before it is stopped (also the runtime update
+    canary's budget). Raise it for very large models or slow drives such as USB."""
     inference_first_response_seconds: float = 600.0
     """Header/first-byte deadline after loading completes. Zero means unlimited."""
     inference_stream_idle_seconds: float = 120.0
@@ -171,13 +174,15 @@ class ServerConfig:
                 f"{sorted(_SWITCH_INTERRUPT_POLICIES)}, got "
                 f"{self.switch_interrupt_policy!r}"
             )
-        if (
-            isinstance(self.switch_drain_seconds, bool)
-            or not isinstance(self.switch_drain_seconds, (int, float))
-            or not math.isfinite(self.switch_drain_seconds)
-            or self.switch_drain_seconds <= 0
-        ):
-            raise ValueError("server.switch_drain_seconds must be a positive finite number")
+        for name in ("switch_drain_seconds", "model_load_seconds"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"server.{name} must be a positive finite number")
 
 
 @dataclass

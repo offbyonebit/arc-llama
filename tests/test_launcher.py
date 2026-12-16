@@ -1445,3 +1445,29 @@ async def test_quick_load_skips_the_compile_hint(monkeypatch, caplog):
     with caplog.at_level("INFO", logger="arc_llama.launcher"):
         assert await srv._wait_ready_health(timeout=300.0) is True
     assert FIRST_LOAD_COMPILE_HINT not in caplog.text
+
+
+def test_load_timeout_hint_names_the_step_from_this_runs_log():
+    from pathlib import Path
+
+    from arc_llama.launcher import FIRST_LOAD_COMPILE_HINT, load_timeout_hint
+
+    logs = Path(__file__).parent / "fixtures" / "startup-logs"
+    reading = (logs / "wrong-device-nvidia.txt").read_text()  # load_tensors, no llama_context
+    warming = (logs / "vulkan-b60-offloaded.txt").read_text()  # past llama_context
+    assert "still reading the model file" in load_timeout_hint(reading)
+    assert FIRST_LOAD_COMPILE_HINT in load_timeout_hint(warming)
+    assert FIRST_LOAD_COMPILE_HINT in load_timeout_hint("common_init: warming up the model")
+    assert "Open the retained model log" in load_timeout_hint("")
+
+
+def test_run_log_reads_only_this_run(tmp_path):
+    from arc_llama.launcher import LlamaServer
+
+    srv = LlamaServer.__new__(LlamaServer)
+    log_path = tmp_path / "m.log"
+    # Bytes, not text: write_text would turn \n into \r\n on Windows and move the offset.
+    log_path.write_bytes(b"llama_context: from an earlier run\nload_tensors: this run\n")
+    srv._log_path = log_path
+    srv._log_offset = len(b"llama_context: from an earlier run\n")
+    assert srv.run_log() == "load_tensors: this run\n"

@@ -286,6 +286,15 @@ A timeout closes the backend request and releases its request/resource counters,
 so a later request can proceed. Connection establishment has a separate 10-second
 limit. Non-streaming requests retain their existing 600-second network timeout.
 
+Loading a model has its own budget: reading the weights and, on the first load
+after a runtime install or update, compiling GPU kernels. It's 300 seconds by
+default. A big model on a slow drive (a USB disk) can need more:
+
+```toml
+[server]
+model_load_seconds = 600.0  # also the canary's budget in `runtime update`
+```
+
 ## Choosing a model download disk
 
 Hugging Face model choices include a **Download folder on this server** field
