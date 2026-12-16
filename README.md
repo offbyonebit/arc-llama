@@ -6,11 +6,13 @@
 
 > Run local LLMs on your Intel Arc GPU with one command.
 
-Arc Llama detects your Arc card, installs a verified portable `llama.cpp`
-runtime (Vulkan by default, SYCL when you ask for it), downloads a model that
-fits your VRAM, and serves it with a web UI and OpenAI and Ollama compatible
-APIs. It handles the Arc specific gotchas so you don't have to find them the
-hard way.
+Arc Llama is the easy way to run llama.cpp on an Intel Arc GPU. It detects your
+card (A770, B580, Pro B60, Pro B70 and the rest of the Alchemist, Battlemage
+and Lunar Lake lineup), installs a verified portable llama.cpp runtime (Vulkan
+by default, SYCL when you ask for it), downloads a model that fits your VRAM,
+and serves it with a web UI and OpenAI and Ollama compatible APIs. Think of it
+as an Ollama alternative built for Arc: it handles the Arc specific gotchas so
+you don't have to find them the hard way.
 
 ```bash
 pip install arc-llama
