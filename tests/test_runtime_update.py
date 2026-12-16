@@ -270,7 +270,9 @@ FAKE_SERVER = textwrap.dedent(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX shebang script as llama-server")
-@pytest.mark.parametrize(("reply", "ok"), [("OK", True), ("", False)])
+@pytest.mark.parametrize(
+    ("reply", "ok"), [("OK", True), ("", False), ("<think>OK, the user wants OK", False)]
+)
 async def test_run_canary_against_stand_in_server(tmp_path, monkeypatch, reply, ok) -> None:
     import posix  # the real primitives; conftest has replaced os.kill/os.killpg
     import subprocess
@@ -443,3 +445,23 @@ async def test_canary_gets_the_full_load_budget(tmp_path, monkeypatch) -> None:
     result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0])
     assert not result.ok
     assert seen == [420.0]
+
+
+@pytest.mark.parametrize(
+    ("message", "ok", "says"),
+    [
+        ({"content": "OK"}, True, "OK"),
+        ({"content": "Okay."}, True, "Okay"),
+        ({"content": "<think>short</think>OK"}, True, "OK"),
+        ({"content": "", "reasoning_content": "The user wants OK"}, False, "thinking"),
+        ({"content": "<think>The user wants OK"}, False, "thinking"),
+        ({"content": "banana"}, False, "instead of OK"),
+        ({}, False, "no text"),
+    ],
+)
+def test_canary_verdict_needs_a_final_ok(message, ok, says) -> None:
+    from arc_llama.runtime_update import canary_verdict
+
+    passed, detail = canary_verdict(message)
+    assert passed is ok
+    assert says in detail
