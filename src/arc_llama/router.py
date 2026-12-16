@@ -40,7 +40,13 @@ from arc_llama.gguf_meta import (
     scan_weight_tensors,
     weight_tensor_table,
 )
-from arc_llama.launcher import LlamaServer, build_plan, model_backend, resolve_split_gpus
+from arc_llama.launcher import (
+    LlamaServer,
+    build_plan,
+    load_timeout_hint,
+    model_backend,
+    resolve_split_gpus,
+)
 from arc_llama.platform_checks import sycl_runtime_error_hint
 from arc_llama.preflight import preflight_launch
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
@@ -867,15 +873,21 @@ class Router:
                     await target_srv.astop()
                     self.metrics["last_error"] = f"{target_model.name} did not become healthy"
                     category = "process_exited" if exit_code is not None else "startup_timeout"
+                    budget = self.cfg.server.model_load_seconds
                     failure = StartupFailureError(
                         category,
                         (
                             f"llama-server exited while loading {target_model.name}."
                             if exit_code is not None
-                            else f"llama-server timed out while loading {target_model.name}."
+                            else f"llama-server timed out after {budget:.0f} s while loading "
+                            f"{target_model.name}."
                         ),
                         sycl_runtime_error_hint(tail)
-                        or "Open the retained model log, correct the reported problem, and retry.",
+                        or (
+                            "Open the retained model log, correct the reported problem, and retry."
+                            if exit_code is not None
+                            else load_timeout_hint(target_srv.run_log())
+                        ),
                         details={
                             "model": target_model.name,
                             "backend": target_gpu.backend,

@@ -175,7 +175,7 @@ async def test_serve_load_error_counted_once(tmp_path, monkeypatch):
     rt = Router(cfg)
 
     try:
-        with pytest.raises(RuntimeError, match="timed out while loading"):
+        with pytest.raises(RuntimeError, match="timed out after 300 s while loading"):
             await rt.ensure_active("qwen")
         assert rt.metrics["load_errors"] == 1
     finally:
@@ -194,6 +194,9 @@ class NeverReadyServer:
     @property
     def is_running(self):
         return self.running
+
+    def run_log(self):
+        return ""
 
     def start(self, log_dir=None):
         self.running = True

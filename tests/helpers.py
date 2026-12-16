@@ -67,6 +67,9 @@ class FakeServer:
         self.ready = True
         return True
 
+    def run_log(self):
+        return ""
+
     def stop(self):
         self.running = False
         self.ready = False

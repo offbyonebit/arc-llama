@@ -635,7 +635,7 @@ async def test_failed_load_raises_with_log_tail_and_waiter_fails_fast(tmp_path, 
     # A waiter arriving mid-load must get the same RuntimeError (which
     # _proxy_post turns into a 503), promptly — not hang for a fresh budget.
     t0 = time.monotonic()
-    with pytest.raises(StartupFailureError, match="timed out while loading"):
+    with pytest.raises(StartupFailureError, match="timed out after 300 s while loading"):
         await rt.ensure_active("qwen")
     assert time.monotonic() - t0 < 5
 
@@ -676,7 +676,7 @@ async def test_failed_load_without_waiter_does_not_leak_future_exception(tmp_pat
     previous_handler = loop.get_exception_handler()
     loop.set_exception_handler(lambda _loop, context: contexts.append(context))
     try:
-        with pytest.raises(StartupFailureError, match="timed out while loading"):
+        with pytest.raises(StartupFailureError, match="timed out after 300 s while loading"):
             await rt.ensure_active("qwen")
         await asyncio.sleep(0)
     finally:
@@ -1011,3 +1011,19 @@ async def test_load_uses_configured_load_budget(tmp_path, monkeypatch):
     rt.cfg.server.model_load_seconds = 900.0
     _model, srv = await rt.ensure_active("qwen")
     assert srv.load_budget == 900.0
+
+
+async def test_timed_out_load_says_it_was_still_reading_the_model(tmp_path, monkeypatch):
+    """A 504 used to say only "open the log"; it now names the step and the budget."""
+    from conftest import make_config
+
+    reading = "load_tensors: loading model tensors, this can take a while... (mmap = false)\n...."
+    monkeypatch.setattr(NeverReadyServer, "run_log", lambda self: reading, raising=False)
+    monkeypatch.setattr(router_mod, "LlamaServer", NeverReadyServer)
+    rt = Router(make_config(tmp_path, single_resident=False))
+    with pytest.raises(StartupFailureError) as caught:
+        await rt.ensure_active("qwen")
+    assert caught.value.http_status == 504
+    assert "after 300 s" in caught.value.message
+    assert "still reading the model file" in caught.value.action
+    assert "server.model_load_seconds" in caught.value.action
