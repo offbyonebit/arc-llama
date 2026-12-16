@@ -423,3 +423,23 @@ def test_doctor_warns_for_current_known_bad_runtime(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, ["--config", str(path), "doctor"])
     assert "known-bad" in result.output and "b12244" in result.output
     assert "fall back to CPU" in " ".join(result.output.split())
+
+
+async def test_canary_gets_the_full_load_budget(tmp_path, monkeypatch) -> None:
+    """A cold canary spent 164.5 s of the old 180 s compiling kernels (Linux B60)."""
+    import arc_llama.launcher as launcher
+
+    seen: list[float] = []
+
+    async def fake_wait_ready(self, timeout=300):
+        seen.append(timeout)
+        return False
+
+    monkeypatch.setattr(launcher.LlamaServer, "start", lambda self, log_dir=None: None)
+    monkeypatch.setattr(launcher.LlamaServer, "wait_ready", fake_wait_ready)
+    cfg = _cfg(tmp_path)
+    cfg.gpus[0].backend = "vulkan"
+    cfg.server.model_load_seconds = 420.0
+    result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0])
+    assert not result.ok
+    assert seen == [420.0]

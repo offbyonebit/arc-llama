@@ -40,7 +40,6 @@ log = logging.getLogger("arc_llama.runtime_update")
 HISTORY_FILE = "history.json"
 _HISTORY_LIMIT = 10
 CANARY_PROMPT = "Reply with the single word OK."
-CANARY_TIMEOUT_SECONDS = 180.0
 
 
 @dataclass
@@ -219,14 +218,15 @@ def pick_canary_model(cfg: Config, name: str | None = None) -> ModelConfig | Non
 
 
 async def run_canary(
-    cfg: Config, binary: Path, model: ModelConfig, *, timeout: float = CANARY_TIMEOUT_SECONDS
+    cfg: Config, binary: Path, model: ModelConfig, *, timeout: float | None = None
 ) -> CanaryResult:
     """Start ``model`` on ``binary`` at a scratch port and request a few tokens.
 
     The canary never uses the model's registered port and never touches the
     running service. It honours the single-resident lock, so it refuses to
     start (rather than competing for VRAM) while ``arc-llama serve`` has a
-    model loaded.
+    model loaded. A new runtime compiles its GPU kernels on this first load,
+    so it gets the same budget as any load (server.model_load_seconds).
     """
     from arc_llama.launcher import LlamaServer, build_plan
 
@@ -249,7 +249,7 @@ async def run_canary(
             await asyncio.to_thread(server.start, log_dir)
         except OSError as exc:
             return CanaryResult(False, f"could not start: {exc}", model.name)
-        if not await server.wait_ready(timeout=timeout):
+        if not await server.wait_ready(timeout=timeout or cfg.server.model_load_seconds):
             tail = server.tail_log(15).strip().splitlines()
             last = tail[-1] if tail else "no log output"
             return CanaryResult(False, f"did not become healthy: {last}", model.name)
