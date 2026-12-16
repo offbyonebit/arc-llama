@@ -1466,7 +1466,8 @@ def test_run_log_reads_only_this_run(tmp_path):
 
     srv = LlamaServer.__new__(LlamaServer)
     log_path = tmp_path / "m.log"
-    log_path.write_text("llama_context: from an earlier run\nload_tensors: this run\n")
+    # Bytes, not text: write_text would turn \n into \r\n on Windows and move the offset.
+    log_path.write_bytes(b"llama_context: from an earlier run\nload_tensors: this run\n")
     srv._log_path = log_path
-    srv._log_offset = len("llama_context: from an earlier run\n")
+    srv._log_offset = len(b"llama_context: from an earlier run\n")
     assert srv.run_log() == "load_tensors: this run\n"
