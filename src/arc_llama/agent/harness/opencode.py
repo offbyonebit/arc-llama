@@ -284,7 +284,7 @@ class OpenCodeTranslator:
             if info.get("role") == "assistant" and isinstance(tokens, dict):
                 cache_value = tokens.get("cache")
                 cache = cache_value if isinstance(cache_value, dict) else {}
-                counts = [tokens.get("input"), tokens.get("output"),
+                counts: list[Any] = [tokens.get("input"), tokens.get("output"),
                           cache.get("read", 0), cache.get("write", 0)]
                 if all(type(n) is int and n >= 0 for n in counts) and any(counts):
                     prompt, completion = counts[0] + counts[2] + counts[3], counts[1]
@@ -428,7 +428,7 @@ class OpenCodeV2Translator(OpenCodeTranslator):
             cache_value = tokens.get("cache") if isinstance(tokens, dict) else None
             cache = cache_value if isinstance(cache_value, dict) else {}
             if isinstance(tokens, dict):
-                counts = [tokens.get("input"), tokens.get("output"), cache.get("read", 0), cache.get("write", 0)]
+                counts: list[Any] = [tokens.get("input"), tokens.get("output"), cache.get("read", 0), cache.get("write", 0)]
                 if all(type(n) is int and n >= 0 for n in counts) and any(counts):
                     prompt, completion = counts[0] + counts[2] + counts[3], counts[1]
                     mid = str(data.get("assistantMessageID") or "")
