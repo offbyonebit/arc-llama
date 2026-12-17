@@ -146,6 +146,8 @@ def compute_fingerprint(
     h.update(_file_fingerprint(llama_server_path).encode())
     h.update(b"\nmodel-env:")
     h.update(repr(sorted(model.env.items())).encode())
+    if model.oneapi_setvars:
+        h.update(b"\nmodel-oneapi:" + model.oneapi_setvars.encode())
     h.update(b"\ngpu:")
     h.update((gpu.pci_slot if gpu else "").encode())
     h.update(b"|")

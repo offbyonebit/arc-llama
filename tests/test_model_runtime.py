@@ -300,3 +300,43 @@ def test_cli_sycl_runtime_on_a_vulkan_gpu_turns_flash_attention_on(runtime_cfg, 
     result = CliRunner().invoke(cli, ["--config", str(path), "model-runtime", "ornith", "--llama-server", sycl])
     assert result.exit_code == 0, result.output
     assert load_config(path).models[0].recipe["flash_attn"] == "on"
+
+
+def test_model_oneapi_setvars_is_sourced_first_for_that_model_only(runtime_cfg, monkeypatch, tmp_path):
+    cfg = runtime_cfg
+    model, other = cfg.models
+    setvars = tmp_path / "oneapi-2026.1" / "setvars.sh"
+    setvars.parent.mkdir()
+    setvars.write_text("")
+    model.oneapi_setvars = str(setvars)
+    calls = []
+
+    def fake_source(path, *, force=False):
+        calls.append((Path(path), force))
+        return {"LD_LIBRARY_PATH": "/oneapi-2026.1/lib:/system/lib"}
+
+    monkeypatch.setattr("arc_llama.launcher.source_setvars", fake_source)
+    pinned = build_plan(cfg, model, cfg.gpus[0])
+    assert calls == [(setvars, True)]
+    assert pinned.env["LD_LIBRARY_PATH"].startswith("/oneapi-2026.1/lib")
+    calls.clear()
+    normal = build_plan(cfg, other, cfg.gpus[0])
+    assert calls == [] and not normal.env.get("LD_LIBRARY_PATH", "").startswith("/oneapi-2026.1")
+    def fp(m):
+        return compute_fingerprint(m, cfg.model_llama_server(m), cfg.gpus[0], "test", stack_key="test")
+    pinned_fp = fp(model)
+    model.oneapi_setvars = ""
+    assert fp(model) != pinned_fp
+
+
+def test_cli_sets_and_resets_model_oneapi_setvars(runtime_cfg, tmp_path):
+    path = runtime_cfg.save(tmp_path / "config.toml")
+    runner = CliRunner()
+    result = runner.invoke(cli, ["--config", str(path), "model-runtime", "ornith", "--oneapi-setvars", "/opt/oneapi-2026.1/setvars.sh"])
+    assert result.exit_code == 0, result.output
+    assert "oneAPI: /opt/oneapi-2026.1/setvars.sh" in result.output
+    saved = load_config(path)
+    assert saved.models[0].oneapi_setvars == "/opt/oneapi-2026.1/setvars.sh"
+    assert saved.models[1].oneapi_setvars == "" and saved.paths.oneapi_setvars == runtime_cfg.paths.oneapi_setvars
+    assert runner.invoke(cli, ["--config", str(path), "model-runtime", "ornith", "--reset"]).exit_code == 0
+    assert load_config(path).models[0].oneapi_setvars == ""

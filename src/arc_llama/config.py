@@ -314,10 +314,12 @@ class GPUConfig:
     """
 
 
-def validate_model_runtime(llama_server: Any, env: Any) -> None:
+def validate_model_runtime(llama_server: Any, env: Any, oneapi_setvars: Any = "") -> None:
     """Validate explicit executable/environment settings before any mutation."""
     if not isinstance(llama_server, str) or "\0" in llama_server or len(llama_server) > 4096:
         raise ValueError("llama_server must be an executable path or an empty string")
+    if not isinstance(oneapi_setvars, str) or "\0" in oneapi_setvars or len(oneapi_setvars) > 4096:
+        raise ValueError("oneapi_setvars must be a setvars script path or an empty string")
     if not isinstance(env, dict) or len(env) > 256:
         raise ValueError("env must be an object with at most 256 string variables")
     for key, value in env.items():
@@ -351,11 +353,14 @@ class ModelConfig:
     """Model-only executable override; empty inherits paths.llama_server."""
     env: dict[str, str] = field(default_factory=dict)
     """Applied after automatic GPU defaults, only to this model's subprocesses."""
+    oneapi_setvars: str = ""
+    """Model-only oneAPI setvars script, always sourced first for this model (a runtime
+    built against another oneAPI release); empty uses paths.oneapi_setvars."""
     idle_unload_minutes: int = 0
     """Unload after this many idle minutes; zero keeps the model resident."""
 
     def __post_init__(self) -> None:
-        validate_model_runtime(self.llama_server, self.env)
+        validate_model_runtime(self.llama_server, self.env, self.oneapi_setvars)
         if (
             isinstance(self.idle_unload_minutes, bool)
             or not isinstance(self.idle_unload_minutes, int)
