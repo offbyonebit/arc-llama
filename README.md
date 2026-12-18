@@ -4,6 +4,17 @@
 
 <sub>Click for the version with sound. Music: "Dear Mr Super Computer" by HoliznaCC0, via [Free Music Archive](https://freemusicarchive.org/music/holiznacc0/power-pop/dear-mr-super-computer/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).</sub>
 
+## Speed
+
+Measured via `POST /completion` (`cache_prompt:false`, ~1k prompt, `n_predict=64`, `timings.*_per_second`). Numbers come from [`bench_results/SUMMARY.md`](bench_results/SUMMARY.md) (commit date `2026-07-10`); MTP decode tok/s is noisy (~19-24 tok/s across 5 runs on the same config).
+
+| GPU | Model | Quant | Backend | Context | Prompt tok/s | Decode tok/s | Date |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| Arc Pro B60 | Qwen3.6-27B-MTP | Q4 | SYCL | 32,768 | 340.50 | 16.86 | 2026-07-10 |
+| Arc Pro B60 | Qwen3.6-27B-MTP | Q4 | SYCL | 120,832 | 339.58 | 20.98 | 2026-07-10 |
+| Arc Pro B60 | Qwen3.6-27B-MTP | Q4 | SYCL | 131,072 | 338.78 | 16.46 | 2026-07-10 |
+| Stock `llama-server` vs Arc Llama tuned | Same card and model | Same | Same | Same | [to fill] | [to fill] | [to fill] |
+
 > Run local LLMs on your Intel Arc GPU with one command.
 
 Arc Llama is the easy way to run llama.cpp on an Intel Arc GPU. It detects your
