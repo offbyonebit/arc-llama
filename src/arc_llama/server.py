@@ -31,6 +31,8 @@ import os
 import re
 import secrets
 import shutil
+import signal
+import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -307,6 +309,32 @@ def _idle_busy(app: FastAPI, *, now: float | None = None) -> bool:
     )
 
 
+def _stop_loads_on_first_signal(app: FastAPI) -> None:
+    """Make Ctrl+C and SIGTERM stop models that are still loading right away.
+
+    uvicorn waits for open requests before the app's shutdown runs, and a chat
+    waiting on a load held that wait until the load was done. This wraps the
+    handlers uvicorn installed; it restores its originals when it exits."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous = signal.getsignal(sig)
+        if not callable(previous):
+            continue
+
+        def handler(signum: int, frame: Any, previous: Any = previous) -> None:
+            router = getattr(app.state, "router", None)
+            if router is not None and router._loading_futures:
+                def start() -> None:
+                    app.state.exit_stop_task = loop.create_task(router._stop_loading(list(router._loading_futures)))
+
+                loop.call_soon_threadsafe(start)
+            previous(signum, frame)
+
+        signal.signal(sig, handler)
+
+
 def create_app(
     cfg: Config | None = None,
     config_path: Path | None = None,
@@ -471,6 +499,7 @@ def create_app(
                 started.set()
 
         task = asyncio.create_task(run())
+        _stop_loads_on_first_signal(app)
         try:
             yield
         finally:
