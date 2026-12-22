@@ -466,11 +466,14 @@ def build_env(
     oneapi_setvars: str | None = None,
     extra_gpus: list[GPUConfig] | None = None,
     overrides: dict[str, str] | None = None,
+    force_setvars: bool = False,
 ) -> dict[str, str]:
     """Compose the environment for llama-server based on backend and arch.
 
     ``extra_gpus`` widens device visibility for a tensor-split model; the
     primary ``gpu`` always comes first so llama.cpp's main device is it.
+    ``force_setvars`` sources *oneapi_setvars* even over an already loaded
+    oneAPI, so its libraries come first for a runtime built against it.
     """
     backend = Backend(gpu.backend) if gpu.backend else Backend.SYCL
     env = os.environ.copy()
@@ -497,24 +500,28 @@ def build_env(
     # If the current environment is missing the oneAPI runtime libraries, try to
     # source a setvars.sh automatically. This helps tarball/custom-prefix installs
     # that the system loader doesn't know about.
-    if oneapi_runtime_env_needed():
-        setvars: Path | None = None
-        if oneapi_setvars:
-            candidate = Path(oneapi_setvars).expanduser()
-            if candidate.exists():
-                setvars = candidate
+    setvars: Path | None = None
+    if oneapi_setvars:
+        candidate = Path(oneapi_setvars).expanduser()
+        if candidate.exists():
+            setvars = candidate
+        elif force_setvars:
+            log.warning("model oneAPI setvars %s not found; using the default oneAPI", candidate)
+    force = force_setvars and setvars is not None
+    if force or oneapi_runtime_env_needed():
         if setvars is None:
             setvars = oneapi_setvars_path()
         if setvars is not None:
-            log.info(
-                "SYCL environment missing oneAPI runtime libs; sourcing %s",
-                setvars,
-            )
-            sourced = source_setvars(setvars)
-            # Merge sourced env, but never overwrite the device selector we just
-            # set or any user-provided SYCL-only overrides.
+            log.info("sourcing oneAPI %s%s", setvars, " for this model's runtime" if force else "")
+            sourced = source_setvars(setvars, force=force)
+            # Merge only what the script changed (the dump also holds the inherited
+            # environment, which would bring back the vars the profile stripped), and
+            # never overwrite the device selector we just set or any user-provided
+            # SYCL-only overrides.
             for k, v in sourced.items():
-                if k == "ONEAPI_DEVICE_SELECTOR":
+                if _IS_WINDOWS:
+                    k = k.upper()  # cmd's `set` prints Path; os.environ copies hold PATH
+                if k == "ONEAPI_DEVICE_SELECTOR" or os.environ.get(k) == v:
                     continue
                 if k in _SYCL_ONLY_ENVS and k in env:
                     continue
@@ -563,7 +570,8 @@ def build_model_env(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> dict[str
     env = build_env(
         profile_for(Arch(gpu.arch) if gpu.arch else Arch.UNKNOWN), gpu,
         llama_server=cfg.model_llama_server(model),
-        oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None),
+        oneapi_setvars=model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None),
+        force_setvars=bool(model.oneapi_setvars),
         extra_gpus=split_gpus[1:] if split_gpus else None,
         **({"overrides": model.env} if model.env else {}),
     )
@@ -581,8 +589,8 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
 
     binary = cfg.model_llama_server(model)
     gpu = cfg.find_gpu(model.gpu_pci_slot)
-    setvars = getattr(cfg.paths, "oneapi_setvars", None)
-    if model.env:
+    setvars = model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None)
+    if model.env or model.oneapi_setvars:
         env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
         return probe(binary, env=env, oneapi_setvars=setvars)
     return probe(binary, oneapi_setvars=setvars)
