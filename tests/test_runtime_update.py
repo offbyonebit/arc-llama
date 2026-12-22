@@ -270,7 +270,9 @@ FAKE_SERVER = textwrap.dedent(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX shebang script as llama-server")
-@pytest.mark.parametrize(("reply", "ok"), [("OK", True), ("", False)])
+@pytest.mark.parametrize(
+    ("reply", "ok"), [("OK", True), ("", False), ("<think>OK, the user wants OK", False)]
+)
 async def test_run_canary_against_stand_in_server(tmp_path, monkeypatch, reply, ok) -> None:
     import posix  # the real primitives; conftest has replaced os.kill/os.killpg
     import subprocess
@@ -423,3 +425,43 @@ def test_doctor_warns_for_current_known_bad_runtime(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, ["--config", str(path), "doctor"])
     assert "known-bad" in result.output and "b12244" in result.output
     assert "fall back to CPU" in " ".join(result.output.split())
+
+
+async def test_canary_gets_the_full_load_budget(tmp_path, monkeypatch) -> None:
+    """A cold canary spent 164.5 s of the old 180 s compiling kernels (Linux B60)."""
+    import arc_llama.launcher as launcher
+
+    seen: list[float] = []
+
+    async def fake_wait_ready(self, timeout=300):
+        seen.append(timeout)
+        return False
+
+    monkeypatch.setattr(launcher.LlamaServer, "start", lambda self, log_dir=None: None)
+    monkeypatch.setattr(launcher.LlamaServer, "wait_ready", fake_wait_ready)
+    cfg = _cfg(tmp_path)
+    cfg.gpus[0].backend = "vulkan"
+    cfg.server.model_load_seconds = 420.0
+    result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0])
+    assert not result.ok
+    assert seen == [420.0]
+
+
+@pytest.mark.parametrize(
+    ("message", "ok", "says"),
+    [
+        ({"content": "OK"}, True, "OK"),
+        ({"content": "Okay."}, True, "Okay"),
+        ({"content": "<think>short</think>OK"}, True, "OK"),
+        ({"content": "", "reasoning_content": "The user wants OK"}, False, "thinking"),
+        ({"content": "<think>The user wants OK"}, False, "thinking"),
+        ({"content": "banana"}, False, "instead of OK"),
+        ({}, False, "no text"),
+    ],
+)
+def test_canary_verdict_needs_a_final_ok(message, ok, says) -> None:
+    from arc_llama.runtime_update import canary_verdict
+
+    passed, detail = canary_verdict(message)
+    assert passed is ok
+    assert says in detail

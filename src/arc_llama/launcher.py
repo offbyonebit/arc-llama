@@ -88,6 +88,24 @@ FIRST_LOAD_COMPILE_HINT = (
     "This can take a minute or two; later loads skip it."
 )
 
+
+def load_timeout_hint(run_log: str) -> str:
+    """Say which step a timed-out load was on, from this run's llama-server log."""
+    if "llama_context:" in run_log or "warming up the model" in run_log:
+        return (
+            f"It had read the model and was still warming up. {FIRST_LOAD_COMPILE_HINT} "
+            "Retry, or raise server.model_load_seconds."
+        )
+    if "load_tensors:" in run_log:
+        return (
+            "It was still reading the model file. A slow drive such as USB takes longer: "
+            "move the file to an internal drive, or raise server.model_load_seconds."
+        )
+    return (
+        "Open the retained model log, correct the reported problem, and retry. "
+        "If it was still loading, raise server.model_load_seconds."
+    )
+
 # Log rotation for llama-server subprocess logs.
 _MAX_LOG_BYTES = 50 * 1024 * 1024
 _LOG_BACKUPS = 3
@@ -1020,6 +1038,17 @@ class LlamaServer:
             log.info("Loaded %s%s", self.name, summary)
         if warning:
             log.warning("[%s] %s. It will be slow; see %s", self.name, warning, self._log_path)
+
+    def run_log(self) -> str:
+        """This run's llama-server output; the log file is appended across runs."""
+        if self._log_path is None:
+            return ""
+        try:
+            with open(self._log_path, "rb") as fh:
+                fh.seek(self._log_offset)
+                return fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
 
     def tail_log(self, lines: int = 50) -> str:
         """Return the last *lines* of the llama-server log, if any."""

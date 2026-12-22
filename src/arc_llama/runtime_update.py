@@ -22,6 +22,7 @@ import copy
 import json
 import logging
 import math
+import re
 import shutil
 import socket
 import time
@@ -40,7 +41,6 @@ log = logging.getLogger("arc_llama.runtime_update")
 HISTORY_FILE = "history.json"
 _HISTORY_LIMIT = 10
 CANARY_PROMPT = "Reply with the single word OK."
-CANARY_TIMEOUT_SECONDS = 180.0
 
 
 @dataclass
@@ -219,14 +219,15 @@ def pick_canary_model(cfg: Config, name: str | None = None) -> ModelConfig | Non
 
 
 async def run_canary(
-    cfg: Config, binary: Path, model: ModelConfig, *, timeout: float = CANARY_TIMEOUT_SECONDS
+    cfg: Config, binary: Path, model: ModelConfig, *, timeout: float | None = None
 ) -> CanaryResult:
     """Start ``model`` on ``binary`` at a scratch port and request a few tokens.
 
     The canary never uses the model's registered port and never touches the
     running service. It honours the single-resident lock, so it refuses to
     start (rather than competing for VRAM) while ``arc-llama serve`` has a
-    model loaded.
+    model loaded. A new runtime compiles its GPU kernels on this first load,
+    so it gets the same budget as any load (server.model_load_seconds).
     """
     from arc_llama.launcher import LlamaServer, build_plan
 
@@ -249,7 +250,7 @@ async def run_canary(
             await asyncio.to_thread(server.start, log_dir)
         except OSError as exc:
             return CanaryResult(False, f"could not start: {exc}", model.name)
-        if not await server.wait_ready(timeout=timeout):
+        if not await server.wait_ready(timeout=timeout or cfg.server.model_load_seconds):
             tail = server.tail_log(15).strip().splitlines()
             last = tail[-1] if tail else "no log output"
             return CanaryResult(False, f"did not become healthy: {last}", model.name)
@@ -260,6 +261,7 @@ async def run_canary(
                     "messages": [{"role": "user", "content": CANARY_PROMPT}],
                     "max_tokens": 16,
                     "temperature": 0,
+                    "chat_template_kwargs": {"enable_thinking": False},
                 },
             )
         if response.status_code != 200:
@@ -267,15 +269,25 @@ async def run_canary(
                 False, f"chat request returned HTTP {response.status_code}", model.name
             )
         choice = (response.json().get("choices") or [{}])[0]
-        message = choice.get("message") or {}
-        text = (message.get("content") or message.get("reasoning_content") or "").strip()
-        if not text:
-            return CanaryResult(False, "chat request returned no text", model.name)
-        return CanaryResult(True, f"answered {text[:40]!r}", model.name, time.monotonic() - started)
+        ok, detail = canary_verdict(choice.get("message") or {})
+        return CanaryResult(ok, detail, model.name, time.monotonic() - started)
     except Exception as exc:  # noqa: BLE001 - any failure rejects the candidate
         return CanaryResult(False, f"canary failed: {exc}", model.name)
     finally:
         await server.astop()
+
+
+def canary_verdict(message: dict[str, Any]) -> tuple[bool, str]:
+    """Pass only a final answer that says OK; thinking text alone is not an answer."""
+    content = str(message.get("content") or "")
+    answer = re.sub(r"<think>.*?(?:</think>|$)", "", content, flags=re.S | re.I).strip()
+    if re.search(r"\bok(?:ay)?\b", answer, flags=re.I):
+        return True, f"answered {answer[:40]!r}"
+    if answer:
+        return False, f"answered {answer[:40]!r} instead of OK"
+    if content.strip() or str(message.get("reasoning_content") or "").strip():
+        return False, "answered only with thinking text, no final answer"
+    return False, "chat request returned no text"
 
 
 Installer = Callable[..., Any]
