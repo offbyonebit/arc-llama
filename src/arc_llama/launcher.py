@@ -492,10 +492,14 @@ def build_env(
         if setvars is not None:
             log.info("sourcing oneAPI %s%s", setvars, " for this model's runtime" if force else "")
             sourced = source_setvars(setvars, force=force)
-            # Merge sourced env, but never overwrite the device selector we just
-            # set or any user-provided SYCL-only overrides.
+            # Merge only what the script changed (the dump also holds the inherited
+            # environment, which would bring back the vars the profile stripped), and
+            # never overwrite the device selector we just set or any user-provided
+            # SYCL-only overrides.
             for k, v in sourced.items():
-                if k == "ONEAPI_DEVICE_SELECTOR":
+                if _IS_WINDOWS:
+                    k = k.upper()  # cmd's `set` prints Path; os.environ copies hold PATH
+                if k == "ONEAPI_DEVICE_SELECTOR" or os.environ.get(k) == v:
                     continue
                 if k in _SYCL_ONLY_ENVS and k in env:
                     continue

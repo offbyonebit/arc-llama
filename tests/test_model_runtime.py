@@ -340,3 +340,20 @@ def test_cli_sets_and_resets_model_oneapi_setvars(runtime_cfg, tmp_path):
     assert saved.models[1].oneapi_setvars == "" and saved.paths.oneapi_setvars == runtime_cfg.paths.oneapi_setvars
     assert runner.invoke(cli, ["--config", str(path), "model-runtime", "ornith", "--reset"]).exit_code == 0
     assert load_config(path).models[0].oneapi_setvars == ""
+
+
+def test_model_oneapi_setvars_keeps_the_vars_the_profile_strips(runtime_cfg, monkeypatch, tmp_path):
+    cfg = runtime_cfg
+    model = cfg.models[0]
+    setvars = tmp_path / "setvars.sh"
+    setvars.write_text("")
+    model.oneapi_setvars = str(setvars)
+    inherited = {**os.environ, "GGML_SYCL_DISABLE_OPT": "1", "SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS": "1"}
+    monkeypatch.setattr(os, "environ", inherited)
+    # setvars dumps the whole environment it ran in, inherited vars included
+    monkeypatch.setattr("arc_llama.launcher.source_setvars",
+                        lambda path, *, force=False: {**inherited, "LD_LIBRARY_PATH": "/oneapi-2026.1/lib"})
+    env = build_plan(cfg, model, cfg.gpus[0]).env
+    assert env["LD_LIBRARY_PATH"] == "/oneapi-2026.1/lib"
+    assert "GGML_SYCL_DISABLE_OPT" not in env
+    assert "SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS" not in env
