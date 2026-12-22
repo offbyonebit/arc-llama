@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
+## [1.3.1] - 2026-12-22
+
+### Added
+- `server.model_load_seconds` sets how long a model may take to load (default 300 s). A timed-out
+  load now says how long it waited and which step it was on.
+- `arc-llama model-runtime NAME --oneapi-setvars PATH` gives one model its own oneAPI setvars,
+  for a runtime built against another oneAPI release. Other models keep the global one.
+
+### Changed
+- The runtime update canary gets the full load budget, asks with thinking off and needs a final
+  "OK" answer.
+
+### Fixed
+- `arc-llama stop`, stop-all, shutdown and Ctrl+C on `serve` now end a model that is still
+  loading instead of waiting for the load to finish.
+- On Windows, llama.cpp's Battlemage VRAM check is off by default, so models load instead of
+  failing with "0 MiB free". A value you set yourself still wins.
+- Sourcing oneAPI no longer brings back GPU settings Arc Llama strips on purpose.
+
 ## [1.3.0] - 2026-12-14
 
 ### Added
