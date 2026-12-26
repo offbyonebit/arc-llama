@@ -15,6 +15,8 @@ class Arch(str, Enum):
     ALCHEMIST = "alchemist"  # Xe-HPG, A-series (A310/A380/A580/A750/A770)
     BATTLEMAGE = "battlemage"  # Xe2, B-series (B570/B580, Pro B60)
     LUNAR_LAKE = "lunar_lake"  # Xe2-LPG iGPU
+    PANTHER_LAKE = "panther_lake"  # Xe3 iGPU
+    WILDCAT_LAKE = "wildcat_lake"  # Xe3 iGPU
     UNKNOWN = "unknown"
 
 
@@ -37,7 +39,13 @@ def hardware_support(device_id: int, arch: Arch, backend: Backend) -> HardwareSu
     """Return conservative support status without equating detection to validation."""
     if device_id == 0xE211:
         return HardwareSupport("validated", f"Arc Pro B60 {backend.value} path tested")
-    if arch in (Arch.ALCHEMIST, Arch.BATTLEMAGE, Arch.LUNAR_LAKE):
+    if arch in (
+        Arch.ALCHEMIST,
+        Arch.BATTLEMAGE,
+        Arch.LUNAR_LAKE,
+        Arch.PANTHER_LAKE,
+        Arch.WILDCAT_LAKE,
+    ):
         return HardwareSupport(
             "detected", f"{arch.value} detected; this exact SKU/backend needs confirmation"
         )
@@ -134,6 +142,31 @@ LUNAR_LAKE_IDS: dict[int, str] = {
     0x6420: "Lunar Lake iGPU",
     0x64A0: "Lunar Lake iGPU",
     0x64B0: "Lunar Lake iGPU",
+}
+
+# Panther Lake iGPU (Xe3) — Linux include/drm/intel/pciids.h INTEL_PTL_IDS
+# at commit 9df91865624421ad5c71a2d7514c77b3205f55c9.
+PANTHER_LAKE_IDS: dict[int, str] = {
+    0xB080: "Panther Lake iGPU",
+    0xB081: "Panther Lake iGPU",
+    0xB082: "Panther Lake iGPU",
+    0xB083: "Panther Lake iGPU",
+    0xB084: "Panther Lake iGPU",
+    0xB085: "Panther Lake iGPU",
+    0xB086: "Panther Lake iGPU",
+    0xB087: "Panther Lake iGPU",
+    0xB08F: "Panther Lake iGPU",
+    0xB090: "Panther Lake iGPU",
+    0xB0A0: "Panther Lake iGPU",
+    0xB0A1: "Panther Lake iGPU",
+    0xB0B0: "Panther Lake iGPU",
+}
+
+# Wildcat Lake iGPU (Xe3) — Linux include/drm/intel/pciids.h INTEL_WCL_IDS
+# at commit 9df91865624421ad5c71a2d7514c77b3205f55c9.
+WILDCAT_LAKE_IDS: dict[int, str] = {
+    0xFD80: "Wildcat Lake iGPU",
+    0xFD81: "Wildcat Lake iGPU",
 }
 
 
@@ -312,6 +345,44 @@ LUNAR_LAKE_PROFILE = ArchProfile(
     prefer_uniform_quants=True,
 )
 
+PANTHER_LAKE_PROFILE = ArchProfile(
+    arch=Arch.PANTHER_LAKE,
+    display_name="Panther Lake iGPU (Xe3)",
+    sycl_env={
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "ZES_ENABLE_SYSMAN": "1",
+        "SYCL_CACHE_PERSISTENT": "0",
+    },
+    sycl_env_remove=[],
+    notes=[
+        "iGPU shares system RAM as VRAM — total budget is system memory minus "
+        "what the OS and apps already hold.",
+        "Xe3 iGPU detected; applying conservative defaults until hardware "
+        "validation is complete.",
+    ],
+    safe_kv_q8=True,
+    prefer_uniform_quants=True,
+)
+
+WILDCAT_LAKE_PROFILE = ArchProfile(
+    arch=Arch.WILDCAT_LAKE,
+    display_name="Wildcat Lake iGPU (Xe3)",
+    sycl_env={
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "ZES_ENABLE_SYSMAN": "1",
+        "SYCL_CACHE_PERSISTENT": "0",
+    },
+    sycl_env_remove=[],
+    notes=[
+        "iGPU shares system RAM as VRAM — total budget is system memory minus "
+        "what the OS and apps already hold.",
+        "Xe3 iGPU detected; applying conservative defaults until hardware "
+        "validation is complete.",
+    ],
+    safe_kv_q8=True,
+    prefer_uniform_quants=True,
+)
+
 UNKNOWN_PROFILE = ArchProfile(
     arch=Arch.UNKNOWN,
     display_name="Unknown Intel GPU",
@@ -334,6 +405,8 @@ PROFILES: dict[Arch, ArchProfile] = {
     Arch.ALCHEMIST: ALCHEMIST_PROFILE,
     Arch.BATTLEMAGE: BATTLEMAGE_PROFILE,
     Arch.LUNAR_LAKE: LUNAR_LAKE_PROFILE,
+    Arch.PANTHER_LAKE: PANTHER_LAKE_PROFILE,
+    Arch.WILDCAT_LAKE: WILDCAT_LAKE_PROFILE,
     Arch.UNKNOWN: UNKNOWN_PROFILE,
 }
 
@@ -346,6 +419,10 @@ def arch_for_device_id(device_id: int) -> tuple[Arch, str]:
         return Arch.ALCHEMIST, ALCHEMIST_IDS[device_id]
     if device_id in LUNAR_LAKE_IDS:
         return Arch.LUNAR_LAKE, LUNAR_LAKE_IDS[device_id]
+    if device_id in PANTHER_LAKE_IDS:
+        return Arch.PANTHER_LAKE, PANTHER_LAKE_IDS[device_id]
+    if device_id in WILDCAT_LAKE_IDS:
+        return Arch.WILDCAT_LAKE, WILDCAT_LAKE_IDS[device_id]
     # Heuristic ranges for IDs we don't list explicitly.
     if 0xE200 <= device_id <= 0xE2FF:
         return Arch.BATTLEMAGE, f"Arc B-series (unrecognised ID 0x{device_id:04X})"
