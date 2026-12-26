@@ -9,8 +9,8 @@
 #   docker build -t arc-llama:latest .
 #
 # Build with AOT (ahead-of-time) device code for your GPU generation —
-# eliminates the ~20s SYCL JIT recompile on every cold start, which matters
-# doubly on Battlemage where the JIT cache is disabled to dodge a SIGSEGV:
+# avoids the ~20s SYCL JIT compile on a first or uncached launch (and
+# `docker run --rm` discards /root/.cache/neo_compiler_cache unless mounted):
 #   docker build --build-arg GGML_SYCL_DEVICE_ARCH=bmg-g21 -t arc-llama:bmg .   # B-series
 #   docker build --build-arg GGML_SYCL_DEVICE_ARCH=acm-g10 -t arc-llama:acm .   # A770/750/580
 #   (A380/A310: acm-g11. Multiple: GGML_SYCL_DEVICE_ARCH="acm-g10,bmg-g21".)
