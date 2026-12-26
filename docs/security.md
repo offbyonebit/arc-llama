@@ -31,6 +31,11 @@ The rule for `/v1/*` and `/api/*`:
   at least one key exists.
 - With no keys at all, remote callers are let through. This keeps existing
   Docker and LAN setups working; create a key to close it.
+- A key file that is damaged or can't be read counts as keys being on. Remote
+  callers then need the admin token until you restore or delete the file.
+- `/v1/agent` and everything under it always needs the admin token, on this
+  machine too, because the agent can read files and run commands. A key is not
+  enough.
 
 The bundled chat page asks for a key the first time a remote browser is
 refused and remembers it in that browser.

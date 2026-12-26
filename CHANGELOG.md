@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
+## [1.3.2] - 2026-12-26
+
+A security release. **Update if other devices can reach Arc Llama**: LAN mode, Docker, or any
+`server.host` other than this machine. 1.3.1 and older are affected. If people you don't fully
+trust could reach it, also change the admin token after updating: remove `admin_token` from
+`config.toml` (or change `ARC_LLAMA_ADMIN_TOKEN`) and restart.
+
+### Security
+- The built-in agent (`POST /v1/agent`) now always needs the admin token, like the rest of the
+  agent API. API keys are for chat and inference only.
+- A damaged or unreadable `api-keys.json` no longer opens the server to remote callers, and is no
+  longer overwritten. Restore it, or delete it and create new keys.
+- Keys revoked with `arc-llama keys revoke` stay revoked when a running server stops.
+- The API key check no longer depends on request headers.
+- `arc-llama support-bundle` hides credentials everywhere in the config, not only in a few fields,
+  and leaves out a config it can't parse.
+- Web pages on other local ports can no longer get the admin token.
+- The agent's file search stays inside the project folder.
+
+### Changed
+- Scripts that call `POST /v1/agent` must send `Authorization: Bearer <admin token>`, also from
+  the same machine. The bundled web page and the `arc-llama` commands need no change.
+
 ## [1.3.1] - 2026-12-22
 
 ### Added

@@ -217,19 +217,17 @@ def _origin_host(origin: str) -> str | None:
 
 
 def _is_cross_origin(request: Request) -> bool:
-    """True when the request carries an Origin header from a non-loopback host.
+    """True when the request carries an Origin header other than this server's own.
 
     Browsers attach an ``Origin`` header to cross-origin requests. A same-origin
     request (the bundled UI) or a non-browser client (curl, the TUI) sends no
     ``Origin``, so those are never treated as cross-origin. This lets us refuse
     cross-origin access to the token-leaking ``/admin/session-token`` endpoint
-    without breaking local development or the OpenAI-compatible ``/v1`` surface.
+    without breaking the OpenAI-compatible ``/v1`` surface. Another port on this
+    machine is another site, even one that CORS lets use the inference API.
     """
     origin = request.headers.get("Origin")
-    if not origin:
-        return False
-    host = _origin_host(origin)
-    return host is not None and host not in _LOOPBACK_HOSTS
+    return bool(origin) and origin != f"{request.url.scheme}://{request.headers.get('host', '')}"
 
 
 def _host_is_loopback(request: Request) -> bool:
@@ -281,7 +279,7 @@ def client_allowed(request: Request) -> bool:
     if store is None or not store:
         return True
     provided = _bearer(request)
-    if not provided and request.url.path == "/v1/messages":
+    if not provided and request.scope["path"] == "/v1/messages":
         provided = request.headers.get("x-api-key", "").strip()
     if not provided:
         return False
@@ -546,8 +544,10 @@ def create_app(
 
     @app.middleware("http")
     async def require_client_key(request: Request, call_next):
-        if request.url.path.startswith(_CLIENT_PROTECTED_PREFIXES) and not client_allowed(request):
-            if request.url.path == "/v1/messages":
+        # Use the path the router sees; request.url also depends on client headers.
+        path = request.scope["path"]
+        if path.startswith(_CLIENT_PROTECTED_PREFIXES) and not client_allowed(request):
+            if path == "/v1/messages":
                 from arc_llama.messages_api import error_response
 
                 return error_response("An API key is required for remote access. Send x-api-key or Authorization: Bearer <key>.", 401)
@@ -599,7 +599,11 @@ def create_app(
         key_id: str, request: Request, _auth: None = Depends(_require_admin)
     ) -> dict[str, Any]:
         store: ApiKeyStore | None = request.app.state.api_keys
-        if store is None or not store.revoke(key_id):
+        try:
+            revoked = store is not None and store.revoke(key_id)
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        if not revoked:
             raise HTTPException(status_code=404, detail=f"Unknown API key: {key_id!r}")
         return {"revoked": key_id}
 
@@ -932,8 +936,10 @@ def create_app(
         return {"models": loaded}
 
     @app.post("/v1/agent")
-    async def agent_endpoint(request: Request):
+    async def agent_endpoint(request: Request, _auth: None = Depends(_require_admin)):
         """Run the local coding agent and stream tool-execution events.
+
+        Needs the admin token: the agent reads files anywhere ``root`` points.
 
         Request body:
             {
@@ -1046,12 +1052,8 @@ def create_app(
                     status_code=403,
                     detail="External harnesses are experimental. Enable Work in System settings or set ARC_LLAMA_EXPERIMENTAL_AGENT=1.",
                 )
-            # A harness can read the project and run tools; keep it behind the admin token when one is set.
-            await _require_admin(request)
 
         auto_confirm = bool(body.get("auto_confirm", False))
-        if auto_confirm:
-            await _require_admin(request)
         plan_mode = bool(body.get("plan_mode", False))
         # Only a client that shows questions may let the model ask; anyone else would leave it waiting.
         answers_questions = bool(body.get("questions", False))
@@ -2023,7 +2025,7 @@ def create_app(
         result = network_payload(server, await asyncio.to_thread(local_addresses))
         store: ApiKeyStore | None = request.app.state.api_keys
         # With keys on, the QR carries one so a scan signs the phone in.
-        if result["addresses"] and store:
+        if result["addresses"] and store and not store.damaged:
             result["login_key"] = store.qr_key()
         return result
 

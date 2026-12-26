@@ -1367,7 +1367,9 @@ def _prepare_lan(cfg: Config, port: int, assume_yes: bool) -> None:
     if not assume_yes and not click.confirm("Expose arc-llama to your network?", default=False):
         raise click.Abort()
     store = ApiKeyStore.for_state_dir(cfg.paths.state_dir)
-    if not store:
+    if store.damaged:
+        console.print(f"  [red]{store.damaged}[/red]")
+    elif not store:
         _key, plaintext = store.create("lan")
         console.print(
             "  Created API key [bold]lan[/bold] (shown once, store it now):\n"

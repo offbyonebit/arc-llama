@@ -68,14 +68,17 @@ def register_support_commands(
     def keys_create(ctx: click.Context, name: str) -> None:
         """Create a key. It is printed once and only its hash is stored."""
         try:
-            key, plaintext = _key_store(ctx).create(name)
+            store = _key_store(ctx)
+            if store.damaged:
+                raise click.ClickException(store.damaged)
+            key, plaintext = store.create(name)
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="NAME") from exc
         console.print(f"[green]Created key {key.name!r}[/green] (id {key.id}). Store it now:")
         click.echo(plaintext)
         console.print(
             "[dim]Remote clients must now send it as 'Authorization: Bearer <key>'. "
-            "A running server picks it up after restart.[/dim]"
+            "A running server picks it up right away.[/dim]"
         )
 
     @keys_group.command("list")
@@ -84,7 +87,10 @@ def register_support_commands(
         """List keys with their usage."""
         import datetime as _dt
 
-        keys = _key_store(ctx).list()
+        store = _key_store(ctx)
+        if store.damaged:
+            raise click.ClickException(store.damaged)
+        keys = store.list()
         if not keys:
             console.print("[dim]No API keys. Remote access is open until you create one.[/dim]")
             return
@@ -112,7 +118,10 @@ def register_support_commands(
     @click.pass_context
     def keys_revoke(ctx: click.Context, key_id: str) -> None:
         """Revoke a key by id."""
-        if not _key_store(ctx).revoke(key_id):
+        store = _key_store(ctx)
+        if store.damaged:
+            raise click.ClickException(store.damaged)
+        if not store.revoke(key_id):
             raise click.ClickException(f"No key with id {key_id!r}.")
         console.print(f"[green]Revoked {key_id}.[/green]")
 
