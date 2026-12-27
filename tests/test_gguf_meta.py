@@ -717,6 +717,47 @@ class TestKvBytesAtContext:
     def test_ubatch_changes_swa_cells(self, tmp_path, monkeypatch):
         assert self._estimate(tmp_path, monkeypatch, self._gemma3(), n_ubatch=1024) == 872 * 1024**2
 
+    def test_muse_glimmer_array_int_and_default_patterns(self, tmp_path, monkeypatch):
+        pattern = [i % 4 != 3 for i in range(52)]
+        base = {
+            "architecture": "muse-glimmer", "block_count": 52,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 128, "attention.value_length": 128,
+            "attention.sliding_window": 2048,
+        }
+        expected_32k = (13 * 32768 + 39 * 2560) * 1024
+        expected_128k = (13 * 131072 + 39 * 2560) * 1024
+        expected_128k_p2 = (13 * 131072 + 39 * 5120) * 1024
+        for meta in (
+            base,
+            {**base, "attention.sliding_window_pattern": 4},
+            {**base, "attention.sliding_window_pattern": pattern},
+        ):
+            assert self._estimate(tmp_path, monkeypatch, meta, ctx=32768) == expected_32k
+            assert self._estimate(tmp_path, monkeypatch, meta, ctx=131072) == expected_128k
+            assert self._estimate(tmp_path, monkeypatch, meta, ctx=131072, n_seq=2) == expected_128k_p2
+
+    def test_flint_array_pattern_and_missing_returns_none(self, tmp_path, monkeypatch):
+        full_layers = {0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 48}
+        pattern = [i not in full_layers for i in range(49)]
+        base = {
+            "architecture": "flint", "block_count": 49,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 128, "attention.value_length": 128,
+            "attention.sliding_window": 513,
+        }
+        meta = {**base, "attention.sliding_window_pattern": pattern}
+        assert self._estimate(tmp_path, monkeypatch, meta, ctx=32768) == (
+            14 * 32768 + 35 * 1280
+        ) * 2048
+        assert self._estimate(tmp_path, monkeypatch, meta, ctx=131072) == (
+            14 * 131072 + 35 * 1280
+        ) * 2048
+        assert self._estimate(tmp_path, monkeypatch, meta, ctx=131072, n_seq=2) == (
+            14 * 131072 + 35 * 2560
+        ) * 2048
+        assert self._estimate(tmp_path, monkeypatch, base, ctx=32768) is None
+
     def test_shared_kv_is_unsupported(self, tmp_path, monkeypatch):
         meta = {**self._gemma3(), "attention.shared_kv_layers": 1}
         assert self._estimate(tmp_path, monkeypatch, meta) is None
