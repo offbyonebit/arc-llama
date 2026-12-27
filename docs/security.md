@@ -36,12 +36,25 @@ The rule for `/v1/*` and `/api/*`:
 - `/v1/agent` and everything under it always needs the admin token, on this
   machine too, because the agent can read files and run commands. A key is not
   enough.
+- `/v1/chats` and everything under it, the saved chats, needs the admin token
+  from any other device, because saved agent chats hold file contents. On this
+  machine it needs no token when the address is `127.0.0.1` or `localhost`.
+  Under any other name, or from a web page of another site, it does. Docker's
+  published port counts as another device.
 
 The bundled chat page asks for a key the first time a remote browser is
-refused and remembers it in that browser.
+refused and remembers it in that browser. Without the admin token, that browser
+keeps its own chat history, and clearing the site's data deletes it. To give a device you fully
+trust the history saved on the server: export the chats there first, clear the
+site's data, enter the admin token when the page asks for a key, then import the
+export. The admin token also opens settings and the agent, so treat it like a
+login to the computer.
 
 A reverse proxy on the same machine connects from loopback, so requests it
-forwards skip the key check. Enforce authentication in the proxy, or run it on
+forwards skip the key check. If it also sends `Host: 127.0.0.1` or `localhost`
+(nginx does by default), or passes on whatever Host a visitor sends, they can
+open the saved chats and the admin token too. Have the proxy accept only its own
+hostname and pass that on, and block `/admin/session-token`. Enforce authentication in the proxy, or run it on
 another host.
 
 Keys are bearer secrets sent in clear text over plain HTTP. On anything but a

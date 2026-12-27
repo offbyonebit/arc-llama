@@ -289,6 +289,21 @@ def client_allowed(request: Request) -> bool:
     return store.verify(provided) is not None
 
 
+def _chats_allowed(request: Request) -> bool:
+    """Whether a caller may use the saved chats (``/v1/chats*``).
+
+    Saved agent chats hold the file contents the agent read, so an API key is
+    not enough: callers need the admin token, or must be on this machine.
+    A web page open on this machine is not trusted just for that. DNS rebinding
+    makes its requests look local, but Host still names the page's own site.
+    """
+    token = request.app.state.cfg.server.admin_token
+    if not token or secrets.compare_digest(_bearer(request).encode(), token.encode()):
+        return True
+    peer = request.client.host if request.client else ""
+    return peer in _LOOPBACK_HOSTS and _host_is_loopback(request) and not _is_cross_origin(request)
+
+
 def _idle_busy(app: FastAPI, *, now: float | None = None) -> bool:
     """Protect whole turns and sweeps, including pauses between HTTP requests."""
     state = app.state
@@ -563,6 +578,19 @@ def create_app(
                         "type": "invalid_request_error",
                         "code": "invalid_api_key",
                     }
+                },
+            )
+        # 403, not 401: the chat page answers 401 by asking for an API key.
+        if path.startswith("/v1/chats") and not _chats_allowed(request):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": (
+                        "Saved chats are only available on the computer running Arc Llama, "
+                        "at http://127.0.0.1 or http://localhost, or with the admin token."
+                    ),
+                    # history.js then keeps this browser's chats in the browser.
+                    "code": "saved_chats_not_shared",
                 },
             )
         return await call_next(request)

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
+## [Unreleased]
+
+### Security
+- Saved chats (`/v1/chats`) now need the admin token unless the request comes from the computer
+  running Arc Llama. An API key no longer opens them, and neither does a server without keys.
+  Saved agent chats hold the file contents the agent read.
+- A web page open on that computer can no longer reach saved chats by pointing its own name at
+  127.0.0.1 (DNS rebinding) or with a cross-site request.
+
+### Changed
+- Chat on a phone or another device keeps its history in that browser. It no longer lists the chats
+  saved on the server and no longer saves there. Nothing already saved is deleted. The same goes
+  for Docker's published port, and for this computer's own browser under any address other than
+  `127.0.0.1` or `localhost`. Chats that browser had already opened stay in it. To give a device
+  you fully trust the shared history, sign it in with the admin token: `docs/security.md` has the
+  steps, which start with exporting its own chats.
+- Scripts on other devices that use `/v1/chats` must send the admin token.
+
 ## [1.3.2] - 2026-12-26
 
 A security release. **Update if other devices can reach Arc Llama**: LAN mode, Docker, or any

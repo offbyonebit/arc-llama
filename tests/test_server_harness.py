@@ -90,7 +90,7 @@ def test_opencode_run_streams_events_and_passes_options(tmp_path, monkeypatch):
         assert seen["model"] == "qwen" and seen["local_only"] is True and seen["auto_confirm"] is False
         assert seen["root"] == tmp_path.resolve() and callable(seen["confirm_callback"])
         # the run is saved as a chat transcript like any other agent run
-        chats = client.get("/v1/chats").json()["data"]
+        chats = client.get("/v1/chats", headers={"Authorization": "Bearer secret"}).json()["data"]
         assert len(chats) == 1
 
 
