@@ -917,6 +917,18 @@ def test_find_draft_model_pairs_sidecar(tmp_path):
     assert find_draft_model(main) == draft
 
 
+def test_find_draft_model_split_main_pairs_draft_bigger_than_shard1(tmp_path):
+    main = _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL-00001-of-00002.gguf", 1000)
+    _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL-00002-of-00002.gguf", 3000)
+    draft = _write_gguf(tmp_path / "mtp-gemma-4-26B-A4B-it.gguf", 2000)
+    assert find_draft_model(main) == draft
+
+
+def test_find_draft_model_missing_main_returns_none(tmp_path):
+    _write_gguf(tmp_path / "mtp-gemma-4-26B-A4B-it.gguf", 200)
+    assert find_draft_model(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf") is None
+
+
 def test_find_draft_model_none_without_sibling(tmp_path):
     main = _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", 4000)
     assert find_draft_model(main) is None

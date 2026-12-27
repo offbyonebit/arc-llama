@@ -370,7 +370,8 @@ def _estimate_model_vram_mb(
         try:
             weight_bytes = estimate_weight_vram_bytes(path)
             if weight_bytes is None:
-                weight_bytes = path.stat().st_size
+                path.stat()
+                weight_bytes = gguf_total_bytes(path)
             weight_bytes -= override_tensor_saved_bytes(table, eff_ot)
         except ValueError as exc:
             log.warning("VRAM estimate for %s unavailable: %s", model.name, exc)
