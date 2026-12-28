@@ -399,7 +399,9 @@ def create_app(
                 log.info("removed %d leftover work-undo folder(s) from earlier runs", swept)
         if state_dir:
             app.state.chat_store = ChatStore(state_dir / "chats")
-            app.state.checkpoint_store = CheckpointStore(state_dir / "checkpoints")
+            app.state.checkpoint_store = CheckpointStore(
+                state_dir / "checkpoints", state_dir=state_dir
+            )
             app.state.semantic_index = SemanticIndex(state_dir / "semantic_index")
         else:
             app.state.chat_store = ChatStore(Path(".arc_llama_chats"))

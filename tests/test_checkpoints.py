@@ -161,11 +161,11 @@ def test_restore_keeps_nested_ignored_folders_and_removes_added_file(
 
     skipped = store.restore("run-1", cp.id, root)
     assert (root / "app" / "src" / "a.py").read_text(encoding="utf-8") == "orig"
-    assert not (root / "app" / "src" / "added.py").exists()
-    assert not (root / "new_dir").exists()
     assert (root / "app" / "build" / "out.o").read_text(encoding="utf-8") == "bin"
     assert (root / "app" / "node_modules" / "pkg" / "index.js").read_text(encoding="utf-8") == "js"
     assert (root / "vendor" / "lib" / ".git" / "HEAD").read_text(encoding="utf-8") == "ref"
+    assert not (root / "app" / "src" / "added.py").exists()
+    assert not (root / "new_dir").exists()
     assert set(skipped) >= {"app/build", "app/node_modules", "vendor/lib/.git"}
 
 
@@ -198,6 +198,8 @@ def test_restore_legacy_checkpoint_without_manifest_deletes_nothing(
 ) -> None:
     import json
 
+    (project / "build").mkdir()
+    (project / "build" / "out.o").write_text("keep-build", encoding="utf-8")
     cp = store.create("run-1", project)
     meta_path = store.base_dir / "run-1" / cp.id / "meta.json"
     meta_path.write_text(
@@ -208,33 +210,40 @@ def test_restore_legacy_checkpoint_without_manifest_deletes_nothing(
     extra = project / "src" / "user_added.txt"
     extra.write_text("keep", encoding="utf-8")
 
-    store.restore("run-1", cp.id, project)
+    skipped = store.restore("run-1", cp.id, project)
     assert (project / "README.md").read_text(encoding="utf-8") == "# Project\n"
     assert extra.read_text(encoding="utf-8") == "keep"
+    assert (project / "build" / "out.o").read_text(encoding="utf-8") == "keep-build"
+    assert "build" in skipped
 
 
 def test_checkpoint_excludes_store_and_state_dir_inside_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_home = tmp_path / "home"
-    state_dir = fake_home / ".local" / "state" / "arc-llama"
+    state_dir = fake_home / "custom-state"
     cp_dir = state_dir / "checkpoints"
+    default_state = fake_home / ".local" / "state" / "arc-llama"
     (fake_home / "notes.txt").parent.mkdir(parents=True, exist_ok=True)
     (fake_home / "notes.txt").write_text("hello", encoding="utf-8")
     (state_dir / "chats").mkdir(parents=True, exist_ok=True)
     (state_dir / "chats" / "chat1.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr("arc_llama.config.default_state_dir", lambda: state_dir)
+    (default_state / "work").mkdir(parents=True, exist_ok=True)
+    (default_state / "work" / "job.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("arc_llama.config.default_state_dir", lambda: default_state)
 
-    store = CheckpointStore(base_dir=cp_dir)
+    store = CheckpointStore(base_dir=cp_dir, state_dir=state_dir)
     cp = store.create("run-1", fake_home)
-    copied_state = store.base_dir / "run-1" / cp.id / "files" / ".local" / "state" / "arc-llama"
-    assert not copied_state.exists()
+    assert not (store.base_dir / "run-1" / cp.id / "files" / "custom-state").exists()
+    assert not (store.base_dir / "run-1" / cp.id / "files" / ".local" / "state" / "arc-llama").exists()
     assert (store.base_dir / "run-1" / cp.id / "files" / "notes.txt").exists()
 
     (fake_home / "notes.txt").write_text("changed", encoding="utf-8")
     skipped = store.restore("run-1", cp.id, fake_home)
     assert (fake_home / "notes.txt").read_text(encoding="utf-8") == "hello"
     assert (state_dir / "chats" / "chat1.json").read_text(encoding="utf-8") == "{}"
+    assert (default_state / "work" / "job.json").read_text(encoding="utf-8") == "{}"
+    assert "custom-state" in skipped
     assert any("arc-llama" in s for s in skipped)
 
 

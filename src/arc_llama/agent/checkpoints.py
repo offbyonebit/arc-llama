@@ -43,12 +43,14 @@ class CheckpointStore:
         self,
         base_dir: Path | None = None,
         *,
+        state_dir: Path | None = None,
         max_per_run: int = 10,
         max_age_days: float = 7.0,
         max_total_size_mb: float | None = None,
     ) -> None:
         self.base_dir = Path(base_dir or ".arc_llama_checkpoints")
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir = Path(state_dir) if state_dir is not None else None
         self.max_per_run = max(1, int(max_per_run))
         self.max_age_days = max(0.0, float(max_age_days))
         self.max_total_size_mb = max_total_size_mb
@@ -192,32 +194,33 @@ class CheckpointStore:
     def _is_ignored_name(cls, name: str) -> bool:
         return any(fnmatch.fnmatch(name, pat) for pat in cls.IGNORE_PATTERNS)
 
-    def _excluded_dirs(self, root: Path) -> set[Path]:
+    @staticmethod
+    def _norm_rel(rel_posix: str) -> str:
+        return os.path.normcase(rel_posix)
+
+    def _excluded_rels(self, root: Path) -> set[str]:
         from arc_llama.config import default_state_dir
 
         candidates: list[Path] = []
-        try:
-            base_resolved = self.base_dir.resolve()
-            candidates.append(base_resolved)
-            if base_resolved.name == "checkpoints" and base_resolved.parent.name == "arc-llama":
-                candidates.append(base_resolved.parent)
-        except OSError:
-            pass
-        try:
-            candidates.append(default_state_dir().resolve())
-        except OSError:
-            pass
-        return {c for c in candidates if c != root and c.is_relative_to(root)}
+        for raw in (self.base_dir, self.state_dir, default_state_dir()):
+            if raw is None:
+                continue
+            try:
+                candidates.append(raw.resolve())
+            except OSError:
+                pass
+        return {
+            self._norm_rel(c.relative_to(root).as_posix())
+            for c in candidates
+            if c != root and c.is_relative_to(root)
+        }
 
-    @staticmethod
-    def _is_excluded_dir(path: Path, excluded: set[Path]) -> bool:
-        if not excluded:
+    @classmethod
+    def _matches_prefix(cls, rel_posix: str, prefixes: set[str]) -> bool:
+        if not prefixes:
             return False
-        try:
-            resolved = path.resolve()
-        except OSError:
-            return False
-        return any(resolved == exc or resolved.is_relative_to(exc) for exc in excluded)
+        norm = cls._norm_rel(rel_posix)
+        return any(norm == p or norm.startswith(p + "/") for p in prefixes)
 
     def create(self, run_id: str, root: Path) -> Checkpoint:
         """Snapshot the whole project root before any changes are made."""
@@ -235,7 +238,7 @@ class CheckpointStore:
         existing_files: list[str] = []
         existing_dirs: list[str] = []
         skipped_dirs: list[str] = []
-        excluded = self._excluded_dirs(root)
+        excluded_rels = self._excluded_rels(root)
 
         if root.exists():
             for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
@@ -246,7 +249,7 @@ class CheckpointStore:
                     if sub.is_symlink():
                         dirnames.remove(d)
                         existing_files.append(rel)
-                    elif self._is_ignored_name(d) or self._is_excluded_dir(sub, excluded):
+                    elif self._is_ignored_name(d) or self._matches_prefix(rel, excluded_rels):
                         dirnames.remove(d)
                         skipped_dirs.append(rel)
                     else:
@@ -328,55 +331,47 @@ class CheckpointStore:
             meta = {}
 
         has_manifest = "existing_files" in meta
-        existing_files = set(meta.get("existing_files", []))
-        existing_dirs = set(meta.get("existing_dirs", []))
-        skipped_dirs = set(meta.get("skipped_dirs", []))
-        excluded = self._excluded_dirs(root)
+        existing_files = {self._norm_rel(p) for p in meta.get("existing_files", [])}
+        existing_dirs = {self._norm_rel(p) for p in meta.get("existing_dirs", [])}
+        skipped_rels = {self._norm_rel(p) for p in meta.get("skipped_dirs", [])}
+        excluded_rels = self._excluded_rels(root)
+        protected_rels = skipped_rels | excluded_rels
         left_alone: set[str] = set()
 
-        def _is_under_skipped(rel_posix: str) -> bool:
-            return any(rel_posix == s or rel_posix.startswith(s + "/") for s in skipped_dirs)
-
-        if has_manifest:
-            dirs_to_maybe_remove: list[Path] = []
-            for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-                current = Path(dirpath)
-                for d in list(dirnames):
-                    sub = current / d
-                    rel = sub.relative_to(root).as_posix()
-                    if sub.is_symlink():
-                        dirnames.remove(d)
-                        if (
-                            rel not in existing_files
-                            and not _is_under_skipped(rel)
-                            and not self._is_excluded_dir(sub, excluded)
-                        ):
-                            sub.unlink(missing_ok=True)
-                    elif (
-                        rel in skipped_dirs
-                        or self._is_ignored_name(d)
-                        or self._is_excluded_dir(sub, excluded)
+        dirs_to_maybe_remove: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            current = Path(dirpath)
+            for d in list(dirnames):
+                sub = current / d
+                rel = sub.relative_to(root).as_posix()
+                norm_rel = self._norm_rel(rel)
+                if sub.is_symlink():
+                    dirnames.remove(d)
+                    if (
+                        has_manifest
+                        and norm_rel not in existing_files
+                        and not self._matches_prefix(rel, protected_rels)
                     ):
-                        dirnames.remove(d)
-                        left_alone.add(rel)
-                    elif rel not in existing_dirs:
-                        dirs_to_maybe_remove.append(sub)
+                        sub.unlink(missing_ok=True)
+                elif self._is_ignored_name(d) or self._matches_prefix(rel, protected_rels):
+                    dirnames.remove(d)
+                    left_alone.add(rel)
+                elif has_manifest and norm_rel not in existing_dirs:
+                    dirs_to_maybe_remove.append(sub)
+            if has_manifest:
                 for f in filenames:
                     target = current / f
                     rel = target.relative_to(root).as_posix()
-                    if rel not in existing_files:
+                    if self._norm_rel(rel) not in existing_files:
                         target.unlink(missing_ok=True)
 
+        if has_manifest:
             # Remove newly created empty directories deepest first; keep any holding skipped data.
             for dir_path in sorted(dirs_to_maybe_remove, key=lambda p: len(p.parts), reverse=True):
                 try:
                     dir_path.rmdir()
                 except OSError:
                     pass
-        else:
-            for rel in skipped_dirs:
-                if (root / rel).exists():
-                    left_alone.add(rel)
 
         # Copy captured files back without ever deleting skipped or excluded directories.
         for dirpath, dirnames, filenames in os.walk(cp_files_dir, topdown=True, followlinks=False):
@@ -385,7 +380,7 @@ class CheckpointStore:
                 src_sub = current / d
                 rel = src_sub.relative_to(cp_files_dir).as_posix()
                 dst_sub = root / rel
-                if _is_under_skipped(rel) or self._is_excluded_dir(dst_sub, excluded):
+                if self._matches_prefix(rel, protected_rels):
                     dirnames.remove(d)
                     left_alone.add(rel)
                     continue
@@ -397,7 +392,10 @@ class CheckpointStore:
                 src = current / f
                 rel = src.relative_to(cp_files_dir).as_posix()
                 dst = root / rel
-                if _is_under_skipped(rel) or self._is_excluded_dir(dst.parent, excluded):
+                if self._matches_prefix(rel, protected_rels):
+                    continue
+                if dst.is_dir() and not dst.is_symlink():
+                    log.warning("Skipping restore of %s because a directory now exists there", rel)
                     continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if dst.is_symlink() or dst.is_file():
