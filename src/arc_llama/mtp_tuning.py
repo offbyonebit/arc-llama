@@ -269,8 +269,10 @@ async def tune_mtp(
             client, model.name, repeats=repeats, gen_tokens=gen_tokens, prompt=prompt
         )
 
+    from arc_llama.http_client import async_http_client
+
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=600, headers=headers) as client,
+        async_http_client(base_url=server_url, timeout=600, headers=headers) as client,
         hold_model(client, model.name, enabled=bool(model.idle_unload_minutes)),
     ):
         # Fail before any edits when the service is still starting or unreachable.

@@ -17,8 +17,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 try:
     from textual import on, work
     from textual.app import App, ComposeResult
@@ -364,8 +362,11 @@ def run_agent_tui(
         if base_url is None:
             base_url = f"http://{cfg.server.host}:{cfg.server.port}"
 
+        from arc_llama.http_client import sync_http_client
+
         try:
-            health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)
+            with sync_http_client(base_url, timeout=5.0) as client:
+                health = client.get(f"{base_url.rstrip('/')}/health")
             health.raise_for_status()
         except Exception as e:
             raise SystemExit(
@@ -374,7 +375,8 @@ def run_agent_tui(
 
         if model is None:
             try:
-                resp = httpx.get(f"{base_url.rstrip('/')}/v1/models", timeout=5.0)
+                with sync_http_client(base_url, timeout=5.0) as client:
+                    resp = client.get(f"{base_url.rstrip('/')}/v1/models")
                 resp.raise_for_status()
                 models = resp.json().get("data", [])
                 if not models:

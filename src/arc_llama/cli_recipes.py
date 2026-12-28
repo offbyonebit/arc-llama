@@ -205,7 +205,11 @@ def register_recipe_commands(
                 if baseline.error:
                     return False, None, f"baseline benchmark failed: {baseline.error}"
 
-            async with httpx.AsyncClient(base_url=url, timeout=600.0, headers=headers) as client:
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(
+                base_url=url, timeout=600.0, headers=headers, httpx_module=httpx
+            ) as client:
                 try:
                     failure = await _apply_edits(client, model, edits)
                     if failure:

@@ -114,15 +114,21 @@ def register_model_commands(
         base = local_server_url(cfg, server_url)
         path = f"/admin/stop/{name}" if name else "/admin/stop-all"
         headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+        from arc_llama.http_client import sync_http_client
+
         try:
-            r = httpx_module.post(
-                base + path,
-                params={"force": "true"} if force else None,
-                headers=headers,
+            with sync_http_client(
+                base,
                 # The server may wait out its stop grace twice (signal, then
                 # force kill), so outlast that instead of giving up first.
                 timeout=httpx_module.Timeout(2 * default_stop_grace() + 30.0, connect=5.0),
-            )
+                httpx_module=httpx_module,
+            ) as client:
+                r = client.post(
+                    base + path,
+                    params={"force": "true"} if force else None,
+                    headers=headers,
+                )
         except httpx_module.ReadTimeout:
             console.print(
                 f"[yellow]The server at {base} is still stopping the model.[/yellow] "
@@ -192,8 +198,13 @@ def register_model_commands(
         headers = {}
         if cfg.server.admin_token:
             headers["Authorization"] = f"Bearer {cfg.server.admin_token}"
+        from arc_llama.http_client import sync_http_client
+
         try:
-            r = httpx_module.get(status_url, timeout=2.0, headers=headers)
+            with sync_http_client(
+                status_url, timeout=2.0, httpx_module=httpx_module
+            ) as client:
+                r = client.get(status_url, headers=headers)
             r.raise_for_status()
             loaded = {m["name"] for m in r.json().get("models", []) if m.get("loaded")}
             status_connected = True
@@ -701,8 +712,11 @@ def register_model_commands(
 
         headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
         url = f"http://{client_host(cfg.server.host)}:{cfg.server.port}/admin/models/reload"
+        from arc_llama.http_client import sync_http_client
+
         try:
-            httpx_module.post(url, timeout=2.0, headers=headers).raise_for_status()
+            with sync_http_client(url, timeout=2.0, httpx_module=httpx_module) as client:
+                client.post(url, headers=headers).raise_for_status()
         except Exception:
             pass  # not running (it reads config.toml at start) or started with other host/port/token
 

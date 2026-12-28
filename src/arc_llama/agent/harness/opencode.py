@@ -867,7 +867,9 @@ async def run_opencode(
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
     inference = InferenceObserver(base_url, task, queue)
     password = secrets.token_urlsafe(24)
-    env = {
+    from arc_llama.http_client import async_http_client, with_local_no_proxy
+
+    env = with_local_no_proxy({
         **os.environ,
         "OPENCODE_SERVER_PASSWORD": password,
         "OPENCODE_CONFIG_CONTENT": json.dumps(
@@ -878,7 +880,7 @@ async def run_opencode(
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
         "OPENCODE_DISABLE_SHARE": "1",
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
-    }
+    })
     # Some OpenCode clients only get the question tool with this set; build_config denies it when unanswerable.
     if question_callback is not None:
         env["OPENCODE_ENABLE_QUESTION_TOOL"] = "1"
@@ -900,7 +902,7 @@ async def run_opencode(
     poller: asyncio.Task[None] | None = None
     command_task: asyncio.Task[None] | None = None
     try:
-        async with httpx.AsyncClient(base_url=url, auth=auth, timeout=30.0) as client:
+        async with async_http_client(base_url=url, auth=auth, timeout=30.0) as client:
             api = await _api(client, root)
             if await api.provider_blocked():
                 yield {"type": "error", "message": "Your own OpenCode settings turn off the arc-llama provider, so Work can't "
@@ -1070,7 +1072,9 @@ async def list_commands(root: Path | str, model: str = "arc-llama", *, binary: s
     if cached and now - cached[0] < COMMAND_CACHE_SECONDS:
         return cached[1]
     password = secrets.token_urlsafe(24)
-    env = {
+    from arc_llama.http_client import async_http_client, with_local_no_proxy
+
+    env = with_local_no_proxy({
         **os.environ,
         "OPENCODE_SERVER_PASSWORD": password,
         "OPENCODE_CONFIG_CONTENT": json.dumps(
@@ -1079,11 +1083,11 @@ async def list_commands(root: Path | str, model: str = "arc-llama", *, binary: s
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
         "OPENCODE_DISABLE_SHARE": "1",
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
-    }
+    })
     server = _Server(exe, root, env)
     url = await server.start()
     try:
-        async with httpx.AsyncClient(base_url=url, auth=httpx.BasicAuth("opencode", password), timeout=30.0) as client:
+        async with async_http_client(base_url=url, auth=httpx.BasicAuth("opencode", password), timeout=30.0) as client:
             found = await (await _api(client, root)).commands()
     except (httpx.HTTPError, ValueError, AttributeError) as exc:
         raise OpenCodeError(f"Could not list OpenCode commands: {exc}") from exc
@@ -1161,19 +1165,21 @@ async def probe_tools(root: Path | str, config: dict[str, Any], *, binary: str |
     password = secrets.token_urlsafe(24)
     cfg = json.loads(json.dumps(config))
     cfg["provider"][PROVIDER_ID]["options"]["baseURL"] = f"http://127.0.0.1:{listener.server_address[1]}/v1"
-    env = {
+    from arc_llama.http_client import async_http_client, with_local_no_proxy
+
+    env = with_local_no_proxy({
         **os.environ,
         "OPENCODE_SERVER_PASSWORD": password,
         "OPENCODE_CONFIG_CONTENT": json.dumps(cfg),
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
         "OPENCODE_DISABLE_SHARE": "1",
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
-    }
+    })
     server = _Server(exe, root, env)
     model = cfg["model"].split("/", 1)[1]
     try:
         url = await server.start()
-        async with httpx.AsyncClient(base_url=url, auth=httpx.BasicAuth("opencode", password), timeout=30.0) as client:
+        async with async_http_client(base_url=url, auth=httpx.BasicAuth("opencode", password), timeout=30.0) as client:
             api = await _api(client, root)
             session_id = await api.create_session("arc-llama tool scan", model)
             try:

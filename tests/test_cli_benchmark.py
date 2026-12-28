@@ -90,12 +90,29 @@ class _Health:
         return {"status": "ok", "loaded_models": self._loaded}
 
 
+def _patch_sync_client(monkeypatch, handler, *, expected_trust_env: bool) -> None:
+    class FakeClient:
+        def __init__(self, *, timeout=None, trust_env=None):
+            assert trust_env is expected_trust_env
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def get(self, *args, **kwargs):
+            return handler(*args, **kwargs)
+
+    monkeypatch.setattr("httpx.Client", FakeClient)
+
+
 def test_bench_runs_on_the_loaded_model_and_prints_plain_text(monkeypatch, tmp_path, cli_runner):
     from arc_llama import benchmark
 
     cfg = _bench_config(tmp_path)
     monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
-    monkeypatch.setattr("httpx.get", lambda *a, **k: _Health(["qwen-27b"]))
+    _patch_sync_client(monkeypatch, lambda *a, **k: _Health(["qwen-27b"]), expected_trust_env=False)
     monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary, **_: "b12243 (abc1234)")
     seen = {}
 
@@ -130,7 +147,7 @@ def test_bench_stops_cleanly_without_a_server(monkeypatch, tmp_path, cli_runner)
     def refuse(*a, **k):
         raise httpx.ConnectError("refused")
 
-    monkeypatch.setattr("httpx.get", refuse)
+    _patch_sync_client(monkeypatch, refuse, expected_trust_env=False)
     result = cli_runner.invoke(cli, ["--config", str(tmp_path / "c.toml"), "bench"])
     assert result.exit_code == 1
     assert "No arc-llama server answered" in result.output
@@ -146,7 +163,7 @@ def test_depth_commands_send_the_admin_token(monkeypatch, tmp_path, cli_runner, 
     cfg = _bench_config(tmp_path)
     cfg.server.admin_token = token
     monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
-    monkeypatch.setattr("httpx.get", lambda *a, **k: _Health(["qwen-27b"]))
+    _patch_sync_client(monkeypatch, lambda *a, **k: _Health(["qwen-27b"]), expected_trust_env=True)
     monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary, **_: None)
     requests = []
 
@@ -173,7 +190,7 @@ def test_depth_commands_send_the_admin_token(monkeypatch, tmp_path, cli_runner, 
 def test_bench_needs_a_model_when_none_is_loaded(monkeypatch, tmp_path, cli_runner):
     cfg = _bench_config(tmp_path)
     monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
-    monkeypatch.setattr("httpx.get", lambda *a, **k: _Health([]))
+    _patch_sync_client(monkeypatch, lambda *a, **k: _Health([]), expected_trust_env=False)
     result = cli_runner.invoke(cli, ["--config", str(tmp_path / "c.toml"), "bench"])
     assert result.exit_code == 1
     assert "No model is loaded" in result.output

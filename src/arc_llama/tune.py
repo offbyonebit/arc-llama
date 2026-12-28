@@ -714,8 +714,10 @@ async def tune_model(
         measured[key] = (res, sc)
         return res, sc, None
 
+    from arc_llama.http_client import async_http_client
+
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=600.0, headers=headers) as client,
+        async_http_client(base_url=server_url, timeout=600.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
         # Baseline = the recipe as it stands today (base_state is exactly the

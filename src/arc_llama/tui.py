@@ -188,7 +188,9 @@ class ArcLlamaTUI(App):
         yield Footer()
 
     async def on_mount(self) -> None:
-        self._client = httpx.AsyncClient(base_url=self.server_url, timeout=10.0)
+        from arc_llama.http_client import async_http_client
+
+        self._client = async_http_client(base_url=self.server_url, timeout=10.0)
         await self._configure_admin_auth()
         gpus = self.query_one("#gpus", DataTable)
         gpus.add_columns("PCI", "Arch", "Name", "SYCL", "VRAM", "Enabled")

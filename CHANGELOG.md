@@ -45,6 +45,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - When multiple Intel Arc GPUs are detected during initial setup, Arc Llama now enables the
   Battlemage or Alchemist card with the most VRAM (ties go to the first slot). Existing configs
   are unchanged.
+- Requests to Arc Llama, local model servers, Ollama, and OpenCode on this computer now bypass
+  system proxy settings (and OpenCode receives loopback hosts in `NO_PROXY` alongside any
+  existing entries), while keeping proxies for internet downloads and remote hosts.
 
 ## [1.3.2] - 2026-12-28
 

@@ -3536,7 +3536,11 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             first_timeout = policy.inference_first_response_seconds
             idle_timeout = policy.inference_stream_idle_seconds
             first_deadline = time.monotonic() + first_timeout if first_timeout else None
-            client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0), trust_env=False)
+            from arc_llama.http_client import async_http_client
+
+            client = async_http_client(
+                timeout=httpx.Timeout(None, connect=10.0), httpx_module=httpx
+            )
             try:
                 req = client.build_request(
                     "POST",
@@ -3668,7 +3672,9 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
                 # generator late still settles promptly. _release is idempotent.
                 background=BackgroundTask(_release),
             )
-        async with httpx.AsyncClient(timeout=600.0, trust_env=False) as client:
+        from arc_llama.http_client import async_http_client
+
+        async with async_http_client(timeout=600.0, httpx_module=httpx) as client:
             r = await client.post(target_url, content=body_bytes, headers=fwd_headers)
         timings = getattr(rt, "timings", None)
         if timings is not None and r.status_code < 400:

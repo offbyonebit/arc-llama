@@ -106,11 +106,21 @@ def test_add_tells_a_running_server_to_load_the_new_model(add_setup, monkeypatch
     _install(add_setup, LLAMA_CPP_BUILD)
     calls = []
 
-    def fake_post(url, **kwargs):
-        calls.append((url, kwargs["headers"]))
-        raise OSError("server not running")  # best effort: add still succeeds
+    class FakeClient:
+        def __init__(self, *, timeout=None, trust_env=None):
+            assert trust_env is False
 
-    monkeypatch.setattr("httpx.post", fake_post)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def post(self, url, **kwargs):
+            calls.append((url, kwargs["headers"]))
+            raise OSError("server not running")  # best effort: add still succeeds
+
+    monkeypatch.setattr("httpx.Client", FakeClient)
     result = _add(add_setup, "sycl")
     assert result.exit_code == 0, result.output
     assert calls == [(f"http://127.0.0.1:{add_setup.cfg.server.port}/admin/models/reload",

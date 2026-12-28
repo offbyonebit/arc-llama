@@ -236,19 +236,29 @@ def test_list_models_sends_admin_bearer(runner, tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_get(url, *, timeout, headers=None):
-        calls.append((url, headers))
+    class FakeClient:
+        def __init__(self, *, timeout, trust_env=None):
+            assert trust_env is False
 
-        class Resp:
-            def raise_for_status(self):
-                pass
+        def __enter__(self):
+            return self
 
-            def json(self):
-                return {"models": [{"name": "qwen", "loaded": True}]}
+        def __exit__(self, *_exc):
+            return None
 
-        return Resp()
+        def get(self, url, *, headers=None):
+            calls.append((url, headers))
 
-    monkeypatch.setattr("arc_llama.cli.httpx.get", fake_get)
+            class Resp:
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return {"models": [{"name": "qwen", "loaded": True}]}
+
+            return Resp()
+
+    monkeypatch.setattr("arc_llama.cli.httpx.Client", FakeClient)
     result = runner.invoke(cli, ["--config", str(cfg_path), "list"])
 
     assert result.exit_code == 0, result.output
