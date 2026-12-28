@@ -975,19 +975,12 @@ def run_cmd(
     selected_gpu = _run_gpu(cfg, gpu_pci_slot)
     probe_env: dict[str, str] | None = None
     if selected_backend == Backend.SYCL.value:
-        gpu_entry = cfg.find_gpu(selected_gpu)
-        if gpu_entry is not None:
-            import dataclasses
+        from arc_llama.binary import sycl_probe_env
 
-            from arc_llama.arch import profile_for
-            from arc_llama.launcher import build_env
-
-            probe_env = build_env(
-                profile_for(Arch(gpu_entry.arch) if gpu_entry.arch else Arch.UNKNOWN),
-                dataclasses.replace(gpu_entry, backend=selected_backend),
-                llama_server=runtime_path,
-                oneapi_setvars=cfg.paths.oneapi_setvars,
-            )
+        probe_env = sycl_probe_env(
+            cfg.find_gpu(selected_gpu),
+            oneapi_setvars=cfg.paths.oneapi_setvars,
+        )
     try:
         verify_intel_gpu_visible(
             runtime_path,

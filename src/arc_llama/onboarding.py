@@ -346,13 +346,11 @@ class FirstAnswerSetup:
                     backend_name = gpu.backend if gpu else Backend.VULKAN.value
                     probe_env: dict[str, str] | None = None
                     if gpu is not None and backend_name == Backend.SYCL.value:
-                        from arc_llama.arch import profile_for
-                        from arc_llama.launcher import build_env
+                        from arc_llama.binary import sycl_probe_env
 
-                        probe_env = build_env(
-                            profile_for(Arch(gpu.arch) if gpu.arch else Arch.UNKNOWN),
+                        probe_env = await asyncio.to_thread(
+                            sycl_probe_env,
                             gpu,
-                            llama_server=self.cfg.paths.llama_server,
                             oneapi_setvars=self.cfg.paths.oneapi_setvars,
                         )
                     await check_runtime(

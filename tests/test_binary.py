@@ -474,4 +474,49 @@ class TestVerifyIntelGpuVisible:
         monkeypatch.setattr(subprocess, "run", raise_timeout)
         verify_intel_gpu_visible(binary, Backend.VULKAN, before_download=True)
 
+    def test_sycl_probe_env_unsets_selector_and_probes_once(self, monkeypatch, tmp_path):
+        from arc_llama.binary import sycl_probe_env, verify_intel_gpu_visible
+        from arc_llama.config import GPUConfig
+
+        gpu = GPUConfig(
+            pci_slot="0000:03:00.0",
+            sycl_index=9,
+            arch="battlemage",
+            vram_mb=24576,
+            enabled=True,
+            name="Intel Arc Pro B60",
+            backend="sycl",
+        )
+        seen_llama_server: list[object] = []
+
+        def fake_build_env(_profile, _gpu, *, llama_server=None, oneapi_setvars=None, **_kw):
+            seen_llama_server.append(llama_server)
+            return {"PATH": "/usr/bin", "ONEAPI_DEVICE_SELECTOR": "level_zero:9"}
+
+        monkeypatch.setattr("arc_llama.launcher.build_env", fake_build_env)
+        env = sycl_probe_env(gpu)
+        assert env is not None
+        assert "ONEAPI_DEVICE_SELECTOR" not in env
+        assert seen_llama_server == [None]
+
+        calls: list[dict[str, str] | None] = []
+
+        def fake_run(*a, **kw):
+            calls.append(kw.get("env"))
+            return subprocess.CompletedProcess(
+                a,
+                0,
+                stdout=(
+                    "Available devices:\n"
+                    "  SYCL0: Intel(R) Arc(TM) Pro B60 Graphics (24480 MiB, 22000 MiB free)\n"
+                ),
+                stderr="",
+            )
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        verify_intel_gpu_visible(tmp_path / "llama-server", Backend.SYCL, env=env, before_download=True)
+        assert len(calls) == 1
+        assert calls[0] is env
+
+
 

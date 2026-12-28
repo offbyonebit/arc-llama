@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from arc_llama.arch import Backend
 
@@ -214,7 +215,7 @@ def probe_backend_devices(
     if proc.returncode != 0:
         return None
 
-    lines = f"{proc.stdout}\n{proc.stderr}".splitlines()
+    lines = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()
     has_header = any(line.strip().lower() == "available devices:" for line in lines)
     devices: list[tuple[int, str, int | None]] = []
     for line in lines:
@@ -240,6 +241,30 @@ def list_devices(
     recognise; callers must treat that as "unknown", never as "no GPUs".
     """
     return probe_backend_devices(binary_path, backend, timeout=timeout, env=env) or []
+
+
+def sycl_probe_env(gpu: Any | None, *, oneapi_setvars: str | None = None) -> dict[str, str] | None:
+    """Build a SYCL env for ``--list-devices`` without pinning a device index.
+
+    Omits ``llama_server`` so ``build_env`` does not probe ``--list-devices``
+    recursively, and clears ``ONEAPI_DEVICE_SELECTOR`` so a stale index cannot
+    hide an Intel GPU during visibility checks.
+    """
+    if gpu is None:
+        return None
+    import dataclasses
+
+    from arc_llama.arch import Arch, profile_for
+    from arc_llama.launcher import build_env
+
+    env = build_env(
+        profile_for(Arch(gpu.arch) if gpu.arch else Arch.UNKNOWN),
+        dataclasses.replace(gpu, backend=Backend.SYCL.value),
+        llama_server=None,
+        oneapi_setvars=oneapi_setvars,
+    )
+    env.pop("ONEAPI_DEVICE_SELECTOR", None)
+    return env
 
 
 def verify_intel_gpu_visible(
