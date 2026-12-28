@@ -108,6 +108,16 @@
       <button id="runtime-confirm-cancel" class="ghost" type="button">Cancel</button>
     </div>
     <p id="runtime-action-status" class="section-copy" role="status" aria-live="polite"></p>
+    <div id="bline-runtime-panel" class="bline-runtime-panel">
+      <h3>B-Line engine</h3>
+      <p id="bline-runtime-credit" class="section-copy bline-credit">Powered by <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
+      <p id="bline-runtime-status" class="section-copy">Checking B-Line readiness…</p>
+      <div class="bline-actions">
+        <button id="bline-install" class="primary" type="button">Install B-Line</button>
+        <button id="bline-update" class="ghost" type="button">Pull latest</button>
+      </div>
+      <p id="bline-install-status" class="section-copy" role="status" aria-live="polite"></p>
+    </div>
   </section>
 
   <section class="flow-section library-section" data-area="models" aria-labelledby="library-title">
@@ -126,6 +136,17 @@
     <p id="library-recovery-status" class="section-copy" role="status" tabindex="-1" hidden></p>
     <div id="library-jobs" class="library-jobs" aria-live="polite"></div>
 
+  </section>
+
+  <section id="bline-catalog-section" class="flow-section bline-catalog-section" data-area="models" aria-labelledby="bline-catalog-title">
+    <div class="section-head compact">
+      <div>
+        <h2 id="bline-catalog-title">Fastest on Arc (B-Line)</h2>
+        <p id="bline-catalog-credit" class="section-copy bline-credit">Powered by <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
+      </div>
+    </div>
+    <div id="bline-catalog-cards" class="bline-cards" aria-live="polite"></div>
+    <p id="bline-catalog-status" class="section-copy" role="status" aria-live="polite"></p>
   </section>
 
   <section class="flow-section" data-area="models" aria-labelledby="choose-title">
@@ -328,6 +349,7 @@
     <script src="/dashboard/measurements.js?v=ui-0.25"></script>
     <script src="/dashboard/plugins.js?v=ui-0.21"></script>
     <script src="/dashboard/integration.js?v=ui-0.21"></script>
+    <script src="/dashboard/bline.js?v=bline-1"></script>
     <script src="/dashboard/report.js?v=report-1"></script>
     <script src="/harnesses.js?v=harness-2"></script>
     <script src="/ui-flags.js"></script>

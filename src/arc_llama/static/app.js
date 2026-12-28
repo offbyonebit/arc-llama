@@ -863,6 +863,13 @@ const integrationController = window.ArcDashboard.createIntegrationController({
 });
 function openFrontendDialog() { return integrationController.open(); }
 
+const blineController = window.ArcDashboard.createBLineController?.({
+  document,
+  request: (...args) => fetch(...args),
+  authHeaders,
+  fetchStatus,
+});
+
 const onboardingController = window.ArcDashboard.createOnboardingController?.({
   document, request: (...args) => fetch(...args), authHeaders,
   chooseAnother: () => showModelsView("#library-title"), scanExisting: () => scanModels(), refreshStatus: () => fetchStatus(true),
@@ -1171,11 +1178,13 @@ $("#theme-toggle").addEventListener("click", () => { const next = document.docum
 
 (async () => {
   bindRuntimeControls();
+  blineController?.bind();
   libraryController.bind();
   await initAdminToken();
   void loadUpdateNotice();
   setInterval(loadUpdateNotice, 24 * 60 * 60 * 1000);
   void loadRuntimeHistory();
+  void blineController?.start();
   void fetchNetworkInfo();
   await fetchStatus(true);
   await pluginsController.start();
