@@ -8,11 +8,10 @@ sparse: only their sizes and metadata count, and no GPU is needed.
 
 from __future__ import annotations
 
-import os
-
 import gguf
 import numpy as np
 import pytest
+from helpers import sparse_file
 
 from arc_llama import router as router_mod
 from arc_llama.config import Config, GPUConfig
@@ -45,7 +44,10 @@ def _gguf(path, gib, *, layers=36, trained=131072):
     w.write_kv_data_to_file()
     w.write_ti_data_to_file()
     w.close()
-    os.truncate(path, int(gib * GIB) + 1024 * 1024)
+    header = path.read_bytes()
+    sparse_file(path, int(gib * GIB) + 1024 * 1024)
+    with path.open("r+b") as f:
+        f.write(header)
 
 
 def _cfg(vram_gb, backend="vulkan"):
