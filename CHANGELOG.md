@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
+## [Unreleased]
+
+### Fixed
+- Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
+  by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
+  Options given to `serve` or `start` for one run are no longer saved either.
+
 ## [1.3.1] - 2026-12-22
 
 ### Added

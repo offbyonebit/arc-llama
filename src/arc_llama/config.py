@@ -39,6 +39,7 @@ extra_flags      = ["--reasoning", "off"]
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import os
@@ -476,6 +477,11 @@ class Config:
     model_saved_settings: dict[str, dict[str, Any]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    # What this object last read from or wrote to its file (as to_toml_dict
+    # output), so save can tell its own changes from edits made to the file
+    # meanwhile by hand or by another arc-llama process. See _merge_with_disk.
+    disk_base: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+    disk_path: str | None = field(default=None, init=False, repr=False, compare=False)
 
     # ------------------------------------------------------------------
     # Lookup helpers
@@ -649,11 +655,12 @@ class Config:
         key = str(path.resolve())
         lock = _save_locks.setdefault(key, threading.Lock())
         with lock:
+            mine = self.to_toml_dict()
             try:
                 # Read under the same lock as the replace, including edits made
                 # since load_config. A malformed file must not be overwritten.
                 doc = tomlkit.parse(path.read_text(encoding="utf-8-sig")) if path.exists() else tomlkit.document()
-                _update_toml(doc, self.to_toml_dict())
+                _update_toml(doc, self._merge_with_disk(path, key, mine))
                 with open(tmp, "w", encoding="utf-8", newline="") as f:
                     tomlkit.dump(doc, f)
                     f.flush()
@@ -686,6 +693,7 @@ class Config:
                 except OSError:
                     pass
                 raise
+            self.disk_base, self.disk_path = copy.deepcopy(mine), key
 
         # Best-effort durability for the rename itself. POSIX only: opening a
         # directory for fsync is not permitted on Windows.
@@ -701,6 +709,95 @@ class Config:
                     "could not fsync config directory", exc_info=True
                 )
         return path
+
+    def _merge_with_disk(self, path: Path, key: str, mine: dict[str, Any]) -> dict[str, Any]:
+        """Fold edits made to the file since this object read or wrote it into ``mine``.
+
+        A long-running server holds the config it loaded at startup. Saving
+        that copy as-is wiped anything changed in the file since: a
+        ``scan_paths`` entry added by hand, a model added by ``arc-llama
+        scan``. Merge three ways instead: a value this object did not change
+        takes the file's current value; one it changed keeps its own.
+
+        A file that parses but isn't a valid config raises ConfigError, so a
+        half-finished hand edit is left alone.
+        """
+        if self.disk_base is None or self.disk_path != key or not path.exists():
+            return mine
+        theirs = _strip_none(read_config_file(path))  # migration can leave None, which TOML cannot hold
+        return _merge3(self.disk_base, mine, theirs, top=True)
+
+    def refresh_paths_from_disk(self, path: Path | None = None) -> None:
+        """Adopt ``[paths]`` edits made to the file since it was loaded or saved.
+
+        ``POST /admin/scan`` calls this so a directory added to ``scan_paths``
+        by hand is walked without restarting the server.
+        """
+        path = path or default_config_path()
+        try:
+            on_disk = _strip_none(read_config_file(path))["paths"]
+        except (OSError, ConfigError):
+            return  # saving reports a broken file; walk what this process holds
+        fresh = PathsConfig(**_filter_fields(PathsConfig, on_disk))
+        same_file = self.disk_base is not None and self.disk_path == str(path.resolve())
+        base = self.disk_base.setdefault("paths", {}) if same_file and self.disk_base is not None else None
+        for f in fields(PathsConfig):
+            if f.name not in on_disk:
+                continue
+            if base is not None and on_disk[f.name] == base.get(f.name, _MISSING):
+                continue  # unchanged in the file: keep what this process holds
+            setattr(self.paths, f.name, getattr(fresh, f.name))
+            if base is not None:
+                base[f.name] = copy.deepcopy(on_disk[f.name])
+
+
+_MISSING = object()
+
+
+def _merge3(base: dict[str, Any], mine: dict[str, Any], theirs: dict[str, Any], *, top: bool = False) -> dict[str, Any]:
+    """Three-way merge of TOML tables. Each side keeps its own changes; ours wins a conflict.
+
+    A key missing from the file is kept: it may never have been written
+    (defaults are filled in at load), so its absence is not a deletion.
+    """
+    out: dict[str, Any] = {}
+    for k in [*mine, *(k for k in theirs if k not in mine)]:
+        b, m, t = base.get(k, _MISSING), mine.get(k, _MISSING), theirs.get(k, _MISSING)
+        if m is _MISSING:
+            if b is _MISSING:
+                out[k] = t  # added to the file
+            continue  # removed here
+        if t is _MISSING:
+            out[k] = m
+        elif isinstance(m, dict) and isinstance(t, dict):
+            out[k] = _merge3(b if isinstance(b, dict) else {}, m, t)
+        elif top and k in _ENTRY_KEYS and isinstance(m, list) and isinstance(t, list):
+            out[k] = _merge_entries(_ENTRY_KEYS[k], b if isinstance(b, list) else [], m, t)
+        else:
+            out[k] = t if m == b else m
+    return out
+
+
+def _merge_entries(key: str, base: list[Any], mine: list[Any], theirs: list[Any]) -> list[Any]:
+    """Merge a list of tables (models, gpus, ...) entry by entry, matched on ``key``."""
+
+    def by_id(entries: list[Any]) -> dict[str, dict[str, Any]]:
+        return {str(e[key]): e for e in entries if isinstance(e, dict) and e.get(key)}
+
+    b, t = by_id(base), by_id(theirs)
+    out: list[Any] = []
+    for entry in mine:
+        ident = str(entry.get(key) or "") if isinstance(entry, dict) else ""
+        if not ident:
+            out.append(entry)
+        elif ident in t:
+            out.append(_merge3(b.get(ident, {}), entry, t[ident]))
+        elif ident not in b or b[ident] != entry:
+            out.append(entry)  # added here, or changed here after the file dropped it
+        # else: removed from the file and untouched here, so stay removed
+    mine_ids = {str(e.get(key)) for e in mine if isinstance(e, dict) and e.get(key)}
+    out.extend(e for ident, e in t.items() if ident not in mine_ids and ident not in b)
+    return out
 
 
 def _update_toml(target: Any, values: dict[str, Any]) -> None:
@@ -1047,6 +1144,7 @@ def load_config(path: Path | None = None) -> Config:
         ],
         unknown_keys=unknown,
     )
+    cfg.disk_base, cfg.disk_path = cfg.to_toml_dict(), str(path.resolve())
     _resolve_admin_token(cfg, path, persist=True)
     return cfg
 

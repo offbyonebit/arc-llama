@@ -67,7 +67,8 @@ def _flat(value: Any, prefix: str = "") -> dict[str, Any]:
 def _load_flat(path: Path) -> dict[str, Any]:
     cfg = load_config(path)
     data = json.loads(json.dumps(asdict(cfg), default=str))
-    data.pop("unknown_keys", None)
+    for bookkeeping in ("unknown_keys", "disk_base", "disk_path"):
+        data.pop(bookkeeping, None)
     return _flat(data)
 
 
