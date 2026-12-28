@@ -45,6 +45,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   Intel GPU before downloading model weights, and point to the right Vulkan driver package
   (Ubuntu/Debian, Fedora, Arch, Windows) or Linux `/dev/dri/renderD*` permissions when missing.
   Probe crashes, timeouts, or unrecognized output do not block setup.
+- `arc-llama serve`, and the service that runs it, now start on a PC that only has B-Line models.
+  They used to stop with "llama-server binary not found".
 
 ## [1.3.2] - 2026-12-28
 
