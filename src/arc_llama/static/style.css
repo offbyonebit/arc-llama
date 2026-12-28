@@ -311,3 +311,9 @@ footer.error .status-dot { background: var(--red); }
 
 #panel-recipes .frontend-field { flex-wrap:wrap; align-items:center; }
 .recipe-controls select { flex:1; min-width:140px; }
+
+.bline { margin-top: 18px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; }
+.bline h3 { margin: 0 0 6px; font-size: 15px; }
+.bline a { color: inherit; text-decoration: underline; }
+.bline progress { width: min(100%, 320px); }
+.bline[hidden], #bline-job[hidden], #bline-install[hidden] { display: none; }

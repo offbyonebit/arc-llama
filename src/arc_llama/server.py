@@ -49,7 +49,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from starlette.types import Receive, Scope, Send
 
-from arc_llama import __version__
+from arc_llama import __version__, bline_runtime
 from arc_llama.agent import run_agent
 from arc_llama.agent.changes import ChangeTracker, sweep_orphans
 from arc_llama.agent.checkpoints import CheckpointStore
@@ -87,6 +87,7 @@ from arc_llama.api.updates import register_update_routes
 from arc_llama.api.work import ensure_work, register_work_routes
 from arc_llama.api_keys import ApiKeyStore
 from arc_llama.benchmark import BENCHMARK_HEADER
+from arc_llama.bline_runtime import BLineError
 from arc_llama.chat_store import Chat, ChatMessage, ChatStore, validate_compaction
 from arc_llama.config import Config, default_config_path, load_config
 from arc_llama.failures import StartupFailureError
@@ -404,6 +405,23 @@ def create_app(
         discovery = PluginDiscovery()
         app_plugins = list(plugins)
 
+    async def _add_bline_model(entry: bline_runtime.BLineModel) -> None:
+        """Put a finished install into the config and the router."""
+        previous, models = cfg.bline.image, list(cfg.models)
+        cfg.bline.image = bline_runtime.BLINE_IMAGE
+        try:
+            if not any(m.name == entry.id and m.engine == "bline" for m in cfg.models):
+                gpu = bline_runtime.pick_gpu(cfg, entry)
+                problem = bline_runtime.unfit_reason(entry, gpu)
+                if gpu is None or problem:
+                    raise BLineError(problem)
+                bline_runtime.register_bline_model(cfg, entry, gpu=gpu)
+            cfg.save(config_path or default_config_path())
+        except Exception:
+            cfg.bline.image, cfg.models[:] = previous, models
+            raise
+        await app.state.router.rebuild_model(entry.id)
+
     @asynccontextmanager
     async def services(app: FastAPI):
         app.state.router = Router(cfg, log_dir=state_dir)
@@ -432,6 +450,7 @@ def create_app(
         app.state.active_harness_runs = collections.Counter()
         app.state.idle_holds = {}
         app.state.harness_installs = HarnessInstallManager(cfg, config_path or default_config_path())
+        app.state.bline_installer = bline_runtime.BLineInstaller(cfg, _add_bline_model)
         app.state.work_profiles = ProfileStore((state_dir / "work-profiles.json") if state_dir else Path(".arc_llama_work_profiles.json"))
         app.state.work_sessions = SessionStore((state_dir / "work-sessions") if state_dir else Path(".arc_llama_work_sessions"))
         app.state.work_undo_dir = (state_dir / "work-undo") if state_dir else Path(".arc_llama_work_undo")
@@ -474,6 +493,8 @@ def create_app(
                 except Exception:
                     log.exception("idle unload check failed")
 
+        if any(m.engine == "bline" for m in cfg.models):
+            await app.state.router.clear_leftovers()
         idle_task = asyncio.create_task(idle_loop())
         watchdog = getattr(app.state.router, "watchdog", None)
         if watchdog is not None:
@@ -504,6 +525,7 @@ def create_app(
             downloads = getattr(app.state, "downloads", None)
             if downloads is not None:
                 await downloads.shutdown()
+            await app.state.bline_installer.shutdown()
             await shutdown_plugins(app_plugins, app)
             if tuner is not None:
                 await tuner.stop()
@@ -1005,6 +1027,62 @@ def create_app(
                 pass
             loaded.append(entry)
         return {"models": loaded}
+
+    @app.get("/api/bline/catalog")
+    async def bline_catalog() -> dict[str, Any]:
+        """What the page offers. Reads nothing slow and starts no program."""
+        offered = bline_runtime.bline_available()
+        return {
+            "available": offered,
+            "attribution": bline_runtime.BLINE_ATTRIBUTION,
+            "upstream_repo": bline_runtime.BLINE_UPSTREAM_REPO,
+            "models": [
+                {"id": m.id, "display_name": m.display_name, "needs": m.needs, "notes": m.notes,
+                 "added": any(have.name == m.id and have.engine == "bline" for have in cfg.models)}
+                for m in bline_runtime.BLINE_MODELS if offered
+            ],
+        }
+
+    @app.get("/admin/bline/plan")
+    async def bline_plan(model: str, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        """Everything a person should know before saying yes to the download."""
+        try:
+            return await asyncio.to_thread(bline_runtime.install_plan, cfg, bline_runtime.bline_model(model))
+        except BLineError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/admin/bline/job")
+    async def bline_job(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        return request.app.state.bline_installer.state
+
+    @app.post("/admin/bline/install")
+    async def bline_install(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        """Start the install the person agreed to. ``image`` is the one their plan showed."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or set(body) != {"model", "image"}:
+            raise HTTPException(status_code=400, detail="Send exactly 'model' and 'image', as shown by the plan.")
+        try:
+            entry = bline_runtime.bline_model(str(body["model"]))
+        except BLineError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        plan = await asyncio.to_thread(bline_runtime.install_plan, cfg, entry)
+        if body["image"] != plan["image"]:
+            raise HTTPException(status_code=409, detail="The offered version changed. Reload the page and look again.")
+        if plan["problem"]:
+            raise HTTPException(status_code=409, detail=plan["problem"])
+        installer: bline_runtime.BLineInstaller = request.app.state.bline_installer
+        try:
+            installer.start(entry)
+        except BLineError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return installer.state
+
+    @app.post("/admin/bline/cancel")
+    async def bline_cancel(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, bool]:
+        return {"cancelling": request.app.state.bline_installer.cancel()}
 
     @app.post("/v1/agent")
     async def agent_endpoint(request: Request, _auth: None = Depends(_require_admin)):
@@ -2313,6 +2391,8 @@ def create_app(
         if m is None:
             raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
         tuner = getattr(request.app.state, "tuner", None)
+        if m.engine == "bline":
+            raise HTTPException(status_code=400, detail=bline_runtime.NO_TUNING)
         if tuner is None:
             raise HTTPException(status_code=503, detail="Auto-tuner is not running")
         ok = tuner.queue_now(name)
@@ -2729,6 +2809,11 @@ def create_app(
             changed.append("split_mode")
         if not changed:
             raise HTTPException(status_code=400, detail="no recognised fields to edit")
+        if model.engine == "bline" and set(changed) - {"env", "idle_unload_minutes"}:
+            raise HTTPException(
+                status_code=400,
+                detail="B-Line sets itself up. Only its idle time and environment can be changed here.",
+            )
         if body.get("preview") is True:
             # Validate through the same edit path, then estimate a copy without saving or stopping.
             draft = copy.deepcopy(model)
@@ -3228,6 +3313,8 @@ def model_capabilities(model: Any) -> list[str]:
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("reranking"):
         return ["rerank"]
+    if getattr(model, "engine", "") == "bline":
+        return ["chat", "completion"]
     caps = ["chat", "completion", "embedding"]
     flags = [str(f) for f in recipe.get("extra_flags") or []]
     if recipe.get("mmproj") or any(f in ("--mmproj", "-mm") or f.startswith("--mmproj=") for f in flags):
@@ -3243,6 +3330,8 @@ def _check_local_capabilities(
     if model is None:
         return
     caps = model_capabilities(model)
+    if target_path == "/v1/embeddings" and getattr(model, "engine", "") == "bline":
+        raise HTTPException(status_code=400, detail=f"{model.name} runs on B-Line, which has no embeddings.")
     if target_path == "/v1/rerank" and "rerank" not in caps:
         raise HTTPException(
             status_code=400,
@@ -3409,8 +3498,14 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             tuner.bump_use(model.name)
         target_url = f"{srv.plan.backend_url}{target_path}"
         want_stream = streaming_ok and bool(body.get("stream"))
+        if model.engine == "bline":
+            # B-Line answers 404 to anything but its own served name.
+            body = {**body, "model": model.name}
         body_bytes = _local_request_body(body, target_path)
         fwd_headers = {"Content-Type": "application/json"}
+        auth_token = getattr(srv.plan, "auth_token", None)
+        if auth_token:
+            fwd_headers["Authorization"] = f"Bearer {auth_token}"
 
         async def _complete() -> None:
             """Mark the completion of request handling as router activity.

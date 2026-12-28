@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
 from arc_llama.config import Config
+from arc_llama.failures import StartupFailureError
 from arc_llama.perf_history import PerfHistory
 from arc_llama.router import Router
 
@@ -234,6 +236,12 @@ def register_library_routes(
         if ((server and server.is_running) or name in getattr(rt, "_loading_futures", {})
                 or name in getattr(rt, "_stopping", set())):
             raise HTTPException(status_code=409, detail="Stop the model before deleting it; it is loaded or loading")
+        if server is not None and model.engine == "bline":
+            # Its container can outlive `docker run`, and only we know its name.
+            try:
+                await server.astop()
+            except StartupFailureError as e:
+                raise HTTPException(status_code=409, detail=e.message) from e
         doomed = deletable_files_fn(c, model) if delete_files else []
         previous = list(c.models)
         c.models = [m for m in c.models if m.name != name]
@@ -255,6 +263,12 @@ def register_library_routes(
                 freed += size
             except OSError:
                 failed.append(str(path))
+        if model.engine == "bline":
+            # Its files sit in folders of their own. rmdir only takes empty ones.
+            root = Path(c.paths.models_dir).expanduser()
+            for folder in sorted({p for path in doomed for p in path.parents if root in p.parents}, reverse=True):
+                with suppress(OSError):
+                    folder.rmdir()
         return {
             "removed": name,
             "deleted_files": len(doomed) - len(failed),

@@ -13,6 +13,8 @@ from pathlib import Path
 from arc_llama.failures import StartupFailureError
 
 _PROC_ROOT = Path("/proc")
+# llama.cpp and B-Line. The kernel cuts process names to 15 characters.
+_ENGINES = ("llama-server", "xenithium-serve")
 
 
 def _pci_slot(value: str) -> str:
@@ -20,8 +22,22 @@ def _pci_slot(value: str) -> str:
     return f"0000:{value}" if value.count(":") == 1 else value
 
 
+def container_engine_pids(ports: set[int]) -> set[int]:
+    """Processes of our own B-Line containers, told apart by the port they serve."""
+    pids = set()
+    for comm in _PROC_ROOT.glob("[0-9]*/comm") if ports else ():
+        try:
+            if comm.read_text().startswith(_ENGINES[1]):
+                args = (comm.parent / "cmdline").read_text(errors="replace").split("\0")
+                if any(a == "--port" and b in map(str, ports) for a, b in zip(args, args[1:], strict=False)):
+                    pids.add(int(comm.parent.name))
+        except OSError:
+            continue
+    return pids
+
+
 def check_gpu_ownership(pci_slot: str, ignored_pids: set[int] | None = None) -> None:
-    """Refuse a load when another readable llama-server owns this GPU.
+    """Refuse a load when another readable model server owns this GPU.
 
     Only model servers with positive allocation totals on the exact PCI device
     count. Other GPUs, desktop DRM clients, and empty handles are unaffected.
@@ -38,7 +54,8 @@ def check_gpu_ownership(pci_slot: str, ignored_pids: set[int] | None = None) -> 
         if not process.name.isdecimal() or int(process.name) in ignored:
             continue
         try:
-            if not (process / "comm").read_text().strip().startswith("llama-server"):
+            comm = (process / "comm").read_text()
+            if not comm.startswith(_ENGINES):
                 continue
             handles = list((process / "fdinfo").iterdir())
         except OSError:
@@ -87,7 +104,7 @@ def check_gpu_ownership(pci_slot: str, ignored_pids: set[int] | None = None) -> 
             owner = f"{service} (PID {pid})" if service else f"PID {pid}"
             raise StartupFailureError(
                 "gpu_unavailable",
-                f"Another llama-server owns allocations on GPU {pci_slot}: {owner}.",
+                f"Another {'llama-server' if comm.startswith('llama') else 'B-Line'} owns allocations on GPU {pci_slot}: {owner}.",
                 "Stop the conflicting model server before loading this model. "
                 "Disable its automatic startup if Arc Llama should own this GPU.",
                 details={
