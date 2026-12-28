@@ -79,7 +79,6 @@ also change the admin token after updating: remove `admin_token` from `config.to
   you fully trust the shared history, sign it in with the admin token: `docs/security.md` has the
   steps, which start with exporting its own chats.
 - Requests to models on this computer no longer go through a proxy set in the environment.
->>>>>>> work/1.4
 
 ## [1.3.1] - 2026-12-22
 
