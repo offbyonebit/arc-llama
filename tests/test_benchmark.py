@@ -162,6 +162,15 @@ class TestPidVram:
     def test_missing_pid(self, tmp_path: Path):
         assert _read_pid_vram_mb(99999, proc_root=tmp_path) is None
 
+    def test_invalid_utf8_fdinfo_entry_ignored(self, tmp_path: Path):
+        proc = self._fdinfo(
+            tmp_path,
+            42,
+            {"5": "drm-client-id:\t1\ndrm-resident-local0:\t1024 MiB\n"},
+        )
+        (proc / "42" / "fdinfo" / "4").write_bytes(b"\xff\xfe\x80")
+        assert _read_pid_vram_mb(42, proc_root=proc) == 1024
+
 
 class TestBenchmarkResult:
     def test_to_dict(self):

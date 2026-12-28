@@ -517,7 +517,10 @@ def register_performance_commands(
                 raise click.ClickException("MTP tuning requires --min-speedup >= 0.05")
             try:
                 validate_mtp(target, caps)
-                prompt = prompt_file.read_text() if prompt_file else DEFAULT_PROMPT
+                try:
+                    prompt = prompt_file.read_text(encoding="utf-8-sig") if prompt_file else DEFAULT_PROMPT
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"Prompt file is not valid UTF-8: {prompt_file}") from exc
                 if not prompt.strip():
                     raise ValueError("Benchmark prompt must not be empty")
                 if dry_run:

@@ -162,7 +162,7 @@ def _read_pid_vram_mb(pid: int, proc_root: Path = Path("/proc")) -> int | None:
     anon = 0
     for entry in entries:
         try:
-            text = entry.read_text()
+            text = entry.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         if "drm-client-id" not in text and "drm-" not in text:

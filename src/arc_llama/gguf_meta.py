@@ -772,6 +772,56 @@ def mtp_draft_kv_bytes(path: Path | str, ctx: int) -> int | None:
     return ctx * per_token
 
 
+def dflash_draft_kv_bytes(
+    path: Path | str, ctx: int, n_ubatch: int = 512, n_seq: int = 1
+) -> int | None:
+    """Size the f16 KV cache for a standalone DFlash/DFlash2 drafter.
+
+    Matches llama.cpp b12986 ``src/models/dflash.cpp``: standard full-context
+    KV cache unless ``attention.sliding_window`` > 0, in which case layers
+    flagged true in ``attention.sliding_window_pattern`` use an SWA sub-cache.
+    """
+    meta = read_gguf_meta(path)
+    if not meta or ctx < 0 or n_ubatch < 0 or n_seq <= 0:
+        return None
+    if ctx == 0:
+        return 0
+    try:
+        layers = int(meta["block_count"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if layers <= 0:
+        return None
+    kv_heads = _per_layer_values(meta.get("attention.head_count_kv"), layers)
+    key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
+    value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
+    if kv_heads is None or key_lengths is None or value_lengths is None:
+        return None
+    raw_window = meta.get("attention.sliding_window")
+    try:
+        window = int(raw_window) if raw_window is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if window > 0:
+        pattern = meta.get("attention.sliding_window_pattern")
+        if not isinstance(pattern, list) or len(pattern) != layers:
+            return None
+        swa_layers = [bool(value) for value in pattern]
+        seq_ctx = ctx if n_seq == 1 else ((ctx // n_seq + 255) // 256) * 256
+        swa_cells = ((min(seq_ctx, window + n_ubatch) + 255) // 256) * 256 * n_seq
+        full_ctx = seq_ctx * n_seq
+    else:
+        swa_layers = [False] * layers
+        swa_cells = 0
+        full_ctx = ctx
+    total = 0
+    for i, is_swa in enumerate(swa_layers):
+        if kv_heads[i] < 0 or key_lengths[i] <= 0 or value_lengths[i] <= 0:
+            return None
+        total += kv_heads[i] * (key_lengths[i] + value_lengths[i]) * 2 * (swa_cells if is_swa else full_ctx)
+    return total
+
+
 def tokenizer_fingerprint(path: Path | str) -> str | None:
     """Hash tokenizer-defining GGUF metadata, or return None when unavailable.
 
