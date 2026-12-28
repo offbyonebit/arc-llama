@@ -150,6 +150,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
             state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints"),
             state_dir=state_dir,
         )
+        checkpoint_store.cleanup()
 
         title = task.strip().split("\n")[0][:80] or "Agent task"
         agent_chat = chat_store.create(str(uuid.uuid4()), title, folder=folder)
@@ -272,6 +273,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
             state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints"),
             state_dir=state_dir,
         )
+        checkpoint_store.cleanup()
 
         session_chat = chat_store.create(str(uuid.uuid4()), "CLI session", folder=folder)
         run_id = str(uuid.uuid4())
