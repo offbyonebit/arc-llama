@@ -313,6 +313,12 @@ def test_missing_local_model_is_reported_before_runtime_install(tmp_path, monkey
     install.assert_not_called()
 
 
+def test_run_takes_a_pasted_file_link_without_https(tmp_path):
+    from arc_llama.cli import _validate_run_source
+
+    _validate_run_source(_config(tmp_path), "hf.co/org/repo/blob/main/x.gguf")  # not "file not found"
+
+
 def test_hf_filename_spec_is_not_misclassified_as_local_file(tmp_path):
     from arc_llama.cli import _validate_run_source
 

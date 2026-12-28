@@ -19,6 +19,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote
 
 from arc_llama.config import (
     Config,
@@ -76,6 +77,13 @@ def _suggest_moe_offload(
 
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+# What people paste: "hf.co/org/repo:Q4_K_M" (Ollama) or the address of a repo
+# or file page on huggingface.co. Other branches than main stay an error.
+HF_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/(?P<repo>[^/\s:?#]+/[^/\s:?#]+)"
+    r"(?:/(?:tree|blob|resolve)/main(?:/(?P<file>[^\s:?#]+))?)?(?P<quant>:[^@\s?#]+?)?/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
 HF_SPEC_RE = re.compile(r"^(?P<repo>[^@:\s/]+/[^@:\s/]+)(?::(?P<file>[^@\s]+))?$")
 
 
@@ -89,6 +97,9 @@ class HFModelSpec:
 
 
 def parse_hf_spec(spec: str) -> HFModelSpec:
+    if link := HF_LINK_RE.match(spec):
+        file = link.group("file")
+        spec = link.group("repo") + (f":{unquote(file)}" if file else link.group("quant") or "")
     m = HF_SPEC_RE.match(spec)
     if not m:
         raise ValueError(
@@ -100,7 +111,7 @@ def parse_hf_spec(spec: str) -> HFModelSpec:
     quant = None
     if file and not file.endswith(".gguf"):
         # Treat short tokens like Q4_K_M as a quant hint, not a filename.
-        if re.fullmatch(r"(IQ|Q|UD-)?[A-Z0-9_]+", file):
+        if re.fullmatch(r"(IQ|Q|UD-)?[A-Z0-9_]+", file, re.IGNORECASE):
             quant = file
             file = None
     return HFModelSpec(repo=repo, file=file, quant=quant)
@@ -1085,10 +1096,13 @@ def plan_hf_files(spec: HFModelSpec, repo_files: list[str] | None) -> tuple[str,
             file = sorted(uniform or matches)[0]
         elif len(candidates) == 1:
             file = candidates[0]
+        elif not candidates:
+            raise ValueError(f"Repo {spec.repo} has no GGUF model files. Look for a repo with GGUF in its name.")
         else:
             raise ValueError(
                 f"Repo {spec.repo} has {len(candidates)} GGUF files; specify one with "
-                f"`{spec.repo}:<filename>` or `{spec.repo}:Q4_K_M`."
+                f"`{spec.repo}:<filename>` or `{spec.repo}:Q4_K_M`. "
+                f"Available: {', '.join(sorted(candidates))}"
             )
     if repo_files is None:
         return file, []

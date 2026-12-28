@@ -49,6 +49,23 @@ from arc_llama.models import (
         # Weird but valid repo names
         ("my-org/repo-name-GGUF", "my-org/repo-name-GGUF", None, None),
         ("org123/repo_456", "org123/repo_456", None, None),
+        # Lowercase quants and Ollama-style tags are hints, not filenames
+        ("org/repo:q4_k_m", "org/repo", None, "q4_k_m"),
+        ("org/repo:latest", "org/repo", None, "latest"),
+        # Pasted links
+        ("hf.co/org/repo:Q4_K_M", "org/repo", None, "Q4_K_M"),
+        ("huggingface.co/org/repo", "org/repo", None, None),
+        ("hf.co/org/repo:Q4_K_M/", "org/repo", None, "Q4_K_M"),
+        ("hf.co/org/repo:sub/m.gguf", "org/repo", "sub/m.gguf", None),
+        ("hf.co/org/repo/resolve/main/m.gguf", "org/repo", "m.gguf", None),
+        ("https://huggingface.co/org/repo/", "org/repo", None, None),
+        ("https://huggingface.co/org/repo/tree/main", "org/repo", None, None),
+        (
+            "https://huggingface.co/org/repo/blob/main/sub/m-Q4_K_M.gguf?download=true",
+            "org/repo",
+            "sub/m-Q4_K_M.gguf",
+            None,
+        ),
     ],
 )
 def test_parse_hf_spec_accepts_repo_file_and_quant_forms(spec, repo, file, quant):
@@ -68,6 +85,8 @@ def test_parse_hf_spec_accepts_repo_file_and_quant_forms(spec, repo, file, quant
         "/repo",  # empty org
         "org/repo@branch",  # @ not allowed
         "org repo",  # space not allowed
+        "https://huggingface.co/org/repo/blob/dev/m.gguf",  # not the main branch
+        "https://example.com/org/repo",  # another site
     ],
 )
 def test_parse_hf_spec_rejects_invalid_input(bad_spec):

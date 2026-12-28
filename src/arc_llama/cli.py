@@ -63,6 +63,7 @@ from arc_llama.config import (
 )
 from arc_llama.detect import DetectedGPU, detect_gpus
 from arc_llama.models import (
+    HF_LINK_RE,
     add_local_model,
     download_from_hf,
     parse_hf_spec,
@@ -750,7 +751,7 @@ def _validate_run_source(cfg: Config, source: str | None) -> None:
         path.is_absolute()
         or bool(PureWindowsPath(source).drive)
         or source.startswith(("./", "../", "~", ".\\", "..\\"))
-        or (source.lower().endswith(".gguf") and ":" not in source)
+        or (source.lower().endswith(".gguf") and ":" not in source and not HF_LINK_RE.match(source))
     )
     if looks_local and not path.is_file():
         raise click.ClickException(
