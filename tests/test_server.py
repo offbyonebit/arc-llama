@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -250,7 +251,7 @@ class FakeUpstreamStream:
 class FakeAsyncClient:
     last_stream = None
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, trust_env=True):
         self.timeout = timeout
         self.closed = False
 
@@ -356,7 +357,7 @@ class FakeUpstreamManagerWithModels:
 class FakeAsyncClientUpstream:
     """httpx.AsyncClient that simulates upstream proxy responses."""
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, trust_env=True):
         self.timeout = timeout
         self.closed = False
 
@@ -856,7 +857,7 @@ async def test_failed_startup_calls_the_serve_exit_hook(monkeypatch):
 class AgentFakeAsyncClient:
     """httpx.AsyncClient stand-in that lets /v1/agent complete without a real LLM."""
 
-    def __init__(self, timeout=None, base_url=None):
+    def __init__(self, timeout=None, base_url=None, trust_env=True):
         pass
 
     async def __aenter__(self):
@@ -973,19 +974,51 @@ def test_agent_auto_confirm_requires_admin_token(monkeypatch):
         assert r.status_code == 200
 
 
-def test_agent_without_auto_confirm_allows_unauthenticated_request(monkeypatch):
+def test_agent_always_requires_admin_token(monkeypatch):
     app = _app_with_admin_token(monkeypatch, "secret")
+    body = {"model": "qwen", "task": "hello", "auto_confirm": False}
 
+    for peer in ("127.0.0.1", "192.0.2.20"):
+        with TestClient(app, client=(peer, 5555)) as client:
+            assert client.post("/v1/agent", json=body).status_code == 401
+            assert client.post("/v1/agent", json={**body, "root": "/"}).status_code == 401
+            wrong = {"Authorization": "Bearer arc_chat-key"}
+            assert client.post("/v1/agent", json=body, headers=wrong).status_code == 403
+            admin = {"Authorization": "Bearer secret"}
+            assert client.post("/v1/agent", json=body, headers=admin).status_code == 200
+
+
+def test_every_agent_route_requires_admin_token(monkeypatch):
+    app = _app_with_admin_token(monkeypatch, "secret")
+    routes = [r for r in app.routes if getattr(r, "path", "").startswith("/v1/agent")]
+    assert len(routes) > 10
     with TestClient(app) as client:
-        r = client.post(
-            "/v1/agent",
-            json={
-                "model": "qwen",
-                "task": "hello",
-                "auto_confirm": False,
-            },
-        )
-        assert r.status_code == 200
+        for route in routes:
+            path = re.sub(r"\{[^}]+\}", "x", route.path)
+            for method in route.methods - {"HEAD"}:
+                assert client.request(method, path, json={}).status_code == 401, (method, path)
+
+
+def test_config_never_leaves_the_admin_token_empty(monkeypatch, tmp_path):
+    from arc_llama.config import load_config
+
+    monkeypatch.setenv("ARC_LLAMA_ADMIN_TOKEN", "")
+    path = tmp_path / "config.toml"
+    assert load_config(path).server.admin_token  # no config file yet
+    path.write_text('[server]\nhost = "0.0.0.0"\nadmin_token = ""\n', encoding="utf-8")
+    assert load_config(path).server.admin_token
+
+
+@pytest.mark.parametrize(
+    "origin", ["http://localhost:3000", "http://127.0.0.1:3000", "http://127.0.0.1", "null"]
+)
+def test_session_token_refused_for_other_local_origins(monkeypatch, origin):
+    app = _app_with_admin_token(monkeypatch, "secret")
+    base = "http://127.0.0.1:11437"
+    with TestClient(app, base_url=base, client=("127.0.0.1", 50000)) as client:
+        assert client.get("/admin/session-token", headers={"Origin": origin}).status_code == 403
+        assert client.get("/admin/session-token", headers={"Origin": base}).status_code == 200
+        assert client.get("/admin/session-token").json() == {"admin_token": "secret"}
 
 
 def test_agent_confirm_endpoint_requires_admin_token(monkeypatch):
@@ -1746,7 +1779,7 @@ def test_inflight_covers_non_streaming_generation(monkeypatch):
     release = threading.Event()
 
     class SlowClient:
-        def __init__(self, timeout=None):
+        def __init__(self, timeout=None, trust_env=True):
             pass
 
         async def __aenter__(self):
@@ -1817,7 +1850,7 @@ def test_inflight_covers_streaming_generation(monkeypatch):
             self.closed = True
 
     class SlowStreamClient:
-        def __init__(self, timeout=None):
+        def __init__(self, timeout=None, trust_env=True):
             pass
 
         def build_request(self, method, url, content=None, headers=None):

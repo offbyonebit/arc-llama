@@ -146,6 +146,8 @@ def compute_fingerprint(
     h.update(_file_fingerprint(llama_server_path).encode())
     h.update(b"\nmodel-env:")
     h.update(repr(sorted(model.env.items())).encode())
+    if model.oneapi_setvars:
+        h.update(b"\nmodel-oneapi:" + model.oneapi_setvars.encode())
     h.update(b"\ngpu:")
     h.update((gpu.pci_slot if gpu else "").encode())
     h.update(b"|")
@@ -440,7 +442,7 @@ class Autotuner:
         for m in self.cfg.models:
             if self.cfg.find_gpu(m.gpu_pci_slot) is None:
                 continue
-            if m.tune_state == "failed":
+            if m.tune_state == "failed" or m.engine != "llama_cpp":
                 continue
             if self._use_count(m.name) < self.cfg.tune.min_uses:
                 continue

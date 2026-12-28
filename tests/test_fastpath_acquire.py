@@ -175,7 +175,7 @@ async def test_cancelled_starter_releases_waiters_stops_process_and_can_retry(
     entered = asyncio.Event()
     unblock = asyncio.Event()
 
-    async def blocked_ready():
+    async def blocked_ready(timeout=None):
         entered.set()
         await unblock.wait()
         srv.ready = True
@@ -212,7 +212,7 @@ async def test_failed_readiness_settles_many_waiters_and_stops_process(tmp_path,
     entered = asyncio.Event()
     unblock = asyncio.Event()
 
-    async def failed_ready():
+    async def failed_ready(timeout=None):
         entered.set()
         await unblock.wait()
         raise OSError("health connection interrupted")

@@ -52,7 +52,7 @@ class _Client:
 
     instances: list[_Client] = []
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, trust_env=True):
         self.timeout = timeout
         self.closed = False
         _Client.instances.append(self)

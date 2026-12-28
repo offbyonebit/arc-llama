@@ -11,6 +11,7 @@ from arc_llama.config import (
     MCPServerConfig,
     ModelConfig,
     ProfileConfig,
+    ServerConfig,
     _resolve_admin_token,
     default_config_path,
     load_config,
@@ -497,3 +498,11 @@ def test_saved_flash_attn_off_kept_for_quantized_k_only_on_sycl(tmp_path):
     )
     cfg.save(path)
     assert load_config(path).models[0].recipe.get("flash_attn") == "off"
+
+
+def test_model_load_budget_defaults_to_300_and_must_be_positive():
+    assert ServerConfig().model_load_seconds == 300.0
+    assert ServerConfig(model_load_seconds=900).model_load_seconds == 900
+    for bad in (0, -1, float("inf"), True, "600"):
+        with pytest.raises(ValueError, match="model_load_seconds"):
+            ServerConfig(model_load_seconds=bad)  # type: ignore[arg-type]

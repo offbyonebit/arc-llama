@@ -286,6 +286,15 @@ A timeout closes the backend request and releases its request/resource counters,
 so a later request can proceed. Connection establishment has a separate 10-second
 limit. Non-streaming requests retain their existing 600-second network timeout.
 
+Loading a model has its own budget: reading the weights and, on the first load
+after a runtime install or update, compiling GPU kernels. It's 300 seconds by
+default. A big model on a slow drive (a USB disk) can need more:
+
+```toml
+[server]
+model_load_seconds = 600.0  # also the canary's budget in `runtime update`
+```
+
 ## Choosing a model download disk
 
 Hugging Face model choices include a **Download folder on this server** field
@@ -313,6 +322,14 @@ Anyone who can see the code can sign in too, so treat it like the key itself.
 code gets a fresh key. The admin token is never in the code. Connect the phone
 to the same LAN or Tailscale network. Virtual adapters for WSL, Hyper-V and
 Docker are left out because a phone cannot reach them.
+
+The phone keeps its chats in its own browser. They are not saved on the
+computer, and the computer's saved chats don't show on the phone. Browsers give a
+site about 5 MB. When that fills up, the biggest photos are dropped from the
+phone's saved chats, and once text alone fills it, the page says that new
+messages are not being saved. See
+[Security](security.md#api-keys-and-lan-mode) for sharing one history with a
+device you trust.
 
 Address discovery reads local adapter configuration (Linux interface ioctl and
 `/proc/net/if_inet6`, or Windows `Get-NetIPAddress`); it does not send probes or

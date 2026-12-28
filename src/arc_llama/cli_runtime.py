@@ -228,6 +228,13 @@ def register_runtime_commands(
 
     @cli.command("install-runtime")
     @click.option(
+        "--engine",
+        type=click.Choice(["llama_cpp", "bline"]),
+        default="llama_cpp",
+        show_default=True,
+        help="bline: fetch the B-Line version this Arc Llama is made for, by nxtlvltech (Linux, Docker).",
+    )
+    @click.option(
         "--backend",
         type=click.Choice(["vulkan", "sycl"]),
         default="vulkan",
@@ -278,7 +285,7 @@ def register_runtime_commands(
         help="Re-download even if this version is already installed.",
     )
     @click.pass_context
-    def install_runtime_cmd(ctx, backend, runtime_version, dest, optimized, archive, set_default, force):
+    def install_runtime_cmd(ctx, engine, backend, runtime_version, dest, optimized, archive, set_default, force):
         """Download a prebuilt llama-server so you can skip building llama.cpp.
 
         Fetches an official ggml-org/llama.cpp release binary for your platform,
@@ -299,6 +306,21 @@ def register_runtime_commands(
         from arc_llama.runtime import RuntimeInstallError, install_runtime
 
         cfg = load_config(ctx.obj["config_path"])
+        if engine == "bline":
+            from arc_llama import bline_runtime
+
+            if not bline_runtime.bline_available():
+                raise click.ClickException("B-Line only runs on Linux with an Intel card.")
+            console.print(f"Getting B-Line {bline_runtime.BLINE_VERSION}")
+            try:
+                bline_runtime.install_bline(cfg)
+            except bline_runtime.BLineError as exc:
+                raise click.ClickException(str(exc)) from exc
+            cfg = load_config(ctx.obj["config_path"])  # the page may have changed it meanwhile
+            cfg.bline.image = bline_runtime.BLINE_IMAGE
+            save_or_die(cfg, ctx.obj["config_path"])
+            console.print(f"[green]Installed[/green] {bline_runtime.BLINE_ATTRIBUTION}")
+            return
         if archive is not None and not optimized:
             console.print("[red]install-runtime failed:[/red] --archive needs --optimized.")
             sys.exit(1)

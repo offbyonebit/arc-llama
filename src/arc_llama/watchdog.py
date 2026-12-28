@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from arc_llama.launcher import is_health_response_ok
+
 if TYPE_CHECKING:
     from arc_llama.launcher import LlamaServer
     from arc_llama.router import Router
@@ -89,9 +91,16 @@ class ServerWatchdog:
 
     async def _healthy(self, srv: LlamaServer) -> bool:
         try:
+            auth_token = getattr(srv.plan, "auth_token", None)
+            accept_empty = bool(getattr(srv.plan, "accept_empty_health", False))
+            headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else None
             async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
-                response = await client.get(srv.plan.health_url)
-                return response.status_code == 200 and response.json().get("status") == "ok"
+                response = (
+                    await client.get(srv.plan.health_url, headers=headers)
+                    if headers
+                    else await client.get(srv.plan.health_url)
+                )
+                return is_health_response_ok(response, accept_empty_health=accept_empty)
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
 
@@ -160,7 +169,7 @@ class ServerWatchdog:
                         await srv.astop()
                         rt.metrics["stops"] += 1
                         srv.start(log_dir=rt.log_dir)
-                        if not await srv.wait_ready():
+                        if not await srv.wait_ready(rt.cfg.server.model_load_seconds):
                             raise RuntimeError("llama-server did not become healthy")
                         rt.metrics["loads"] += 1
                         rt.metrics["last_load_at"] = time.time()

@@ -25,6 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from arc_llama.bline_runtime import BLineError, docker_answers
 from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import (
@@ -40,7 +41,14 @@ from arc_llama.gguf_meta import (
     scan_weight_tensors,
     weight_tensor_table,
 )
-from arc_llama.launcher import LlamaServer, build_plan, model_backend, resolve_split_gpus
+from arc_llama.gpu_ownership import container_engine_pids
+from arc_llama.launcher import (
+    LlamaServer,
+    build_plan,
+    load_timeout_hint,
+    model_backend,
+    resolve_split_gpus,
+)
 from arc_llama.platform_checks import sycl_runtime_error_hint
 from arc_llama.preflight import preflight_launch
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
@@ -457,6 +465,8 @@ def model_vram_fit_info(
     nothing at all can be estimated, so callers omit the block rather than
     render a made-up answer.
     """
+    if model.engine == "bline":
+        return None  # it fills the card with as much of the model as fits
     if cfg is not None:
         model = cfg.with_spec_draft(model)
     estimated = estimate_model_vram_quick_mb(model)
@@ -584,6 +594,8 @@ class Router:
         # let a concurrent arrival acquire and restart the teardown clock.
         self._stopping: set[str] = set()
         self._idle_unloaded: set[str] = set()
+        # Loads that a stop or shutdown ended early (see _stop_loading).
+        self._load_stopped: set[str] = set()
         from arc_llama.watchdog import ServerWatchdog
 
         self.watchdog = ServerWatchdog(self)
@@ -627,8 +639,34 @@ class Router:
                     m.gpu_pci_slot,
                 )
                 continue
-            plan = build_plan(self.cfg, m, gpu, host=BACKEND_HOST)
-            self._servers[m.name] = LlamaServer(plan, name=m.name)
+            try:
+                self._add_server(m, gpu)
+            except BLineError as exc:
+                # Docker missing must not stop the other models from working.
+                log.warning("B-Line model %s is unavailable: %s", m.name, exc)
+
+    def _add_server(self, model: ModelConfig, gpu: GPUConfig) -> None:
+        plan = build_plan(self.cfg, model, gpu, host=BACKEND_HOST)
+        self._servers[model.name] = LlamaServer(plan, name=model.name)
+
+    async def _clear_dead_containers(self, target: ModelConfig) -> None:
+        """A container can outlive its `docker run`, holding the card and its port. Take those down first."""
+        for model in self.cfg.models:
+            srv = self._servers.get(model.name)
+            if model.engine != "bline" or srv is None or srv.is_running:
+                continue
+            if srv.process is not None:
+                await srv.astop()
+            elif model is target:
+                await asyncio.to_thread(srv.clear_leftover)
+
+    async def clear_leftovers(self) -> None:
+        """Stop B-Line containers that an Arc Llama that died left on the card."""
+        if not await asyncio.to_thread(docker_answers):
+            return
+        for srv in list(self._servers.values()):
+            if srv.plan.container:
+                await asyncio.to_thread(srv.clear_leftover)
 
     # ------------------------------------------------------------------
     # Lookup
@@ -757,6 +795,18 @@ class Router:
             resolved = self.resolve(query)
             if resolved is None:
                 configured = self.cfg.find_model(query)
+                gpu = self.cfg.find_gpu(configured.gpu_pci_slot) if configured else None
+                if configured is not None and configured.engine == "bline" and gpu is not None:
+                    # Docker may have been installed since we started.
+                    try:
+                        self._add_server(configured, gpu)
+                    except BLineError as exc:
+                        raise StartupFailureError(
+                            "runtime_missing", str(exc), "Fix that, then load the model again.",
+                            details={"model": configured.name},
+                        ) from exc
+                    resolved = self.resolve(query)
+            if resolved is None:
                 if configured is not None:
                     raise StartupFailureError(
                         "gpu_unavailable",
@@ -793,6 +843,7 @@ class Router:
             # cleanup confirms exit. A shutdown failure keeps ownership.
             if target_srv.is_running:
                 await target_srv.astop()
+            await self._clear_dead_containers(target_model)
 
             # Reject predictable failures before evicting a healthy resident.
             # File and runtime checks are blocking filesystem operations, and
@@ -806,7 +857,11 @@ class Router:
                     proc.pid
                     for srv in self._servers.values()
                     if (proc := getattr(srv, "process", None)) is not None
-                },
+                }
+                | await asyncio.to_thread(
+                    container_engine_pids,
+                    {m.port for m in self.cfg.models if m.engine == "bline" and m.name in self.running_models()},
+                ),
             )
             # Configuration-only/test routes often use missing or tiny
             # placeholder GGUFs.  Keep those fast paths inline; malformed
@@ -834,6 +889,7 @@ class Router:
             future: asyncio.Future[tuple[ModelConfig, LlamaServer]] = loop.create_future()
             self._loading_futures[target_model.name] = future
             load_started_at = time.monotonic()
+            engine_name = "B-Line" if target_model.engine == "bline" else "llama-server"
             try:
                 try:
                     target_srv.start(log_dir=self.log_dir)
@@ -845,7 +901,7 @@ class Router:
                     )
                     raise StartupFailureError(
                         category,
-                        f"llama-server could not start for {target_model.name}: {exc}.",
+                        f"{engine_name} could not start for {target_model.name}: {exc}.",
                         "Check the configured runtime and its required libraries, then retry.",
                         details={
                             "model": target_model.name,
@@ -855,7 +911,7 @@ class Router:
                             "reason": str(exc),
                         },
                     ) from exc
-                ready = await target_srv.wait_ready()
+                ready = await target_srv.wait_ready(self.cfg.server.model_load_seconds)
                 if not ready:
                     tail = target_srv.tail_log(lines=40)
                     log.error(
@@ -867,15 +923,28 @@ class Router:
                     await target_srv.astop()
                     self.metrics["last_error"] = f"{target_model.name} did not become healthy"
                     category = "process_exited" if exit_code is not None else "startup_timeout"
+                    if target_model.name in self._load_stopped:
+                        raise StartupFailureError(
+                            "load_stopped",
+                            f"Loading {target_model.name} was stopped.",
+                            "Load it again when you're ready.",
+                            details={"model": target_model.name},
+                        )
+                    budget = self.cfg.server.model_load_seconds
                     failure = StartupFailureError(
                         category,
                         (
-                            f"llama-server exited while loading {target_model.name}."
+                            f"{engine_name} exited while loading {target_model.name}."
                             if exit_code is not None
-                            else f"llama-server timed out while loading {target_model.name}."
+                            else f"{engine_name} timed out after {budget:.0f} s while loading "
+                            f"{target_model.name}."
                         ),
                         sycl_runtime_error_hint(tail)
-                        or "Open the retained model log, correct the reported problem, and retry.",
+                        or (
+                            "Open the retained model log, correct the reported problem, and retry."
+                            if exit_code is not None
+                            else load_timeout_hint(target_srv.run_log())
+                        ),
                         details={
                             "model": target_model.name,
                             "backend": target_gpu.backend,
@@ -950,6 +1019,7 @@ class Router:
                 raise
             finally:
                 self._loading_futures.pop(target_model.name, None)
+                self._load_stopped.discard(target_model.name)
 
     def _check_vram_fit(self, target: ModelConfig, target_gpu: GPUConfig) -> None:
         """Refuse to load *target* if its estimated VRAM won't fit on target_gpu.
@@ -1151,6 +1221,22 @@ class Router:
             # this model through the fast path.
             self._stopping.discard(name)
 
+    async def _stop_loading(self, names: list[str]) -> int:
+        """Stop models that are still loading, without waiting for the swap lock.
+
+        A load holds ``_lock`` until it is ready or out of budget (300 s by
+        default), so stop, stop-all and shutdown used to wait that long. Once
+        the process is gone, the loader fails the load and releases the lock."""
+        stopped = 0
+        for name in names:
+            srv = self._servers.get(name)
+            if name in self._loading_futures and srv is not None and srv.is_running and not srv.ready:
+                log.info("stopping %s while it loads", name)
+                self._load_stopped.add(name)
+                await srv.astop()
+                stopped += 1
+        return stopped
+
     def _refuse_if_busy(self, names: list[str]) -> None:
         busy = {n: self.model_inflight.get(n, 0) for n in names if self.model_inflight.get(n, 0) > 0}
         if busy:
@@ -1190,6 +1276,7 @@ class Router:
         """Stop a single model's llama-server. Returns True if it was running.
 
         Refuses with ``model_busy`` while the model is serving requests, unless ``force``."""
+        stopped_loading = 0 if idle_check is not None else await self._stop_loading([name])
         async with self._lock:
             if idle_check is not None and not idle_check():
                 return False
@@ -1202,7 +1289,7 @@ class Router:
             if not srv.is_running:
                 if srv.ready or getattr(srv, "process", None) is not None:
                     await srv.astop()
-                return False
+                return bool(stopped_loading)
             self._stopping.add(name)
             try:
                 await srv.astop()
@@ -1216,6 +1303,9 @@ class Router:
         """Stop every running llama-server. Returns the count stopped.
 
         Refuses with ``model_busy`` (stopping nothing) while any model is serving, unless ``force``."""
+        if not force:
+            self._refuse_if_busy([n for n, s in self._servers.items() if s.is_running])
+        stopped_loading = await self._stop_loading(list(self._loading_futures))
         async with self._lock:
             if not force:
                 self._refuse_if_busy([n for n, s in self._servers.items() if s.is_running])
@@ -1233,6 +1323,7 @@ class Router:
                         stopped += int(running)
                         if running:
                             self._emit("model_stopped", model=name, reason="stopped")
+            stopped += stopped_loading
             self.metrics["stops"] += stopped
             if failure is not None:
                 raise failure
@@ -1293,12 +1384,16 @@ class Router:
             gpu = self.cfg.find_gpu(cfg_model.gpu_pci_slot)
             if gpu is None:
                 return False, was_running
-            plan = build_plan(self.cfg, cfg_model, gpu, host=BACKEND_HOST)
-            self._servers[name] = LlamaServer(plan, name=name)
+            try:
+                self._add_server(cfg_model, gpu)
+            except BLineError as exc:
+                log.warning("B-Line model %s is unavailable: %s", name, exc)
+                return False, was_running
             return True, was_running
 
     async def shutdown(self) -> None:
         await self.watchdog.close()
+        await self._stop_loading(list(self._loading_futures))
         async with self._lock:
             for srv in self._servers.values():
                 await srv.astop()

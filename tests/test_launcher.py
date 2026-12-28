@@ -60,6 +60,25 @@ class TestBuildEnv:
         assert env["SYCL_CACHE_PERSISTENT"] == "0"
         assert env["ZES_ENABLE_SYSMAN"] == "1"
 
+    @pytest.mark.parametrize("windows,inherited,expected", [
+        (True, {}, "0"),
+        (True, {"GGML_SYCL_BMG_VRAM_CHECK": "1"}, "1"),
+        (False, {}, None),
+    ])
+    def test_bmg_vram_check_off_on_windows_only(
+        self, monkeypatch: pytest.MonkeyPatch, windows: bool, inherited: dict[str, str], expected: str | None
+    ):
+        """b12986 reads 0 MiB free on Windows and refuses every model buffer."""
+        monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin", **inherited})
+        monkeypatch.setattr("arc_llama.launcher._IS_WINDOWS", windows)
+        monkeypatch.setattr("arc_llama.launcher.oneapi_runtime_env_needed", lambda: False)
+        from arc_llama.arch import profile_for
+
+        profile = profile_for(Arch.BATTLEMAGE)
+        assert build_env(profile, _gpu()).get("GGML_SYCL_BMG_VRAM_CHECK") == expected
+        if not inherited:
+            assert "GGML_SYCL_BMG_VRAM_CHECK" not in build_env(profile, _gpu(backend=Backend.VULKAN))
+
     def test_vulkan_uses_visible_devices(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
         from arc_llama.arch import profile_for
@@ -953,6 +972,25 @@ class TestBuildPlanFlashAttn:
         assert plan.argv.count("-lv") <= 1
 
     @pytest.mark.parametrize(
+        ("extra", "env", "supported", "expected"),
+        [
+            ([], None, True, ["--cors-origins", "localhost"]),
+            ([], None, False, []),  # an older binary would refuse to start
+            (["--cors-origins", "https://a.example"], None, True, ["--cors-origins", "https://a.example"]),
+            (["--cors-origins=*"], None, True, ["--cors-origins=*"]),
+            ([], "https://a.example", True, []),
+        ],
+    )
+    def test_websites_cannot_use_the_engine_port(self, monkeypatch, extra, env, supported, expected):
+        monkeypatch.delenv("LLAMA_ARG_CORS_ORIGINS", raising=False)
+        if env:
+            monkeypatch.setenv("LLAMA_ARG_CORS_ORIGINS", env)
+        argv = self._plan({"extra_flags": extra}, {"supports_cors_origins": supported, "probed": True}, monkeypatch).argv
+        start = next((i for i, a in enumerate(argv) if a.startswith("--cors-origins")), len(argv))
+        assert argv[start : start + len(expected)] == expected
+        assert sum(a.startswith("--cors-origins") for a in argv) == bool(expected)
+
+    @pytest.mark.parametrize(
         ("extra", "caps", "cram", "ctxcp"),
         [
             ([], {"supports_cache_ram": True, "supports_ctx_checkpoints": True}, "4000", "8"),
@@ -1445,3 +1483,29 @@ async def test_quick_load_skips_the_compile_hint(monkeypatch, caplog):
     with caplog.at_level("INFO", logger="arc_llama.launcher"):
         assert await srv._wait_ready_health(timeout=300.0) is True
     assert FIRST_LOAD_COMPILE_HINT not in caplog.text
+
+
+def test_load_timeout_hint_names_the_step_from_this_runs_log():
+    from pathlib import Path
+
+    from arc_llama.launcher import FIRST_LOAD_COMPILE_HINT, load_timeout_hint
+
+    logs = Path(__file__).parent / "fixtures" / "startup-logs"
+    reading = (logs / "wrong-device-nvidia.txt").read_text()  # load_tensors, no llama_context
+    warming = (logs / "vulkan-b60-offloaded.txt").read_text()  # past llama_context
+    assert "still reading the model file" in load_timeout_hint(reading)
+    assert FIRST_LOAD_COMPILE_HINT in load_timeout_hint(warming)
+    assert FIRST_LOAD_COMPILE_HINT in load_timeout_hint("common_init: warming up the model")
+    assert "Open the retained model log" in load_timeout_hint("")
+
+
+def test_run_log_reads_only_this_run(tmp_path):
+    from arc_llama.launcher import LlamaServer
+
+    srv = LlamaServer.__new__(LlamaServer)
+    log_path = tmp_path / "m.log"
+    # Bytes, not text: write_text would turn \n into \r\n on Windows and move the offset.
+    log_path.write_bytes(b"llama_context: from an earlier run\nload_tensors: this run\n")
+    srv._log_path = log_path
+    srv._log_offset = len(b"llama_context: from an earlier run\n")
+    assert srv.run_log() == "load_tensors: this run\n"

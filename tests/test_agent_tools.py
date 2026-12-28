@@ -405,3 +405,18 @@ def test_run_command_has_no_sandbox_note_off_linux(tmp_path):
     result = run_command("echo hi", tmp_path)
     assert result.content.startswith("hi")
     assert landlock.UNAVAILABLE_NOTE not in result.content
+
+
+def test_search_files_stays_inside_the_project(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "a.txt").write_text("needle inside")
+    (tmp_path / "secret.txt").write_text("needle outside")
+    try:
+        (root / "link.txt").symlink_to(tmp_path / "secret.txt")
+        (root / "inner.txt").symlink_to(root / "sub" / "a.txt")
+    except OSError:  # Windows without the symlink right
+        pass
+    for glob in ("*", "../*", "../*.txt", "sub/../../*"):
+        assert "outside" not in search_files("needle", root, glob).content
+    assert "sub/a.txt:1: needle inside" in search_files("needle", root).content

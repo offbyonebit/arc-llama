@@ -12,6 +12,7 @@ the arc-llama parent dies hard — no orphan llama-servers holding VRAM.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import errno
 import logging
@@ -26,6 +27,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 try:  # pragma: no cover - import availability differs by platform
     fcntl = __import__("fcntl")
@@ -41,6 +43,7 @@ from arc_llama.binary import (
     pick_intel_by_memory,
     resolve_vulkan_index,
 )
+from arc_llama.bline_runtime import build_bline_launch_plan, stop_container, write_key_file
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import has_mtp_heads, trained_context_length
@@ -87,6 +90,24 @@ FIRST_LOAD_COMPILE_HINT = (
     "The first load after installing or updating the runtime compiles GPU kernels. "
     "This can take a minute or two; later loads skip it."
 )
+
+
+def load_timeout_hint(run_log: str) -> str:
+    """Say which step a timed-out load was on, from this run's llama-server log."""
+    if "llama_context:" in run_log or "warming up the model" in run_log:
+        return (
+            f"It had read the model and was still warming up. {FIRST_LOAD_COMPILE_HINT} "
+            "Retry, or raise server.model_load_seconds."
+        )
+    if "load_tensors:" in run_log:
+        return (
+            "It was still reading the model file. A slow drive such as USB takes longer: "
+            "move the file to an internal drive, or raise server.model_load_seconds."
+        )
+    return (
+        "Open the retained model log, correct the reported problem, and retry. "
+        "If it was still loading, raise server.model_load_seconds."
+    )
 
 # Log rotation for llama-server subprocess logs.
 _MAX_LOG_BYTES = 50 * 1024 * 1024
@@ -261,6 +282,25 @@ def _rotate_log(log_path: Path) -> None:
         pass
 
 
+def is_health_response_ok(
+    response: httpx.Response, *, accept_empty_health: bool = False
+) -> bool:
+    """Return True when a backend /health response indicates readiness.
+
+    llama.cpp responds with HTTP 200 and JSON ``{"status": "ok"}``.
+    B-Line (``xenithium-server``) responds with HTTP 200 and an empty body.
+    """
+    if response.status_code != 200:
+        return False
+    if accept_empty_health and not response.content.strip():
+        return True
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("status") == "ok"
+
+
 @dataclass
 class LaunchPlan:
     """Everything needed to invoke llama-server for one model."""
@@ -275,6 +315,15 @@ class LaunchPlan:
     resident_lock_path: Path | None = None
     gpu_pci_slot: str | None = None
     gpu_name: str = ""
+    # Optional internal bearer token forwarded by the router (e.g. B-Line).
+    auth_token: str | None = None
+    # The Docker container the engine runs in, when argv is a `docker run`. It
+    # outlives the docker command, so stopping has to name it.
+    container: str = ""
+    # True for backends like xenithium-server whose /health returns HTTP 200 with an empty body.
+    accept_empty_health: bool = False
+    # Holds auth_token for the engine to read. Written on every start, removed on stop.
+    key_file: Path | None = None
 
 
 # Environment variables that only make sense for the SYCL backend; they can
@@ -448,11 +497,14 @@ def build_env(
     oneapi_setvars: str | None = None,
     extra_gpus: list[GPUConfig] | None = None,
     overrides: dict[str, str] | None = None,
+    force_setvars: bool = False,
 ) -> dict[str, str]:
     """Compose the environment for llama-server based on backend and arch.
 
     ``extra_gpus`` widens device visibility for a tensor-split model; the
     primary ``gpu`` always comes first so llama.cpp's main device is it.
+    ``force_setvars`` sources *oneapi_setvars* even over an already loaded
+    oneAPI, so its libraries come first for a runtime built against it.
     """
     backend = Backend(gpu.backend) if gpu.backend else Backend.SYCL
     env = os.environ.copy()
@@ -471,28 +523,36 @@ def build_env(
     env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:" + ",".join(
         str(g.sycl_index) for g in [gpu, *(extra_gpus or [])]
     )
+    # llama.cpp's Battlemage VRAM check reads 0 MiB free on Windows and refuses
+    # every model buffer. A value the user sets still wins.
+    if _IS_WINDOWS:
+        env.setdefault("GGML_SYCL_BMG_VRAM_CHECK", "0")
 
     # If the current environment is missing the oneAPI runtime libraries, try to
     # source a setvars.sh automatically. This helps tarball/custom-prefix installs
     # that the system loader doesn't know about.
-    if oneapi_runtime_env_needed():
-        setvars: Path | None = None
-        if oneapi_setvars:
-            candidate = Path(oneapi_setvars).expanduser()
-            if candidate.exists():
-                setvars = candidate
+    setvars: Path | None = None
+    if oneapi_setvars:
+        candidate = Path(oneapi_setvars).expanduser()
+        if candidate.exists():
+            setvars = candidate
+        elif force_setvars:
+            log.warning("model oneAPI setvars %s not found; using the default oneAPI", candidate)
+    force = force_setvars and setvars is not None
+    if force or oneapi_runtime_env_needed():
         if setvars is None:
             setvars = oneapi_setvars_path()
         if setvars is not None:
-            log.info(
-                "SYCL environment missing oneAPI runtime libs; sourcing %s",
-                setvars,
-            )
-            sourced = source_setvars(setvars)
-            # Merge sourced env, but never overwrite the device selector we just
-            # set or any user-provided SYCL-only overrides.
+            log.info("sourcing oneAPI %s%s", setvars, " for this model's runtime" if force else "")
+            sourced = source_setvars(setvars, force=force)
+            # Merge only what the script changed (the dump also holds the inherited
+            # environment, which would bring back the vars the profile stripped), and
+            # never overwrite the device selector we just set or any user-provided
+            # SYCL-only overrides.
             for k, v in sourced.items():
-                if k == "ONEAPI_DEVICE_SELECTOR":
+                if _IS_WINDOWS:
+                    k = k.upper()  # cmd's `set` prints Path; os.environ copies hold PATH
+                if k == "ONEAPI_DEVICE_SELECTOR" or os.environ.get(k) == v:
                     continue
                 if k in _SYCL_ONLY_ENVS and k in env:
                     continue
@@ -541,7 +601,8 @@ def build_model_env(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> dict[str
     env = build_env(
         profile_for(Arch(gpu.arch) if gpu.arch else Arch.UNKNOWN), gpu,
         llama_server=cfg.model_llama_server(model),
-        oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None),
+        oneapi_setvars=model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None),
+        force_setvars=bool(model.oneapi_setvars),
         extra_gpus=split_gpus[1:] if split_gpus else None,
         **({"overrides": model.env} if model.env else {}),
     )
@@ -559,8 +620,8 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
 
     binary = cfg.model_llama_server(model)
     gpu = cfg.find_gpu(model.gpu_pci_slot)
-    setvars = getattr(cfg.paths, "oneapi_setvars", None)
-    if model.env:
+    setvars = model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None)
+    if model.env or model.oneapi_setvars:
         env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
         return probe(binary, env=env, oneapi_setvars=setvars)
     return probe(binary, oneapi_setvars=setvars)
@@ -569,6 +630,8 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
 def build_plan(
     cfg: Config, model: ModelConfig, gpu: GPUConfig, host: str = "127.0.0.1"
 ) -> LaunchPlan:
+    if model.engine == "bline":
+        return build_bline_launch_plan(cfg, model, gpu, host=host)
     arch = Arch(gpu.arch) if gpu.arch else Arch.UNKNOWN
     backend = model_backend(cfg, model, gpu)
     split_gpus = resolve_split_gpus(cfg, model)
@@ -749,6 +812,12 @@ def build_plan(
         for a in argv
     ):
         argv += ["-lv", "4"]
+    # By default llama-server answers any website open in a browser on this machine.
+    # Apps talk to Arc Llama's own port, so only the engine's own page may use this one.
+    if caps.supports_cors_origins and "LLAMA_ARG_CORS_ORIGINS" not in env and not any(
+        a.split("=", 1)[0] == "--cors-origins" for a in argv
+    ):
+        argv += ["--cors-origins", "localhost"]
     # llama-server keeps up to 8 GiB of prompt cache and 32 context checkpoints
     # per slot in host RAM, so RAM grows over a long session. Cap both (the cache
     # to a quarter of RAM) unless the model's flags set them.
@@ -873,6 +942,8 @@ class LlamaServer:
             # before spawn. Legacy services may not participate in the lock.
             if self.plan.gpu_pci_slot is not None:
                 check_gpu_ownership(self.plan.gpu_pci_slot)
+            if self.plan.key_file is not None:
+                write_key_file(self.plan.key_file, self.plan.auth_token or "")
             self.process = subprocess.Popen(
                 self.plan.argv,
                 env=self.plan.env,
@@ -887,10 +958,33 @@ class LlamaServer:
                 except Exception:
                     pass
             self._log_path = None
+            self._remove_key_file()
             self._release_resident_lock()
             raise
         self._log_file = log_file
         self.started_at = time.time()
+
+    def clear_leftover(self) -> None:
+        """Stop a container that an earlier Arc Llama left running. Slow, so call it in a thread."""
+        if not self.plan.container or self.is_running:
+            return
+        lock_path = self.plan.resident_lock_path
+        assert lock_path is not None and fcntl is not None  # B-Line is Linux only and always has a lock
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # another Arc Llama is running a model, maybe this one
+            self._stop_our_container(default_stop_grace())
+
+    def _stop_our_container(self, grace: float) -> bool:
+        return stop_container(self.plan.container, urlsplit(self.plan.backend_url).port or 0, grace)
+
+    def _remove_key_file(self) -> None:
+        if self.plan.key_file is not None:
+            with contextlib.suppress(OSError):
+                self.plan.key_file.unlink(missing_ok=True)
 
     def _release_resident_lock(self) -> None:
         lock_file = self._resident_lock
@@ -967,14 +1061,26 @@ class LlamaServer:
         last_progress = time.time()
         progress_interval = 15.0  # log every 15 s so the terminal isn't silent
         hinted = False
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        health_headers = (
+            {"Authorization": f"Bearer {self.plan.auth_token}"}
+            if self.plan.auth_token
+            else None
+        )
+        # The engine is on this computer, so a proxy setting must not send its key elsewhere.
+        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
             while time.time() < deadline:
                 if not self.is_running:
                     log.warning("[%s] process exited before becoming healthy", self.name)
                     return False
                 try:
-                    r = await client.get(self.plan.health_url)
-                    if r.status_code == 200 and r.json().get("status") == "ok":
+                    r = (
+                        await client.get(self.plan.health_url, headers=health_headers)
+                        if health_headers
+                        else await client.get(self.plan.health_url)
+                    )
+                    if is_health_response_ok(
+                        r, accept_empty_health=self.plan.accept_empty_health
+                    ):
                         elapsed = time.time() - self.started_at if self.started_at else 0
                         log.info("[%s] ready after %.1fs", self.name, elapsed)
                         self.ready = True
@@ -1017,6 +1123,17 @@ class LlamaServer:
         if warning:
             log.warning("[%s] %s. It will be slow; see %s", self.name, warning, self._log_path)
 
+    def run_log(self) -> str:
+        """This run's llama-server output; the log file is appended across runs."""
+        if self._log_path is None:
+            return ""
+        try:
+            with open(self._log_path, "rb") as fh:
+                fh.seek(self._log_offset)
+                return fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
     def tail_log(self, lines: int = 50) -> str:
         """Return the last *lines* of the llama-server log, if any."""
         if self._log_path is None:
@@ -1046,11 +1163,17 @@ class LlamaServer:
         if not self.is_running:
             # The child may have exited between the health check and cleanup;
             # release our parent-held coordination lock in that case too.
+            if self.process is not None and self.plan.container:
+                self._stop_container(self.process, drain_seconds)
             self._finish_stop()
             return
         proc = self.process
         assert proc is not None
         log.info("[%s] stopping pid=%s", self.name, proc.pid)
+        if self.plan.container:
+            self._stop_container(proc, drain_seconds)
+            self._finish_stop()
+            return
         if _IS_WINDOWS:
             # proc.terminate()/kill() both just call TerminateProcess on Windows
             # and skip llama-server's own shutdown. Ctrl+C runs it; taskkill /T
@@ -1096,6 +1219,28 @@ class LlamaServer:
                     raise self._stop_timeout(proc.pid) from exc
         self._finish_stop()
 
+    def _stop_container(self, proc: subprocess.Popen[bytes], drain_seconds: float) -> None:
+        """Stop the container and its `docker run`, or raise if either is still there."""
+        # Stopped very early, `docker run` may only make the container after the first look for it.
+        for _ in range(3):
+            gone = self._stop_our_container(drain_seconds)
+            if not gone:
+                raise self._stop_timeout(proc.pid)
+            try:
+                proc.wait(timeout=min(drain_seconds, 5.0))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        else:
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired as exc:
+                raise self._stop_timeout(proc.pid) from exc
+            gone = self._stop_our_container(drain_seconds)
+        if not gone:
+            raise self._stop_timeout(proc.pid)
+
     def _stop_timeout(self, pid: int) -> StartupFailureError:
         # A killed process can remain blocked in driver reclaim. Keep both
         # its handle and resident lock until poll()/wait() confirms exit.
@@ -1115,6 +1260,7 @@ class LlamaServer:
             except Exception:
                 pass
             self._log_file = None
+        self._remove_key_file()
         self._release_resident_lock()
 
     async def astop(self, drain_seconds: float | None = None) -> None:
