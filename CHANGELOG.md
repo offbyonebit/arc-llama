@@ -38,6 +38,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   them and keeping them intact on restore), enforce a 500 MB global cap without deleting the copy
   just made, clean up old snapshots across all runs at startup, remove partial copies on failure,
   create snapshots off the main event loop, and ignore non-numeric entries when listing a run.
+- First-run setup, `arc-llama setup`, and `arc-llama run` now check that the runtime can see an
+  Intel GPU before downloading model weights, and point to the right Vulkan driver package
+  (Ubuntu/Debian, Fedora, Arch, Windows) or Linux `/dev/dri/renderD*` permissions when missing.
+  Probe crashes, timeouts, or unrecognized output do not block setup.
 
 ## [1.3.2] - 2026-12-28
 

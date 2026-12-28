@@ -359,3 +359,119 @@ class TestDevicePickFixtures:
         ]
         assert _listed(monkeypatch, tmp_path, "sycl") == []
 
+
+class TestVerifyIntelGpuVisible:
+    """IN01: block only on a clean device listing that lacks an Intel GPU."""
+
+    def test_probe_distinguishes_none_from_unknown(self, monkeypatch, tmp_path):
+        from arc_llama.binary import probe_backend_devices
+
+        binary = tmp_path / "llama-server"
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a, 0, stdout="Available devices:\n  (none)\n", stderr=""
+            ),
+        )
+        assert probe_backend_devices(binary, "Vulkan") == []
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a, 0, stdout="banner without header\n", stderr=""
+            ),
+        )
+        assert probe_backend_devices(binary, "Vulkan") is None
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a, 1, stdout="Available devices:\n  (none)\n", stderr="boom"
+            ),
+        )
+        assert probe_backend_devices(binary, "Vulkan") is None
+
+        def raise_timeout(*_a, **_kw):
+            raise subprocess.TimeoutExpired(cmd="llama-server", timeout=1)
+
+        monkeypatch.setattr(subprocess, "run", raise_timeout)
+        assert probe_backend_devices(binary, "Vulkan") is None
+
+        def raise_oserror(*_a, **_kw):
+            raise OSError("cannot exec")
+
+        monkeypatch.setattr(subprocess, "run", raise_oserror)
+        assert probe_backend_devices(binary, "Vulkan") is None
+
+    def test_verify_blocks_none_and_non_intel_with_short_actionable_error(
+        self, monkeypatch, tmp_path
+    ):
+        from arc_llama.binary import verify_intel_gpu_visible
+
+        binary = tmp_path / "llama-server"
+
+        for out in (
+            "Available devices:\n  (none)\n",
+            "Available devices:\n  Vulkan0: llvmpipe (LLVM 19, 256 bits) (0 MiB, 0 MiB free)\n",
+            "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 4060 Ti (16380 MiB, 13404 MiB free)\n",
+        ):
+            monkeypatch.setattr(
+                subprocess,
+                "run",
+                lambda *a, _o=out, **kw: subprocess.CompletedProcess(a, 0, stdout=_o, stderr=""),
+            )
+            with pytest.raises(ValueError) as exc_info:
+                verify_intel_gpu_visible(binary, Backend.VULKAN, before_download=True)
+            msg = str(exc_info.value)
+            assert len(msg) < 500
+            assert "No model weights were downloaded." in msg
+            assert "mesa-vulkan-drivers" in msg
+            assert "libvulkan1" in msg
+            assert "vulkan-loader" in msg
+            assert "vulkan-intel" in msg
+            assert "vulkan-icd-loader" in msg
+            assert "/dev/dri/renderD*" in msg
+
+    def test_verify_allows_intel_and_ignores_errors_or_unreadable_output(
+        self, monkeypatch, tmp_path
+    ):
+        from arc_llama.binary import verify_intel_gpu_visible
+
+        binary = tmp_path / "llama-server"
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a, 0, stdout=LIST_DEVICES["arc_nvidia"], stderr=""
+            ),
+        )
+        verify_intel_gpu_visible(binary, Backend.VULKAN, before_download=True)
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout="nonsense\n", stderr=""),
+        )
+        verify_intel_gpu_visible(binary, Backend.VULKAN, before_download=True)
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a, -11, stdout="Available devices:\n  (none)\n", stderr=""
+            ),
+        )
+        verify_intel_gpu_visible(binary, Backend.VULKAN, before_download=True)
+
+        def raise_timeout(*_a, **_kw):
+            raise subprocess.TimeoutExpired(cmd="llama-server", timeout=1)
+
+        monkeypatch.setattr(subprocess, "run", raise_timeout)
+        verify_intel_gpu_visible(binary, Backend.VULKAN, before_download=True)
+
+

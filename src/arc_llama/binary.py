@@ -184,15 +184,20 @@ def _name_tokens(name: str) -> set[str]:
     return {t for t in re.split(r"[^0-9a-z]+", name.lower()) if t}
 
 
-def list_devices(
-    binary_path: str | Path, backend: str = "Vulkan", *, timeout: float = 30.0, env: dict[str, str] | None = None
-) -> list[tuple[int, str, int | None]]:
-    """Return [(index, device_name, total_mib)] for *backend*'s ``--list-devices`` lines.
+def probe_backend_devices(
+    binary_path: str | Path,
+    backend: str = "Vulkan",
+    *,
+    timeout: float = 30.0,
+    env: dict[str, str] | None = None,
+) -> list[tuple[int, str, int | None]] | None:
+    """Probe *backend* devices from ``--list-devices``.
 
-    *backend* is the line prefix llama.cpp prints ("Vulkan", "SYCL"); the index
-    is the N of ``VulkanN``/``SYCLN``, which is the numbering ``--device`` takes.
-    Returns an empty list if the binary cannot be run or prints nothing we
-    recognise; callers must treat that as "unknown", never as "no GPUs".
+    Returns ``[(index, device_name, total_mib)]`` when the command succeeds and
+    prints an ``Available devices:`` header (an empty list means the runtime
+    explicitly reported no devices for *backend*). Returns ``None`` when the
+    binary fails, times out, cannot run, or prints unrecognized output so
+    callers never mistake an unknown state for a missing GPU.
     """
     try:
         proc = subprocess.run(  # noqa: S603
@@ -205,17 +210,71 @@ def list_devices(
             env=env,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
+    if proc.returncode != 0:
+        return None
 
+    lines = f"{proc.stdout}\n{proc.stderr}".splitlines()
+    has_header = any(line.strip().lower() == "available devices:" for line in lines)
     devices: list[tuple[int, str, int | None]] = []
-    for line in (proc.stdout + proc.stderr).splitlines():
+    for line in lines:
         m = _DEVICE_RE.match(line)
         if m and m.group(1) == backend:
             mem = _MEM_SUFFIX_RE.search(m.group(3))
             name = m.group(3)[: mem.start()].strip() if mem else m.group(3)
             mib = int(mem.group(1)) if mem and mem.group(1) else None
             devices.append((int(m.group(2)), name, mib))
-    return devices
+    if devices:
+        return devices
+    return [] if has_header else None
+
+
+def list_devices(
+    binary_path: str | Path, backend: str = "Vulkan", *, timeout: float = 30.0, env: dict[str, str] | None = None
+) -> list[tuple[int, str, int | None]]:
+    """Return [(index, device_name, total_mib)] for *backend*'s ``--list-devices`` lines.
+
+    *backend* is the line prefix llama.cpp prints ("Vulkan", "SYCL"); the index
+    is the N of ``VulkanN``/``SYCLN``, which is the numbering ``--device`` takes.
+    Returns an empty list if the binary cannot be run or prints nothing we
+    recognise; callers must treat that as "unknown", never as "no GPUs".
+    """
+    return probe_backend_devices(binary_path, backend, timeout=timeout, env=env) or []
+
+
+def verify_intel_gpu_visible(
+    binary_path: str | Path,
+    backend: str | Backend = Backend.VULKAN,
+    *,
+    timeout: float = 30.0,
+    env: dict[str, str] | None = None,
+    before_download: bool = False,
+) -> None:
+    """Raise ValueError when *backend* lists devices cleanly without any Intel GPU.
+
+    Does not raise when the probe crashes, times out, fails to run, or outputs
+    text we cannot recognize.
+    """
+    prefix = "SYCL" if Backend(backend) == Backend.SYCL else "Vulkan"
+    devices = probe_backend_devices(binary_path, prefix, timeout=timeout, env=env)
+    if devices is None or any("intel" in name.lower() for _, name, _ in devices):
+        return
+
+    detail = "none listed" if not devices else "found: " + ", ".join(n for _, n, _ in devices)[:80]
+    download_note = " No model weights were downloaded." if before_download else ""
+    if prefix == "Vulkan":
+        raise ValueError(
+            f"No Intel GPU visible to Vulkan ({detail}).{download_note} "
+            "Install a Vulkan driver (Ubuntu/Debian: mesa-vulkan-drivers libvulkan1; "
+            "Fedora: mesa-vulkan-drivers vulkan-loader; Arch: vulkan-intel vulkan-icd-loader; "
+            "Windows: Intel Arc graphics driver) or check Linux /dev/dri/renderD* access "
+            "(render and video groups)."
+        )
+    raise ValueError(
+        f"No Intel GPU visible to SYCL ({detail}).{download_note} "
+        "Check Intel compute runtime / oneAPI libraries (or try --backend vulkan) "
+        "and Linux /dev/dri/renderD* access (render and video groups)."
+    )
 
 
 def list_vulkan_devices(binary_path: str | Path, *, timeout: float = 30.0, env: dict[str, str] | None = None) -> list[tuple[int, str]]:
