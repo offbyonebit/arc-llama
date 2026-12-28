@@ -7,6 +7,11 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ## [Unreleased]
 
+### Changed
+- When a chat interrupts auto-tune, the model is loaded again with its old settings right away, so
+  the next message doesn't wait for it. Auto-tune then leaves that model alone for 30 minutes, then
+  2 hours, then 12 hours. "Tune now" doesn't wait.
+
 ### Fixed
 - Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
   by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
