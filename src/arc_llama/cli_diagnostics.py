@@ -250,9 +250,10 @@ def register_diagnostic_commands(
                             severity="warn",
                             hint="Kernel 6.14+ recommended for stable xe on Battlemage.",
                         )
-                # AOT build guidance — eliminates the ~20s SYCL JIT cold start
-                # that every model swap pays on Battlemage (where the JIT cache is
-                # disabled to dodge a SIGSEGV). Compute the ocloc -device string
+                # AOT build guidance — avoids the ~20s SYCL JIT compile on a
+                # first or uncached launch on Battlemage (SYCL's own cache is
+                # disabled to dodge a SIGSEGV; compute-runtime's cache stays
+                # on). Compute the ocloc -device string
                 # from the user's actual detected device ID rather than a static
                 # hint, so an A770 owner sees `acm-g10` and a B580 owner sees
                 # `bmg-g21`.
@@ -261,7 +262,7 @@ def register_diagnostic_commands(
                     console.print(
                         f"        AOT:      [dim]build with "
                         f"-DGGML_SYCL_DEVICE_ARCH={aot} "
-                        f"(ocloc -device {aot}) to skip the ~20s JIT cold start[/dim]"
+                        f"(ocloc -device {aot}) to avoid the ~20s compile on uncached launches[/dim]"
                     )
             report.add("gpus", True, f"{len(gpus)} Intel GPU(s)")
         else:

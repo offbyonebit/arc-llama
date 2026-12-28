@@ -299,8 +299,9 @@ BATTLEMAGE_PROFILE = ArchProfile(
         "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
         "ZES_ENABLE_SYSMAN": "1",
         # =1 reproducibly SIGSEGVs in PersistentDeviceCodeCache::getItemFromDisc
-        # on Battlemage with libsycl.so.9 from oneAPI 2026.0. Cost of =0 is a
-        # ~20s JIT recompile per cold start.
+        # on Battlemage with libsycl.so.9 from oneAPI 2026.0. The first
+        # launch (or a launch with uncached kernels) can take ~20s longer
+        # for JIT compile; compute-runtime's neo_compiler_cache stays on.
         "SYCL_CACHE_PERSISTENT": "0",
     },
     sycl_env_remove=[
@@ -317,8 +318,9 @@ BATTLEMAGE_PROFILE = ArchProfile(
     notes=[
         "Requires kernel 6.14+ and Mesa 24.x+ for stable `xe` driver.",
         "ReBAR REQUIRED — without it llama.cpp will fall back to slow paths.",
-        "First inference per cold start pays ~20s of SYCL JIT compile. An AOT "
-        "build (-DGGML_SYCL_DEVICE_ARCH=bmg-g21) eliminates it entirely.",
+        "First launch, or a launch where kernels aren't cached, can take ~20s "
+        "longer for SYCL JIT compile. An AOT build (-DGGML_SYCL_DEVICE_ARCH=bmg-g21) "
+        "avoids it.",
         "q8_0 K/V cache works correctly but on some builds underutilises memory "
         "bandwidth on dense models. Run `arc-llama tune MODEL` to measure.",
         "Compare SYCL vs Vulkan and draft-mtp with `arc-llama benchmark` — "

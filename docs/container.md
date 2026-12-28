@@ -7,8 +7,9 @@ A Dockerfile is included that builds llama-server with the SYCL backend
 # Build (generic: JIT-compiled device code, works on any Intel GPU)
 docker build -t arc-llama:latest .
 
-# Build with AOT device code for your GPU generation — kills the ~20s SYCL
-# JIT recompile every cold start pays (Battlemage can't use the JIT cache):
+# Build with AOT device code for your GPU generation — avoids the ~20s SYCL
+# JIT compile on a first or uncached launch (docker run --rm discards
+# /root/.cache/neo_compiler_cache each time unless that folder is mounted):
 docker build --build-arg GGML_SYCL_DEVICE_ARCH=bmg-g21 -t arc-llama:bmg .  # B-series
 docker build --build-arg GGML_SYCL_DEVICE_ARCH=acm-g10 -t arc-llama:acm .  # A770/750/580
 

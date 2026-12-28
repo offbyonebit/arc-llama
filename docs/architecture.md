@@ -34,8 +34,9 @@ interfaces. It is not a second feature roadmap.
 The router serialises swaps with an `asyncio.Lock`, so concurrent requests for
 the same model fan out to one warm backend. Health is polled at
 `{backend_url}/health`; cold-start budget is 300 s by default to absorb the
-SYCL JIT recompile that plain `llama.cpp` pays on each fresh launch (see
-[GPU setup](gpu-setup.md) to remove it with an AOT build).
+SYCL JIT compile that plain `llama.cpp` can pay on a first launch or when
+kernels aren't cached (see [GPU setup](gpu-setup.md) to avoid it with an
+AOT build).
 
 ## Entry points and feature owners
 
