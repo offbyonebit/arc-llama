@@ -113,7 +113,6 @@ class TestBuildEnv:
     def test_vulkan_keepalive_model_env_override_wins(self, monkeypatch: pytest.MonkeyPatch):
         from arc_llama.launcher import build_model_env
 
-        monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
         monkeypatch.setattr("arc_llama.launcher._IS_WINDOWS", True)
         monkeypatch.setattr("arc_llama.optimized_runtime.model_runtime_defaults", lambda *_a: {})
         gpu = _gpu(backend=Backend.VULKAN)
@@ -125,6 +124,8 @@ class TestBuildEnv:
             env={"GGML_VK_KEEPALIVE": "0"},
         )
         cfg = Config(gpus=[gpu], models=[model])
+        # After Config: on Windows its folders come from the environment.
+        monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
         env = build_model_env(cfg, model, gpu)
         assert env.get("GGML_VK_KEEPALIVE") == "0"
         assert "GGML_VK_KEEPALIVE_MS" not in env
