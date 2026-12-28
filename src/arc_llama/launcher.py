@@ -1066,7 +1066,8 @@ class LlamaServer:
             if self.plan.auth_token
             else None
         )
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        # The engine is on this computer, so a proxy setting must not send its key elsewhere.
+        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
             while time.time() < deadline:
                 if not self.is_running:
                     log.warning("[%s] process exited before becoming healthy", self.name)

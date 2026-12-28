@@ -231,6 +231,31 @@ async def delete(cfg: Config) -> None:
         assert not container_engine_pids({port})
 
 
+async def website(cfg: Config) -> None:
+    """A website gets nothing from B-Line, whichever port it tries, and B-Line's key goes to no proxy."""
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        os.environ[name] = f"http://127.0.0.1:{free_port()}"  # nobody there, so using it fails
+    for name in ("NO_PROXY", "no_proxy"):
+        os.environ.pop(name, None)
+    app = create_app(cfg)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5))
+    async with app.router.lifespan_context(app):
+        await app.state.started.wait()
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:11437", timeout=30) as client:
+            for stream in (False, True):
+                body = {"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "stream": stream}
+                text = {"Origin": "https://evil.example", "Content-Type": "text/plain"}
+                refused = await client.post("/v1/chat/completions", content=json.dumps(body), headers=text)
+                assert refused.status_code == 403, refused.text
+                assert bool(engines(cfg)) == stream  # and it loads nothing
+                reply = await client.post("/v1/chat/completions", json=body)
+                assert reply.status_code == 200, reply.text
+                assert not any(name.startswith("access-control") for name in reply.headers), reply.headers
+        url = app.state.router._servers["qwen4"].plan.backend_url
+        async with httpx.AsyncClient(trust_env=False) as straight:
+            assert (await straight.post(f"{url}/v1/chat/completions", json=body)).status_code == 401
+
+
 async def load_forever(cfg: Config) -> None:
     await Router(cfg).ensure_active("qwen4")
 
@@ -242,6 +267,7 @@ async def main() -> None:
             "reload": reload_model, "switch": switch, "crash": crash, "stop-while-loading": stop_while_loading,
             "died-while-loading": died_while_loading, "two-copies": two_copies, "load-forever": load_forever,
             "docker-down": docker_down, "docker-hangs": docker_hangs, "delete": delete,
+            "website": website,
         }[sys.argv[2]](cfg)
 
 

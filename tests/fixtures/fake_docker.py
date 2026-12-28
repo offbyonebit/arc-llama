@@ -52,6 +52,7 @@ def engine(name: str, has_init: bool, key: str) -> None:
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(200 if self.headers["Authorization"] == f"Bearer {key}" else 401)
+            self.send_header("Access-Control-Allow-Origin", "*")  # as B-Line does
             self.send_header("Content-Length", "0")
             self.end_headers()
 

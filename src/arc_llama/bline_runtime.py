@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 import httpx
 
@@ -55,6 +56,7 @@ NO_TUNING = "B-Line sets itself up, so there's nothing to tune."
 _LOW_RAM_BELOW_GIB = 56.0  # B-Line says 40; launcher.py also wants 12 GiB kept free while a model loads
 _MIN_RAM_GIB = 28.0  # a 32 GB PC reports a little less
 _SPARE_DISK_BYTES = 5 * 1024**3
+_SCHEMA_STEPS = 100_000  # a hundred large tools need about a third of this
 
 
 class BLineError(RuntimeError):
@@ -137,6 +139,62 @@ def bline_model(model_id: str) -> BLineModel:
 def bline_available() -> bool:
     """Whether to offer B-Line here at all. Reads the file system only."""
     return sys.platform == "linux" and Path("/dev/dri").is_dir()
+
+
+def endless_schema(body: dict[str, Any]) -> bool:
+    """Whether a tool or answer format in a chat never gets anywhere.
+
+    Trees and lists that hold more of themselves are fine: an object or array sits
+    in between. One whose ``$ref`` or ``anyOf`` only leads back to itself isn't, and
+    neither is one with more branches than anybody writes.
+    """
+    asked = [body.get(key) for key in ("tools", "functions", "response_format", "guided_json", "structured_outputs")]
+    steps, todo = 0, [(item, None) for item in asked if item]
+    while todo:
+        node, root = todo.pop()
+        steps += 1
+        if steps > _SCHEMA_STEPS:
+            return True
+        if isinstance(node, str) and root is None:
+            try:
+                node = json.loads(node)  # guided_json may come as text
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(node, list):
+            todo += [(item, root) for item in node]
+        if not isinstance(node, dict):
+            continue
+        if root is None and not {"$ref", "$defs", "definitions", "properties", "items", "anyOf", "oneOf", "allOf"}.isdisjoint(node):
+            root = node
+        if root is not None:
+            # Follow only what leads on without an object or array in between.
+            trail: list[tuple[dict[str, Any], tuple[int, ...]]] = [(node, ())]
+            while trail:
+                at, seen = trail.pop()
+                steps += 1
+                if id(at) in seen or len(seen) > 200 or steps > _SCHEMA_STEPS:
+                    return True
+                branches = [_schema_ref(root, at.get("$ref"))]
+                for key in ("anyOf", "oneOf", "allOf"):
+                    if isinstance(at.get(key), list):
+                        branches += at[key]
+                trail += [(b, (*seen, id(at))) for b in branches if isinstance(b, dict)]
+        todo += [(value, root) for value in node.values() if isinstance(value, (dict, list))]
+    return False
+
+
+def _schema_ref(root: Any, ref: Any) -> Any:
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    for part in unquote(ref[1:]).split("/")[1:]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(root, dict):
+            root = root.get(part)
+        elif isinstance(root, list) and part.isdecimal() and int(part) < len(root):
+            root = root[int(part)]
+        else:
+            return None
+    return root
 
 
 def unfit_reason(entry: BLineModel, gpu: GPUConfig | None) -> str:

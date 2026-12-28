@@ -251,7 +251,7 @@ class FakeUpstreamStream:
 class FakeAsyncClient:
     last_stream = None
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, trust_env=True):
         self.timeout = timeout
         self.closed = False
 
@@ -357,7 +357,7 @@ class FakeUpstreamManagerWithModels:
 class FakeAsyncClientUpstream:
     """httpx.AsyncClient that simulates upstream proxy responses."""
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, trust_env=True):
         self.timeout = timeout
         self.closed = False
 
@@ -857,7 +857,7 @@ async def test_failed_startup_calls_the_serve_exit_hook(monkeypatch):
 class AgentFakeAsyncClient:
     """httpx.AsyncClient stand-in that lets /v1/agent complete without a real LLM."""
 
-    def __init__(self, timeout=None, base_url=None):
+    def __init__(self, timeout=None, base_url=None, trust_env=True):
         pass
 
     async def __aenter__(self):
@@ -1779,7 +1779,7 @@ def test_inflight_covers_non_streaming_generation(monkeypatch):
     release = threading.Event()
 
     class SlowClient:
-        def __init__(self, timeout=None):
+        def __init__(self, timeout=None, trust_env=True):
             pass
 
         async def __aenter__(self):
@@ -1850,7 +1850,7 @@ def test_inflight_covers_streaming_generation(monkeypatch):
             self.closed = True
 
     class SlowStreamClient:
-        def __init__(self, timeout=None):
+        def __init__(self, timeout=None, trust_env=True):
             pass
 
         def build_request(self, method, url, content=None, headers=None):

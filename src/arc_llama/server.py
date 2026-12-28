@@ -3332,6 +3332,10 @@ def _check_local_capabilities(
     caps = model_capabilities(model)
     if target_path == "/v1/embeddings" and getattr(model, "engine", "") == "bline":
         raise HTTPException(status_code=400, detail=f"{model.name} runs on B-Line, which has no embeddings.")
+    if getattr(model, "engine", "") == "bline" and bline_runtime.endless_schema(body):
+        raise HTTPException(
+            status_code=400, detail="A tool or answer format in this request only refers back to itself, so it can't be used."
+        )
     if target_path == "/v1/rerank" and "rerank" not in caps:
         raise HTTPException(
             status_code=400,
@@ -3521,7 +3525,7 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             first_timeout = policy.inference_first_response_seconds
             idle_timeout = policy.inference_stream_idle_seconds
             first_deadline = time.monotonic() + first_timeout if first_timeout else None
-            client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0))
+            client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0), trust_env=False)
             try:
                 req = client.build_request(
                     "POST",
@@ -3653,7 +3657,7 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
                 # generator late still settles promptly. _release is idempotent.
                 background=BackgroundTask(_release),
             )
-        async with httpx.AsyncClient(timeout=600.0) as client:
+        async with httpx.AsyncClient(timeout=600.0, trust_env=False) as client:
             r = await client.post(target_url, content=body_bytes, headers=fwd_headers)
         timings = getattr(rt, "timings", None)
         if timings is not None and r.status_code < 400:

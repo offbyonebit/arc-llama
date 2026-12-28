@@ -167,7 +167,7 @@ def test_the_key_file_is_private_and_replaces_the_folder_docker_leaves(tmp_path:
 @LINUX
 @pytest.mark.parametrize(
     "scenario", ["reload", "switch", "crash", "stop-while-loading", "died-while-loading", "two-copies",
-                 "docker-down", "docker-hangs", "delete"]
+                 "docker-down", "docker-hangs", "delete", "website"]
 )
 def test_real_starts_and_stops(tmp_path: Path, scenario: str) -> None:
     if scenario == "died-while-loading" and shutil.which("pgrep") is None:
@@ -314,3 +314,52 @@ def test_an_alias_reaches_bline_under_the_name_it_serves(
         for name in ("qwen4", "q", "QWEN4"):
             client.post("/v1/chat/completions", json={"model": name, "messages": [{"role": "user", "content": "hi"}]})
     assert sent == [("qwen4", f"Bearer {srv.plan.auth_token}")] * 3
+
+
+# -- requests that would keep B-Line busy for good, and where its key may go ---
+
+TREE = {"$defs": {"node": {"type": "object", "properties": {"kids": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+                                                            "next": {"anyOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]}}}},
+        "$ref": "#/$defs/node"}
+LOOP = {"$defs": {"a": {"anyOf": [{"$ref": "#/$defs/b"}, {"type": "null"}]}, "b": {"$ref": "#/$defs/a"}},
+        "type": "object", "properties": {"x": {"$ref": "#/$defs/a"}}}
+WIDE = {"$defs": {f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}] * 2} for i in range(40)} | {"d40": {"type": "string"}},
+        "$ref": "#/$defs/d0"}
+LONG = {"$defs": {f"d{i}": {"$ref": f"#/$defs/d{i + 1}"} for i in range(20_000)}, "$ref": "#/$defs/d0"}
+
+
+def _asks(schema: dict) -> list[dict]:
+    return [
+        {"tools": [{"type": "function", "function": {"name": "t", "parameters": schema}}]},
+        {"tools": [{"name": "t", "parameters": schema}]},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}},
+        {"guided_json": schema},
+        {"guided_json": json.dumps(schema)},
+        {"structured_outputs": {"json": schema}},
+    ]
+
+
+@pytest.mark.parametrize("schema", [LOOP, WIDE, LONG, {"$ref": "#"}], ids=["loop", "wide", "long", "itself"])
+def test_a_schema_that_gets_nowhere_is_spotted_wherever_it_sits(schema: dict) -> None:
+    assert [bline.endless_schema(body) for body in _asks(schema)] == [True] * 6
+
+
+def test_trees_and_a_hundred_large_tools_are_fine() -> None:
+    big = {"type": "object", "properties": {f"p{i}": {"type": "string", "description": "d", "enum": ["a", "b"]} for i in range(60)}}
+    tools = [{"type": "function", "function": {"name": f"t{i}", "description": "{", "parameters": big}} for i in range(100)]
+    assert not any(bline.endless_schema(body) for body in _asks(TREE))
+    assert not bline.endless_schema({"tools": tools})
+    assert not bline.endless_schema({"messages": [{"role": "user", "content": "hi"}], "tools": None})
+
+
+def test_only_bline_turns_an_endless_schema_down(cfg: Config) -> None:
+    server = create_app(cfg)
+    body = {"messages": [{"role": "user", "content": "hi"}], **_asks(LOOP)[0]}
+    with TestClient(server) as client:
+        for path, asked in (
+            ("/v1/chat/completions", body),
+            ("/v1/messages", {**body, "max_tokens": 5, "tools": [{"name": "t", "input_schema": LOOP}]}),
+            ("/api/chat", {**body, "tools": [], "format": LOOP}),
+        ):
+            answer = client.post(path, json={"model": "q", **asked}, headers={"Authorization": "Bearer secret"})
+            assert answer.status_code == 400 and "refers back to itself" in answer.text, (path, answer.text)
