@@ -93,7 +93,8 @@ else:
     logging.getLogger("arc_llama").addHandler(H())
     cfg = C.load_config(Path(sys.argv[2]))
     data = dataclasses.asdict(cfg)
-    data.pop("unknown_keys", None)
+    for bookkeeping in ("unknown_keys", "disk_base", "disk_path"):
+        data.pop(bookkeeping, None)
     Path(sys.argv[3]).write_text(json.dumps({"config": data, "warnings": msgs}, indent=1, sort_keys=True, default=str))
     if len(sys.argv) > 4:
         cfg.save(Path(sys.argv[4]))

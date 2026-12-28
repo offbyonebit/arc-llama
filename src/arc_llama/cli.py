@@ -1197,6 +1197,9 @@ def serve(
         cfg.server.admin_token = admin_token
     if auto_tune is not None:
         cfg.tune.auto = auto_tune
+    if cfg.disk_base is not None:
+        # Overrides are not this process's edits: later saves keep the file's values.
+        cfg.disk_base = cfg.to_toml_dict()
     if check_updates is not None:
         from arc_llama.update_notice import RUN_SWITCH
 
@@ -1218,6 +1221,8 @@ def serve(
             (to_save.server.host, to_save.server.port, to_save.agent.profile,
              to_save.server.admin_token, to_save.tune.auto) = saved_overridable
             _save_or_die(to_save, ctx.obj["config_path"])
+            if cfg.disk_base is not None and to_save.disk_base is not None:
+                cfg.disk_base["models"] = to_save.disk_base["models"]
             console.print(
                 f"[green]Auto-registered {len(added)} new model(s):[/green] "
                 + ", ".join(m.name for m in added)

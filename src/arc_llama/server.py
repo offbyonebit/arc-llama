@@ -2738,6 +2738,11 @@ def create_app(
         added = [m for m in fresh.models if m.name not in known]
         if added:
             c.models.extend(added)
+            if c.disk_base is not None and fresh.disk_base is not None:
+                names = {m.name for m in added}
+                c.disk_base.setdefault("models", []).extend(
+                    e for e in fresh.disk_base["models"] if e["name"] in names
+                )
             request.app.state.router._build_servers()  # type: ignore[attr-defined]
         return {"added": [m.name for m in added]}
 
@@ -2753,6 +2758,8 @@ def create_app(
 
         c: Config = request.app.state.cfg
         rt: Router = request.app.state.router
+        # scan_paths may have been edited since startup; walk what the file says now.
+        c.refresh_paths_from_disk(config_path or default_config_path())
         try:
             found = discover_ggufs(c)
             added = register_discovered(c, found)
