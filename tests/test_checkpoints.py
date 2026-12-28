@@ -271,3 +271,47 @@ def test_restore_checkpoint_tool_reports_untouched_folders(
     assert not res.error
     assert "app/build" in res.content
 
+
+def test_matches_prefix_uses_posix_separators_on_windows_normcase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ntpath
+    import os
+
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    prefixes = {CheckpointStore._norm_rel("app/build")}
+    assert CheckpointStore._matches_prefix("App/Build/out.o", prefixes)
+    assert CheckpointStore._matches_prefix("app/build", prefixes)
+    assert not CheckpointStore._matches_prefix("app/build2/out.o", prefixes)
+
+
+def test_nested_state_dir_survives_restore_on_windows_normcase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ntpath
+    import os
+
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    root = tmp_path / "home"
+    state_dir = root / "sub" / "state"
+    state_dir.mkdir(parents=True)
+    (state_dir / "data.txt").write_text("keep", encoding="utf-8")
+    (root / "notes.txt").write_text("v1", encoding="utf-8")
+    cp_dir = tmp_path / "checkpoints"
+    default_state = tmp_path / "default-state"
+    monkeypatch.setattr("arc_llama.config.default_state_dir", lambda: default_state)
+
+    store = CheckpointStore(base_dir=cp_dir, state_dir=state_dir)
+    cp = store.create("run-1", root)
+    assert not (cp_dir / "run-1" / cp.id / "files" / "sub" / "state" / "data.txt").exists()
+
+    (root / "notes.txt").write_text("v2", encoding="utf-8")
+    # Put a stale file under the excluded dir inside the checkpoint to prove restore skips descendants.
+    stale_dir = cp_dir / "run-1" / cp.id / "files" / "sub" / "state"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / "data.txt").write_text("overwritten", encoding="utf-8")
+
+    store.restore("run-1", cp.id, root)
+    assert (root / "notes.txt").read_text(encoding="utf-8") == "v1"
+    assert (state_dir / "data.txt").read_text(encoding="utf-8") == "keep"
+

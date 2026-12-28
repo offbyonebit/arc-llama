@@ -196,7 +196,7 @@ class CheckpointStore:
 
     @staticmethod
     def _norm_rel(rel_posix: str) -> str:
-        return os.path.normcase(rel_posix)
+        return os.path.normcase(rel_posix).replace("\\", "/")
 
     def _excluded_rels(self, root: Path) -> set[str]:
         from arc_llama.config import default_state_dir
