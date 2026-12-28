@@ -5,7 +5,7 @@
     const KV_CLASSES = ["default","moe_a3b","qwen3_27b_dense","gemma_swa"];
     const PRESETS_KEY = "arc-llama-presets";
     let settingsDirty = false;
-    let runtimeBinaryDirty = false, runtimeEnvDirty = false;
+    const dirtyFields = new Set();
     let settingsDraftModel = null;
     let previewTimer = null, previewAbort = null, previewSequence = 0;
     let pendingReloadModel = null;
@@ -127,7 +127,7 @@
       settingsDraftModel = ctx.selectedModel;
       renderedSettingsSignature = signature;
       settingsDirty = false;
-      runtimeBinaryDirty = false; runtimeEnvDirty = false;
+      dirtyFields.clear();
       ctx.sModelName.textContent = ctx.selectedModel || "Not selected";
       if (!m || (m.owned_by && m.owned_by.startsWith("upstream:"))) {
         ctx.sFields.innerHTML = '<div class="s-upstream">Settings not available for upstream models.</div>';
@@ -182,8 +182,7 @@
       ctx.sFields.querySelectorAll("input, select, textarea").forEach((field) => {
         const markDirty = () => {
           settingsDirty = true;
-          if (field.id === "s-llama-server") runtimeBinaryDirty = true;
-          if (field.id === "s-runtime-env") runtimeEnvDirty = true;
+          if (field.id) dirtyFields.add(field.id);
           ctx.$("#s-fit").textContent = "Unsaved settings. Checking memory fit before Apply.";
           reloadNotice(ctx.models.find(model => model.id === ctx.selectedModel)?.loaded ? "Apply restarts this loaded model with the new launch settings." : "");
           if (["s-ctx", "s-ctk", "s-ctv", "s-par", "s-kvc"].includes(field.id)) previewFit();
@@ -215,39 +214,52 @@
     async function applySettings() {
       const m = ctx.models.find(m => m.id === ctx.selectedModel);
       if (!m) return;
+      if (dirtyFields.size === 0) {
+        ctx.sFeedback.style.color = "";
+        ctx.sFeedback.textContent = "Nothing to change.";
+        return;
+      }
       const env = Object.create(null);
-      for (const line of (runtimeEnvDirty ? ctx.$("#s-runtime-env").value.split("\n") : [])) {
-        if (!line.trim()) continue;
-        const separator = line.indexOf("=");
-        const key = line.slice(0, separator).trim();
-        if (separator < 1 || !key || /[=\0]/.test(key) || Object.hasOwn(env, key)) {
-          ctx.sFeedback.textContent = "Use one unique KEY=value per line.";
-          return;
+      if (dirtyFields.has("s-runtime-env")) {
+        for (const line of ctx.$("#s-runtime-env").value.split("\n")) {
+          if (!line.trim()) continue;
+          const separator = line.indexOf("=");
+          const key = line.slice(0, separator).trim();
+          if (separator < 1 || !key || /[=\0]/.test(key) || Object.hasOwn(env, key)) {
+            ctx.sFeedback.textContent = "Use one unique KEY=value per line.";
+            return;
+          }
+          env[key] = line.slice(separator + 1);
         }
-        env[key] = line.slice(separator + 1);
       }
       cancelPreview();
       const modelId = ctx.selectedModel;
       const wasLoaded = !!m.loaded;
-      const rawBudget = ctx.$("#s-rbudget").value.trim();
-      const reasoningBudget = rawBudget === "" ? null : Number(rawBudget);
-      if (reasoningBudget !== null && (!Number.isInteger(reasoningBudget) || reasoningBudget < -1 || reasoningBudget > 131072)) {
-        ctx.sFeedback.textContent = "Thinking budget must be a whole number from -1 to 131072.";
-        return;
+      const body = { reload:       true };
+      if (dirtyFields.has("s-ctx")) body.ctx = Number(ctx.$("#s-ctx").value);
+      if (dirtyFields.has("s-ctk")) body.cache_type_k = ctx.$("#s-ctk").value;
+      if (dirtyFields.has("s-ctv")) body.cache_type_v = ctx.$("#s-ctv").value;
+      if (dirtyFields.has("s-par")) body.parallel = Number(ctx.$("#s-par").value);
+      if (dirtyFields.has("s-kvc")) body.kv_class = ctx.$("#s-kvc").value;
+      if (dirtyFields.has("s-rbudget")) {
+        const rawBudget = ctx.$("#s-rbudget").value.trim();
+        const reasoningBudget = rawBudget === "" ? null : Number(rawBudget);
+        if (reasoningBudget !== null && (!Number.isInteger(reasoningBudget) || reasoningBudget < -1 || reasoningBudget > 131072)) {
+          ctx.sFeedback.textContent = "Thinking budget must be a whole number from -1 to 131072.";
+          return;
+        }
+        body.reasoning_budget = reasoningBudget;
       }
+      if (dirtyFields.has("s-idle")) body.idle_unload_minutes = parseInt(ctx.$("#s-idle").value, 10);
+      if (dirtyFields.has("s-llama-server")) body.llama_server = ctx.$("#s-llama-server").value.trim();
+      if (dirtyFields.has("s-runtime-env")) body.env = env;
       const btn = ctx.$("#s-apply");
       btn.disabled = true;
       ctx.sFeedback.textContent = "";
-      const body = {
-        ...draftValues(),
-        reasoning_budget: reasoningBudget,
-        idle_unload_minutes: parseInt(ctx.$("#s-idle").value, 10),
-        reload:       true,
-        ...(runtimeBinaryDirty ? { llama_server: ctx.$("#s-llama-server").value.trim() } : {}),
-        ...(runtimeEnvDirty ? { env } : {}),
-      };
-      const launchChanged = Object.entries(draftValues()).some(([key, value]) => value !== (m[key] ?? ({ctx:32768,cache_type_k:"q8_0",cache_type_v:"q8_0",parallel:1,kv_class:"default"}[key])))
-        || reasoningBudget !== (m.reasoning_budget ?? null) || runtimeBinaryDirty || runtimeEnvDirty;
+      const defaults = { ctx: 32768, cache_type_k: "q8_0", cache_type_v: "q8_0", parallel: 1, kv_class: "default", reasoning_budget: null };
+      const launchChanged = ["ctx", "cache_type_k", "cache_type_v", "parallel", "kv_class", "reasoning_budget"]
+        .some(key => Object.hasOwn(body, key) && body[key] !== (m[key] ?? defaults[key]))
+        || Object.hasOwn(body, "llama_server") || Object.hasOwn(body, "env");
       try {
         const r = await ctx.request(`/admin/models/${encodeURIComponent(modelId)}/edit`, {
           method: "POST",
@@ -256,22 +268,16 @@
         });
         const data = await r.json();
         if (!r.ok) throw new Error(data.detail || r.status);
-        m.ctx          = body.ctx;
-        m.cache_type_k = body.cache_type_k;
-        m.cache_type_v = body.cache_type_v;
-        m.parallel     = body.parallel;
-        m.reasoning_budget = body.reasoning_budget;
-        m.idle_unload_minutes = body.idle_unload_minutes;
-        m.kv_class     = body.kv_class;
-        if (Object.hasOwn(body, "llama_server")) m.llama_server = body.llama_server;
-        if (Object.hasOwn(body, "env")) m.env = body.env;
+        for (const key of ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "idle_unload_minutes", "kv_class", "llama_server", "env"]) {
+          if (Object.hasOwn(body, key)) m[key] = body[key];
+        }
         if (ctx.selectedModel !== modelId) return;
         ctx.sFeedback.style.color = "var(--accent-bright)";
         ctx.sFeedback.textContent = data.reloading ? "Saved. Reloading the model..." : "Saved.";
         pendingReloadModel = wasLoaded && launchChanged && !data.reloading ? modelId : null;
         reloadNotice(pendingReloadModel ? "Saved launch settings take effect on the next load." : "", !!pendingReloadModel);
         settingsDirty = false;
-        runtimeBinaryDirty = false; runtimeEnvDirty = false;
+        dirtyFields.clear();
         // The VRAM estimate depends on ctx/KV; refresh status so the settings
         // panel re-renders an honest fit line instead of the stale one.
         ctx.fetchStatus().catch(() => {});

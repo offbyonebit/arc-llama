@@ -21,6 +21,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Context memory sizing for Muse Glimmer and Flint now accounts for their sliding-window layers.
 - Unknown GPU `arch` values in `config.toml` now fall back to `unknown` instead of stopping the app,
   while keeping the original value when saved.
+- Changing one model setting in the web panel now keeps `parallel`, `idle_unload_minutes`, and any
+  other untouched settings instead of resetting them to defaults. Clicking Apply with no changes
+  now says "Nothing to change." without sending a request.
 
 ## [1.3.1] - 2026-12-22
 
