@@ -1199,22 +1199,25 @@ def init_config_from_detection(detected_gpus, llama_server_path: str | None = No
     cfg = Config()
     if llama_server_path:
         cfg.paths.llama_server = llama_server_path
-    enabled_set = False
-    for g in detected_gpus:
+    candidates: list[tuple[int, int]] = []
+    for index, g in enumerate(detected_gpus):
+        arch = Arch(g.arch) if isinstance(g.arch, str) else g.arch
         gc = GPUConfig(
             pci_slot=g.pci_slot,
             sycl_index=g.sycl_index_hint,
-            arch=g.arch.value if hasattr(g.arch, "value") else str(g.arch),
+            arch=arch.value if hasattr(arch, "value") else str(arch),
             vram_mb=g.vram_mb,
             enabled=False,
             name=g.name,
             backend=Backend.SYCL.value,
         )
-        # Prefer the highest-VRAM Battlemage / Alchemist as the default GPU.
-        if not enabled_set and g.arch in (Arch.BATTLEMAGE, Arch.ALCHEMIST) and g.vram_mb:
-            gc.enabled = True
-            enabled_set = True
         cfg.gpus.append(gc)
-    if cfg.gpus and not enabled_set:
+        if arch in (Arch.BATTLEMAGE, Arch.ALCHEMIST) and gc.vram_mb:
+            candidates.append((index, gc.vram_mb))
+    # Prefer the highest-VRAM Battlemage / Alchemist as the default GPU; ties go to the first slot.
+    if candidates:
+        best_index, _ = max(candidates, key=lambda pair: pair[1])
+        cfg.gpus[best_index].enabled = True
+    elif cfg.gpus:
         cfg.gpus[0].enabled = True
     return cfg

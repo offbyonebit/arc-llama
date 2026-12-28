@@ -42,6 +42,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   Intel GPU before downloading model weights, and point to the right Vulkan driver package
   (Ubuntu/Debian, Fedora, Arch, Windows) or Linux `/dev/dri/renderD*` permissions when missing.
   Probe crashes, timeouts, or unrecognized output do not block setup.
+- When multiple Intel Arc GPUs are detected during initial setup, Arc Llama now enables the
+  Battlemage or Alchemist card with the most VRAM (ties go to the first slot). Existing configs
+  are unchanged.
 
 ## [1.3.2] - 2026-12-28
 
