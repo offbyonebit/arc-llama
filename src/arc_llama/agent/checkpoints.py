@@ -11,8 +11,11 @@ can trim the oldest checkpoints across all runs.
 
 from __future__ import annotations
 
+import builtins
+import fnmatch
 import json
 import logging
+import os
 import shutil
 import time
 from dataclasses import dataclass
@@ -185,6 +188,37 @@ class CheckpointStore:
             self._delete_checkpoint(run_id, cp_id)
             total -= size
 
+    @classmethod
+    def _is_ignored_name(cls, name: str) -> bool:
+        return any(fnmatch.fnmatch(name, pat) for pat in cls.IGNORE_PATTERNS)
+
+    def _excluded_dirs(self, root: Path) -> set[Path]:
+        from arc_llama.config import default_state_dir
+
+        candidates: list[Path] = []
+        try:
+            base_resolved = self.base_dir.resolve()
+            candidates.append(base_resolved)
+            if base_resolved.name == "checkpoints" and base_resolved.parent.name == "arc-llama":
+                candidates.append(base_resolved.parent)
+        except OSError:
+            pass
+        try:
+            candidates.append(default_state_dir().resolve())
+        except OSError:
+            pass
+        return {c for c in candidates if c != root and c.is_relative_to(root)}
+
+    @staticmethod
+    def _is_excluded_dir(path: Path, excluded: set[Path]) -> bool:
+        if not excluded:
+            return False
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        return any(resolved == exc or resolved.is_relative_to(exc) for exc in excluded)
+
     def create(self, run_id: str, root: Path) -> Checkpoint:
         """Snapshot the whole project root before any changes are made."""
         root = root.resolve()
@@ -198,20 +232,46 @@ class CheckpointStore:
         files_dir = cp_dir / "files"
         files_dir.mkdir(parents=True, exist_ok=True)
 
+        existing_files: list[str] = []
+        existing_dirs: list[str] = []
+        skipped_dirs: list[str] = []
+        excluded = self._excluded_dirs(root)
+
         if root.exists():
-            shutil.copytree(
-                root,
-                files_dir,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns(*self.IGNORE_PATTERNS),
-            )
+            for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+                current = Path(dirpath)
+                for d in list(dirnames):
+                    sub = current / d
+                    rel = sub.relative_to(root).as_posix()
+                    if sub.is_symlink():
+                        dirnames.remove(d)
+                        existing_files.append(rel)
+                    elif self._is_ignored_name(d) or self._is_excluded_dir(sub, excluded):
+                        dirnames.remove(d)
+                        skipped_dirs.append(rel)
+                    else:
+                        existing_dirs.append(rel)
+                        (files_dir / rel).mkdir(parents=True, exist_ok=True)
+                for f in filenames:
+                    src = current / f
+                    rel = src.relative_to(root).as_posix()
+                    existing_files.append(rel)
+                    dst = files_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
 
         # Record which top-level entries were captured.
         captured: list[str] = []
         if files_dir.exists():
             captured = sorted(p.name for p in files_dir.iterdir())
 
-        meta = {"created_at": ts, "files": captured}
+        meta = {
+            "created_at": ts,
+            "files": captured,
+            "existing_files": sorted(existing_files),
+            "existing_dirs": sorted(existing_dirs),
+            "skipped_dirs": sorted(skipped_dirs),
+        }
         (cp_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
         log.info("Created checkpoint %s for run %s", checkpoint_id, run_id)
@@ -252,8 +312,8 @@ class CheckpointStore:
             )
         return checkpoints
 
-    def restore(self, run_id: str, checkpoint_id: str, root: Path) -> None:
-        """Restore the project root from a checkpoint."""
+    def restore(self, run_id: str, checkpoint_id: str, root: Path) -> builtins.list[str]:
+        """Restore the project root file by file and return skipped folders left untouched."""
         cp_files_dir = self._run_dir(run_id) / checkpoint_id / "files"
         if not cp_files_dir.exists():
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint_id}")
@@ -261,30 +321,91 @@ class CheckpointStore:
         root = root.resolve()
         root.mkdir(parents=True, exist_ok=True)
 
-        # Remove existing top-level entries that were captured so the restore
-        # is faithful, then copy the checkpoint contents back.
         meta_path = self._run_dir(run_id) / checkpoint_id / "meta.json"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             meta = {}
 
-        for name in meta.get("files", []):
-            target = root / name
-            if target.exists():
-                if target.is_dir():
-                    shutil.rmtree(target)
-                else:
-                    target.unlink()
+        has_manifest = "existing_files" in meta
+        existing_files = set(meta.get("existing_files", []))
+        existing_dirs = set(meta.get("existing_dirs", []))
+        skipped_dirs = set(meta.get("skipped_dirs", []))
+        excluded = self._excluded_dirs(root)
+        left_alone: set[str] = set()
 
-        for src in cp_files_dir.iterdir():
-            dst = root / src.name
-            if src.is_dir():
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
+        def _is_under_skipped(rel_posix: str) -> bool:
+            return any(rel_posix == s or rel_posix.startswith(s + "/") for s in skipped_dirs)
+
+        if has_manifest:
+            dirs_to_maybe_remove: list[Path] = []
+            for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+                current = Path(dirpath)
+                for d in list(dirnames):
+                    sub = current / d
+                    rel = sub.relative_to(root).as_posix()
+                    if sub.is_symlink():
+                        dirnames.remove(d)
+                        if (
+                            rel not in existing_files
+                            and not _is_under_skipped(rel)
+                            and not self._is_excluded_dir(sub, excluded)
+                        ):
+                            sub.unlink(missing_ok=True)
+                    elif (
+                        rel in skipped_dirs
+                        or self._is_ignored_name(d)
+                        or self._is_excluded_dir(sub, excluded)
+                    ):
+                        dirnames.remove(d)
+                        left_alone.add(rel)
+                    elif rel not in existing_dirs:
+                        dirs_to_maybe_remove.append(sub)
+                for f in filenames:
+                    target = current / f
+                    rel = target.relative_to(root).as_posix()
+                    if rel not in existing_files:
+                        target.unlink(missing_ok=True)
+
+            # Remove newly created empty directories deepest first; keep any holding skipped data.
+            for dir_path in sorted(dirs_to_maybe_remove, key=lambda p: len(p.parts), reverse=True):
+                try:
+                    dir_path.rmdir()
+                except OSError:
+                    pass
+        else:
+            for rel in skipped_dirs:
+                if (root / rel).exists():
+                    left_alone.add(rel)
+
+        # Copy captured files back without ever deleting skipped or excluded directories.
+        for dirpath, dirnames, filenames in os.walk(cp_files_dir, topdown=True, followlinks=False):
+            current = Path(dirpath)
+            for d in list(dirnames):
+                src_sub = current / d
+                rel = src_sub.relative_to(cp_files_dir).as_posix()
+                dst_sub = root / rel
+                if _is_under_skipped(rel) or self._is_excluded_dir(dst_sub, excluded):
+                    dirnames.remove(d)
+                    left_alone.add(rel)
+                    continue
+                if dst_sub.is_symlink():
+                    dirnames.remove(d)
+                    continue
+                dst_sub.mkdir(parents=True, exist_ok=True)
+            for f in filenames:
+                src = current / f
+                rel = src.relative_to(cp_files_dir).as_posix()
+                dst = root / rel
+                if _is_under_skipped(rel) or self._is_excluded_dir(dst.parent, excluded):
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink(missing_ok=True)
                 shutil.copy2(src, dst)
 
         log.info("Restored checkpoint %s for run %s", checkpoint_id, run_id)
+        return sorted(left_alone)
 
     def cleanup(self) -> None:
         """Explicitly apply retention limits to all stored checkpoints."""

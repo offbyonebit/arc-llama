@@ -14,6 +14,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - A model you add gets a context that passes Arc Llama's own memory check, counting its vision file,
   a draft model and the SYCL buffer. If the vision file leaves no room on the card, it stays in
   normal RAM (images are slower). A refused load now names the largest context that would fit.
+- `restore_checkpoint` now restores file by file instead of deleting top-level folders, keeping
+  nested skipped folders (`build`, `node_modules`, `.git`), files listed in the manifest but not
+  copied, and Arc Llama's own state folder intact, and reports which folders were left untouched.
 
 ## [1.3.1] - 2026-12-22
 

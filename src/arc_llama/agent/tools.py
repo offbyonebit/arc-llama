@@ -948,11 +948,15 @@ def _restore_checkpoint_tool(arguments: dict[str, Any], ctx: ToolContext) -> Too
 
     checkpoint_id = arguments.get("checkpoint_id", "")
     try:
-        ctx.checkpoint_store.restore(ctx.run_id, checkpoint_id, ctx.root)
+        skipped = ctx.checkpoint_store.restore(ctx.run_id, checkpoint_id, ctx.root)
     except FileNotFoundError as e:
         return ToolResult(str(e), error=True)
     except Exception as e:
         return ToolResult(f"Error restoring checkpoint: {e}", error=True)
+    if skipped:
+        return ToolResult(
+            f"Restored checkpoint {checkpoint_id}. Left untouched: {', '.join(skipped)}"
+        )
     return ToolResult(f"Restored checkpoint {checkpoint_id}")
 
 
