@@ -39,5 +39,7 @@
 - **Background autotune.** Drop in a GGUF, use it once, and `arc-llama serve`
   measures a faster recipe in the next idle window — no manual `tune`. Sweeps
   abort at the next cancellation check if a real request arrives.
+- **B-Line as a second engine** on Linux with a 24 GB Battlemage card, installed from
+  the Models page. See [B-Line](b-line.md).
 - **No magic with your existing stack.** It uses your `llama-server` binary;
   you're never locked into a specific build.

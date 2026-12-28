@@ -5,52 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
-## [Unreleased]
+## [1.3.2] - 2026-12-28
+
+Security fixes, and B-Line as a second engine on Linux. **Update if other devices can reach
+Arc Llama**: LAN mode, Docker, or any `server.host` other than this machine. The browser fixes
+matter on any PC. 1.3.1 and older are affected. If people you don't fully trust could reach it,
+also change the admin token after updating: remove `admin_token` from `config.toml` (or change
+`ARC_LLAMA_ADMIN_TOKEN`) and restart.
+
+### Added
+- [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech as an engine next to llama.cpp, for
+  Battlemage cards with 24 GB on Linux with Docker. The Models page offers Qwen4 35B on it: it
+  shows the size and your free space, asks, then downloads with progress and a cancel button. Or
+  use `arc-llama add qwen4-35b-a3b-24gb --engine bline`. The version is pinned and every model
+  file is verified. `docs/b-line.md` has what it needs, its limits and how to remove it.
 
 ### Security
-- Saved chats (`/v1/chats`) now need the admin token unless the request comes from the computer
-  running Arc Llama. An API key no longer opens them, and neither does a server without keys.
-  Saved agent chats hold the file contents the agent read.
-- A web page open on that computer can no longer reach saved chats by pointing its own name at
-  127.0.0.1 (DNS rebinding) or with a cross-site request.
-- PDF and Office uploads are only taken in after the admin token is checked, and files over 50 MB
-  are refused before they are read. Before, a device that could reach Arc Llama could fill the disk
-  with uploads without logging in.
-- A website open in a browser on this computer can no longer use the loaded model, through Arc Llama
-  or through the port of the model itself. If you use a web app from another address straight from
-  the browser, add that address to `ARC_LLAMA_CORS_ORIGINS`.
+- The built-in agent (`POST /v1/agent`) now always needs the admin token, like the rest of the
+  agent API. API keys are for chat and inference only.
+- Saved chats (`/v1/chats`) need the admin token too, unless the request comes from the computer
+  running Arc Llama. Saved agent chats hold the file contents the agent read.
+- Websites open in a browser on this computer can no longer use the loaded model, read saved chats
+  or get the admin token. If you use a web app from another address straight from the browser,
+  add that address to `ARC_LLAMA_CORS_ORIGINS`.
+- A damaged or unreadable `api-keys.json` no longer opens the server to remote callers, and is no
+  longer overwritten. Restore it, or delete it and create new keys.
+- Keys revoked with `arc-llama keys revoke` stay revoked when a running server stops.
+- The API key check no longer depends on request headers.
+- PDF and Office uploads are only taken in after the login is checked, up to 50 MB.
+- `arc-llama support-bundle` hides credentials everywhere in the config, not only in a few fields,
+  and leaves out a config it can't parse.
+- The agent's file search stays inside the project folder.
 
 ### Changed
+- Scripts that call `POST /v1/agent` must send `Authorization: Bearer <admin token>`, also from
+  the same machine. Scripts on other devices that use `/v1/chats` must send it too. The bundled
+  web page and the `arc-llama` commands need no change.
 - Chat on a phone or another device keeps its history in that browser. It no longer lists the chats
   saved on the server and no longer saves there. Nothing already saved is deleted. The same goes
   for Docker's published port, and for this computer's own browser under any address other than
   `127.0.0.1` or `localhost`. Chats that browser had already opened stay in it. To give a device
   you fully trust the shared history, sign it in with the admin token: `docs/security.md` has the
   steps, which start with exporting its own chats.
-- Scripts on other devices that use `/v1/chats` must send the admin token.
-
-## [1.3.2] - 2026-12-26
-
-A security release. **Update if other devices can reach Arc Llama**: LAN mode, Docker, or any
-`server.host` other than this machine. 1.3.1 and older are affected. If people you don't fully
-trust could reach it, also change the admin token after updating: remove `admin_token` from
-`config.toml` (or change `ARC_LLAMA_ADMIN_TOKEN`) and restart.
-
-### Security
-- The built-in agent (`POST /v1/agent`) now always needs the admin token, like the rest of the
-  agent API. API keys are for chat and inference only.
-- A damaged or unreadable `api-keys.json` no longer opens the server to remote callers, and is no
-  longer overwritten. Restore it, or delete it and create new keys.
-- Keys revoked with `arc-llama keys revoke` stay revoked when a running server stops.
-- The API key check no longer depends on request headers.
-- `arc-llama support-bundle` hides credentials everywhere in the config, not only in a few fields,
-  and leaves out a config it can't parse.
-- Web pages on other local ports can no longer get the admin token.
-- The agent's file search stays inside the project folder.
-
-### Changed
-- Scripts that call `POST /v1/agent` must send `Authorization: Bearer <admin token>`, also from
-  the same machine. The bundled web page and the `arc-llama` commands need no change.
+- Requests to models on this computer no longer go through a proxy set in the environment.
 
 ## [1.3.1] - 2026-12-22
 
