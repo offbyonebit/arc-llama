@@ -5,8 +5,8 @@ destructive operation in a run. It lets the user revert the agent's file
 changes if something goes wrong.
 
 Checkpoints are retained with bounded disk usage: per-run count and age
-limits evict old snapshots automatically, and an optional global size cap
-can trim the oldest checkpoints across all runs.
+limits evict old snapshots automatically, and a global size cap
+trims the oldest checkpoints across all runs.
 """
 
 from __future__ import annotations
@@ -18,14 +18,18 @@ import logging
 import os
 import shutil
 import stat
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 log = logging.getLogger("arc_llama.agent.checkpoints")
 
+# Skip individual files larger than 50 MiB (e.g., weights, disk images) and cap
+# total snapshot storage across all runs at 500 MiB (10x the per-file limit).
 DEFAULT_MAX_FILE_SIZE_MB = 50.0
 DEFAULT_MAX_TOTAL_SIZE_MB = 500.0
+_IN_PROGRESS_GRACE_SECONDS = 300.0
 
 
 @dataclass
@@ -61,6 +65,8 @@ class CheckpointStore:
         self.max_age_days = max(0.0, float(max_age_days))
         self.max_total_size_mb = max_total_size_mb
         self.max_file_size_mb = max_file_size_mb
+        self._lock = threading.Lock()
+        self._in_progress: set[tuple[str, str]] = set()
 
     @property
     def max_age_seconds(self) -> float:
@@ -80,6 +86,26 @@ class CheckpointStore:
 
     def _run_dir(self, run_id: str) -> Path:
         return self.base_dir / run_id
+
+    @staticmethod
+    def _is_checkpoint_dir(path: Path) -> bool:
+        return path.is_dir() and path.name.isascii() and path.name.isdigit()
+
+    @staticmethod
+    def _checkpoint_timestamp(cp_dir: Path, now: float) -> tuple[float, bool]:
+        """Return (created_at, is_in_progress) for a checkpoint directory."""
+        meta_path = cp_dir / "meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                return float(meta.get("created_at", 0)), False
+            except (json.JSONDecodeError, OSError, ValueError, TypeError):
+                pass
+        try:
+            mtime = cp_dir.stat().st_mtime
+        except OSError:
+            return now, True
+        return mtime, (now - mtime) < _IN_PROGRESS_GRACE_SECONDS
 
     @staticmethod
     def _copy_symlink(src: Path, dst: Path, *, is_dir: bool = False) -> bool:
@@ -129,26 +155,22 @@ class CheckpointStore:
         except OSError:
             pass
 
-    def _all_checkpoints(self) -> list[tuple[str, str, float, Path]]:
-        """Return (run_id, checkpoint_id, created_at, cp_dir) for all checkpoints."""
-        result: list[tuple[str, str, float, Path]] = []
+    def _all_checkpoints(self, now: float | None = None) -> list[tuple[str, str, float, Path, bool]]:
+        """Return (run_id, checkpoint_id, created_at, cp_dir, in_progress) for all checkpoints."""
+        ref_now = time.time() if now is None else now
+        result: list[tuple[str, str, float, Path, bool]] = []
         if not self.base_dir.exists():
             return result
         for run_dir in self.base_dir.iterdir():
             if not run_dir.is_dir():
                 continue
             for cp_dir in run_dir.iterdir():
-                if not cp_dir.is_dir():
+                if not self._is_checkpoint_dir(cp_dir):
                     continue
-                meta_path = cp_dir / "meta.json"
-                created_at: float = 0.0
-                if meta_path.is_file():
-                    try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                        created_at = float(meta.get("created_at", 0))
-                    except (json.JSONDecodeError, OSError):
-                        pass
-                result.append((run_dir.name, cp_dir.name, created_at, cp_dir))
+                created_at, in_progress = self._checkpoint_timestamp(cp_dir, ref_now)
+                if (run_dir.name, cp_dir.name) in self._in_progress:
+                    in_progress = True
+                result.append((run_dir.name, cp_dir.name, created_at, cp_dir, in_progress))
         return result
 
     def _evict_run(
@@ -159,53 +181,52 @@ class CheckpointStore:
         if not run_dir.exists():
             return
 
-        checkpoints = self._all_checkpoints_for_run(run_id)
+        checkpoints = self._all_checkpoints_for_run(run_id, now)
         if not checkpoints:
             return
 
         # Sort newest first so eviction always removes the oldest entries.
-        checkpoints.sort(key=lambda x: x[2], reverse=True)
+        checkpoints.sort(key=lambda x: x[1], reverse=True)
 
-        kept: list[tuple[str, float]] = []
-        for cp_id, created_at, _ in checkpoints:
+        kept: list[tuple[str, float, bool]] = []
+        for cp_id, created_at, _, in_progress in checkpoints:
+            protected = cp_id == protect_id or in_progress
             if (
-                cp_id != protect_id
+                not protected
                 and self.max_age_seconds
                 and (now - created_at) > self.max_age_seconds
             ):
                 self._delete_checkpoint(run_id, cp_id)
                 continue
-            kept.append((cp_id, created_at))
+            kept.append((cp_id, created_at, protected))
 
         # Enforce per-run count, removing the oldest non-protected entry first.
         while len(kept) > self.max_per_run:
             idx = next(
-                (i for i in range(len(kept) - 1, -1, -1) if kept[i][0] != protect_id),
+                (i for i in range(len(kept) - 1, -1, -1) if not kept[i][2]),
                 None,
             )
             if idx is None:
                 break
-            oldest_id, _ = kept.pop(idx)
+            oldest_id, _, _ = kept.pop(idx)
             self._delete_checkpoint(run_id, oldest_id)
 
-    def _all_checkpoints_for_run(self, run_id: str) -> list[tuple[str, float, Path]]:
-        """Return (checkpoint_id, created_at, cp_dir) for a run."""
+    def _all_checkpoints_for_run(
+        self, run_id: str, now: float | None = None
+    ) -> list[tuple[str, float, Path, bool]]:
+        """Return (checkpoint_id, created_at, cp_dir, in_progress) for a run."""
+        ref_now = time.time() if now is None else now
         run_dir = self._run_dir(run_id)
-        result: list[tuple[str, float, Path]] = []
+        result: list[tuple[str, float, Path, bool]] = []
         if not run_dir.exists():
             return result
         for cp_dir in run_dir.iterdir():
-            if not cp_dir.is_dir():
+            if not self._is_checkpoint_dir(cp_dir):
                 continue
-            meta_path = cp_dir / "meta.json"
-            created_at = 0.0
-            if meta_path.is_file():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    created_at = float(meta.get("created_at", 0))
-                except (json.JSONDecodeError, OSError):
-                    pass
-            result.append((cp_dir.name, created_at, cp_dir))
+            created_at, in_progress = self._checkpoint_timestamp(cp_dir, ref_now)
+            if (run_id, cp_dir.name) in self._in_progress:
+                in_progress = True
+            result.append((cp_dir.name, created_at, cp_dir, in_progress))
         return result
 
     def _evict_global(
@@ -213,8 +234,8 @@ class CheckpointStore:
     ) -> None:
         """Apply cross-run age eviction and the global size cap, oldest first."""
         if self.max_age_seconds:
-            for run_id, cp_id, created_at, _ in self._all_checkpoints():
-                if (run_id, cp_id) == protect:
+            for run_id, cp_id, created_at, _, in_progress in self._all_checkpoints(now):
+                if (run_id, cp_id) == protect or in_progress:
                     continue
                 if (now - created_at) > self.max_age_seconds:
                     self._delete_checkpoint(run_id, cp_id)
@@ -222,17 +243,17 @@ class CheckpointStore:
         if self.max_total_size_bytes is None:
             return
 
-        checkpoints = self._all_checkpoints()
-        total = sum(self._checkpoint_size(cp_dir) for _, _, _, cp_dir in checkpoints)
+        checkpoints = self._all_checkpoints(now)
+        total = sum(self._checkpoint_size(cp_dir) for _, _, _, cp_dir, _ in checkpoints)
         if total <= self.max_total_size_bytes:
             return
 
-        # Oldest first across all runs, never deleting the protected checkpoint.
+        # Oldest first across all runs, never deleting protected or in-progress copies.
         checkpoints.sort(key=lambda x: x[2])
-        for run_id, cp_id, _, cp_dir in checkpoints:
+        for run_id, cp_id, _, cp_dir, in_progress in checkpoints:
             if total <= self.max_total_size_bytes:
                 break
-            if (run_id, cp_id) == protect:
+            if (run_id, cp_id) == protect or in_progress:
                 continue
             size = self._checkpoint_size(cp_dir)
             self._delete_checkpoint(run_id, cp_id)
@@ -273,13 +294,16 @@ class CheckpointStore:
     def create(self, run_id: str, root: Path) -> Checkpoint:
         """Snapshot the whole project root before any changes are made."""
         root = root.resolve()
-        ts = time.time()
-        checkpoint_id = str(int(ts * 1000))
-        cp_dir = self._run_dir(run_id) / checkpoint_id
-        # Sub-millisecond checkpoints can collide; bump the id until free.
-        while cp_dir.exists():
-            checkpoint_id = str(int(checkpoint_id) + 1)
+        with self._lock:
+            ts = time.time()
+            checkpoint_id = str(int(ts * 1000))
             cp_dir = self._run_dir(run_id) / checkpoint_id
+            # Sub-millisecond or concurrent checkpoints can collide; bump until free.
+            while cp_dir.exists() or (run_id, checkpoint_id) in self._in_progress:
+                checkpoint_id = str(int(checkpoint_id) + 1)
+                cp_dir = self._run_dir(run_id) / checkpoint_id
+            key = (run_id, checkpoint_id)
+            self._in_progress.add(key)
         files_dir = cp_dir / "files"
 
         existing_files: list[str] = []
@@ -290,80 +314,85 @@ class CheckpointStore:
         max_file_bytes = self.max_file_size_bytes
 
         try:
-            files_dir.mkdir(parents=True, exist_ok=True)
-            if root.exists():
-                for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-                    current = Path(dirpath)
-                    for d in list(dirnames):
-                        sub = current / d
-                        rel = sub.relative_to(root).as_posix()
-                        if self._matches_prefix(rel, excluded_rels):
-                            dirnames.remove(d)
-                            skipped_dirs.append(rel)
-                        elif sub.is_symlink():
-                            dirnames.remove(d)
-                            existing_files.append(rel)
-                            self._copy_symlink(sub, files_dir / rel, is_dir=True)
-                        elif self._is_ignored_name(d):
-                            dirnames.remove(d)
-                            skipped_dirs.append(rel)
-                        else:
-                            existing_dirs.append(rel)
-                            (files_dir / rel).mkdir(parents=True, exist_ok=True)
-                    for f in filenames:
-                        src = current / f
-                        rel = src.relative_to(root).as_posix()
-                        existing_files.append(rel)
-                        dst = files_dir / rel
-                        if src.is_symlink():
-                            self._copy_symlink(src, dst, is_dir=False)
-                            continue
-                        st = os.lstat(src)
-                        if not stat.S_ISREG(st.st_mode):
-                            skipped_files.append(rel)
-                            log.info("Skipped non-regular file %s in checkpoint %s", rel, checkpoint_id)
-                            continue
-                        if max_file_bytes is not None and st.st_size > max_file_bytes:
-                            skipped_files.append(rel)
-                            log.info(
-                                "Skipped large file %s (%d bytes) in checkpoint %s",
-                                rel,
-                                st.st_size,
-                                checkpoint_id,
-                            )
-                            continue
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src, dst)
-
-            # Record which top-level entries were captured.
-            captured: list[str] = []
-            if files_dir.exists():
-                captured = sorted(p.name for p in files_dir.iterdir())
-
-            meta = {
-                "created_at": ts,
-                "files": captured,
-                "existing_files": sorted(existing_files),
-                "existing_dirs": sorted(existing_dirs),
-                "skipped_dirs": sorted(skipped_dirs),
-                "skipped_files": sorted(skipped_files),
-            }
-            (cp_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        except BaseException:
-            shutil.rmtree(cp_dir, ignore_errors=True)
-            run_dir = self._run_dir(run_id)
             try:
-                if run_dir.exists() and not any(run_dir.iterdir()):
-                    run_dir.rmdir()
-            except OSError:
-                pass
-            raise
+                files_dir.mkdir(parents=True, exist_ok=True)
+                if root.exists():
+                    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+                        current = Path(dirpath)
+                        for d in list(dirnames):
+                            sub = current / d
+                            rel = sub.relative_to(root).as_posix()
+                            if self._matches_prefix(rel, excluded_rels):
+                                dirnames.remove(d)
+                                skipped_dirs.append(rel)
+                            elif sub.is_symlink():
+                                dirnames.remove(d)
+                                existing_files.append(rel)
+                                self._copy_symlink(sub, files_dir / rel, is_dir=True)
+                            elif self._is_ignored_name(d):
+                                dirnames.remove(d)
+                                skipped_dirs.append(rel)
+                            else:
+                                existing_dirs.append(rel)
+                                (files_dir / rel).mkdir(parents=True, exist_ok=True)
+                        for f in filenames:
+                            src = current / f
+                            rel = src.relative_to(root).as_posix()
+                            existing_files.append(rel)
+                            dst = files_dir / rel
+                            if src.is_symlink():
+                                self._copy_symlink(src, dst, is_dir=False)
+                                continue
+                            st = os.lstat(src)
+                            if not stat.S_ISREG(st.st_mode):
+                                skipped_files.append(rel)
+                                log.info("Skipped non-regular file %s in checkpoint %s", rel, checkpoint_id)
+                                continue
+                            if max_file_bytes is not None and st.st_size > max_file_bytes:
+                                skipped_files.append(rel)
+                                log.info(
+                                    "Skipped large file %s (%d bytes) in checkpoint %s",
+                                    rel,
+                                    st.st_size,
+                                    checkpoint_id,
+                                )
+                                continue
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src, dst)
 
-        log.info("Created checkpoint %s for run %s", checkpoint_id, run_id)
+                # Record which top-level entries were captured.
+                captured: list[str] = []
+                if files_dir.exists():
+                    captured = sorted(p.name for p in files_dir.iterdir())
 
-        # Evict old checkpoints so disk usage stays bounded without dropping this copy.
-        self._evict_run(run_id, ts, protect_id=checkpoint_id)
-        self._evict_global(ts, protect=(run_id, checkpoint_id))
+                meta = {
+                    "created_at": ts,
+                    "files": captured,
+                    "existing_files": sorted(existing_files),
+                    "existing_dirs": sorted(existing_dirs),
+                    "skipped_dirs": sorted(skipped_dirs),
+                    "skipped_files": sorted(skipped_files),
+                }
+                (cp_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            except BaseException:
+                shutil.rmtree(cp_dir, ignore_errors=True)
+                run_dir = self._run_dir(run_id)
+                try:
+                    if run_dir.exists() and not any(run_dir.iterdir()):
+                        run_dir.rmdir()
+                except OSError:
+                    pass
+                raise
+
+            log.info("Created checkpoint %s for run %s", checkpoint_id, run_id)
+
+            # Evict old checkpoints so disk usage stays bounded without dropping this copy.
+            with self._lock:
+                self._evict_run(run_id, ts, protect_id=checkpoint_id)
+                self._evict_global(ts, protect=key)
+        finally:
+            with self._lock:
+                self._in_progress.discard(key)
 
         return Checkpoint(
             id=checkpoint_id,
@@ -380,7 +409,7 @@ class CheckpointStore:
             return []
 
         checkpoints: builtins.list[Checkpoint] = []
-        cp_dirs = [p for p in run_dir.iterdir() if p.is_dir() and p.name.isdigit()]
+        cp_dirs = [p for p in run_dir.iterdir() if self._is_checkpoint_dir(p)]
         for cp_dir in sorted(cp_dirs, key=lambda p: int(p.name)):
             meta_path = cp_dir / "meta.json"
             if not meta_path.is_file():
@@ -422,6 +451,12 @@ class CheckpointStore:
         excluded_rels = self._excluded_rels(root)
         protected_rels = skipped_rels | excluded_rels
         left_alone: set[str] = set()
+
+        def _same_symlink_target(src_link: Path, dst_link: Path) -> bool:
+            try:
+                return dst_link.is_symlink() and os.readlink(dst_link) == os.readlink(src_link)
+            except OSError:
+                return False
 
         dirs_to_maybe_remove: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
@@ -474,6 +509,8 @@ class CheckpointStore:
                     continue
                 if src_sub.is_symlink():
                     dirnames.remove(d)
+                    if _same_symlink_target(src_sub, dst_sub):
+                        continue
                     if dst_sub.is_dir() and not dst_sub.is_symlink():
                         log.warning(
                             "Skipping restore of symlink %s because a directory now exists there",
@@ -494,6 +531,8 @@ class CheckpointStore:
                 dst = root / rel
                 if self._matches_prefix(rel, protected_rels):
                     continue
+                if src.is_symlink() and _same_symlink_target(src, dst):
+                    continue
                 if dst.is_dir() and not dst.is_symlink():
                     log.warning("Skipping restore of %s because a directory now exists there", rel)
                     continue
@@ -510,7 +549,8 @@ class CheckpointStore:
 
     def cleanup(self) -> None:
         """Explicitly apply retention limits across all runs."""
-        now = time.time()
-        self._evict_global(now)
-        for run_id in {r for r, _, _, _ in self._all_checkpoints()}:
-            self._evict_run(run_id, now)
+        with self._lock:
+            now = time.time()
+            for run_id in {r for r, _, _, _, _ in self._all_checkpoints(now)}:
+                self._evict_run(run_id, now)
+            self._evict_global(now)

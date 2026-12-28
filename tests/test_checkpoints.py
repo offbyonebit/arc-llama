@@ -563,3 +563,28 @@ async def test_write_file_creates_checkpoint_off_main_thread(
     assert not res.error
     assert len(seen_threads) == 1
     assert seen_threads[0] is not main_thread
+
+
+def test_in_progress_checkpoint_without_meta_and_stray_dirs_survive_eviction(
+    tmp_path: Path, project: Path
+) -> None:
+    store = CheckpointStore(base_dir=tmp_path / "cp", max_total_size_mb=0.0001)
+    in_progress_dir = store.base_dir / "other-run" / "1700000000000" / "files"
+    in_progress_dir.mkdir(parents=True)
+    (in_progress_dir / "partial.txt").write_bytes(b"X" * 4096)
+
+    stray_dir = store.base_dir / "other-run" / "notes"
+    stray_dir.mkdir(parents=True)
+    (stray_dir / "readme.txt").write_text("keep", encoding="utf-8")
+
+    # Even with a tiny cap and no meta.json, neither the fresh in-progress copy nor stray dir is dropped.
+    store.cleanup()
+    assert in_progress_dir.exists()
+    assert stray_dir.exists()
+
+    cp = store.create("new-run", project)
+    assert (store.base_dir / "new-run" / cp.id).exists()
+    assert in_progress_dir.exists()
+    assert stray_dir.exists()
+    assert store.list("other-run") == []
+
