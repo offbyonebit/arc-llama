@@ -68,7 +68,11 @@ async def _native_budget(
         rt.inflight += 1
         rt.acquire_model(model.name)
         try:
-            async with httpx.AsyncClient(timeout=2.5, follow_redirects=False, trust_env=False) as client:
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(
+                timeout=2.5, follow_redirects=False, httpx_module=httpx
+            ) as client:
                 url = backend.plan.backend_url
                 props = await client.get(url + "/props")
                 props.raise_for_status()

@@ -110,7 +110,9 @@ async def run_agent(
 
     yield {"type": "status", "message": f"Starting agent for model '{model}' in {root}"}
 
-    async with httpx.AsyncClient(timeout=timeout, base_url=base_url.rstrip("/")) as client:
+    from arc_llama.http_client import async_http_client
+
+    async with async_http_client(timeout=timeout, base_url=base_url.rstrip("/")) as client:
         tool_extra = dict(extra or {})
         tool_extra["chat_store"] = chat_store
         ctx = ToolContext(

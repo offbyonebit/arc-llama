@@ -201,8 +201,11 @@ def register_performance_commands(
         """
         cfg = load_config(ctx.obj["config_path"])
         url = server_url_from(ctx, server_url)
+        from arc_llama.http_client import sync_http_client
+
         try:
-            health = httpx.get(f"{url}/health", timeout=10).json()
+            with sync_http_client(url, timeout=10, httpx_module=httpx) as client:
+                health = client.get(f"{url}/health").json()
         except (httpx.HTTPError, ValueError):
             raise click.ClickException(
                 "No arc-llama server answered. Start it with `arc-llama serve`, "
@@ -704,7 +707,11 @@ def register_performance_commands(
             outcomes: list[tuple[str, float | None, str | None]] = []
             winner: int | None = None
             changed = False
-            async with httpx.AsyncClient(base_url=url, timeout=600.0, headers=headers) as client:
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(
+                base_url=url, timeout=600.0, headers=headers, httpx_module=httpx
+            ) as client:
                 try:
                     error = await _apply_edits(client, target.name, target_only)
                     if error:

@@ -509,8 +509,10 @@ async def benchmark_model(
         {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
     )
     headers[BENCHMARK_HEADER] = "1"
+    from arc_llama.http_client import async_http_client
+
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
+        async_http_client(base_url=server_url, timeout=330.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
         # Ensure model is loaded
@@ -622,8 +624,10 @@ async def benchmark_sweep(
     headers = (
         {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
     )
+    from arc_llama.http_client import async_http_client
+
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
+        async_http_client(base_url=server_url, timeout=330.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
         for ctx in ctx_values:
@@ -758,8 +762,10 @@ async def benchmark_depths(
     depth runs one uncached prefill followed by ``gen_tokens`` forced
     tokens and reports llama-server's own prompt and decode rates.
     """
+    from arc_llama.http_client import async_http_client
+
     own = client is None
-    http = client or httpx.AsyncClient(base_url=server_url, timeout=900.0, headers=headers)
+    http = client or async_http_client(base_url=server_url, timeout=900.0, headers=headers)
     results: list[DepthResult] = []
     try:
         async with hold_model(http, model_name, enabled=bool(idle_unload_minutes)):

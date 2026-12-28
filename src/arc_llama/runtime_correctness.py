@@ -128,8 +128,12 @@ class RuntimeCorrectness:
             log.warning("Correctness check for %s on %s: %s. Model remains running; consider arc-llama runtime rollback.", model.name, build, detail)
 
     async def _check(self, model: ModelConfig, backend_url: str) -> list[str]:
+        from arc_llama.http_client import async_http_client
+
         failures = []
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False, trust_env=False) as client:
+        async with async_http_client(
+            timeout=REQUEST_TIMEOUT, follow_redirects=False, httpx_module=httpx
+        ) as client:
             for prompt, expected in PROMPTS:
                 response = await client.post(backend_url + "/v1/chat/completions", json={
                     "model": model.name, "messages": [{"role": "user", "content": prompt}],

@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import click
-import httpx
 from rich.console import Console
 
 from arc_llama.config import Config, load_config
@@ -135,8 +134,11 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         if base_url is None:
             base_url = f"http://{cfg.server.host}:{cfg.server.port}"
 
+        from arc_llama.http_client import sync_http_client
+
         try:
-            health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)
+            with sync_http_client(base_url, timeout=5.0) as client:
+                health = client.get(f"{base_url.rstrip('/')}/health")
             health.raise_for_status()
         except Exception as e:
             console.print(f"[red]Cannot reach arc-llama server at {base_url}: {e}[/red]")
@@ -258,8 +260,11 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         if base_url is None:
             base_url = f"http://{cfg.server.host}:{cfg.server.port}"
 
+        from arc_llama.http_client import sync_http_client
+
         try:
-            health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)
+            with sync_http_client(base_url, timeout=5.0) as client:
+                health = client.get(f"{base_url.rstrip('/')}/health")
             health.raise_for_status()
         except Exception as e:
             console.print(f"[red]Cannot reach arc-llama server at {base_url}: {e}[/red]")

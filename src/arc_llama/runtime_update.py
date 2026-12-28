@@ -31,8 +31,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from arc_llama.config import Config, ModelConfig
 from arc_llama.server_caps import ServerCaps, probe_server_caps
 
@@ -254,7 +252,9 @@ async def run_canary(
             tail = server.tail_log(15).strip().splitlines()
             last = tail[-1] if tail else "no log output"
             return CanaryResult(False, f"did not become healthy: {last}", model.name)
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        from arc_llama.http_client import async_http_client
+
+        async with async_http_client(timeout=60.0) as client:
             response = await client.post(
                 f"{plan.backend_url}/v1/chat/completions",
                 json={

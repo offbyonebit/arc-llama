@@ -76,7 +76,9 @@ class InteractiveAgent:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self.timeout, base_url=self.base_url)
+            from arc_llama.http_client import async_http_client
+
+            self._client = async_http_client(timeout=self.timeout, base_url=self.base_url)
         return self._client
 
     async def close(self) -> None:

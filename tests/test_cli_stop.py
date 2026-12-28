@@ -34,13 +34,24 @@ def config_file(tmp_path: Path) -> Path:
 def _capture(monkeypatch, response: _Resp | Exception) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
 
-    def fake_post(url, **kwargs):
-        calls.append({"url": url, **kwargs})
-        if isinstance(response, Exception):
-            raise response
-        return response
+    class FakeClient:
+        def __init__(self, *, timeout=None, trust_env=None):
+            assert trust_env is False
+            self._timeout = timeout
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def post(self, url, **kwargs):
+            calls.append({"url": url, "timeout": self._timeout, **kwargs})
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
     return calls
 
 
@@ -148,15 +159,25 @@ def test_list_shows_loaded_model_on_env_port(monkeypatch, tmp_path):
     monkeypatch.setenv("ARC_LLAMA_PORT", "11500")
     seen: list[str] = []
 
-    def fake_get(url, **kwargs):
-        seen.append(url)
-        return httpx.Response(
-            200,
-            json={"models": [{"name": "ornith", "loaded": True}]},
-            request=httpx.Request("GET", url),
-        )
+    class FakeClient:
+        def __init__(self, *, timeout=None, trust_env=None):
+            assert trust_env is False
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def get(self, url, **kwargs):
+            seen.append(url)
+            return httpx.Response(
+                200,
+                json={"models": [{"name": "ornith", "loaded": True}]},
+                request=httpx.Request("GET", url),
+            )
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
     result = CliRunner().invoke(cli, ["--config", str(path), "list"])
     assert result.exit_code == 0, result.output
     assert seen == ["http://127.0.0.1:11500/admin/status"]

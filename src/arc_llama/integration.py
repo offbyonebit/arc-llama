@@ -42,7 +42,9 @@ async def probe_ollama(
     to ``{"reachable": False}`` and never raise.
     """
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        from arc_llama.http_client import async_http_client
+
+        async with async_http_client(url, timeout=timeout, httpx_module=httpx) as client:
             response = await client.get(f"{url}/api/version")
             response.raise_for_status()
             data = response.json()

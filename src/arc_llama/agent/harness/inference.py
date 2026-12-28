@@ -78,7 +78,11 @@ class InferenceObserver:
                 # Respect an explicit override; older runtimes may report timing only at the end.
                 body.setdefault("timings_per_token", True)
                 raw = json.dumps(body).encode()
-            client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0), trust_env=False)
+            from arc_llama.http_client import async_http_client
+
+            client = async_http_client(
+                timeout=httpx.Timeout(None, connect=10.0), httpx_module=httpx
+            )
             try:
                 self.emit({"type": "activity", "phase": "generating"})
                 # Side calls such as title generation carry no tools; they are not the agent's prompt.

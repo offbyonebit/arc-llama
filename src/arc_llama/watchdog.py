@@ -94,7 +94,9 @@ class ServerWatchdog:
             auth_token = getattr(srv.plan, "auth_token", None)
             accept_empty = bool(getattr(srv.plan, "accept_empty_health", False))
             headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else None
-            async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(timeout=2.0) as client:
                 response = (
                     await client.get(srv.plan.health_url, headers=headers)
                     if headers

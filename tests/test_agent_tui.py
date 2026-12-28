@@ -86,17 +86,27 @@ def test_run_agent_tui_accepts_profile(monkeypatch, tmp_path: Path) -> None:
         async def run_async(self):
             pass
 
-    def fake_get(url, timeout=None):
-        class Resp:
-            def raise_for_status(self):
-                pass
+    class FakeClient:
+        def __init__(self, *, timeout=None, trust_env=None):
+            assert trust_env is True
 
-            def json(self):
-                return {"data": [{"id": "test-model"}]}
+        def __enter__(self):
+            return self
 
-        return Resp()
+        def __exit__(self, *_exc):
+            return None
 
-    monkeypatch.setattr(tui_mod.httpx, "get", fake_get)
+        def get(self, url):
+            class Resp:
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return {"data": [{"id": "test-model"}]}
+
+            return Resp()
+
+    monkeypatch.setattr("httpx.Client", FakeClient)
     monkeypatch.setattr(tui_mod, "MCPClientManager", FakeMCPManager)
     monkeypatch.setattr(tui_mod, "AgentApp", FakeApp)
     monkeypatch.setattr(tui_mod, "load_skills", lambda _dir: None)

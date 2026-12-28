@@ -69,7 +69,9 @@ class UpstreamManager:
     async def _fetch_one(self, upstream: UpstreamConfig) -> None:
         url = f"{upstream.url}/v1/models"
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(url, timeout=5.0) as client:
                 r = await client.get(url)
                 r.raise_for_status()
                 data = r.json()
@@ -125,7 +127,9 @@ class UpstreamManager:
         return had a reference to close.
         """
         target_url = f"{upstream.upstream_url}{path}"
-        client = httpx.AsyncClient(timeout=None)
+        from arc_llama.http_client import async_http_client
+
+        client = async_http_client(target_url, timeout=None)
         try:
             req = client.build_request("POST", target_url, content=body, headers=headers)
             if streaming_ok:

@@ -28,8 +28,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
-
 if TYPE_CHECKING:
     from arc_llama.config import Config, GPUConfig, ModelConfig
     from arc_llama.router import Router
@@ -563,10 +561,13 @@ class Autotuner:
             headers: dict[str, str] = {}
             if self.cfg.server.admin_token:
                 headers["Authorization"] = f"Bearer {self.cfg.server.admin_token}"
-            async with httpx.AsyncClient(
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(
                 base_url=f"http://{self.cfg.server.host}:{self.cfg.server.port}",
                 timeout=600.0,
                 headers=headers,
+                trust_env=False,
             ) as client:
                 from arc_llama.tune import _apply_edits
 
