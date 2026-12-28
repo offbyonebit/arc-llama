@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 import textwrap
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from arc_llama.cli import arcllama_main
@@ -67,3 +69,23 @@ def test_cli_imports_without_textual():
     )
     assert result.returncode == 0, f"cli import failed without textual:\n{result.stderr}"
     assert "IMPORT_OK" in result.stdout
+
+
+@pytest.mark.parametrize(("verbose", "shown"), [(False, False), (True, True)])
+def test_http_request_lines_only_show_with_verbose(monkeypatch, verbose, shown):
+    from arc_llama.cli import _setup_logging
+
+    loggers = [logging.getLogger(name) for name in ("httpx", "httpx2")]
+    before = [logger.level for logger in loggers]
+    root_level = logging.getLogger().level
+    try:
+        for logger in loggers:
+            logger.setLevel(logging.NOTSET)
+        logging.getLogger().setLevel(logging.INFO)  # basicConfig is a no-op under pytest
+        _setup_logging(verbose)
+        assert [logger.isEnabledFor(logging.INFO) for logger in loggers] == [shown, shown]
+        assert all(logger.isEnabledFor(logging.WARNING) for logger in loggers)
+    finally:
+        for logger, level in zip(loggers, before, strict=True):
+            logger.setLevel(level)
+        logging.getLogger().setLevel(root_level)

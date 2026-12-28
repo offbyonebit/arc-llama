@@ -92,6 +92,7 @@ def test_native_budget_uses_runtime_slot_and_preserves_template_inputs(budget_ap
 
 def test_budget_runtime_requests_stay_out_of_the_info_log(budget_app, caplog):
     app, calls, _ = budget_app
+    logging.getLogger("httpx").setLevel(logging.NOTSET)  # a CLI test may have quieted it
     with TestClient(app) as client:
         caplog.set_level(logging.INFO)
         client.post("/v1/chat/budget", json=_body())

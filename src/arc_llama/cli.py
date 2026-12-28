@@ -125,6 +125,11 @@ def _setup_logging(verbose: bool) -> None:
             level=level,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         )
+    if not verbose:
+        # One line per request, with signed download links hundreds of characters
+        # long. huggingface_hub 2.x logs through httpx2.
+        for name in ("httpx", "httpx2"):
+            logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def _save_or_die(cfg: Config, path: Path) -> None:
