@@ -3344,6 +3344,9 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
         want_stream = streaming_ok and bool(body.get("stream"))
         body_bytes = _local_request_body(body, target_path)
         fwd_headers = {"Content-Type": "application/json"}
+        auth_token = getattr(srv.plan, "auth_token", None)
+        if auth_token:
+            fwd_headers["Authorization"] = f"Bearer {auth_token}"
 
         async def _complete() -> None:
             """Mark the completion of request handling as router activity.

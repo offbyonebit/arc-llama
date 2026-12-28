@@ -319,6 +319,52 @@ class GPUConfig:
     """
 
 
+VALID_ENGINES: tuple[str, ...] = ("llama_cpp", "bline")
+VALID_BLINE_MODES: tuple[str, ...] = ("auto", "docker", "native", "wsl2")
+DEFAULT_BLINE_IMAGE = "ghcr.io/nxtlvlyt/b-line:latest"
+
+
+@dataclass
+class BLineConfig:
+    """Optional configuration for the B-Line inference engine backend."""
+
+    mode: str = "auto"
+    image: str = DEFAULT_BLINE_IMAGE
+    binary: str = ""
+    wsl_distro: str = ""
+
+    def __post_init__(self) -> None:
+        if self.mode not in VALID_BLINE_MODES:
+            raise ValueError(
+                f"bline.mode must be one of {', '.join(VALID_BLINE_MODES)}, got {self.mode!r}"
+            )
+        if (
+            not isinstance(self.image, str)
+            or not self.image.strip()
+            or "\0" in self.image
+            or "\n" in self.image
+            or "\r" in self.image
+            or len(self.image) > 512
+        ):
+            raise ValueError("bline.image must be a non-empty container image reference")
+        if (
+            not isinstance(self.binary, str)
+            or "\0" in self.binary
+            or "\n" in self.binary
+            or "\r" in self.binary
+            or len(self.binary) > 4096
+        ):
+            raise ValueError("bline.binary must be an executable path or an empty string")
+        if (
+            not isinstance(self.wsl_distro, str)
+            or "\0" in self.wsl_distro
+            or "\n" in self.wsl_distro
+            or "\r" in self.wsl_distro
+            or len(self.wsl_distro) > 128
+        ):
+            raise ValueError("bline.wsl_distro must be a distro name or an empty string")
+
+
 def validate_model_runtime(llama_server: Any, env: Any, oneapi_setvars: Any = "") -> None:
     """Validate explicit executable/environment settings before any mutation."""
     if not isinstance(llama_server, str) or "\0" in llama_server or len(llama_server) > 4096:
@@ -363,9 +409,25 @@ class ModelConfig:
     built against another oneAPI release); empty uses paths.oneapi_setvars."""
     idle_unload_minutes: int = 0
     """Unload after this many idle minutes; zero keeps the model resident."""
+    engine: str = "llama_cpp"
+    """Inference backend for this model: 'llama_cpp' (default) or 'bline'."""
+    drafter_path: str = ""
+    """Local path to a DBlaze speculative drafter directory (used when engine='bline')."""
+    bline_preset: str = ""
+    """Optional B-Line preset name (e.g. 'qwen4-35b-a3b-24gb')."""
 
     def __post_init__(self) -> None:
         validate_model_runtime(self.llama_server, self.env, self.oneapi_setvars)
+        if self.engine not in VALID_ENGINES:
+            raise ValueError(
+                f"model.engine must be one of {', '.join(VALID_ENGINES)}, got {self.engine!r}"
+            )
+        for field_name, value in (
+            ("drafter_path", self.drafter_path),
+            ("bline_preset", self.bline_preset),
+        ):
+            if not isinstance(value, str) or "\0" in value or len(value) > 4096:
+                raise ValueError(f"model.{field_name} must be a string without NUL characters")
         if (
             isinstance(self.idle_unload_minutes, bool)
             or not isinstance(self.idle_unload_minutes, int)
@@ -461,6 +523,7 @@ class Config:
     tune: TuneConfig = field(default_factory=TuneConfig)
     workload: WorkloadConfig = field(default_factory=WorkloadConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
+    bline: BLineConfig = field(default_factory=BLineConfig)
     gpus: list[GPUConfig] = field(default_factory=list)
     models: list[ModelConfig] = field(default_factory=list)
     upstreams: list[UpstreamConfig] = field(default_factory=list)
@@ -599,7 +662,15 @@ class Config:
             "mcp_servers": [asdict(s) for s in self.mcp_servers],
             "profiles": [asdict(p) for p in self.profiles],
         }
+        if self.bline != BLineConfig():
+            d["bline"] = asdict(self.bline)
         for model in d["models"]:
+            if model.get("engine") == "llama_cpp":
+                model.pop("engine", None)
+            if not model.get("drafter_path"):
+                model.pop("drafter_path", None)
+            if not model.get("bline_preset"):
+                model.pop("bline_preset", None)
             model.update(self.model_saved_settings.get(model["name"], {}))
         return _restore_unknown_keys(_strip_none(d), self.unknown_keys)
 
@@ -808,7 +879,7 @@ def _restore_unknown_keys(d: dict[str, Any], kept: dict[str, Any]) -> dict[str, 
     """Merge preserved unknown keys into a TOML dict; current values always win."""
     for k, v in kept.get("top", {}).items():
         d.setdefault(k, v)
-    for section in ("server", "paths", "tune", "workload", "agent"):
+    for section in ("server", "paths", "tune", "workload", "agent", "bline"):
         for k, v in kept.get(section, {}).items():
             d.setdefault(section, {}).setdefault(k, v)
     for section, key in _ENTRY_KEYS.items():
@@ -827,6 +898,7 @@ _SECTION_CLASSES.update(
     tune=TuneConfig,
     workload=WorkloadConfig,
     agent=AgentConfig,
+    bline=BLineConfig,
     gpus=GPUConfig,
     models=ModelConfig,
     upstreams=UpstreamConfig,
@@ -930,6 +1002,8 @@ def validate_config(raw: dict[str, Any]) -> None:
         raise ValueError("config 'tune' must be a table")
     if not isinstance(raw.get("workload", {}), dict):
         raise ValueError("config 'workload' must be a table")
+    if not isinstance(raw.get("bline", {}), dict):
+        raise ValueError("config 'bline' must be a table")
 
 
 def _resolve_admin_token(cfg: Config, path: Path, *, persist: bool) -> None:
@@ -1033,6 +1107,7 @@ def load_config(path: Path | None = None) -> Config:
         tune=TuneConfig(**_filter_fields(TuneConfig, top.get("tune", {}))),
         workload=WorkloadConfig(**_filter_fields(WorkloadConfig, top.get("workload", {}))),
         agent=AgentConfig(**_filter_fields(AgentConfig, top.get("agent", {}))),
+        bline=BLineConfig(**_filter_fields(BLineConfig, top.get("bline", {}))),
         gpus=[GPUConfig(**_filter_fields(GPUConfig, g)) for g in top.get("gpus", [])],
         models=[ModelConfig(**_filter_fields(ModelConfig, m)) for m in top.get("models", [])],
         upstreams=[

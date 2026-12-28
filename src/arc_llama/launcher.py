@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,7 @@ from arc_llama.binary import (
     pick_intel_by_memory,
     resolve_vulkan_index,
 )
+from arc_llama.bline_runtime import build_bline_launch_plan, redact_secret_argv
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import has_mtp_heads, trained_context_length
@@ -293,6 +294,15 @@ class LaunchPlan:
     resident_lock_path: Path | None = None
     gpu_pci_slot: str | None = None
     gpu_name: str = ""
+    # Optional internal bearer token forwarded by the router (e.g. B-Line).
+    auth_token: str | None = None
+    # Optional graceful stop command run before signalling the launcher subprocess
+    # (used by Docker-backed runtimes such as B-Line so the container exits cleanly).
+    stop_argv: list[str] | None = None
+    # True for backends like xenithium-server whose /health returns HTTP 200 with an empty body.
+    accept_empty_health: bool = False
+    # Ephemeral files (e.g. mode-0600 internal API key files) removed when the server stops.
+    cleanup_paths: list[Path] = field(default_factory=list)
 
 
 # Environment variables that only make sense for the SYCL backend; they can
@@ -599,6 +609,8 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
 def build_plan(
     cfg: Config, model: ModelConfig, gpu: GPUConfig, host: str = "127.0.0.1"
 ) -> LaunchPlan:
+    if model.engine == "bline":
+        return build_bline_launch_plan(cfg, model, gpu, host=host)
     arch = Arch(gpu.arch) if gpu.arch else Arch.UNKNOWN
     backend = model_backend(cfg, model, gpu)
     split_gpus = resolve_split_gpus(cfg, model)
@@ -888,7 +900,7 @@ class LlamaServer:
                     f"llama-server lock ({lock_path})",
                 ) from exc
             self._resident_lock = lock_file
-        log.info("[%s] starting: %s", self.name, " ".join(self.plan.argv))
+        log.info("[%s] starting: %s", self.name, " ".join(redact_secret_argv(self.plan.argv)))
         popen_kwargs: dict[str, Any] = {}
         if _IS_WINDOWS:
             # Its own hidden console: no window to close by mistake, and stop
@@ -917,6 +929,11 @@ class LlamaServer:
                 except Exception:
                     pass
             self._log_path = None
+            for cleanup_path in self.plan.cleanup_paths:
+                try:
+                    cleanup_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             self._release_resident_lock()
             raise
         self._log_file = log_file
@@ -997,14 +1014,29 @@ class LlamaServer:
         last_progress = time.time()
         progress_interval = 15.0  # log every 15 s so the terminal isn't silent
         hinted = False
+        health_headers = (
+            {"Authorization": f"Bearer {self.plan.auth_token}"}
+            if self.plan.auth_token
+            else None
+        )
         async with httpx.AsyncClient(timeout=2.0) as client:
             while time.time() < deadline:
                 if not self.is_running:
                     log.warning("[%s] process exited before becoming healthy", self.name)
                     return False
                 try:
-                    r = await client.get(self.plan.health_url)
-                    if r.status_code == 200 and r.json().get("status") == "ok":
+                    r = (
+                        await client.get(self.plan.health_url, headers=health_headers)
+                        if health_headers
+                        else await client.get(self.plan.health_url)
+                    )
+                    is_ok = False
+                    if r.status_code == 200:
+                        if self.plan.accept_empty_health and not r.content.strip():
+                            is_ok = True
+                        else:
+                            is_ok = r.json().get("status") == "ok"
+                    if is_ok:
                         elapsed = time.time() - self.started_at if self.started_at else 0
                         log.info("[%s] ready after %.1fs", self.name, elapsed)
                         self.ready = True
@@ -1092,6 +1124,23 @@ class LlamaServer:
         proc = self.process
         assert proc is not None
         log.info("[%s] stopping pid=%s", self.name, proc.pid)
+        if self.plan.stop_argv:
+            try:
+                stop_kwargs: dict[str, Any] = {
+                    "capture_output": True,
+                    "timeout": max(5.0, drain_seconds),
+                }
+                if _IS_WINDOWS:
+                    stop_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(self.plan.stop_argv, **stop_kwargs)
+            except (subprocess.TimeoutExpired, OSError):
+                log.warning("[%s] stop command failed; falling back to signal", self.name)
+            try:
+                proc.wait(timeout=min(drain_seconds, 5.0))
+                self._finish_stop()
+                return
+            except subprocess.TimeoutExpired:
+                pass
         if _IS_WINDOWS:
             # proc.terminate()/kill() both just call TerminateProcess on Windows
             # and skip llama-server's own shutdown. Ctrl+C runs it; taskkill /T
@@ -1156,6 +1205,11 @@ class LlamaServer:
             except Exception:
                 pass
             self._log_file = None
+        for cleanup_path in self.plan.cleanup_paths:
+            try:
+                cleanup_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._release_resident_lock()
 
     async def astop(self, drain_seconds: float | None = None) -> None:
