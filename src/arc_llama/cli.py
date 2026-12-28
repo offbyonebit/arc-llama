@@ -66,6 +66,7 @@ from arc_llama.models import (
     add_local_model,
     download_from_hf,
     parse_hf_spec,
+    short_name_from_path,
 )
 from arc_llama.platform_checks import (
     mesa_upgrade_steps,
@@ -801,7 +802,7 @@ def _prepare_run_model(
 
     if local.exists():
         path = local.resolve()
-        derived_name = name or _slugify_for_name(path.parent.name, path.name)
+        derived_name = name or short_name_from_path(path, {m.name for m in cfg.models})
     elif "/" in source:
         try:
             spec = parse_hf_spec(source)

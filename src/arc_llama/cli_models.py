@@ -562,7 +562,13 @@ def register_model_commands(
             if not path.exists():
                 console.print(f"[red]File not found: {path}[/red]")
                 sys.exit(1)
-            derived_name = name or _slugify_for_name(path.parent.name, path.name)
+            from arc_llama.models import short_name_from_path
+
+            already = next((m for m in cfg.models if Path(m.path).expanduser().resolve() == path), None)
+            if already is not None and name is None:
+                console.print(f"[red]{path.name} is already registered as {already.name}.[/red]")
+                sys.exit(1)
+            derived_name = name or short_name_from_path(path, {m.name for m in cfg.models})
 
         # Recipe overrides
         overrides: dict = {}

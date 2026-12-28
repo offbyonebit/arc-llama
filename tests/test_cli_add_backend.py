@@ -115,3 +115,33 @@ def test_add_tells_a_running_server_to_load_the_new_model(add_setup, monkeypatch
     assert result.exit_code == 0, result.output
     assert calls == [(f"http://127.0.0.1:{add_setup.cfg.server.port}/admin/models/reload",
                       {"Authorization": "Bearer fixture-admin-token"})]
+
+
+def test_add_names_models_after_the_file_not_the_folder(add_setup, tmp_path):
+    folder = tmp_path / "Downloads"
+    folder.mkdir()
+    for stem in ("Mistral-7B-Q4_K_M", "Llama-3.1-8B-Q4_K_M"):
+        (folder / f"{stem}.gguf").write_bytes(b"controlled model metadata fixture")
+        result = CliRunner().invoke(
+            cli, ["-c", str(add_setup.path), "add", str(folder / f"{stem}.gguf")]
+        )
+        assert result.exit_code == 0, result.output
+    names = [m.name for m in load_config(add_setup.path).models]
+    assert names == ["old", "mistral-7b-q4_k_m", "llama-3.1-8b-q4_k_m"]
+
+
+def test_add_same_file_twice_is_refused_and_same_named_files_both_fit(add_setup, tmp_path):
+    def add(*args):
+        return CliRunner().invoke(cli, ["-c", str(add_setup.path), "add", *args])
+
+    for folder in ("qwen3-8b", "gemma-4"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "model.gguf").write_bytes(b"controlled model metadata fixture")
+    first, second = (str(tmp_path / f / "model.gguf") for f in ("qwen3-8b", "gemma-4"))
+    assert add(first).exit_code == 0
+    again = add(first)
+    assert again.exit_code == 1 and "already registered as model" in " ".join(again.output.split())
+    assert add(second).exit_code == 0
+    assert add(first, "--name", "long-context").exit_code == 0
+    names = [m.name for m in load_config(add_setup.path).models]
+    assert names == ["old", "model", "model-2", "long-context"]
