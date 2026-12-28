@@ -26,7 +26,7 @@ from arc_llama.runtime import RuntimeAsset
 from arc_llama.server import create_app
 
 SLOT = "0000:03:00.0"
-ENTRY = bline.BLINE_MODELS[0]
+ENTRY, GLIMMER = bline.BLINE_MODELS
 HEADERS = {"Authorization": "Bearer secret"}
 CONTENT = {"model": {"config.json": b"{}", "runtime/a.safetensors": b"a" * 5000}, "drafter": {"d.safetensors": b"d" * 900}}
 NODE = shutil.which("node")
@@ -123,16 +123,29 @@ def test_what_we_offer_exists_in_the_bline_version_we_run() -> None:
     theirs = json.loads((Path(__file__).parent / "fixtures" / f"bline-{bline.BLINE_VERSION}.json").read_text())
     assert re.fullmatch(r"ghcr\.io/nxtlvlyt/b-line@sha256:[0-9a-f]{64}", bline.BLINE_IMAGE)
     for entry in bline.BLINE_MODELS:
-        # The preset only counts when its own XEN_MODEL is the folder we mount.
-        assert theirs["presets"][entry.preset] == f"~/models/{entry.folder}"
         [listed] = [m for m in theirs["models"] if m["repo"] == entry.parts["model"].repo]
-        assert listed["local_dir_name"] == entry.folder
-        assert listed["drafter_repo"] == entry.parts["drafter"].repo
         assert 1 in listed["cards_supported"]
+        if entry.settings:
+            # B-Line has no preset for it, and says nothing about a setting it doesn't know.
+            assert entry.preset not in theirs["presets"]
+            assert {*entry.settings, *entry.settings_32gb} <= set(theirs["settings"])
+        else:
+            # The preset only counts when its own XEN_MODEL is the folder we mount.
+            assert theirs["presets"][entry.preset] == f"~/models/{entry.folder}"
+            assert listed["local_dir_name"] == entry.folder
+            assert listed["drafter_repo"] == entry.parts["drafter"].repo
         for files in entry.parts.values():
             assert re.fullmatch(r"[0-9a-f]{40}", files.revision)
             assert files.files and all(re.fullmatch(r"[0-9a-f]{64}", f.digest or "") and f.size > 0 for f in files.files)
             assert all(f"/{files.revision}/" in f.url and ".." not in f.name for f in files.files)
+            assert len({f.name for f in files.files}) == len(files.files)
+
+
+def test_glimmers_two_folders_become_one() -> None:
+    files = {f.name: f.url.split("/resolve/")[1].split("/", 1)[1] for f in GLIMMER.parts["model"].files}
+    assert files["config.json"] == "W4-g32/config.json"
+    assert files["qat/layer-000.bin"] == "QAT-g256/qat/layer-000.bin"  # B-Line looks for qat/ next to the model
+    assert len(files) == 117 and GLIMMER.parts["model"].size == 30_499_197_035
 
 
 @pytest.mark.parametrize(("change", "says"), [
@@ -162,6 +175,9 @@ def test_the_plan_names_the_maker_the_size_and_a_full_disk(
 def test_a_small_pc_and_a_taken_name_are_refused(hub: Hub, cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bline, "_host_ram_gib", lambda: 15.0)
     assert "32 GB" in bline.install_plan(cfg, ENTRY)["problem"]
+    assert bline.install_plan(cfg, GLIMMER)["problem"] == ""
+    monkeypatch.setattr(bline, "_host_ram_gib", lambda: 8.0)
+    assert "16 GB" in bline.install_plan(cfg, GLIMMER)["problem"]
     monkeypatch.setattr(bline, "_host_ram_gib", lambda: 62.0)
     cfg.models.append(ModelConfig(name=ENTRY.id, path="/m.gguf", port=18080, gpu_pci_slot=SLOT))
     assert "already have" in bline.install_plan(cfg, ENTRY)["problem"]
@@ -253,7 +269,7 @@ def test_the_catalog_starts_no_program_and_windows_sees_no_offer(
         monkeypatch.setattr(subprocess, "Popen", refuse)
         reply = client.get("/api/bline/catalog").json()
     assert reply["available"] == (platform == "linux")
-    assert [m["id"] for m in reply["models"]] == ([ENTRY.id] if platform == "linux" else [])
+    assert [m["id"] for m in reply["models"]] == ([ENTRY.id, GLIMMER.id] if platform == "linux" else [])
 
 
 def test_install_asks_first_shows_progress_and_adds_the_model(hub: Hub, cfg: Config, tmp_path: Path) -> None:
@@ -276,6 +292,26 @@ def test_install_asks_first_shows_progress_and_adds_the_model(hub: Hub, cfg: Con
     saved = load_config(tmp_path / "config.toml")
     assert saved.bline.image == bline.BLINE_IMAGE
     assert [(m.name, m.engine, m.bline_preset) for m in saved.models] == [(ENTRY.id, "bline", ENTRY.preset)]
+
+
+def test_the_second_model_installs_next_to_the_first(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    with _client(cfg, tmp_path) as client:
+        for entry in (ENTRY, GLIMMER):
+            body = {"model": entry.id, "image": bline.BLINE_IMAGE}
+            assert client.post("/admin/bline/install", json=body, headers=HEADERS).status_code == 200
+            assert _wait(client, "done")["model"] == entry.id
+        assert [m["added"] for m in client.get("/api/bline/catalog").json()["models"]] == [True, True]
+        assert [m.name for m in cfg.models] == [ENTRY.id, GLIMMER.id]
+        if sys.platform == "linux":  # nowhere else does it run B-Line
+            assert all(client.app.state.router.resolve(m.name) for m in cfg.models)
+        gone = client.request("DELETE", f"/admin/library/models/{ENTRY.id}?delete_files=true", headers=HEADERS)
+        assert gone.status_code == 200, gone.text
+        assert [m["added"] for m in client.get("/api/bline/catalog").json()["models"]] == [False, True]
+    assert [call for call in hub.docker if call[0] == "pull"] == [("pull", bline.BLINE_IMAGE)]
+    root = tmp_path / "models" / "bline"
+    assert not (root / ENTRY.id).exists()
+    assert (root / GLIMMER.id / GLIMMER.folder / "config.json").exists()
+    assert [m.bline_preset for m in load_config(tmp_path / "config.toml").models] == [GLIMMER.preset]
 
 
 def test_cancel_keeps_finished_files_and_adds_nothing(hub: Hub, cfg: Config, tmp_path: Path) -> None:
@@ -324,6 +360,22 @@ def test_add_asks_before_it_downloads(hub: Hub, cfg: Config, tmp_path: Path) -> 
     assert load_config(tmp_path / "config.toml").models[0].engine == "bline"
     twice = _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", "--yes")
     assert twice.exit_code == 1 and "already have" in twice.output
+
+
+def test_add_tells_from_a_folder_which_model_it_holds(
+    hub: Hub, cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = bline.BLineFiles("maker/other", "abc", (RuntimeAsset("config.json", "https://x", 99, "abc", "0" * 64),))
+    monkeypatch.setattr(bline, "_load_file_list", lambda name: (
+        {part: _files(part) for part in CONTENT} if name == GLIMMER.file_list else {"model": other, "drafter": other}))
+    for part, files in CONTENT.items():
+        for name, data in files.items():
+            (tmp_path / part / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / part / name).write_bytes(data)
+    done = _cli(tmp_path, "add", str(tmp_path / "model"), "--drafter", str(tmp_path / "drafter"), "--engine", "bline", "--yes")
+    assert done.exit_code == 0, done.output
+    assert hub.asked == []
+    assert [m.bline_preset for m in load_config(tmp_path / "config.toml").models] == [GLIMMER.preset]
 
 
 def test_changes_made_during_the_download_are_kept(hub: Hub, cfg: Config, tmp_path: Path) -> None:

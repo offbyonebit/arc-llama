@@ -60,7 +60,7 @@ Release notes for every version are in the [changelog](https://github.com/offbyo
 - **Background autotune** measures a faster recipe in the next idle window and
   steps aside when a real request arrives.
 - **B-Line for Battlemage (Linux).** One click adds [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, an
-  engine made for these cards, with Qwen4 35B on a 24 GB card. See [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md).
+  engine made for these cards, with Qwen4 35B or Muse Glimmer 1.5 30B on a 24 GB card. See [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md).
 - **No lock-in.** It uses your `llama-server` binary, and plugins add routes
   without touching the inference core.
 

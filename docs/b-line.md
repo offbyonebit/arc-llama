@@ -8,14 +8,18 @@ stays the engine for everything else.
 
 - Linux with [Docker](https://docs.docker.com/engine/install/) that your user can run without `sudo`
 - A Battlemage card with 24 GB, like the Arc Pro B60
-- 32 GB of memory. Below 56 GB, B-Line's settings for less memory are used
-- About 52 GB of free disk space: the model is about 45 GB, B-Line itself 1 GB to download and more once unpacked
+- Enough memory and free disk space for the model you pick. B-Line itself is a 1 GB download, once for both
+
+| Model | Name for `add` | Memory | Free disk space |
+|---|---|---|---|
+| Qwen4 35B A3B | `qwen4-35b-a3b-24gb` | 32 GB. Below 56 GB, B-Line's settings for less memory are used | about 52 GB |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b-24gb` | 16 GB | about 43 GB |
 
 The page only offers B-Line on Linux with an Intel card. It isn't available on Windows.
 
 ## Install
 
-On the Discover page, press **Install** under **Qwen4 35B A3B (B-Line)**. It shows the size and your free space before anything is
+On the Discover page, press **Install** under the model you want. It shows the size and your free space before anything is
 downloaded. You can cancel, and installing again goes on from what's already there. Or in a terminal:
 
 ```bash
@@ -23,11 +27,24 @@ arc-llama add qwen4-35b-a3b-24gb --engine bline --dry-run   # only show what it 
 arc-llama add qwen4-35b-a3b-24gb --engine bline
 ```
 
-If you have the same model files already, give their folder in place of the name, and `--drafter FOLDER` for the
+If you have one of these models already, give their folder in place of the name, and `--drafter FOLDER` for the
 helper model. They are checked, not copied.
 
 After that it's a normal model: load, stop, chat and use it through the API like any other. Switching between it and a
 llama.cpp model works as usual.
+
+## The models
+
+Both are the maker's own versions of open models, with a small helper model that guesses ahead. That is where most of
+the speed comes from.
+
+- **Qwen4 35B A3B** runs with B-Line's own preset.
+- **Muse Glimmer 1.5 30B** is by Meta (Apache-2.0, with a
+  [usage policy](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-30B-B-Line/blob/main/USAGE_POLICY.md)). B-Line has
+  no preset for it, so Arc Llama brings the settings. On one Arc Pro B60 it wrote code at 109 tokens a second and an
+  essay at 65. The same model in llama.cpp did 25.5 and 25.6 (one answer of 512 tokens each, temperature 0).
+  It always thinks before it answers: with thinking switched off it thinks as little as it can. It answers one request
+  at a time, and others wait.
 
 ## What it does on your PC
 
@@ -39,7 +56,7 @@ llama.cpp model works as usual.
 
 ## Limits
 
-- One model for now: Qwen4 35B A3B, text only, 128K context. No pictures, embeddings or reranking.
+- Two models for now, text only, 128K context. No pictures, embeddings or reranking.
 - Tuning, recipes and `model-runtime` are for llama.cpp models. B-Line sets itself up.
 - A tool or answer format that only refers back to itself is refused.
 - With several cards, B-Line uses the one the model is assigned to. That hasn't been tried on a PC with two Intel cards.

@@ -1274,7 +1274,7 @@ def serve(
                 f"guided setup, drop a GGUF in {cfg.paths.models_dir}, or run "
                 "`arc-llama add`.[/yellow]"
             )
-    if not guided and any(not m.llama_server for m in cfg.models):
+    if not guided and any(m.engine == "llama_cpp" and not m.llama_server for m in cfg.models):
         from arc_llama.onboarding import runtime_path
 
         if runtime_path(cfg) is None:

@@ -20,8 +20,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -54,7 +54,6 @@ BLINE_IMAGE_BYTES = 1_069_546_346
 NO_TUNING = "B-Line sets itself up, so there's nothing to tune."
 
 _LOW_RAM_BELOW_GIB = 56.0  # B-Line says 40; launcher.py also wants 12 GiB kept free while a model loads
-_MIN_RAM_GIB = 28.0  # a 32 GB PC reports a little less
 _SPARE_DISK_BYTES = 5 * 1024**3
 _SCHEMA_STEPS = 100_000  # a hundred large tools need about a third of this
 
@@ -83,10 +82,15 @@ class BLineModel:
     needs: str
     min_vram_mb: int
     preset: str
+    """B-Line's own preset. With ``settings`` it has none for this model, and this is only our name for them."""
     folder: str
     """The folder name B-Line's preset expects under ~/models."""
     notes: str
     file_list: str
+    ram_gb: int = 32
+    settings: Mapping[str, str] = field(default_factory=dict)
+    settings_32gb: Mapping[str, str] = field(default_factory=dict)
+    """What a card with 32 GB does differently."""
 
     @property
     def parts(self) -> dict[str, BLineFiles]:
@@ -104,6 +108,30 @@ BLINE_MODELS: tuple[BLineModel, ...] = (
         notes="128K context, text only.",
         file_list="bline-qwen4-35b-a3b.json",
     ),
+    BLineModel(
+        id="muse-glimmer-1.5-30b-24gb",
+        display_name="Muse Glimmer 1.5 30B (B-Line)",
+        needs="A Battlemage card with 24 GB, like the Arc Pro B60",
+        min_vram_mb=22528,
+        preset="muse-glimmer-1.5-30b-24gb",
+        folder="muse-glimmer-1.5-30b-w4",
+        notes="128K context, text only. It always thinks before it answers.",
+        file_list="bline-muse-glimmer-1.5-30b.json",
+        ram_gb=16,
+        settings={
+            "XEN_Q38_TP": "1",  # one card; named after another model, but B-Line reads it here too
+            "XEN_SLOTS": "1",
+            "XEN_CONTEXT": "131072",
+            "XEN_KV": "int4",
+            "XEN_PREFIX_CACHE_GIB": "3",
+            "XEN_DRAFT_VOCAB": "0",
+            "XEN_DRAFTER_CUT": "0",
+            "XEN_DRAFTER_WIDE": "15",
+            "XEN_DRAFTER_TREE_WIDE": "15",  # measured on a B60: 109 tokens a second on code, 95 with 23
+            "XEN_DFLASH_TREE_TEMP": "1.4",
+        },
+        settings_32gb={"XEN_DRAFTER_TREE_WIDE": "23"},  # the maker's own pick for a B70
+    ),
 )
 
 
@@ -116,7 +144,8 @@ def _load_file_list(name: str) -> dict[str, BLineFiles]:
             revision=raw[part]["revision"],
             files=tuple(
                 RuntimeAsset(
-                    name=file,
+                    # Two folders of one repo can belong together as one model.
+                    name=file.split("/", 1)[1] if raw[part].get("drop_top_folder") else file,
                     url=f"https://huggingface.co/{raw[part]['repo']}/resolve/{raw[part]['revision']}/{file}",
                     size=size,
                     tag=raw[part]["revision"],
@@ -134,6 +163,11 @@ def bline_model(model_id: str) -> BLineModel:
         if entry.id == model_id:
             return entry
     raise BLineError(f"Unknown B-Line model {model_id!r}. Available: {', '.join(m.id for m in BLINE_MODELS)}.")
+
+
+def model_in(folder: Path) -> BLineModel:
+    """The model whose files ``folder`` holds most of. The install still checks every one."""
+    return max(BLINE_MODELS, key=lambda m: sum(_right_size(folder / f.name, f.size) for f in m.parts["model"].files))
 
 
 def bline_available() -> bool:
@@ -315,8 +349,8 @@ def install_plan(
     existing = next((m for m in cfg.models if m.name == name), None)
     problem = "" if bline_available() else "B-Line only runs on Linux with an Intel card."
     problem = problem or unfit_reason(entry, gpu or pick_gpu(cfg, entry))
-    if not problem and (_host_ram_gib() or 32) < _MIN_RAM_GIB:
-        problem = "B-Line keeps part of this model in normal memory, so it needs a PC with 32 GB."
+    if not problem and (_host_ram_gib() or entry.ram_gb) < entry.ram_gb * 0.875:  # a 32 GB PC reports a little less
+        problem = f"This model needs a PC with {entry.ram_gb} GB of normal memory."
     if not problem and existing is not None and existing.engine != "bline":
         problem = f"You already have another model named {name}. Rename or remove it first."
     have_image = False
@@ -600,7 +634,7 @@ def build_bline_launch_plan(cfg: Config, model: ModelConfig, gpu: GPUConfig, *, 
         "XEN_HOST": "0.0.0.0",  # inside the container; the port is published on this PC only
         "XEN_PORT": str(model.port),
         "XEN_SERVED_NAME": model.name,
-        "XEN_MODEL_ENV": entry.preset,
+        "XEN_MODEL_ENV": "" if entry.settings else entry.preset,
         "XEN_MODEL": model_dir,
         "XEN_DRAFTER_MODEL": "/models/drafter",
         # Pictures, links and video stay off, whatever a later B-Line defaults to.
@@ -610,11 +644,11 @@ def build_bline_launch_plan(cfg: Config, model: ModelConfig, gpu: GPUConfig, *, 
         # B-Line counts the cards itself, before SYCL's own filter applies.
         "ZE_AFFINITY_MASK": str(gpu.sycl_index),
     }
+    defaults = {**entry.settings, **(entry.settings_32gb if (gpu.vram_mb or 0) >= 30_000 else {})}
     ram = _host_ram_gib()
     if ram is not None and ram < _LOW_RAM_BELOW_GIB:
-        # Their advice for PCs with less memory. The model's own env still wins.
-        settings |= {k: v for k, v in {"XEN_PLE_RESIDENT": "0", "XEN_PREFIX_CACHE_GIB": "3"}.items()
-                     if k not in model.env}
+        defaults |= {"XEN_PLE_RESIDENT": "0", "XEN_PREFIX_CACHE_GIB": "3"}  # their advice for PCs with less memory
+    settings |= {k: v for k, v in defaults.items() if k not in model.env}  # the model's own env still wins
     argv = [
         docker, "run", "--rm", "--init", "--pull=never", "--name", container,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--ulimit", "memlock=-1",

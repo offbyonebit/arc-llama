@@ -348,13 +348,14 @@ async def test_broken_symlink_allows_edit_and_restore(store: CheckpointStore, tm
 
     copied = store.base_dir / "run-sym" / res.checkpoint_id / "files" / "dangling"
     assert copied.is_symlink()
-    assert os.readlink(copied) == str(tmp_path / "missing-target")
+    # Windows puts \\?\ in front of a full path; it's the same place.
+    assert os.readlink(copied).removeprefix("\\\\?\\") == str(tmp_path / "missing-target")
 
     broken.unlink()
     store.restore("run-sym", res.checkpoint_id, root)
     assert (root / "app.py").read_text(encoding="utf-8") == "v1\n"
     assert broken.is_symlink()
-    assert os.readlink(broken) == str(tmp_path / "missing-target")
+    assert os.readlink(broken).removeprefix("\\\\?\\") == str(tmp_path / "missing-target")
 
 
 def test_directory_symlink_copied_without_recursing_and_restored(
@@ -374,13 +375,13 @@ def test_directory_symlink_copied_without_recursing_and_restored(
     cp = store.create("run-dirsym", root)
     copied = store.base_dir / "run-dirsym" / cp.id / "files" / "linked_dir"
     assert copied.is_symlink()
-    assert os.readlink(copied) == str(outside)
+    assert os.readlink(copied).removeprefix("\\\\?\\") == str(outside)
     assert CheckpointStore._checkpoint_size(store.base_dir / "run-dirsym" / cp.id) < 4096
 
     link.unlink()
     store.restore("run-dirsym", cp.id, root)
     assert link.is_symlink()
-    assert os.readlink(link) == str(outside)
+    assert os.readlink(link).removeprefix("\\\\?\\") == str(outside)
 
 
 def test_old_checkpoint_from_other_run_evicted_on_create_and_cleanup(
