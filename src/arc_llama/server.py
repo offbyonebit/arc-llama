@@ -1327,7 +1327,8 @@ def create_app(
 
             try:
                 if tracker is not None:
-                    await asyncio.to_thread(tracker.begin)
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.to_thread(tracker.begin)
                     tracker_begun = True
                 if harness == "opencode":
                     local_model = cfg.find_model(model)
@@ -1723,7 +1724,7 @@ def create_app(
         if tracker is None:
             finishing: asyncio.Event | None = request.app.state.work_finishing.get(run_id)
             if finishing is not None:
-                with suppress(TimeoutError):
+                with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(finishing.wait(), timeout=15.0)
                 tracker = request.app.state.work_runs.get(run_id)
         if tracker is None:

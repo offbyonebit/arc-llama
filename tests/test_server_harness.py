@@ -451,6 +451,77 @@ def test_agent_changes_route_auth_and_empty_run(tmp_path, monkeypatch):
         assert client.get(f"/v1/agent/{run_id}/changes", headers=auth).status_code == 404
 
 
+async def test_disconnect_during_tracker_begin_waits_before_discard(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    from arc_llama.agent.changes import ChangeTracker
+
+    monkeypatch.setenv("ARC_LLAMA_EXPERIMENTAL_AGENT", "1")
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "keep.txt").write_text("original\n")
+
+    begin_started = threading.Event()
+    begin_order: list[str] = []
+    orig_begin = ChangeTracker.begin
+    orig_discard = ChangeTracker.discard
+
+    def slow_begin(self):
+        import time
+
+        begin_started.set()
+        time.sleep(0.08)
+        orig_begin(self)
+        begin_order.append("begin_done")
+
+    def tracked_discard(self):
+        begin_order.append("discard")
+        orig_discard(self)
+
+    monkeypatch.setattr(ChangeTracker, "begin", slow_begin)
+    monkeypatch.setattr(ChangeTracker, "discard", tracked_discard)
+
+    async def fake_run(**kwargs):
+        yield {"type": "done"}
+
+    monkeypatch.setattr(server_mod, "run_opencode", fake_run)
+    app = _app(tmp_path, monkeypatch)
+    body = json.dumps({**BODY, "root": str(project), "track_changes": True}).encode("utf-8")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/agent",
+        "raw_path": b"/v1/agent",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "app": app,
+    }
+    sent_body = False
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        while not begin_started.is_set():
+            await asyncio.sleep(0.005)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    async with app.router.lifespan_context(app):
+        await app.state.ready.wait()
+        await app(scope, receive, send)
+        assert begin_order == ["begin_done", "discard"]
+        assert not app.state.work_finishing
+        assert not app.state.work_runs
+
+
 def test_missing_project_folder_is_a_clear_400_before_anything_starts(tmp_path, monkeypatch):
     monkeypatch.setenv("ARC_LLAMA_EXPERIMENTAL_AGENT", "1")
     with TestClient(_app(tmp_path, monkeypatch)) as client:
