@@ -16,12 +16,13 @@ import logging
 import os
 import re
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from arc_llama.config import (
     Config,
+    GPUConfig,
     ModelConfig,
 )
 from arc_llama.gguf_meta import (
@@ -127,6 +128,32 @@ def _short_name_from(repo: str, file: str | None) -> str:
         if m:
             base = f"{base}-{m.group(1).lower()}"
     return base or "model"
+
+
+def _fit_new_recipe(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> None:
+    """Lower a new model's ctx until the load guard accepts it.
+
+    `suggest_ctx` sees only the weights. The guard also counts the vision
+    projector, a draft model and SYCL staging, so ask it instead of guessing.
+    When the projector leaves no room even at the smallest context, keep it
+    in system RAM.
+    """
+    from arc_llama.router import guard_capacity_mb, largest_fitting_ctx
+
+    recipe = model.recipe
+    budget_mb = guard_capacity_mb(cfg, model, gpu) or 8192
+    ctx = largest_fitting_ctx(cfg, model, gpu, budget_mb)
+    if ctx is None and recipe.get("mmproj") and "mmproj_offload" not in recipe:
+        in_ram = replace(model, recipe={**recipe, "mmproj_offload": False})
+        ctx = largest_fitting_ctx(cfg, in_ram, gpu, budget_mb)
+        if ctx is not None:
+            recipe["mmproj_offload"] = False
+            log.info(
+                "model %s: no room on the GPU for its vision projector; keeping it in "
+                "system RAM, so images are slower",
+                model.name,
+            )
+    recipe["ctx"] = ctx or min(recipe["ctx"], 4096)
 
 
 def add_local_model(
@@ -246,6 +273,8 @@ def add_local_model(
         recipe=recipe_dict,
         aliases=aliases or [p.name],
     )
+    if "ctx" not in (recipe_overrides or {}):
+        _fit_new_recipe(cfg, mc, gpu)
     cfg.models.append(mc)
     return mc
 
@@ -804,6 +833,7 @@ def register_discovered(
             recipe=recipe_dict,
             aliases=[rp.name],
         )
+        _fit_new_recipe(cfg, mc, gpu)
         cfg.models.append(mc)
         added.append(mc)
         existing_paths.add(rp)
@@ -812,7 +842,7 @@ def register_discovered(
             rp.name,
             name,
             kv_class,
-            recipe.ctx,
+            mc.recipe["ctx"],
             port,
         )
     return added

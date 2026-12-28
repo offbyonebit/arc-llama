@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
+## [Unreleased]
+
+### Fixed
+- A model you add gets a context that passes Arc Llama's own memory check, counting its vision file,
+  a draft model and the SYCL buffer. If the vision file leaves no room on the card, it stays in
+  normal RAM (images are slower). A refused load now names the largest context that would fit.
+
 ## [1.3.1] - 2026-12-22
 
 ### Added

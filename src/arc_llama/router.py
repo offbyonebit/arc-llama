@@ -22,6 +22,7 @@ import statistics
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -240,6 +241,36 @@ def _sycl_fa_staging_mb(
     per_token = max_layer_kv_bytes_f16_per_token(model.path)
     eff_ctx = ctx if ctx is not None else int(recipe.get("ctx", 8192))
     return eff_ctx * per_token // 1_048_576 if per_token is not None else 0
+
+
+def guard_vram_mb(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> int | None:
+    """VRAM the load guard charges *model* for on *gpu*, or None if unknown."""
+    estimated = _estimate_model_vram_mb(cfg.with_spec_draft(model))
+    if estimated is None:
+        return None
+    return estimated + _sycl_fa_staging_mb(
+        model, model.recipe or {}, backend=model_backend(cfg, model, gpu).value
+    )
+
+
+def guard_capacity_mb(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> int:
+    """VRAM the load guard allows *model*: every split GPU combined, else *gpu* alone."""
+    return sum(g.vram_mb or 0 for g in resolve_split_gpus(cfg, model) or [gpu])
+
+
+def largest_fitting_ctx(cfg: Config, model: ModelConfig, gpu: GPUConfig, budget_mb: int) -> int | None:
+    """Largest ctx, up to the model's own, that the load guard fits in *budget_mb*.
+
+    None when not even 4096 (or the model's own smaller ctx) fits.
+    """
+    ctx = int((model.recipe or {}).get("ctx", 8192))
+    while True:
+        need = guard_vram_mb(cfg, replace(model, recipe={**(model.recipe or {}), "ctx": ctx}), gpu)
+        if need is None or need <= budget_mb:
+            return ctx
+        if ctx <= 4096:
+            return None
+        ctx = (ctx - 1) // 4096 * 4096
 
 
 def estimate_model_vram_quick_mb(model: ModelConfig, *, backend: str | None = None) -> int | None:
@@ -985,13 +1016,8 @@ class Router:
         """
         if not target_gpu.vram_mb:
             return
-        capacity_mb = target_gpu.vram_mb
-        split = resolve_split_gpus(self.cfg, target)
-        if split:
-            # Weights and KV spread across every split GPU; admission is
-            # against their combined memory.
-            capacity_mb = sum(g.vram_mb or 0 for g in split)
-        target_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(target))
+        capacity_mb = guard_capacity_mb(self.cfg, target, target_gpu)
+        target_mb = guard_vram_mb(self.cfg, target, target_gpu)
         if target_mb is None:
             # Expert offload is in force but its bytes cannot be accounted.
             # Refusing here would silently disable expert offload (the model
@@ -1003,9 +1029,6 @@ class Router:
                 target.name,
             )
             return
-        target_mb += _sycl_fa_staging_mb(
-            target, target.recipe or {}, backend=model_backend(self.cfg, target, target_gpu).value
-        )
         used_mb = target_mb
         for name, srv in self._servers.items():
             if name == target.name or not srv.is_running:
@@ -1033,6 +1056,9 @@ class Router:
                 f"{target_gpu.pci_slot} but only {capacity_mb} MiB is available "
                 f"(estimated total with co-residents: {used_mb} MiB)"
             )
+            ctx = largest_fitting_ctx(self.cfg, target, target_gpu, capacity_mb - (used_mb - target_mb))
+            if ctx is not None:
+                message += f". Try a context of {ctx}."
             raise StartupFailureError(
                 "out_of_memory",
                 message,
