@@ -265,6 +265,73 @@ def test_dry_run_never_contacts_server(monkeypatch, tmp_path):
     assert path.read_bytes() == before
 
 
+def test_prompt_file_utf8_bom_and_invalid_encoding(monkeypatch, tmp_path):
+    cfg = Config(models=[model()])
+    cfg.server.admin_token = "test-token"
+    cfg_path = tmp_path / "custom.toml"
+    cfg.save(cfg_path)
+    captured: list[str] = []
+
+    async def fake_tune(_cfg, _target, _caps, **kwargs):
+        captured.append(kwargs["prompt"])
+        return mtp.MTPReport(model="target", applied=False, reason="ok")
+
+    monkeypatch.setattr("arc_llama.server_caps.probe_server_caps", lambda path, **_kw: CAPS)
+    monkeypatch.setattr(mtp, "has_mtp_heads", lambda path: True)
+    monkeypatch.setattr(mtp, "tune_mtp", fake_tune)
+
+    bom_prompt = tmp_path / "prompt-bom.txt"
+    bom_prompt.write_bytes(b"\xef\xbb\xbfWrite a poem about caf\xc3\xa9s.\n")
+    ok = CliRunner().invoke(
+        cli,
+        [
+            "--config",
+            str(cfg_path),
+            "speculative",
+            "target",
+            "--tune-mtp",
+            "--prompt-file",
+            str(bom_prompt),
+        ],
+    )
+    assert ok.exit_code == 0, ok.output
+    assert captured == ["Write a poem about cafés.\n"]
+
+    empty_bom = tmp_path / "prompt-empty-bom.txt"
+    empty_bom.write_bytes(b"\xef\xbb\xbf   \n")
+    empty = CliRunner().invoke(
+        cli,
+        [
+            "--config",
+            str(cfg_path),
+            "speculative",
+            "target",
+            "--tune-mtp",
+            "--prompt-file",
+            str(empty_bom),
+        ],
+    )
+    assert empty.exit_code != 0
+    assert "Benchmark prompt must not be empty" in empty.output
+
+    bad_utf8 = tmp_path / "prompt-bad.txt"
+    bad_utf8.write_bytes(b"\xff\xfe\x80")
+    bad = CliRunner().invoke(
+        cli,
+        [
+            "--config",
+            str(cfg_path),
+            "speculative",
+            "target",
+            "--tune-mtp",
+            "--prompt-file",
+            str(bad_utf8),
+        ],
+    )
+    assert bad.exit_code != 0
+    assert "Prompt file is not valid UTF-8" in bad.output
+
+
 @pytest.mark.parametrize("value", [True, "0.5", -1, 2])
 def test_api_rejects_invalid_confidence(monkeypatch, tmp_path, value):
     from fastapi.testclient import TestClient

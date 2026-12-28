@@ -29,6 +29,7 @@ from typing import Any
 from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import (
+    dflash_draft_kv_bytes,
     estimate_weight_vram_bytes,
     gguf_total_bytes,
     gguf_weight_bytes,
@@ -339,13 +340,25 @@ def mmproj_vram_mb(recipe: dict[str, Any]) -> int:
 
 def _mtp_draft_kv_mb(model: ModelConfig, ctx: int) -> int:
     recipe = model.recipe or {}
-    if "draft-mtp" not in (recipe.get("spec_type") or "").split(","):
+    spec_types = {t.strip() for t in str(recipe.get("spec_type") or "").split(",")}
+    has_mtp = "draft-mtp" in spec_types
+    has_dflash = "draft-dflash" in spec_types
+    if not has_mtp and not has_dflash:
         return 0
-    path = recipe.get("spec_draft_model") or model.path
+    draft_model = recipe.get("spec_draft_model")
+    path = draft_model or model.path
     # A sidecar draft's weights load on the GPU too unless -ngld 0 keeps them on the host.
-    sidecar = recipe.get("spec_draft_model") and recipe.get("spec_draft_ngl") != 0
+    sidecar = draft_model and recipe.get("spec_draft_ngl") != 0
     weights = gguf_total_bytes(path) if sidecar else 0
-    return ((mtp_draft_kv_bytes(path, ctx) or 0) + weights) // 1_048_576
+    if has_mtp:
+        kv = mtp_draft_kv_bytes(path, ctx) or 0
+    elif draft_model:
+        n_ubatch = int(recipe.get("ubatch_size") or 512)
+        n_seq = max(1, int(recipe.get("parallel") or 1))
+        kv = dflash_draft_kv_bytes(path, ctx, n_ubatch=n_ubatch, n_seq=n_seq) or 0
+    else:
+        kv = 0
+    return (kv + weights) // 1_048_576
 
 
 def _estimate_model_vram_mb(

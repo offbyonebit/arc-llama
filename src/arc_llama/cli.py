@@ -549,9 +549,10 @@ def _print_serve_banner(cfg: Config) -> None:
                     a = Arch(gpu.arch) if gpu.arch else None
                 except ValueError:
                     a = None
-                if a == Arch.BATTLEMAGE:
-                    aot = "bmg-g21"
-                elif a == Arch.ALCHEMIST:
+                # Battlemage spans multiple chips (bmg-g21, bmg-g31) that cannot
+                # be distinguished safely from configured VRAM alone, so drop the
+                # AOT target hint when the live PCI slot is unavailable.
+                if a == Arch.ALCHEMIST:
                     aot = "acm-g10"
             if aot is not None:
                 parts.append(f"first/uncached JIT launch ~20s (AOT: -DGGML_SYCL_DEVICE_ARCH={aot})")

@@ -26,6 +26,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   now says "Nothing to change." without sending a request.
 - Split GGUF models now count every shard across sizes, draft pairing (including split drafters),
   missing-model pruning, and auto-tune fingerprints.
+- VRAM checks now count standalone DFlash drafter weights and KV cache, MTP tuning prompt files
+  accept UTF-8 BOMs and report invalid UTF-8 clearly (and fdinfo reads tolerate non-UTF-8 bytes),
+  and the serve banner no longer guesses `bmg-g21` for unknown Battlemage GPUs.
 
 ## [1.3.1] - 2026-12-22
 
