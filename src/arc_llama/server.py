@@ -35,7 +35,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -2816,6 +2816,28 @@ def create_app(
     async def chat_page() -> Response:
         return FileResponse(static_dir / "chat.html")
 
+    # Apps set up without /v1 (or with it twice, or a trailing slash) would land
+    # on the static mount and get a bare 404 or 405. 307 keeps method and body.
+    # The keyed /v1 route answers the second request, so nothing opens up here.
+    def _to_v1(target: str) -> Callable[[], Awaitable[Response]]:
+        async def redirect() -> Response:
+            return JSONResponse(
+                status_code=307,
+                headers={"Location": target},
+                content={"detail": f"The base URL for apps ends in /v1. Use {target}"},
+            )
+
+        return redirect
+
+    for name, method in (
+        ("models", "GET"),
+        ("chat/completions", "POST"),
+        ("completions", "POST"),
+        ("embeddings", "POST"),
+    ):
+        for path in (f"/{name}", f"/v1/v1/{name}", f"/v1/{name}/"):
+            app.add_api_route(path, _to_v1(f"/v1/{name}"), methods=[method], include_in_schema=False)
+
     if static_dir.is_dir():
         app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="ui")
 
@@ -3319,7 +3341,11 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
         try:
             model, srv = await rt.ensure_active(model_query, acquire=True)
         except KeyError:
-            raise HTTPException(status_code=404, detail=f"Unknown model: {model_query!r}") from None
+            names = ", ".join(m.name for m in rt.all_models()[:8])
+            here = f" Registered here: {names}." if names else ""
+            raise HTTPException(
+                status_code=404, detail=f"Unknown model: {model_query!r}.{here} See GET /v1/models."
+            ) from None
         except StartupFailureError as e:
             # Detailed command/log diagnostics are available only on the
             # authenticated admin load route, not the public inference API.

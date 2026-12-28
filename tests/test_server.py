@@ -2162,3 +2162,34 @@ def test_model_edit_preview_validates_estimates_without_mutation(monkeypatch, tm
     assert seen[-1][1] == "moe_a3b"
     assert cfg.models[0] == before
     assert cfg.model_saved_settings == {}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "target"),
+    [
+        ("GET", "/models", "/v1/models"),
+        ("GET", "/v1/models/", "/v1/models"),
+        ("GET", "/v1/v1/models", "/v1/models"),
+        ("POST", "/chat/completions", "/v1/chat/completions"),
+        ("POST", "/v1/chat/completions/", "/v1/chat/completions"),
+        ("POST", "/embeddings", "/v1/embeddings"),
+    ],
+)
+def test_api_paths_without_a_proper_v1_lead_to_the_real_route(tmp_path, method, path, target):
+    app = create_app(Config(paths=PathsConfig(state_dir=str(tmp_path))))
+    with TestClient(app, follow_redirects=False) as client:
+        response = client.request(method, path)
+    assert response.status_code == 307
+    assert response.headers["location"] == target
+    assert "/v1" in response.json()["detail"]
+
+
+def test_unknown_model_error_lists_the_models_there_are(tmp_path):
+    cfg = Config(
+        paths=PathsConfig(state_dir=str(tmp_path)),
+        models=[ModelConfig("mine", str(tmp_path / "m.gguf"), 18080, "gpu")],
+    )
+    with TestClient(create_app(cfg)) as client:
+        response = client.post("/v1/chat/completions", json={"model": "gpt-4o", "messages": []})
+    assert response.status_code == 404
+    assert "gpt-4o" in response.json()["detail"] and "mine" in response.json()["detail"]
