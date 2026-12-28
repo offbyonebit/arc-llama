@@ -779,6 +779,12 @@ def build_plan(
         for a in argv
     ):
         argv += ["-lv", "4"]
+    # By default llama-server answers any website open in a browser on this machine.
+    # Apps talk to Arc Llama's own port, so only the engine's own page may use this one.
+    if caps.supports_cors_origins and "LLAMA_ARG_CORS_ORIGINS" not in env and not any(
+        a.split("=", 1)[0] == "--cors-origins" for a in argv
+    ):
+        argv += ["--cors-origins", "localhost"]
     # llama-server keeps up to 8 GiB of prompt cache and 32 context checkpoints
     # per slot in host RAM, so RAM grows over a long session. Cap both (the cache
     # to a quarter of RAM) unless the model's flags set them.

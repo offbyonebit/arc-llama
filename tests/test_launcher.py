@@ -972,6 +972,25 @@ class TestBuildPlanFlashAttn:
         assert plan.argv.count("-lv") <= 1
 
     @pytest.mark.parametrize(
+        ("extra", "env", "supported", "expected"),
+        [
+            ([], None, True, ["--cors-origins", "localhost"]),
+            ([], None, False, []),  # an older binary would refuse to start
+            (["--cors-origins", "https://a.example"], None, True, ["--cors-origins", "https://a.example"]),
+            (["--cors-origins=*"], None, True, ["--cors-origins=*"]),
+            ([], "https://a.example", True, []),
+        ],
+    )
+    def test_websites_cannot_use_the_engine_port(self, monkeypatch, extra, env, supported, expected):
+        monkeypatch.delenv("LLAMA_ARG_CORS_ORIGINS", raising=False)
+        if env:
+            monkeypatch.setenv("LLAMA_ARG_CORS_ORIGINS", env)
+        argv = self._plan({"extra_flags": extra}, {"supports_cors_origins": supported, "probed": True}, monkeypatch).argv
+        start = next((i for i, a in enumerate(argv) if a.startswith("--cors-origins")), len(argv))
+        assert argv[start : start + len(expected)] == expected
+        assert sum(a.startswith("--cors-origins") for a in argv) == bool(expected)
+
+    @pytest.mark.parametrize(
         ("extra", "caps", "cram", "ctxcp"),
         [
             ([], {"supports_cache_ram": True, "supports_ctx_checkpoints": True}, "4000", "8"),

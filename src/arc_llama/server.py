@@ -166,6 +166,9 @@ def _strip_response_headers(headers: dict[str, str]) -> dict[str, str]:
             "content-length",
             "connection",
         )
+        # llama-server lets every website read its answers by default. Our own
+        # CORS rules decide that, not the engine's.
+        and not k.lower().startswith("access-control-")
     }
 
 
@@ -228,6 +231,32 @@ def _is_cross_origin(request: Request) -> bool:
     """
     origin = request.headers.get("Origin")
     return bool(origin) and origin != f"{request.url.scheme}://{request.headers.get('host', '')}"
+
+
+def _from_foreign_website(request: Request) -> bool:
+    """True when a website that isn't ours made the browser send this request.
+
+    Any page can post to 127.0.0.1, and callers on this machine need no key, so
+    CORS alone only hides the answer. Programs send no ``Origin``. Desktop apps,
+    editors and browser add-ons send one with a scheme of their own, which a
+    website can't fake. ``null`` counts as a website: any page can send it.
+    """
+    origin = request.headers.get("origin")
+    # Only the browser can set Sec-Fetch-Site. It covers our own page behind a
+    # proxy that changes the Host header.
+    if not origin or request.headers.get("sec-fetch-site") == "same-origin":
+        return False
+    allowed = _cors_origins()
+    if origin in allowed or "*" in allowed:
+        return False
+    scheme, separator, _ = origin.lower().partition("://")
+    if separator and scheme not in ("", "http", "https"):
+        return False
+    # Any port of the same computer is fine, and so are names that always mean
+    # this one: Windows desktop apps call themselves tauri.localhost.
+    site = _origin_host(origin)
+    own = {*_LOOPBACK_HOSTS, "0.0.0.0", _origin_host(f"http://{request.headers.get('host', '')}")}
+    return not site or (site not in own and not site.endswith(".localhost"))
 
 
 def _host_is_loopback(request: Request) -> bool:
@@ -591,6 +620,20 @@ def create_app(
                     ),
                     # history.js then keeps this browser's chats in the browser.
                     "code": "saved_chats_not_shared",
+                },
+            )
+        if path.startswith(_CLIENT_PROTECTED_PREFIXES) and _from_foreign_website(request):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": (
+                            "Arc Llama doesn't take requests from this website. If you trust it, add "
+                            "its address to ARC_LLAMA_CORS_ORIGINS and restart Arc Llama."
+                        ),
+                        "type": "permission_error",
+                        "code": "website_not_allowed",
+                    }
                 },
             )
         return await call_next(request)

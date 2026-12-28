@@ -68,6 +68,16 @@ rejects cross-origin token requests. Configure `ARC_LLAMA_CORS_ORIGINS` with an
 explicit comma-separated allowlist when a separate trusted web client needs
 browser access.
 
+A website open in your browser can send requests to programs on the same
+computer. Arc Llama refuses those on `/v1` and `/api`, unless the website is on
+this computer or in `ARC_LLAMA_CORS_ORIGINS`. Apps that aren't websites (desktop
+apps, editors, browser add-ons, Open WebUI's server) aren't affected. One gap is
+left: a website that points its own name at `127.0.0.1` looks like Arc Llama's
+own page and can still use the loaded model. It can't open saved chats or files.
+
+Behind a reverse proxy without TLS, pass the original `Host` header on (nginx:
+`proxy_set_header Host $http_host;`), or add the page's address to the list.
+
 Runtime downloads are checked against the release asset size and SHA-256 digest
 when GitHub supplies one. Archive paths and special files are validated before
 extraction, and a failed install does not replace the working runtime.

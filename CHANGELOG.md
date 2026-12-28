@@ -16,6 +16,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - PDF and Office uploads are only taken in after the admin token is checked, and files over 50 MB
   are refused before they are read. Before, a device that could reach Arc Llama could fill the disk
   with uploads without logging in.
+- A website open in a browser on this computer can no longer use the loaded model, through Arc Llama
+  or through the port of the model itself. If you use a web app from another address straight from
+  the browser, add that address to `ARC_LLAMA_CORS_ORIGINS`.
 
 ### Changed
 - Chat on a phone or another device keeps its history in that browser. It no longer lists the chats

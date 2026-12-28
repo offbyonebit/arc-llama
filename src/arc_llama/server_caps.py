@@ -69,6 +69,8 @@ class ServerCaps:
     """Whether this binary accepts ``-lv N`` (log verbosity)."""
     supports_reasoning_budget: bool = False
     supports_positive_reasoning_budget: bool = False
+    supports_cors_origins: bool = False
+    """Whether this binary accepts ``--cors-origins`` (who may call it from a browser)."""
 
 
 def format_speculation_capability(caps: ServerCaps) -> str:
@@ -123,6 +125,7 @@ def _parse_help(help_text: str) -> ServerCaps:
         "supports_reasoning_off": "--reasoning [on|off|auto]" in help_text,
         "supports_verbosity": "--verbosity" in help_text,
         "supports_cache_ram": "--cache-ram" in help_text,
+        "supports_cors_origins": "--cors-origins" in help_text,
         "supports_ctx_checkpoints": "--ctx-checkpoints" in help_text,
         "supports_reasoning_budget": budget,
         "supports_positive_reasoning_budget": budget and not legacy_budget,
