@@ -79,6 +79,56 @@ class TestBuildEnv:
         if not inherited:
             assert "GGML_SYCL_BMG_VRAM_CHECK" not in build_env(profile, _gpu(backend=Backend.VULKAN))
 
+    @pytest.mark.parametrize(
+        ("windows", "inherited", "expected"),
+        [
+            (True, {}, "30"),
+            (True, {"GGML_VK_KEEPALIVE": "0"}, "0"),
+            (True, {"GGML_VK_KEEPALIVE": "60"}, "60"),
+            (False, {}, None),
+        ],
+    )
+    def test_vulkan_keepalive_on_windows_only(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        windows: bool,
+        inherited: dict[str, str],
+        expected: str | None,
+    ):
+        """Windows Vulkan sets GGML_VK_KEEPALIVE=30 (seconds) unless overridden."""
+        monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin", **inherited})
+        monkeypatch.setattr("arc_llama.launcher._IS_WINDOWS", windows)
+        monkeypatch.setattr("arc_llama.launcher.oneapi_runtime_env_needed", lambda: False)
+        from arc_llama.arch import profile_for
+
+        profile = profile_for(Arch.BATTLEMAGE)
+        vk_env = build_env(profile, _gpu(backend=Backend.VULKAN))
+        assert vk_env.get("GGML_VK_KEEPALIVE") == expected
+        assert "GGML_VK_KEEPALIVE_MS" not in vk_env
+        if not inherited:
+            sycl_env = build_env(profile, _gpu(backend=Backend.SYCL))
+            assert "GGML_VK_KEEPALIVE" not in sycl_env
+            assert "GGML_VK_KEEPALIVE_MS" not in sycl_env
+
+    def test_vulkan_keepalive_model_env_override_wins(self, monkeypatch: pytest.MonkeyPatch):
+        from arc_llama.launcher import build_model_env
+
+        monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
+        monkeypatch.setattr("arc_llama.launcher._IS_WINDOWS", True)
+        monkeypatch.setattr("arc_llama.optimized_runtime.model_runtime_defaults", lambda *_a: {})
+        gpu = _gpu(backend=Backend.VULKAN)
+        model = ModelConfig(
+            name="m",
+            path="m.gguf",
+            gpu_pci_slot=gpu.pci_slot,
+            port=18080,
+            env={"GGML_VK_KEEPALIVE": "0"},
+        )
+        cfg = Config(gpus=[gpu], models=[model])
+        env = build_model_env(cfg, model, gpu)
+        assert env.get("GGML_VK_KEEPALIVE") == "0"
+        assert "GGML_VK_KEEPALIVE_MS" not in env
+
     def test_vulkan_uses_visible_devices(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
         from arc_llama.arch import profile_for

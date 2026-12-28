@@ -482,6 +482,10 @@ def build_env(
         # Vulkan path: keep the environment clean of SYCL/oneAPI selectors.
         for k in _SYCL_ONLY_ENVS:
             env.pop(k, None)
+        # On Windows, the Intel driver evicts idle Vulkan models to host RAM
+        # after ~1-3 minutes without a display; keepalive is in seconds.
+        if _IS_WINDOWS:
+            env.setdefault("GGML_VK_KEEPALIVE", "30")
         # The device itself is picked with --device in build_plan.
         return env
 

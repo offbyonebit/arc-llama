@@ -163,6 +163,7 @@ llama.cpp falls back to slow paths on Arc. `doctor` reports the ReBAR state.
 - For SYCL: runtime libraries compatible with the selected llama-server build.
   Building it yourself also requires the oneAPI compiler/toolkit.
 - `arc-llama doctor` will report which tools and runtime libraries it finds.
+- Without a display connected to the Arc card, the Intel driver can move an idle model off the card into system RAM after a minute or two. On Vulkan, Arc Llama sets `GGML_VK_KEEPALIVE=30` automatically (set it in `model.env` or the shell to override). SYCL has no keepalive switch: use Vulkan, or plug a monitor or dummy plug into the Arc card.
 - The `systemd` command is not available on Windows; use Task Scheduler or run
   `arc-llama serve` manually.
 
