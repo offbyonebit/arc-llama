@@ -581,7 +581,7 @@ def build_bline_launch_plan(cfg: Config, model: ModelConfig, gpu: GPUConfig, *, 
     if docker is None:
         raise BLineError("B-Line needs Docker. Install Docker, then try again.")
     if "@sha256:" not in cfg.bline.image:
-        raise BLineError("B-Line isn't installed yet. Install it from the Models page.")
+        raise BLineError("B-Line isn't installed yet. Install it from the Discover page.")
     entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
     if entry is None:
         raise BLineError(f"B-Line has no settings named {model.bline_preset!r} here. Remove this model and add it again.")

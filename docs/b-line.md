@@ -15,7 +15,7 @@ The page only offers B-Line on Linux with an Intel card. It isn't available on W
 
 ## Install
 
-On the Models page, press **Install** under **Qwen4 35B A3B (B-Line)**. It shows the size and your free space before anything is
+On the Discover page, press **Install** under **Qwen4 35B A3B (B-Line)**. It shows the size and your free space before anything is
 downloaded. You can cancel, and installing again goes on from what's already there. Or in a terminal:
 
 ```bash
