@@ -280,6 +280,25 @@ def _rotate_log(log_path: Path) -> None:
         pass
 
 
+def is_health_response_ok(
+    response: httpx.Response, *, accept_empty_health: bool = False
+) -> bool:
+    """Return True when a backend /health response indicates readiness.
+
+    llama.cpp responds with HTTP 200 and JSON ``{"status": "ok"}``.
+    B-Line (``xenithium-server``) responds with HTTP 200 and an empty body.
+    """
+    if response.status_code != 200:
+        return False
+    if accept_empty_health and not response.content.strip():
+        return True
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("status") == "ok"
+
+
 @dataclass
 class LaunchPlan:
     """Everything needed to invoke llama-server for one model."""
@@ -1030,13 +1049,9 @@ class LlamaServer:
                         if health_headers
                         else await client.get(self.plan.health_url)
                     )
-                    is_ok = False
-                    if r.status_code == 200:
-                        if self.plan.accept_empty_health and not r.content.strip():
-                            is_ok = True
-                        else:
-                            is_ok = r.json().get("status") == "ok"
-                    if is_ok:
+                    if is_health_response_ok(
+                        r, accept_empty_health=self.plan.accept_empty_health
+                    ):
                         elapsed = time.time() - self.started_at if self.started_at else 0
                         log.info("[%s] ready after %.1fs", self.name, elapsed)
                         self.ready = True
