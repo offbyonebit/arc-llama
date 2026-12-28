@@ -51,6 +51,19 @@ group, but a full re-login is the reliable fix.
 Group checks do not apply. `doctor` prints that they are unavailable. Install
 the current Intel Arc graphics driver instead.
 
+## Vulkan driver (Linux)
+
+If `llama-server --list-devices` prints `(none)` (or omits your Intel card),
+install the Vulkan driver and loader for your distribution:
+
+- **Ubuntu / Debian:** `sudo apt install mesa-vulkan-drivers libvulkan1`
+- **Fedora:** `sudo dnf install mesa-vulkan-drivers vulkan-loader`
+- **Arch Linux:** `sudo pacman -S vulkan-intel vulkan-icd-loader`
+
+If the driver is already installed and your card still does not appear, check
+your access to `/dev/dri/renderD*` as described under [Device permissions
+(Linux)](#device-permissions-linux).
+
 ## SYCL runtime for llama.cpp b12395 (Linux)
 
 The prebuilt SYCL llama-server from b12395 on needs the oneAPI 2026.2

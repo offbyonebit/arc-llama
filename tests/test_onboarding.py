@@ -588,3 +588,76 @@ async def test_shutdown_does_not_wait_for_whole_download(setup, monkeypatch):
     finally:
         release.set()
     assert manager.phase == "paused"
+
+
+async def test_onboarding_stops_before_download_when_runtime_lists_no_gpu(setup, monkeypatch):
+    import subprocess
+
+    import arc_llama.onboarding as onboarding
+    from arc_llama.starter_discovery import check_runtime
+
+    manager, installer, download, _ = setup
+    monkeypatch.setattr(onboarding, "check_runtime", check_runtime)
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.runtime_identity",
+        lambda command: (command, "fp"),
+    )
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.probe_architecture",
+        AsyncMock(return_value="recognized"),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a, 0, stdout="Available devices:\n  (none)\n", stderr=""
+        ),
+    )
+
+    manager.start("catalog-large")
+    await finish(manager)
+    assert manager.phase == "error"
+    assert "mesa-vulkan-drivers" in manager.error
+    assert "/dev/dri/renderD*" in manager.error
+    assert "No model weights were downloaded." in manager.error
+    installer.assert_called_once()
+    download.assert_not_called()
+    manager.router.ensure_active.assert_not_awaited()
+
+
+async def test_onboarding_proceeds_when_runtime_lists_intel_arc(setup, monkeypatch):
+    import subprocess
+
+    import arc_llama.onboarding as onboarding
+    from arc_llama.starter_discovery import check_runtime
+
+    manager, installer, download, _ = setup
+    monkeypatch.setattr(onboarding, "check_runtime", check_runtime)
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.runtime_identity",
+        lambda command: (command, "fp"),
+    )
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.probe_architecture",
+        AsyncMock(return_value="recognized"),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a,
+            0,
+            stdout=(
+                "Available devices:\n"
+                "  Vulkan0: Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (24480 MiB, 21994 MiB free)\n"
+            ),
+            stderr="",
+        ),
+    )
+
+    manager.start("catalog-large")
+    await finish(manager)
+    assert manager.phase == "ready", manager.error
+    installer.assert_called_once()
+    download.assert_called_once()
+

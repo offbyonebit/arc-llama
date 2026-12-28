@@ -43,7 +43,11 @@ from arc_llama import __version__
 from arc_llama import benchmark as benchmark_mod
 from arc_llama.arch import Arch, Backend, aot_arch_for
 from arc_llama.autostart import register_autostart_commands
-from arc_llama.binary import detect_backends, detect_llama_server_backend
+from arc_llama.binary import (
+    detect_backends,
+    detect_llama_server_backend,
+    verify_intel_gpu_visible,
+)
 from arc_llama.cli_agent import register_agent_commands
 from arc_llama.cli_diagnostics import register_diagnostic_commands
 from arc_llama.cli_harness import register_harness_commands
@@ -958,7 +962,7 @@ def run_cmd(
     console.print(
         f"  [dim]{_backend_choice_message(backend, available_backends, selected_backend)}[/dim]"
     )
-    _ensure_run_runtime(
+    runtime_path = _ensure_run_runtime(
         cfg,
         config_path,
         current=current_runtime,
@@ -969,6 +973,23 @@ def run_cmd(
         may_install=install_runtime,
     )
     selected_gpu = _run_gpu(cfg, gpu_pci_slot)
+    probe_env: dict[str, str] | None = None
+    if selected_backend == Backend.SYCL.value:
+        from arc_llama.binary import sycl_probe_env
+
+        probe_env = sycl_probe_env(
+            cfg.find_gpu(selected_gpu),
+            oneapi_setvars=cfg.paths.oneapi_setvars,
+        )
+    try:
+        verify_intel_gpu_visible(
+            runtime_path,
+            selected_backend,
+            env=probe_env,
+            before_download=True,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     model = _prepare_run_model(
         cfg,
         config_path,

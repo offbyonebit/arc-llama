@@ -342,7 +342,23 @@ class FirstAnswerSetup:
                         return
                     self._check_gpu()
                     self.phase = "checking"
-                    await check_runtime(starter, self.cfg.paths.llama_server)
+                    gpu = enabled_gpu(self.cfg)
+                    backend_name = gpu.backend if gpu else Backend.VULKAN.value
+                    probe_env: dict[str, str] | None = None
+                    if gpu is not None and backend_name == Backend.SYCL.value:
+                        from arc_llama.binary import sycl_probe_env
+
+                        probe_env = await asyncio.to_thread(
+                            sycl_probe_env,
+                            gpu,
+                            oneapi_setvars=self.cfg.paths.oneapi_setvars,
+                        )
+                    await check_runtime(
+                        starter,
+                        self.cfg.paths.llama_server,
+                        backend=backend_name,
+                        env=probe_env,
+                    )
                     if self._paused():
                         return
                     self._check_gpu()
