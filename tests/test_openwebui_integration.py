@@ -36,6 +36,9 @@ class FakeUpstreamManager:
             for u in self.upstreams
         ]
 
+    async def close(self):
+        pass
+
 
 def _cfg(gguf: Path, *, upstream: bool = True) -> Config:
     return Config(

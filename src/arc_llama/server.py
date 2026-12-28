@@ -466,6 +466,8 @@ def create_app(
             if tuner is not None:
                 await tuner.stop()
             await app.state.mcp_manager.stop()
+            if cfg.upstreams:
+                await app.state.upstream_mgr.close()
             await app.state.router.shutdown()
 
     @asynccontextmanager
@@ -3223,6 +3225,9 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
     # model until /v1/models has been queried.
     await mgr.models()
     upstream_model = mgr.find_model(model_query)
+    if upstream_model is None and model_query and rt.cfg.upstreams and rt.cfg.find_model(model_query) is None:
+        await mgr.refresh()  # it may be new there; ask before saying it doesn't exist
+        upstream_model = mgr.find_model(model_query)
     if upstream_model is not None:
         try:
             upstream_client, upstream_resp = await mgr.proxy(

@@ -16,6 +16,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
   by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
   Options given to `serve` or `start` for one run are no longer saved either.
+- An upstream that is switched off no longer adds 5 seconds to every message. Only the first try after
+  start is waited for. A model that is new on an upstream is found right away.
 
 ## [1.3.1] - 2026-12-22
 

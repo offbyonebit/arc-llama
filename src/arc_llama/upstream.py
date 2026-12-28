@@ -37,34 +37,57 @@ class UpstreamManager:
     def __init__(self, upstreams: list[UpstreamConfig]):
         self._upstreams = upstreams
         self._cache: dict[str, list[UpstreamModel]] = {}
-        self._last_fetch: dict[str, float] = {}
+        self._last_fetch: dict[str, float] = {}  # last good one, for the status page
+        self._last_try: dict[str, float] = {}
+        self._tries: dict[str, asyncio.Task[None]] = {}
         self._lock = asyncio.Lock()
 
     async def models(self) -> list[UpstreamModel]:
         """Return the cached union of all upstream model lists.
 
-        Stale entries (older than UPSTREAM_CACHE_TTL) are refreshed in the
-        background on the first call that notices them.
+        Only the first try after start is waited for. Later ones run in the
+        background, so an upstream that is switched off holds nobody up.
         """
-        now = time.monotonic()
-        need_refresh: list[UpstreamConfig] = []
-        for u in self._upstreams:
-            last = self._last_fetch.get(u.name, 0)
-            if now - last > UPSTREAM_CACHE_TTL:
-                need_refresh.append(u)
-
-        if need_refresh:
-            # Fire off refreshes concurrently; don't block the caller on slow
-            # upstreams. We intentionally do NOT hold the lock while fetching.
-            tasks = [self._fetch_one(u) for u in need_refresh]
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._refresh(older_than=UPSTREAM_CACHE_TTL, wait=False)
 
         # Return the cached union under the lock so we don't race with _fetch_one
         async with self._lock:
             result: list[UpstreamModel] = []
             for u in self._upstreams:
-                result.extend(self._cache.get(u.name, []))
+                result.extend(self._cache.get(u.label, []))
             return result
+
+    async def refresh(self) -> None:
+        """Ask every upstream again, unless that just happened, and wait for the answers."""
+        await self._refresh(older_than=2.0, wait=True)
+
+    async def _refresh(self, *, older_than: float, wait: bool) -> None:
+        waiting: list[asyncio.Task[None]] = []
+        for u in self._upstreams:
+            last = self._last_try.get(u.label)
+            task = self._tries.get(u.label)
+            if task is None and (last is None or time.monotonic() - last > older_than):
+                task = self._tries[u.label] = asyncio.create_task(self._try(u))
+            if task is not None and (wait or last is None):
+                waiting.append(task)
+        if waiting:
+            await asyncio.wait(waiting)  # a caller that gives up doesn't end the try
+
+    async def _try(self, upstream: UpstreamConfig) -> None:
+        try:
+            await self._fetch_one(upstream)
+        except Exception:
+            log.exception("upstream %s sent a model list that can't be read", upstream.label)
+        finally:
+            self._last_try[upstream.label] = time.monotonic()
+            self._tries.pop(upstream.label, None)
+
+    async def close(self) -> None:
+        tasks = list(self._tries.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
 
     async def _fetch_one(self, upstream: UpstreamConfig) -> None:
         url = f"{upstream.url}/v1/models"
@@ -74,7 +97,7 @@ class UpstreamManager:
                 r.raise_for_status()
                 data = r.json()
         except Exception as e:
-            log.warning("upstream %s (%s) fetch failed: %s", upstream.name, upstream.url, e)
+            log.warning("upstream %s (%s) fetch failed: %s", upstream.label, upstream.url, e)
             # Don't overwrite existing cache on transient failure
             return
 
@@ -96,14 +119,14 @@ class UpstreamManager:
             )
 
         async with self._lock:
-            self._cache[upstream.name] = parsed
-            self._last_fetch[upstream.name] = time.monotonic()
-            log.debug("upstream %s refreshed: %d models", upstream.name, len(parsed))
+            self._cache[upstream.label] = parsed
+            self._last_fetch[upstream.label] = time.monotonic()
+            log.debug("upstream %s refreshed: %d models", upstream.label, len(parsed))
 
     def find_model(self, model_id: str) -> UpstreamModel | None:
         """Look up a model id in the cached upstream lists."""
         for u in self._upstreams:
-            for m in self._cache.get(u.name, []):
+            for m in self._cache.get(u.label, []):
                 if m.id == model_id:
                     return m
         return None
@@ -140,13 +163,13 @@ class UpstreamManager:
         """Return a snapshot for /admin/status."""
         result: list[dict[str, Any]] = []
         for u in self._upstreams:
-            models = self._cache.get(u.name, [])
+            models = self._cache.get(u.label, [])
             result.append(
                 {
                     "name": u.name,
                     "url": u.url,
                     "model_count": len(models),
-                    "last_fetch": self._last_fetch.get(u.name),
+                    "last_fetch": self._last_fetch.get(u.label),
                 }
             )
         return result

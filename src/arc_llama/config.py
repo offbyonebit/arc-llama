@@ -201,6 +201,11 @@ class UpstreamConfig:
     name: str = ""
     """Short label for the UI (e.g. 'ollama', 'proxy'). Default: hostname from url."""
 
+    @property
+    def label(self) -> str:
+        """What tells it apart from the others: its name, or its address when it has none."""
+        return self.name or self.url
+
 
 @dataclass
 class PathsConfig:
