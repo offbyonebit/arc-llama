@@ -605,7 +605,7 @@ def kv_bytes_f16_at_ctx(
         return None
     meta = read_gguf_meta(path)
     arch = str(meta.get("architecture", "")).lower()
-    if arch not in {"gemma3", "gemma4", "gpt-oss"}:
+    if arch not in {"flint", "gemma3", "gemma4", "gpt-oss", "muse-glimmer"}:
         per_token = kv_bytes_per_token_f16(path)
         return per_token * ctx if per_token is not None else None
     try:
@@ -616,7 +616,10 @@ def kv_bytes_f16_at_ctx(
         return None
     if layers <= 0 or window <= 0 or shared != 0:
         return None
-    pattern = meta.get("attention.sliding_window_pattern", {"gemma3": 6, "gpt-oss": 2}.get(arch))
+    pattern = meta.get(
+        "attention.sliding_window_pattern",
+        {"gemma3": 6, "gpt-oss": 2, "muse-glimmer": 4}.get(arch),
+    )
     if isinstance(pattern, list) and len(pattern) == layers:
         swa_layers = [bool(value) for value in pattern]
     elif isinstance(pattern, int) and pattern >= 0:
