@@ -10,6 +10,7 @@ code.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import io
 import json
@@ -392,6 +393,36 @@ def _ensure_checkpoint(ctx: ToolContext) -> str | None:
     return cp.id
 
 
+def _append_skipped_note(
+    content: str, checkpoint_id: str | None, skipped_files: list[str]
+) -> str:
+    if not skipped_files:
+        return content
+    return (
+        f"{content}\nNote: checkpoint {checkpoint_id} skipped large file(s): "
+        f"{', '.join(skipped_files)} (left untouched on restore)."
+    )
+
+
+async def _ensure_checkpoint_async(ctx: ToolContext) -> tuple[str | None, list[str]]:
+    """Create a checkpoint off the event loop before the first mutation in a run."""
+    if ctx.checkpoint_store is None or ctx.run_id is None:
+        return None, []
+    key = "checkpoint_id"
+    checkpoint_id = ctx.extra.get(key)
+    if checkpoint_id:
+        return checkpoint_id, []
+
+    from arc_llama.agent.checkpoints import CheckpointStore
+
+    if not isinstance(ctx.checkpoint_store, CheckpointStore):
+        return None, []
+
+    cp = await asyncio.to_thread(ctx.checkpoint_store.create, ctx.run_id, ctx.root)
+    ctx.extra[key] = cp.id
+    return cp.id, cp.skipped_files
+
+
 def read_file(path: str, root: Path) -> ToolResult:
     """Read the contents of a single file."""
     try:
@@ -572,15 +603,15 @@ def write_file(path: str, content: str, root: Path) -> ToolResult:
     },
     requires_confirmation=True,
 )
-def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    checkpoint_id = _ensure_checkpoint(ctx)
+async def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
     result = write_file(
         arguments.get("path", ""),
         arguments.get("content", ""),
         ctx.root,
     )
     return ToolResult(
-        content=result.content,
+        content=_append_skipped_note(result.content, checkpoint_id, skipped_files),
         error=result.error,
         checkpoint_id=checkpoint_id,
     )
@@ -611,8 +642,8 @@ def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     },
     requires_confirmation=True,
 )
-def _apply_patch_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    checkpoint_id = _ensure_checkpoint(ctx)
+async def _apply_patch_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
     result = apply_patch(
         arguments.get("path", ""),
         arguments.get("old_string", ""),
@@ -621,7 +652,7 @@ def _apply_patch_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult
         bool(arguments.get("replace_all", False)),
     )
     return ToolResult(
-        content=result.content,
+        content=_append_skipped_note(result.content, checkpoint_id, skipped_files),
         error=result.error,
         checkpoint_id=checkpoint_id,
     )
@@ -919,6 +950,7 @@ def _list_checkpoints_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolR
             "id": cp.id,
             "created_at": cp.created_at,
             "files": cp.files,
+            **({"skipped_files": cp.skipped_files} if cp.skipped_files else {}),
         }
         for cp in checkpoints
     ]

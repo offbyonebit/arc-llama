@@ -34,6 +34,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - `restore_checkpoint` now restores file by file instead of deleting top-level folders, keeping
   nested skipped folders (`build`, `node_modules`, `.git`), files listed in the manifest but not
   copied, and Arc Llama's own state folder intact, and reports which folders were left untouched.
+- Agent checkpoints now copy symlinks without following them, skip files over 50 MB (reporting
+  them and keeping them intact on restore), enforce a 500 MB global cap without deleting the copy
+  just made, clean up old snapshots across all runs at startup, remove partial copies on failure,
+  create snapshots off the main event loop, and ignore non-numeric entries when listing a run.
 
 ## [1.3.2] - 2026-12-28
 

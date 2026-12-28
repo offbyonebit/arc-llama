@@ -315,3 +315,251 @@ def test_nested_state_dir_survives_restore_on_windows_normcase(
     assert (root / "notes.txt").read_text(encoding="utf-8") == "v1"
     assert (state_dir / "data.txt").read_text(encoding="utf-8") == "keep"
 
+
+def _make_symlink(target: str | Path, link_path: Path, *, target_is_directory: bool = False) -> None:
+    import os
+
+    try:
+        os.symlink(target, link_path, target_is_directory=target_is_directory)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+
+async def test_broken_symlink_allows_edit_and_restore(store: CheckpointStore, tmp_path: Path) -> None:
+    import os
+
+    import httpx
+
+    from arc_llama.agent.tools import TOOLS, ToolContext
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "app.py").write_text("v1\n", encoding="utf-8")
+    broken = root / "dangling"
+    _make_symlink(tmp_path / "missing-target", broken)
+
+    async with httpx.AsyncClient() as client:
+        ctx = ToolContext(root=root, client=client, checkpoint_store=store, run_id="run-sym")
+        res = await TOOLS.execute("write_file", {"path": "app.py", "content": "v2\n"}, ctx)
+
+    assert not res.error, res.content
+    assert res.checkpoint_id is not None
+    assert (root / "app.py").read_text(encoding="utf-8") == "v2\n"
+
+    copied = store.base_dir / "run-sym" / res.checkpoint_id / "files" / "dangling"
+    assert copied.is_symlink()
+    assert os.readlink(copied) == str(tmp_path / "missing-target")
+
+    broken.unlink()
+    store.restore("run-sym", res.checkpoint_id, root)
+    assert (root / "app.py").read_text(encoding="utf-8") == "v1\n"
+    assert broken.is_symlink()
+    assert os.readlink(broken) == str(tmp_path / "missing-target")
+
+
+def test_directory_symlink_copied_without_recursing_and_restored(
+    store: CheckpointStore, tmp_path: Path
+) -> None:
+    import os
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 4096)
+
+    root = tmp_path / "project"
+    root.mkdir()
+    link = root / "linked_dir"
+    _make_symlink(outside, link, target_is_directory=True)
+
+    cp = store.create("run-dirsym", root)
+    copied = store.base_dir / "run-dirsym" / cp.id / "files" / "linked_dir"
+    assert copied.is_symlink()
+    assert os.readlink(copied) == str(outside)
+    assert CheckpointStore._checkpoint_size(store.base_dir / "run-dirsym" / cp.id) < 4096
+
+    link.unlink()
+    store.restore("run-dirsym", cp.id, root)
+    assert link.is_symlink()
+    assert os.readlink(link) == str(outside)
+
+
+def test_old_checkpoint_from_other_run_evicted_on_create_and_cleanup(
+    store: CheckpointStore, project: Path
+) -> None:
+    store.max_age_days = 7.0
+    t0 = 1_700_000_000.0
+    t30 = t0 + 30 * 24 * 60 * 60
+
+    with patch("time.time", return_value=t0):
+        old_cp = store.create("old-run", project)
+    assert (store.base_dir / "old-run" / old_cp.id).exists()
+
+    with patch("time.time", return_value=t30):
+        store.cleanup()
+    assert not (store.base_dir / "old-run" / old_cp.id).exists()
+    assert not (store.base_dir / "old-run").exists()
+
+    with patch("time.time", return_value=t0):
+        old_cp2 = store.create("other-old-run", project)
+    with patch("time.time", return_value=t30):
+        new_cp = store.create("fresh-run", project)
+    assert not (store.base_dir / "other-old-run" / old_cp2.id).exists()
+    assert (store.base_dir / "fresh-run" / new_cp.id).exists()
+
+
+def test_server_startup_cleans_old_checkpoints_across_runs(tmp_path: Path, project: Path) -> None:
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from arc_llama.config import Config, PathsConfig
+    from arc_llama.server import create_app
+
+    state_dir = tmp_path / "state"
+    cp_dir = state_dir / "checkpoints"
+    old_store = CheckpointStore(base_dir=cp_dir, state_dir=state_dir)
+    old_time = time.time() - 30 * 24 * 60 * 60
+    with patch("time.time", return_value=old_time):
+        old_cp = old_store.create("stale-run", project)
+    assert (cp_dir / "stale-run" / old_cp.id).exists()
+
+    cfg = Config(
+        paths=PathsConfig(
+            state_dir=str(state_dir),
+            models_dir=str(tmp_path / "models"),
+        )
+    )
+    config_path = tmp_path / "config.toml"
+    cfg.save(config_path)
+
+    with TestClient(create_app(cfg, config_path=config_path)):
+        pass
+
+    assert not (cp_dir / "stale-run" / old_cp.id).exists()
+
+
+def test_failed_copy_leaves_no_partial_checkpoint_or_run_dir(
+    store: CheckpointStore, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    calls = 0
+
+    def flaky_copy2(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise OSError("disk full")
+        return shutil.copyfile(src, dst)
+
+    monkeypatch.setattr("arc_llama.agent.checkpoints.shutil.copy2", flaky_copy2)
+
+    with pytest.raises(OSError, match="disk full"):
+        store.create("fail-run", project)
+
+    assert not (store.base_dir / "fail-run").exists()
+
+
+def test_default_global_cap_and_newly_created_copy_is_never_evicted(
+    tmp_path: Path, project: Path
+) -> None:
+    default_store = CheckpointStore(base_dir=tmp_path / "default-cp")
+    assert default_store.max_total_size_mb == 500.0
+    assert default_store.max_file_size_mb == 50.0
+
+    store = CheckpointStore(
+        base_dir=tmp_path / "tiny-cap-cp",
+        max_total_size_mb=0.0001,
+    )
+    cp1 = store.create("run-1", project)
+    assert (store.base_dir / "run-1" / cp1.id).exists()
+
+    cp2 = store.create("run-2", project)
+    assert not (store.base_dir / "run-1" / cp1.id).exists()
+    assert (store.base_dir / "run-2" / cp2.id).exists()
+
+
+async def test_skipped_large_file_reported_and_survives_restore(tmp_path: Path) -> None:
+    import json
+
+    import httpx
+
+    from arc_llama.agent.tools import TOOLS, ToolContext
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "small.txt").write_text("v1", encoding="utf-8")
+    big = root / "weights.bin"
+    big.write_bytes(b"Z" * 4096)
+
+    store = CheckpointStore(base_dir=tmp_path / "cp", max_file_size_mb=0.001)
+    async with httpx.AsyncClient() as client:
+        ctx = ToolContext(root=root, client=client, checkpoint_store=store, run_id="run-big")
+        write_res = await TOOLS.execute("write_file", {"path": "small.txt", "content": "v2"}, ctx)
+        list_res = await TOOLS.execute("list_checkpoints", {}, ctx)
+
+    assert not write_res.error
+    assert write_res.checkpoint_id is not None
+    assert "weights.bin" in write_res.content
+
+    listed = json.loads(list_res.content)
+    assert listed[0]["skipped_files"] == ["weights.bin"]
+    assert not (store.base_dir / "run-big" / write_res.checkpoint_id / "files" / "weights.bin").exists()
+
+    store.restore("run-big", write_res.checkpoint_id, root)
+    assert (root / "small.txt").read_text(encoding="utf-8") == "v1"
+    assert big.read_bytes() == b"Z" * 4096
+
+
+def test_project_holding_checkpoint_folder_does_not_recurse_or_delete(tmp_path: Path) -> None:
+    root = tmp_path / "home"
+    root.mkdir()
+    (root / "note.txt").write_text("v1", encoding="utf-8")
+    cp_dir = root / ".arc_llama_checkpoints"
+
+    store = CheckpointStore(base_dir=cp_dir)
+    cp = store.create("run-self", root)
+    assert not (cp_dir / "run-self" / cp.id / "files" / ".arc_llama_checkpoints").exists()
+
+    (root / "note.txt").write_text("v2", encoding="utf-8")
+    left_alone = store.restore("run-self", cp.id, root)
+    assert (root / "note.txt").read_text(encoding="utf-8") == "v1"
+    assert ".arc_llama_checkpoints" in left_alone
+    assert (cp_dir / "run-self" / cp.id / "meta.json").is_file()
+
+
+def test_list_ignores_non_numeric_entries_in_run_dir(store: CheckpointStore, project: Path) -> None:
+    cp = store.create("run-m30", project)
+    run_dir = store.base_dir / "run-m30"
+    (run_dir / ".DS_Store").write_text("junk", encoding="utf-8")
+    (run_dir / "notes").mkdir()
+
+    assert [item.id for item in store.list("run-m30")] == [cp.id]
+
+
+async def test_write_file_creates_checkpoint_off_main_thread(
+    store: CheckpointStore, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import httpx
+
+    from arc_llama.agent.tools import TOOLS, ToolContext
+
+    main_thread = threading.current_thread()
+    seen_threads: list[threading.Thread] = []
+    real_create = CheckpointStore.create
+
+    def tracked_create(self, run_id: str, root: Path):
+        seen_threads.append(threading.current_thread())
+        return real_create(self, run_id, root)
+
+    monkeypatch.setattr(CheckpointStore, "create", tracked_create)
+
+    async with httpx.AsyncClient() as client:
+        ctx = ToolContext(root=project, client=client, checkpoint_store=store, run_id="run-thread")
+        res = await TOOLS.execute("write_file", {"path": "README.md", "content": "updated"}, ctx)
+
+    assert not res.error
+    assert len(seen_threads) == 1
+    assert seen_threads[0] is not main_thread
