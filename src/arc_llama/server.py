@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -447,6 +447,7 @@ def create_app(
         # run_id -> (answered, {"questions": [...], "answers": [[...]] | None}) for a question the model is waiting on
         app.state.pending_questions = {}
         app.state.work_runs = {}
+        app.state.work_finishing = {}
         app.state.active_harness_runs = collections.Counter()
         app.state.idle_holds = {}
         app.state.harness_installs = HarnessInstallManager(cfg, config_path or default_config_path())
@@ -1289,65 +1290,101 @@ def create_app(
         if body.get("track_changes", False):
             tracker = ChangeTracker(root, request.app.state.work_undo_dir / run_id)
 
-        async def event_stream() -> AsyncIterator[str]:
+        async def event_stream() -> AsyncGenerator[str, None]:
             transcript: list[ChatMessage] = [ChatMessage(role="user", content=task)]
             kept = False
-            if tracker is not None:
-                await asyncio.to_thread(tracker.begin)
-            if harness == "opencode":
-                local_model = cfg.find_model(model)
-                backend = request.app.state.router._servers.get(local_model.name) if local_model else None
-                context_argv = (backend.plan.argv if backend else
-                                local_model.launch_recipe().to_argv() if local_model else [])
-                runner = run_opencode(
-                    task=prompt,
-                    model=model,
-                    base_url=base_url,
-                    root=root,
-                    auto_confirm=auto_confirm,
-                    confirm_callback=confirm_callback,
-                    question_callback=question_callback if answers_questions else None,
-                    local_only=local_only,
-                    command=harness_command,
-                    arguments=command_arguments,
-                    tool_profile=tool_profile,
-                    session_title=task,
-                    binary=cfg.agent.opencode_bin,
-                    context_tokens=context_limit(context_argv),
-                )
-            elif harness == "hermes":
-                runner = run_hermes(
-                    task=prompt, model=model, base_url=base_url, root=root,
-                    auto_confirm=auto_confirm, confirm_callback=confirm_callback,
-                    local_only=local_only, binary=cfg.agent.hermes_bin,
-                )
-            else:
-                # Upstream models: unknown, so keep sending images as before.
-                local_model = cfg.find_model(model)
-                supports_vision = local_model is None or "vision" in model_capabilities(local_model)
-                runner = run_agent(
-                    task=prompt,
-                    model=model,
-                    base_url=base_url,
-                    root=root,
-                    supports_vision=supports_vision,
-                    auto_confirm=auto_confirm,
-                    confirm_callback=confirm_callback,
-                    plan_mode=plan_mode,
-                    plan_callback=plan_callback,
-                    question_callback=question_callback if answers_questions else None,
-                    run_id=run_id,
-                    checkpoint_store=checkpoint_store,
-                    max_turns=max_turns,
-                    report_context=True,
-                    chat_store=chat_store,
-                    extra={"semantic_index": semantic_index},
-                    work_type=work_type,
-                )
+            tracker_begun = False
+            runner_started = False
+            tracker_finished = False
+            runner: Any = None
+            harness_counted = False
             streamed_message: ChatMessage | None = None
             active_harness_runs = request.app.state.active_harness_runs
-            active_harness_runs[harness] += 1
+            finish_event: asyncio.Event | None = None
+            if tracker is not None:
+                finish_event = asyncio.Event()
+                request.app.state.work_finishing[run_id] = finish_event
+
+            async def _finalize_tracker() -> dict[str, Any] | None:
+                nonlocal kept, tracker_finished
+                if tracker is None or not tracker_begun or not runner_started or tracker_finished:
+                    return None
+                summary: dict[str, Any] | None = None
+                with anyio.CancelScope(shield=True):
+                    try:
+                        summary = await asyncio.to_thread(tracker.finish)
+                    except OSError as e:
+                        tracker_finished = True
+                        log.warning("Could not summarize Work changes for %s: %s", run_id, e)
+                        return None
+                    tracker_finished = True
+                    if summary["files"]:
+                        runs = request.app.state.work_runs
+                        runs[run_id] = tracker
+                        kept = True
+                        for old in list(runs)[:-8]:        # keep only the most recent runs undoable
+                            runs.pop(old).discard()
+                return summary
+
             try:
+                if tracker is not None:
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.to_thread(tracker.begin)
+                    tracker_begun = True
+                if harness == "opencode":
+                    local_model = cfg.find_model(model)
+                    backend = request.app.state.router._servers.get(local_model.name) if local_model else None
+                    context_argv = (backend.plan.argv if backend else
+                                    local_model.launch_recipe().to_argv() if local_model else [])
+                    runner = run_opencode(
+                        task=prompt,
+                        model=model,
+                        base_url=base_url,
+                        root=root,
+                        auto_confirm=auto_confirm,
+                        confirm_callback=confirm_callback,
+                        question_callback=question_callback if answers_questions else None,
+                        local_only=local_only,
+                        command=harness_command,
+                        arguments=command_arguments,
+                        tool_profile=tool_profile,
+                        session_title=task,
+                        binary=cfg.agent.opencode_bin,
+                        context_tokens=context_limit(context_argv),
+                    )
+                elif harness == "hermes":
+                    runner = run_hermes(
+                        task=prompt, model=model, base_url=base_url, root=root,
+                        auto_confirm=auto_confirm, confirm_callback=confirm_callback,
+                        local_only=local_only, binary=cfg.agent.hermes_bin,
+                    )
+                else:
+                    # Upstream models: unknown, so keep sending images as before.
+                    local_model = cfg.find_model(model)
+                    supports_vision = local_model is None or "vision" in model_capabilities(local_model)
+                    runner = run_agent(
+                        task=prompt,
+                        model=model,
+                        base_url=base_url,
+                        root=root,
+                        supports_vision=supports_vision,
+                        auto_confirm=auto_confirm,
+                        confirm_callback=confirm_callback,
+                        plan_mode=plan_mode,
+                        plan_callback=plan_callback,
+                        question_callback=question_callback if answers_questions else None,
+                        run_id=run_id,
+                        checkpoint_store=checkpoint_store,
+                        max_turns=max_turns,
+                        report_context=True,
+                        chat_store=chat_store,
+                        extra={"semantic_index": semantic_index},
+                        work_type=work_type,
+                    )
+                active_harness_runs[harness] += 1
+                harness_counted = True
+                yield f"data: {json.dumps({'type': 'run', 'run_id': run_id})}\n\n"
+                runner_started = True
                 async for event in runner:
                     if event.get("type") == "harness_session" and work_session_id:
                         try:
@@ -1381,42 +1418,53 @@ def create_app(
                         label = event.get("name", "tool")
                         content = event.get("content", "")
                         transcript.append(ChatMessage(role="tool", content=f"{label}:\n{content}"))
-                if tracker is not None:
-                    summary = await asyncio.to_thread(tracker.finish)
-                    if summary["files"]:
-                        runs = request.app.state.work_runs
-                        runs[run_id] = tracker
-                        kept = True
-                        for old in list(runs)[:-8]:        # keep only the most recent runs undoable
-                            runs.pop(old).discard()
+                summary = await _finalize_tracker()
+                if summary is not None:
                     yield f"data: {json.dumps({'type': 'changes', 'run_id': run_id, **summary})}\n\n"
             finally:
-                # A browser disconnect must close the adapter before discarding
-                # its change tracker, rather than leaving a harness running.
-                with anyio.CancelScope(shield=True):
-                    close_runner = getattr(runner, "aclose", None)
-                    if close_runner is not None:
-                        await close_runner()
-                active_harness_runs[harness] -= 1
-                if tracker is not None and not kept:
-                    tracker.discard()
-                pending.pop(run_id, None)
-                pending_plans.pop(run_id, None)
-                pending_questions.pop(run_id, None)
-                if agent_chat_id is not None:
-                    try:
-                        chat = chat_store.get(agent_chat_id)
-                        if chat is not None:
-                            chat.messages.extend(transcript)
-                            chat_store.save(chat)
-                    except Exception as e:
-                        log.warning("Could not save agent transcript: %s", e)
+                # A Stop or browser disconnect must close the adapter before
+                # summarizing the tree, so edits already made remain undoable.
+                try:
+                    with anyio.CancelScope(shield=True):
+                        close_runner = getattr(runner, "aclose", None)
+                        if close_runner is not None:
+                            try:
+                                await close_runner()
+                            except Exception as e:
+                                log.warning("Could not close agent runner for %s: %s", run_id, e)
+                        await _finalize_tracker()
+                finally:
+                    if harness_counted:
+                        active_harness_runs[harness] -= 1
+                    if tracker is not None and not kept:
+                        tracker.discard()
+                    if finish_event is not None:
+                        request.app.state.work_finishing.pop(run_id, None)
+                        finish_event.set()
+                    pending.pop(run_id, None)
+                    pending_plans.pop(run_id, None)
+                    pending_questions.pop(run_id, None)
+                    if agent_chat_id is not None:
+                        try:
+                            chat = chat_store.get(agent_chat_id)
+                            if chat is not None:
+                                chat.messages.extend(transcript)
+                                chat_store.save(chat)
+                        except Exception as e:
+                            log.warning("Could not save agent transcript: %s", e)
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(
-            event_stream(),
+        stream = event_stream()
+
+        async def _close_stream() -> None:
+            with anyio.CancelScope(shield=True):
+                await stream.aclose()
+
+        return _LocalStreamingResponse(
+            stream,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+            background=BackgroundTask(_close_stream),
         )
 
     @app.get("/v1/agent/commands")
@@ -1668,6 +1716,22 @@ def create_app(
         except (OSError, ValueError):
             exists = False
         return {"folder": path if exists else str(Path.home())}
+
+    @app.get("/v1/agent/{run_id}/changes")
+    async def agent_changes(
+        run_id: str, request: Request, _auth: None = Depends(_require_admin)
+    ) -> dict[str, Any]:
+        """Return the recorded change summary for a run, waiting briefly if it is finalizing."""
+        tracker: ChangeTracker | None = request.app.state.work_runs.get(run_id)
+        if tracker is None:
+            finishing: asyncio.Event | None = request.app.state.work_finishing.get(run_id)
+            if finishing is not None:
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(finishing.wait(), timeout=15.0)
+                tracker = request.app.state.work_runs.get(run_id)
+        if tracker is None:
+            raise HTTPException(status_code=404, detail="Run has no recorded changes")
+        return {"run_id": run_id, **tracker.summary()}
 
     @app.get("/v1/agent/{run_id}/changes/{path:path}")
     async def agent_change_diff(

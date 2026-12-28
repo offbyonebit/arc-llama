@@ -86,7 +86,9 @@ def test_opencode_run_streams_events_and_passes_options(tmp_path, monkeypatch):
         r = client.post("/v1/agent", json={**BODY, "local_only": True, "root": str(tmp_path)},
                         headers={"Authorization": "Bearer secret"})
         assert r.status_code == 200
-        assert [e["type"] for e in _events(r)] == ["status", "tool_call", "tool_result", "assistant", "done"]
+        events = _events(r)
+        assert [e["type"] for e in events] == ["run", "status", "tool_call", "tool_result", "assistant", "done"]
+        assert events[0]["run_id"]
         assert seen["model"] == "qwen" and seen["local_only"] is True and seen["auto_confirm"] is False
         assert seen["root"] == tmp_path.resolve() and callable(seen["confirm_callback"])
         # the run is saved as a chat transcript like any other agent run
@@ -223,7 +225,301 @@ def test_untracked_run_emits_no_changes_event(tmp_path, monkeypatch):
     monkeypatch.setattr(server_mod, "run_opencode", fake_run)
     with TestClient(_app(tmp_path, monkeypatch)) as client:
         events = _events(client.post("/v1/agent", json={**BODY, "root": str(tmp_path)}))
-        assert [e["type"] for e in events] == ["done"]
+        assert [e["type"] for e in events] == ["run", "done"]
+        assert events[0]["run_id"]
+
+
+def _parse_sse_events(raw: bytes) -> list[dict]:
+    out = []
+    for block in raw.decode("utf-8").split("\n\n"):
+        for line in block.splitlines():
+            if line.startswith("data:") and line[5:].strip() != "[DONE]":
+                out.append(json.loads(line[5:].strip()))
+    return out
+
+
+async def test_stopped_run_keeps_changes_and_undo_after_closing_runner(tmp_path, monkeypatch):
+    import asyncio
+
+    import anyio
+    import httpx
+
+    from arc_llama.agent.changes import ChangeTracker
+
+    monkeypatch.setenv("ARC_LLAMA_EXPERIMENTAL_AGENT", "1")
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "keep.txt").write_text("original\n")
+
+    order: list[str] = []
+    orig_finish = ChangeTracker.finish
+
+    def tracked_finish(self):
+        result = orig_finish(self)
+        order.append("tracker_finished")
+        return result
+
+    monkeypatch.setattr(ChangeTracker, "finish", tracked_finish)
+
+    async def fake_run(**kwargs):
+        (project / "hello.txt").write_text("arc-llama work mode\n")
+        (project / "keep.txt").write_text("edited before stop\n")
+        try:
+            yield {"type": "tool_result", "id": "t1", "name": "write_file", "content": "ok", "error": False}
+            await asyncio.Event().wait()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await asyncio.sleep(0.05)
+                order.append("runner_closed")
+
+    monkeypatch.setattr(server_mod, "run_opencode", fake_run)
+    app = _app(tmp_path, monkeypatch)
+    body = json.dumps({**BODY, "root": str(project), "track_changes": True}).encode("utf-8")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/agent",
+        "raw_path": b"/v1/agent",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "app": app,
+    }
+    sent_body = False
+    saw_tool_result = asyncio.Event()
+    run_id_holder: list[str] = []
+    pending_changes_get: list[asyncio.Task[httpx.Response]] = []
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await saw_tool_result.wait()
+        return {"type": "http.disconnect"}
+
+    async with app.router.lifespan_context(app):
+        await app.state.ready.wait()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as inner:
+
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    for ev in _parse_sse_events(message.get("body", b"")):
+                        if ev.get("type") == "run":
+                            run_id_holder.append(ev["run_id"])
+                        elif ev.get("type") == "tool_result":
+                            saw_tool_result.set()
+                            pending_changes_get.append(
+                                asyncio.create_task(
+                                    inner.get(f"/v1/agent/{run_id_holder[0]}/changes")
+                                )
+                            )
+
+            await app(scope, receive, send)
+            assert run_id_holder
+            run_id = run_id_holder[0]
+            assert order == ["runner_closed", "tracker_finished"]
+            assert app.state.active_harness_runs["opencode"] == 0
+            assert not app.state.work_finishing
+
+            changes_resp = await pending_changes_get[0]
+            assert changes_resp.status_code == 200
+            summary = changes_resp.json()
+            assert summary["run_id"] == run_id
+            assert summary["undoable"] is True
+            assert {f["path"]: f["status"] for f in summary["files"]} == {
+                "hello.txt": "added",
+                "keep.txt": "modified",
+            }
+
+            diff_resp = await inner.get(f"/v1/agent/{run_id}/changes/keep.txt")
+            assert diff_resp.status_code == 200
+            assert "-original" in diff_resp.json()["diff"]
+            assert "+edited before stop" in diff_resp.json()["diff"]
+
+            undo_resp = await inner.post(f"/v1/agent/{run_id}/undo")
+            assert undo_resp.status_code == 200
+            assert {r["path"] for r in undo_resp.json()["restored"]} == {"hello.txt", "keep.txt"}
+            assert not (project / "hello.txt").exists()
+            assert (project / "keep.txt").read_text() == "original\n"
+            assert (await inner.get(f"/v1/agent/{run_id}/changes")).status_code == 404
+
+
+async def test_dropped_connection_keeps_changes_and_undo(tmp_path, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    monkeypatch.setenv("ARC_LLAMA_EXPERIMENTAL_AGENT", "1")
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "keep.txt").write_text("original\n")
+    closed = False
+
+    async def fake_run(**kwargs):
+        nonlocal closed
+        (project / "hello.txt").write_text("arc-llama work mode\n")
+        (project / "keep.txt").write_text("edited before drop\n")
+        try:
+            yield {"type": "tool_result", "id": "t1", "name": "write_file", "content": "ok", "error": False}
+            yield {"type": "assistant_delta", "content": "after drop"}
+            await asyncio.Event().wait()
+        finally:
+            closed = True
+
+    monkeypatch.setattr(server_mod, "run_opencode", fake_run)
+    app = _app(tmp_path, monkeypatch)
+    body = json.dumps({**BODY, "root": str(project), "track_changes": True}).encode("utf-8")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/agent",
+        "raw_path": b"/v1/agent",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "app": app,
+    }
+    sent_body = False
+    run_id_holder: list[str] = []
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            for ev in _parse_sse_events(message.get("body", b"")):
+                if ev.get("type") == "run":
+                    run_id_holder.append(ev["run_id"])
+                elif ev.get("type") == "assistant_delta":
+                    raise ConnectionResetError("connection lost")
+
+    async with app.router.lifespan_context(app):
+        await app.state.ready.wait()
+        with pytest.raises(ConnectionResetError):
+            await app(scope, receive, send)
+        assert closed is True
+        assert run_id_holder
+        run_id = run_id_holder[0]
+        assert app.state.active_harness_runs["opencode"] == 0
+        assert not app.state.work_finishing
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as inner:
+            changes_resp = await inner.get(f"/v1/agent/{run_id}/changes")
+            assert changes_resp.status_code == 200
+            summary = changes_resp.json()
+            assert summary["undoable"] is True
+            assert {f["path"]: f["status"] for f in summary["files"]} == {
+                "hello.txt": "added",
+                "keep.txt": "modified",
+            }
+            undo_resp = await inner.post(f"/v1/agent/{run_id}/undo")
+            assert undo_resp.status_code == 200
+            assert not (project / "hello.txt").exists()
+            assert (project / "keep.txt").read_text() == "original\n"
+
+
+def test_agent_changes_route_auth_and_empty_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARC_LLAMA_EXPERIMENTAL_AGENT", "1")
+
+    async def fake_run(**kwargs):
+        yield {"type": "done"}
+
+    monkeypatch.setattr(server_mod, "run_opencode", fake_run)
+    with TestClient(_app(tmp_path, monkeypatch, token="secret")) as client:
+        auth = {"Authorization": "Bearer secret"}
+        assert client.get("/v1/agent/missing/changes").status_code == 401
+        assert client.get("/v1/agent/missing/changes", headers={"Authorization": "Bearer wrong"}).status_code == 403
+        assert client.get("/v1/agent/missing/changes", headers=auth).status_code == 404
+        events = _events(
+            client.post("/v1/agent", json={**BODY, "root": str(tmp_path), "track_changes": True}, headers=auth)
+        )
+        run_id = events[0]["run_id"]
+        assert events[0]["type"] == "run" and run_id
+        assert client.get(f"/v1/agent/{run_id}/changes", headers=auth).status_code == 404
+
+
+async def test_disconnect_during_tracker_begin_waits_before_discard(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    from arc_llama.agent.changes import ChangeTracker
+
+    monkeypatch.setenv("ARC_LLAMA_EXPERIMENTAL_AGENT", "1")
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "keep.txt").write_text("original\n")
+
+    begin_started = threading.Event()
+    begin_order: list[str] = []
+    orig_begin = ChangeTracker.begin
+    orig_discard = ChangeTracker.discard
+
+    def slow_begin(self):
+        import time
+
+        begin_started.set()
+        time.sleep(0.08)
+        orig_begin(self)
+        begin_order.append("begin_done")
+
+    def tracked_discard(self):
+        begin_order.append("discard")
+        orig_discard(self)
+
+    monkeypatch.setattr(ChangeTracker, "begin", slow_begin)
+    monkeypatch.setattr(ChangeTracker, "discard", tracked_discard)
+
+    async def fake_run(**kwargs):
+        yield {"type": "done"}
+
+    monkeypatch.setattr(server_mod, "run_opencode", fake_run)
+    app = _app(tmp_path, monkeypatch)
+    body = json.dumps({**BODY, "root": str(project), "track_changes": True}).encode("utf-8")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/agent",
+        "raw_path": b"/v1/agent",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "app": app,
+    }
+    sent_body = False
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        while not begin_started.is_set():
+            await asyncio.sleep(0.005)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    async with app.router.lifespan_context(app):
+        await app.state.ready.wait()
+        await app(scope, receive, send)
+        assert begin_order == ["begin_done", "discard"]
+        assert not app.state.work_finishing
+        assert not app.state.work_runs
 
 
 def test_missing_project_folder_is_a_clear_400_before_anything_starts(tmp_path, monkeypatch):

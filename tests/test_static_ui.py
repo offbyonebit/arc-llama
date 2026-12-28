@@ -1379,3 +1379,35 @@ def test_settings_panel_preserves_untouched_fields_and_skips_noop():
     assert out["reloadedPar"] == "4"
     assert out["reloadedIdle"] == "30"
 
+
+def test_work_js_recovers_undo_after_stop_or_reopen_and_warns_on_unload() -> None:
+    work_js = (STATIC / "chat" / "work.js").read_text(encoding="utf-8")
+    assert 'case "run":' in work_js
+    assert "if (event.run_id) { run.id = event.run_id; persist(); }" in work_js
+    assert "/v1/agent/${encodeURIComponent(runId)}/changes" in work_js
+    assert "if (!finishedRun.changes && finishedRun.id)" in work_js
+    assert "fetchRunChanges(finishedRun)" in work_js
+    assert "refreshTargets.map((r) => fetchRunChanges(r))" in work_js
+    assert "Undo is no longer available for this run (its backup is no longer on the server)." in work_js
+    assert 'window.addEventListener("beforeunload"' in work_js
+    assert 'if (run && run.status === "running")' in work_js
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_work_turn_key_invalidates_on_undo_refresh() -> None:
+    helper = STATIC / "chat" / "work.js"
+    program = f"""
+      const w = require({json.dumps(str(helper))});
+      const base = {{ status: "stopped", task: "t", error: "", warnings: [], steps: [], answer: [], pending: null, question: null }};
+      const kReopened = w.turnKey({{ ...base, changes: {{ files: [{{ path: "a.txt" }}], undoable: false, reopened: true }} }}, false);
+      const kUndoable = w.turnKey({{ ...base, changes: {{ files: [{{ path: "a.txt" }}], undoable: true, reopened: false }} }}, false);
+      const kTruncated = w.turnKey({{ ...base, changes: {{ files: [{{ path: "a.txt" }}], undoable: false, reopened: false, truncated: true }} }}, false);
+      process.stdout.write(JSON.stringify({{ kReopened, kUndoable, kTruncated }}));
+    """
+    out = json.loads(
+        subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout
+    )
+    assert out["kReopened"] != out["kUndoable"]
+    assert out["kReopened"] != out["kTruncated"]
+    assert out["kUndoable"] != out["kTruncated"]
+
