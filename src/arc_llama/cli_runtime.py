@@ -232,19 +232,7 @@ def register_runtime_commands(
         type=click.Choice(["llama_cpp", "bline"]),
         default="llama_cpp",
         show_default=True,
-        help="Inference engine runtime to install (default: llama_cpp).",
-    )
-    @click.option(
-        "--native",
-        is_flag=True,
-        default=False,
-        help="For --engine bline: use/build native bline-server instead of the prebuilt Docker image.",
-    )
-    @click.option(
-        "--dry-run",
-        is_flag=True,
-        default=False,
-        help="For --engine bline: check host readiness and show the install plan without downloading or building.",
+        help="bline: fetch the B-Line version this Arc Llama is made for, by nxtlvltech (Linux, Docker).",
     )
     @click.option(
         "--backend",
@@ -297,16 +285,13 @@ def register_runtime_commands(
         help="Re-download even if this version is already installed.",
     )
     @click.pass_context
-    def install_runtime_cmd(
-        ctx, engine, native, dry_run, backend, runtime_version, dest, optimized, archive, set_default, force
-    ):
-        """Download a prebuilt llama-server (or install B-Line) so you can skip manual builds.
+    def install_runtime_cmd(ctx, engine, backend, runtime_version, dest, optimized, archive, set_default, force):
+        """Download a prebuilt llama-server so you can skip building llama.cpp.
 
         Fetches an official ggml-org/llama.cpp release binary for your platform,
         extracts it, verifies its compute backend, and (by default) points the
         config at it. Vulkan works on any Arc card with the Mesa/ANV driver and
-        needs no oneAPI install. Pass --engine bline for B-Line (Docker default
-        on Linux, or --native for source builds with oneAPI 2026.2+).
+        needs no oneAPI install.
         """
         import platform as _platform
 
@@ -320,48 +305,21 @@ def register_runtime_commands(
 
         from arc_llama.runtime import RuntimeInstallError, install_runtime
 
-        cfg_path = ctx.obj["config_path"]
-        cfg = load_config(cfg_path)
+        cfg = load_config(ctx.obj["config_path"])
         if engine == "bline":
-            if optimized or archive is not None:
-                raise click.ClickException(
-                    "--optimized and --archive are only supported for --engine llama_cpp."
-                )
-            from arc_llama.bline_runtime import BLineInstallError, install_bline_runtime
+            from arc_llama import bline_runtime
 
-            tag = None if runtime_version == LLAMA_CPP_BUILD else runtime_version
+            if not bline_runtime.bline_available():
+                raise click.ClickException("B-Line only runs on Linux with an Intel card.")
+            console.print(f"Getting B-Line {bline_runtime.BLINE_VERSION}")
             try:
-                bline_res = install_bline_runtime(
-                    cfg,
-                    native=native,
-                    tag=tag,
-                    dest=dest,
-                    force=force,
-                    dry_run=dry_run,
-                )
-            except BLineInstallError as exc:
+                bline_runtime.install_bline(cfg)
+            except bline_runtime.BLineError as exc:
                 raise click.ClickException(str(exc)) from exc
-
-            if set_default and not dry_run:
-                cfg.bline.mode = bline_res.mode
-                if bline_res.mode == "native":
-                    cfg.bline.binary = bline_res.binary
-                else:
-                    cfg.bline.image = bline_res.image
-                save_or_die(cfg, cfg_path)
-
-            prefix = "[yellow]Dry run[/yellow]" if bline_res.dry_run else (
-                "[green]Ready[/green]" if bline_res.already_installed else "[green]Installed[/green]"
-            )
-            target = bline_res.binary if bline_res.mode == "native" else bline_res.image
-            console.print(f"{prefix} B-Line ({bline_res.mode}): {target}")
-            if bline_res.detail:
-                console.print(f"  {bline_res.detail}")
-            from arc_llama.bline_runtime import BLINE_ATTRIBUTION
-
-            console.print(f"  [dim]{BLINE_ATTRIBUTION}[/dim]")
-            if set_default and not dry_run:
-                console.print(r"  [dim]config \[bline] updated.[/dim]")
+            cfg = load_config(ctx.obj["config_path"])  # the page may have changed it meanwhile
+            cfg.bline.image = bline_runtime.BLINE_IMAGE
+            save_or_die(cfg, ctx.obj["config_path"])
+            console.print(f"[green]Installed[/green] {bline_runtime.BLINE_ATTRIBUTION}")
             return
         if archive is not None and not optimized:
             console.print("[red]install-runtime failed:[/red] --archive needs --optimized.")

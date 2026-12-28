@@ -108,16 +108,6 @@
       <button id="runtime-confirm-cancel" class="ghost" type="button">Cancel</button>
     </div>
     <p id="runtime-action-status" class="section-copy" role="status" aria-live="polite"></p>
-    <div id="bline-runtime-panel" class="bline-runtime-panel">
-      <h3>B-Line engine</h3>
-      <p id="bline-runtime-credit" class="section-copy bline-credit">Powered by <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
-      <p id="bline-runtime-status" class="section-copy">Checking B-Line readiness…</p>
-      <div class="bline-actions">
-        <button id="bline-install" class="primary" type="button">Install B-Line</button>
-        <button id="bline-update" class="ghost" type="button">Pull latest</button>
-      </div>
-      <p id="bline-install-status" class="section-copy" role="status" aria-live="polite"></p>
-    </div>
   </section>
 
   <section class="flow-section library-section" data-area="models" aria-labelledby="library-title">
@@ -133,20 +123,25 @@
     </form>
     <div id="library-results" class="library-results" aria-live="polite"></div>
     <div id="discover-featured" class="discover-featured" aria-live="polite"></div>
+    <div id="bline" class="bline" role="group" aria-labelledby="bline-title" hidden>
+      <h3 id="bline-title"></h3>
+      <p id="bline-about" class="section-copy"></p>
+      <p class="section-copy">Runs on <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
+      <button id="bline-install" class="secondary" type="button">Install</button>
+      <div id="bline-confirm" class="runtime-confirm" role="group" aria-label="Confirm the B-Line download" hidden>
+        <p id="bline-question"></p>
+        <button id="bline-yes" class="primary" type="button">Download and add it</button>
+        <button id="bline-no" class="ghost" type="button">Not now</button>
+      </div>
+      <div id="bline-job" hidden>
+        <progress id="bline-progress" aria-label="B-Line install progress"></progress>
+        <button id="bline-cancel" class="ghost" type="button">Cancel</button>
+      </div>
+      <p id="bline-status" class="section-copy" role="status" aria-live="polite"></p>
+    </div>
     <p id="library-recovery-status" class="section-copy" role="status" tabindex="-1" hidden></p>
     <div id="library-jobs" class="library-jobs" aria-live="polite"></div>
 
-  </section>
-
-  <section id="bline-catalog-section" class="flow-section bline-catalog-section" data-area="models" aria-labelledby="bline-catalog-title">
-    <div class="section-head compact">
-      <div>
-        <h2 id="bline-catalog-title">Fastest on Arc (B-Line)</h2>
-        <p id="bline-catalog-credit" class="section-copy bline-credit">Powered by <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
-      </div>
-    </div>
-    <div id="bline-catalog-cards" class="bline-cards" aria-live="polite"></div>
-    <p id="bline-catalog-status" class="section-copy" role="status" aria-live="polite"></p>
   </section>
 
   <section class="flow-section" data-area="models" aria-labelledby="choose-title">

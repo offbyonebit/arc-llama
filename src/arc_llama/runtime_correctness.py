@@ -96,6 +96,8 @@ class RuntimeCorrectness:
 
     async def after_load(self, model: ModelConfig, backend_url: str) -> None:
         recipe = model.recipe or {}
+        if model.engine != "llama_cpp":
+            return
         if not self.cfg.server.runtime_self_check or recipe.get("embedding") or recipe.get("reranking"):
             return
         current = await asyncio.to_thread(fingerprint, self.cfg, model)

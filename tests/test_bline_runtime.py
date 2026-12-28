@@ -1,368 +1,316 @@
-"""Unit tests for B-Line engine backend (PR 1: config, runtime, launcher, auth)."""
+"""B-Line: its settings, its docker command, and how it lives next to the parts written for llama.cpp."""
 
 from __future__ import annotations
 
-import logging
+import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
-from arc_llama.bline_runtime import (
-    DEFAULT_BLINE_IMAGE,
-    build_bline_launch_plan,
-    check_bline_preflight,
-    recommend_bline_models,
-    redact_secret_argv,
-)
-from arc_llama.config import (
-    BLineConfig,
-    Config,
-    GPUConfig,
-    ModelConfig,
-    load_config,
-)
-from arc_llama.launcher import LaunchPlan, LlamaServer, build_plan
+from arc_llama import bline_runtime as bline
+from arc_llama import gpu_ownership
+from arc_llama.autotune import Autotuner
+from arc_llama.config import BLineConfig, Config, GPUConfig, ModelConfig, load_config
+from arc_llama.failures import StartupFailureError
+from arc_llama.launcher import LlamaServer, build_plan
+from arc_llama.model_library import deletable_files, file_readiness
+from arc_llama.preflight import preflight_launch
+from arc_llama.router import Router
+from arc_llama.runtime_update import pick_canary_model
+from arc_llama.server import create_app
+from arc_llama.tune import tune_model
 
-
-def _gpu(vram_mb: int = 24382, sycl_index: int = 0) -> GPUConfig:
-    return GPUConfig(
-        pci_slot="0000:03:00.0",
-        sycl_index=sycl_index,
-        arch="battlemage",
-        vram_mb=vram_mb,
-        enabled=True,
-        name="Intel Arc Pro B60",
-        backend="sycl",
-    )
+SLOT = "0000:03:00.0"
+LINUX = pytest.mark.skipif(sys.platform != "linux", reason="B-Line only runs on Linux")
 
 
-def _bline_model(tmp_path: Path, **overrides: object) -> ModelConfig:
-    model_dir = tmp_path / "qwen4-pack"
-    model_dir.mkdir(exist_ok=True)
-    drafter_dir = tmp_path / "dblaze-v4"
-    drafter_dir.mkdir(exist_ok=True)
-    kwargs: dict[str, object] = {
-        "name": "qwen4-bline",
-        "path": str(model_dir),
-        "port": 18090,
-        "gpu_pci_slot": "0000:03:00.0",
-        "engine": "bline",
-        "drafter_path": str(drafter_dir),
-        "bline_preset": "qwen4-35b-a3b-24gb",
-    }
-    kwargs.update(overrides)
-    return ModelConfig(**kwargs)  # type: ignore[arg-type]
-
-
-class TestBLineConfig:
-    def test_defaults_omitted_from_toml_dict(self) -> None:
-        cfg = Config(
-            gpus=[_gpu()],
-            models=[
-                ModelConfig(
-                    name="regular-gguf",
-                    path="/models/foo.gguf",
-                    port=18080,
-                    gpu_pci_slot="0000:03:00.0",
-                )
-            ],
-        )
-        d = cfg.to_toml_dict()
-        assert "bline" not in d
-        assert "engine" not in d["models"][0]
-        assert "drafter_path" not in d["models"][0]
-        assert "bline_preset" not in d["models"][0]
-
-    def test_bline_round_trip(self, tmp_path: Path) -> None:
-        cfg_path = tmp_path / "config.toml"
-        cfg = Config(
-            bline=BLineConfig(mode="docker", image="ghcr.io/nxtlvlyt/b-line:v1.5.12"),
-            gpus=[_gpu()],
-            models=[_bline_model(tmp_path)],
-        )
-        cfg.save(cfg_path)
-        loaded = load_config(cfg_path)
-        assert loaded.bline.mode == "docker"
-        assert loaded.bline.image == "ghcr.io/nxtlvlyt/b-line:v1.5.12"
-        m = loaded.models[0]
-        assert m.engine == "bline"
-        assert m.drafter_path == str(tmp_path / "dblaze-v4")
-        assert m.bline_preset == "qwen4-35b-a3b-24gb"
-
-    def test_invalid_bline_mode_raises(self) -> None:
-        with pytest.raises(ValueError, match="bline.mode"):
-            BLineConfig(mode="bogus")
-
-    def test_invalid_bline_image_raises(self) -> None:
-        with pytest.raises(ValueError, match="bline.image"):
-            BLineConfig(image="   ")
-        with pytest.raises(ValueError, match="bline.image"):
-            BLineConfig(image="bad\nimage")
-
-    def test_invalid_model_engine_raises(self) -> None:
-        with pytest.raises(ValueError, match="model.engine"):
-            ModelConfig(
-                name="bad",
-                path="/models/foo.gguf",
-                port=18080,
-                gpu_pci_slot="0000:03:00.0",
-                engine="unknown",
-            )
-
-
-class TestBLineCatalogAndPreflight:
-    def test_recommend_bline_models_filters_by_vram(self) -> None:
-        ids_12 = [e.id for e in recommend_bline_models(12288)]
-        ids_24 = [e.id for e in recommend_bline_models(24382)]
-        ids_32 = [e.id for e in recommend_bline_models(32768)]
-        assert "bline-mini-b580" in ids_12
-        assert "qwen4-35b-a3b-24gb" not in ids_12
-        assert "qwen4-35b-a3b-24gb" in ids_24
-        assert "muse-glimmer-1.5-30b" not in ids_24
-        assert "muse-glimmer-1.5-30b" in ids_32
-        assert "hy4.1-flash-32gb" in ids_32
-
-    def test_preflight_linux_docker_ready(self) -> None:
-        cfg = Config()
-        res = check_bline_preflight(
-            cfg,
-            which=lambda name: "/usr/bin/docker" if name == "docker" else None,
-            platform_name="linux",
-            dri_exists=True,
-        )
-        assert res.ready is True
-        assert res.resolved_mode == "docker"
-        assert res.reasons == []
-
-    def test_preflight_linux_native_fallback(self) -> None:
-        cfg = Config()
-        res = check_bline_preflight(
-            cfg,
-            which=lambda name: "/usr/local/bin/bline-server" if name == "bline-server" else None,
-            platform_name="linux",
-            dri_exists=True,
-        )
-        assert res.ready is True
-        assert res.resolved_mode == "native"
-
-    def test_preflight_linux_missing_dri(self) -> None:
-        cfg = Config()
-        res = check_bline_preflight(
-            cfg,
-            which=lambda name: "/usr/bin/docker" if name == "docker" else None,
-            platform_name="linux",
-            dri_exists=False,
-        )
-        assert res.ready is False
-        assert any("/dev/dri" in r for r in res.reasons)
-
-    def test_preflight_windows_guides_to_wsl2(self) -> None:
-        cfg = Config()
-        res = check_bline_preflight(
-            cfg,
-            which=lambda _name: None,
-            platform_name="win32",
-            dri_exists=False,
-        )
-        assert res.ready is False
-        assert res.resolved_mode == "none"
-        assert any("WSL2" in r for r in res.reasons)
-
-
-class TestBLineLaunchPlan:
-    def test_docker_plan_hardening_mounts_and_stop_argv(self, tmp_path: Path) -> None:
-        cfg = Config(gpus=[_gpu()])
-        cfg.paths.state_dir = str(tmp_path / "state")
-        model = _bline_model(tmp_path)
-        plan = build_bline_launch_plan(
-            cfg,
-            model,
-            _gpu(),
-            auth_token="super-secret-token",
-            container_name="arc-test-bline",
-            which=lambda name: "/usr/bin/docker" if name == "docker" else None,
-            dri_gids=[992, 44],
-            host_total_gib=31.3,
-        )
-        assert plan.argv[0] == "/usr/bin/docker"
-        assert "--cap-drop" in plan.argv and "ALL" in plan.argv
-        assert "no-new-privileges:true" in plan.argv
-        assert "--ulimit" in plan.argv and "memlock=-1" in plan.argv
-        assert "--device" in plan.argv and "/dev/dri" in plan.argv
-        assert "--group-add" in plan.argv and "992" in plan.argv and "44" in plan.argv
-        assert f"127.0.0.1:{model.port}:{model.port}" in plan.argv
-        assert "XEN_HOST=0.0.0.0" in plan.argv
-        assert f"XEN_SERVED_NAME={model.name}" in plan.argv
-        assert "HOME=/models" in plan.argv
-        assert f"{model.path}:/models/models/qwen4-35b-a3b-w4:ro" in plan.argv
-        assert "XEN_MODEL=/models/models/qwen4-35b-a3b-w4" in plan.argv
-        assert f"{model.drafter_path}:/models/drafter:ro" in plan.argv
-        assert "XEN_DRAFTER=1" in plan.argv
-        assert "XEN_DRAFTER_MODEL=/models/drafter" in plan.argv
-        assert "XEN_MODEL_ENV=qwen4-35b-a3b-24gb" in plan.argv
-        assert "XEN_Q38_TP=1" in plan.argv
-        assert "XEN_TP=1" in plan.argv
-        assert "XEN_PLE_RESIDENT=0" in plan.argv
-        assert "XEN_PREFIX_CACHE_GIB=3" in plan.argv
-        # Secret must be mounted as a mode-0600 file, never passed in argv.
-        assert not any("super-secret-token" in tok for tok in plan.argv)
-        assert plan.cleanup_paths and plan.cleanup_paths[0].exists()
-        assert (plan.cleanup_paths[0].stat().st_mode & 0o777) == 0o600
-        assert plan.cleanup_paths[0].read_text(encoding="utf-8") == "super-secret-token"
-        assert f"{plan.cleanup_paths[0]}:/run/xen/api-key:ro" in plan.argv
-        assert plan.argv[-4:] == [
-            DEFAULT_BLINE_IMAGE,
-            "scripts/start-server.sh",
-            "--api-key-file",
-            "/run/xen/api-key",
-        ]
-        assert plan.auth_token == "super-secret-token"
-        assert plan.accept_empty_health is True
-        assert plan.backend_url == f"http://127.0.0.1:{model.port}"
-        assert plan.health_url == f"http://127.0.0.1:{model.port}/health"
-        assert plan.stop_argv == ["/usr/bin/docker", "stop", "-t", "10", "arc-test-bline"]
-
-    def test_native_plan_and_build_plan_dispatch(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        cfg = Config(bline=BLineConfig(mode="native", binary="/opt/bline/bline-server"), gpus=[_gpu()])
-        cfg.paths.state_dir = str(tmp_path / "state")
-        model = _bline_model(tmp_path)
-        monkeypatch.setattr(
-            "arc_llama.bline_runtime.shutil.which",
-            lambda name: "/opt/bline/bline-server" if "bline-server" in name else None,
-        )
-        plan = build_plan(cfg, model, _gpu())
-        assert plan.argv[0] == "/opt/bline/bline-server"
-        assert "--served-model-name" in plan.argv and model.name in plan.argv
-        assert "--model" in plan.argv and model.path in plan.argv
-        assert "--drafter-model" in plan.argv and model.drafter_path in plan.argv
-        assert "--api-key-file" in plan.argv
-        assert plan.cleanup_paths and plan.cleanup_paths[0].exists()
-        assert plan.stop_argv is None
-        assert plan.accept_empty_health is True
-        assert plan.auth_token is not None and len(plan.auth_token) >= 20
-        assert plan.env["XEN_MODEL_ENV"] == "qwen4-35b-a3b-24gb"
-        assert plan.cleanup_paths[0].read_text(encoding="utf-8") == plan.auth_token
-
-    def test_redact_secret_argv_masks_xen_api_key(self) -> None:
-        argv = ["docker", "run", "-e", "XEN_API_KEY=my-secret", "-e", "XEN_PORT=18090", "img"]
-        redacted = redact_secret_argv(argv)
-        assert "XEN_API_KEY=[REDACTED]" in redacted
-        assert "my-secret" not in " ".join(redacted)
-        assert "XEN_PORT=18090" in redacted
-
-    def test_launcher_start_redacts_secret_in_logs(
-        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        plan = LaunchPlan(
-            argv=["docker", "run", "-e", "XEN_API_KEY=do-not-log-this", "img"],
-            env={},
-            auth_token="do-not-log-this",
-        )
-        srv = LlamaServer(plan, name="bline-test")
-        fake_proc = MagicMock()
-        fake_proc.poll.return_value = None
-        fake_proc.pid = 4242
-        monkeypatch.setattr("arc_llama.launcher.subprocess.Popen", lambda *a, **k: fake_proc)
-        with caplog.at_level(logging.INFO, logger="arc_llama.launcher"):
-            srv.start()
-        assert "do-not-log-this" not in caplog.text
-        assert "XEN_API_KEY=[REDACTED]" in caplog.text
-
-    def test_launcher_stop_invokes_stop_argv_and_cleans_up_key_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        key_file = tmp_path / "bline.key"
-        key_file.write_text("secret", encoding="utf-8")
-        stop_cmd = ["/usr/bin/docker", "stop", "-t", "10", "arc-test-bline"]
-        plan = LaunchPlan(
-            argv=["docker", "run", "img"],
-            env={},
-            stop_argv=stop_cmd,
-            cleanup_paths=[key_file],
-        )
-        srv = LlamaServer(plan, name="bline-stop")
-        fake_proc = MagicMock()
-        fake_proc.poll.return_value = None
-        fake_proc.pid = 9999
-        fake_proc.wait.return_value = 0
-        srv.process = fake_proc
-        calls: list[list[str]] = []
-
-        def fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
-            calls.append(cmd)
-            return MagicMock(returncode=0)
-
-        monkeypatch.setattr("arc_llama.launcher.subprocess.run", fake_run)
-        srv.stop(drain_seconds=5.0)
-        assert calls == [stop_cmd]
-        assert srv.process is None
-        assert not key_file.exists()
-
-
-@pytest.mark.asyncio
-async def test_wait_ready_accepts_empty_200_health_for_bline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import httpx
-
-    plan = LaunchPlan(
-        argv=["docker", "run", "img"],
-        env={},
-        health_url="http://127.0.0.1:18090/health",
-        accept_empty_health=True,
-    )
-    srv = LlamaServer(plan, name="bline-health")
-    fake_proc = MagicMock()
-    fake_proc.poll.return_value = None
-    srv.process = fake_proc
-
-    class FakeAsyncClient:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            pass
-
-        async def __aenter__(self) -> FakeAsyncClient:
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            pass
-
-        async def get(self, url: str, headers: object = None) -> httpx.Response:
-            return httpx.Response(200, content=b"")
-
-    monkeypatch.setattr("arc_llama.launcher.httpx.AsyncClient", FakeAsyncClient)
-    monkeypatch.setattr(srv, "_check_startup_device", lambda: None)
-    assert await srv.wait_ready(timeout=2.0) is True
-    assert srv.ready is True
-
-
-def test_server_proxy_forwards_bline_auth_token() -> None:
-    """Confirm server.py attaches Authorization Bearer when srv.plan.auth_token is set."""
-    server_src = (Path(__file__).resolve().parent.parent / "src/arc_llama/server.py").read_text(
-        encoding="utf-8"
-    )
-    assert 'auth_token = getattr(srv.plan, "auth_token", None)' in server_src
-    assert 'fwd_headers["Authorization"] = f"Bearer {auth_token}"' in server_src
-
-
-def test_preflight_launch_accepts_bline_model_and_drafter_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from arc_llama.preflight import preflight_launch
-
-    gpu = _gpu()
-    cfg = Config(gpus=[gpu])
+def make_cfg(tmp_path: Path) -> Config:
+    for folder in ("pack", "drafter"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "small.gguf").write_bytes(b"GGUF" + bytes(200_000))
+    cfg = Config(gpus=[GPUConfig(pci_slot=SLOT, name="B60", vram_mb=24382, sycl_index=1, arch="battlemage")])
     cfg.paths.state_dir = str(tmp_path / "state")
-    model = _bline_model(tmp_path)
-    plan = build_bline_launch_plan(
-        cfg,
-        model,
-        gpu,
-        which=lambda name: "/usr/bin/docker" if name == "docker" else None,
-        dri_gids=[992, 44],
-        write_key_file=False,
+    cfg.paths.models_dir = str(tmp_path / "models")
+    cfg.server.admin_token = "secret"
+    cfg.bline.image = bline.BLINE_IMAGE
+    cfg.models = [
+        ModelConfig(name="qwen4", path=str(tmp_path / "pack"), drafter_path=str(tmp_path / "drafter"), port=18990,
+                    gpu_pci_slot=SLOT, engine="bline", bline_preset="qwen4-35b-a3b-24gb", aliases=["q"]),
+        ModelConfig(name="llama", path=str(tmp_path / "small.gguf"), port=18991, gpu_pci_slot=SLOT),
+    ]
+    return cfg
+
+
+@pytest.fixture
+def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
+    monkeypatch.setattr("arc_llama.bline_runtime.shutil.which", lambda name, **_k: f"/usr/bin/{name}")
+    monkeypatch.setattr("arc_llama.bline_runtime._dri_group_ids", lambda: [44])
+    monkeypatch.setattr("arc_llama.bline_runtime._host_ram_gib", lambda: 62.0)
+    return make_cfg(tmp_path)
+
+
+def _env(argv: list[str]) -> dict[str, str | None]:
+    pairs = [argv[i + 1].partition("=") for i, arg in enumerate(argv) if arg == "-e"]
+    return {name: value if eq else None for name, eq, value in pairs}
+
+
+# -- settings -----------------------------------------------------------------
+
+
+def test_llama_cpp_users_see_nothing_of_bline_in_their_config(tmp_path: Path) -> None:
+    saved = Config(models=[ModelConfig(name="m", path="/m.gguf", port=1, gpu_pci_slot=SLOT)]).to_toml_dict()
+    assert "bline" not in saved
+    assert not {"engine", "drafter_path", "bline_preset"} & set(saved["models"][0])
+
+
+def test_a_config_from_the_first_version_still_loads(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[bline]\nmode = "docker"\nimage = "ghcr.io/nxtlvlyt/b-line:latest"\nbinary = ""\nwsl_distro = ""\n')
+    assert load_config(path).bline.image.endswith(":latest")
+
+
+@pytest.mark.parametrize("image", ["a b", "--privileged x", "x\n", 3])
+def test_a_strange_image_is_refused(image: object) -> None:
+    with pytest.raises(ValueError, match="bline.image"):
+        BLineConfig(image=image)  # type: ignore[arg-type]
+
+
+# -- the docker command -------------------------------------------------------
+
+
+@LINUX
+def test_the_container_is_pinned_closed_in_and_text_only(cfg: Config) -> None:
+    model = cfg.models[0]
+    model.env = {"HF_TOKEN": "hush", "XEN_VISION": "1", "XEN_SLOTS": "2"}
+    plan = build_plan(cfg, model, cfg.gpus[0])
+    line = " ".join(plan.argv)
+    assert plan.argv[plan.argv.index("scripts/start-server.sh") - 1] == bline.BLINE_IMAGE
+    for part in ("--pull=never", "--init", "--rm", "--cap-drop ALL", "no-new-privileges:true",
+                 "-p 127.0.0.1:18990:18990", "--api-key-file /run/xen/api-key", ":/run/xen/api-key:ro"):
+        assert part in line
+    env = _env(plan.argv)
+    assert (env["XEN_VISION"], env["XEN_MEDIA_URLS"], env["XEN_VISION_FFMPEG"]) == ("0", "0", "")
+    assert env["ZE_AFFINITY_MASK"] == "1"
+    assert "ONEAPI_DEVICE_SELECTOR" not in env
+    # Docker reads these from its own environment, so the value is in no log or process list.
+    assert env["HF_TOKEN"] is None and "hush" not in line
+    assert plan.env["HF_TOKEN"] == "hush"
+    assert plan.auth_token and plan.auth_token not in line
+
+
+@LINUX
+def test_a_small_pc_gets_the_low_memory_settings_unless_the_model_says_otherwise(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("arc_llama.bline_runtime._host_ram_gib", lambda: 31.0)
+    cfg.models[0].env = {"XEN_PREFIX_CACHE_GIB": "5"}
+    env = _env(build_plan(cfg, cfg.models[0], cfg.gpus[0]).argv)
+    assert env["XEN_PLE_RESIDENT"] == "0"
+    assert env["XEN_PREFIX_CACHE_GIB"] is None
+
+
+@LINUX
+def test_two_arc_llamas_never_share_a_container_name(cfg: Config, tmp_path: Path) -> None:
+    first = build_plan(cfg, cfg.models[0], cfg.gpus[0]).container
+    cfg.paths.state_dir = str(tmp_path / "test-copy")
+    assert build_plan(cfg, cfg.models[0], cfg.gpus[0]).container != first
+
+
+@LINUX
+@pytest.mark.parametrize(("change", "says"), [
+    (lambda c: setattr(c.bline, "image", "ghcr.io/nxtlvlyt/b-line:latest"), "isn't installed yet"),
+    (lambda c: setattr(c.bline, "image", ""), "isn't installed yet"),
+    (lambda c: setattr(c.models[0], "bline_preset", "../../etc/x"), "no settings named"),
+])
+def test_only_an_approved_image_and_preset_start(cfg: Config, change, says: str) -> None:
+    change(cfg)
+    with pytest.raises(bline.BLineError, match=says):
+        build_plan(cfg, cfg.models[0], cfg.gpus[0])
+
+
+@LINUX
+def test_bline_never_starts_without_its_key(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("arc_llama.launcher.check_gpu_ownership", lambda *a, **k: None)
+    started = MagicMock()
+    monkeypatch.setattr("arc_llama.launcher.subprocess.Popen", started)
+    plan = build_plan(cfg, cfg.models[0], cfg.gpus[0])
+    assert plan.key_file is not None
+    plan.auth_token = None
+    with pytest.raises(bline.BLineError, match="without a key"):
+        LlamaServer(plan).start()
+    plan.auth_token = "k"
+    monkeypatch.setattr("arc_llama.bline_runtime.os.open", MagicMock(side_effect=PermissionError))
+    with pytest.raises(PermissionError):
+        LlamaServer(plan).start()
+    started.assert_not_called()
+
+
+@LINUX
+def test_the_key_file_is_private_and_replaces_the_folder_docker_leaves(tmp_path: Path) -> None:
+    key = tmp_path / "keys" / "a.key"
+    key.mkdir(parents=True)
+    bline.write_key_file(key, "token")
+    assert key.read_text() == "token"
+    assert key.stat().st_mode & 0o777 == 0o600
+
+
+# -- real starts and stops ----------------------------------------------------
+
+
+@LINUX
+@pytest.mark.parametrize(
+    "scenario", ["reload", "switch", "crash", "stop-while-loading", "died-while-loading", "two-copies",
+                 "docker-down", "docker-hangs", "delete"]
+)
+def test_real_starts_and_stops(tmp_path: Path, scenario: str) -> None:
+    if scenario == "died-while-loading" and shutil.which("pgrep") is None:
+        pytest.skip("needs pgrep")
+    probe = Path(__file__).parent / "fixtures" / "bline_probe.py"
+    done = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "probe"), scenario], capture_output=True, text=True, timeout=60,
     )
-    monkeypatch.setattr("arc_llama.preflight._runtime_path", lambda _cmd: Path("/bin/sh"))
-    monkeypatch.setattr("arc_llama.preflight.check_gpu_ownership", lambda *a, **k: None)
-    monkeypatch.setattr("arc_llama.preflight._check_port", lambda *a, **k: None)
+    assert done.returncode == 0, done.stderr[-3000:]
+
+
+# -- next to llama.cpp --------------------------------------------------------
+
+
+@LINUX
+def test_a_missing_docker_leaves_the_other_models_working(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("arc_llama.bline_runtime.shutil.which", lambda *_a, **_k: None)
+    router = Router(cfg)
+    assert router.resolve("qwen4") is None
+    assert router.resolve("llama") is not None
+
+
+@LINUX
+async def test_a_missing_docker_is_named_and_installing_it_is_enough(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("arc_llama.bline_runtime.shutil.which", lambda *_a, **_k: None)
+    router = Router(cfg)
+    with pytest.raises(StartupFailureError, match="needs Docker"):
+        await router.ensure_active("qwen4")
+    assert await router.rebuild_model("qwen4") == (False, False)
+    monkeypatch.setattr("arc_llama.bline_runtime.shutil.which", lambda *_a, **_k: "/usr/bin/docker")
+    assert await router.rebuild_model("qwen4") == (True, False)
+
+
+@LINUX
+def test_preflight_wants_the_model_folder(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("arc_llama.preflight._check_runtime", lambda *_a: None)
+    monkeypatch.setattr("arc_llama.preflight._check_port", lambda *_a: None)
+    model, gpu = cfg.models[0], cfg.gpus[0]
+    plan = build_plan(cfg, model, gpu)
     preflight_launch(model, gpu, plan)
+    Path(model.drafter_path).rmdir()
+    with pytest.raises(StartupFailureError, match="not found"):
+        preflight_launch(model, gpu, plan)
+
+
+def _process(root: Path, pid: int, comm: str, port: int) -> None:
+    (root / str(pid) / "fdinfo").mkdir(parents=True)
+    (root / str(pid) / "comm").write_text(comm + "\n")
+    (root / str(pid) / "cmdline").write_bytes(f"/opt/xenithium-server\0--host\0::\0--port\0{port}\0".encode())
+    (root / str(pid) / "fdinfo" / "5").write_text(f"drm-pdev:\t{SLOT}\ndrm-total-vram0:\t9 GiB\n")
+
+
+def test_the_card_check_knows_bline_and_leaves_our_own_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _process(tmp_path, 41, "xenithium-serve", 18990)
+    monkeypatch.setattr(gpu_ownership, "_PROC_ROOT", tmp_path)
+    monkeypatch.setattr(gpu_ownership, "sys", SimpleNamespace(platform="linux"))
+    ours = gpu_ownership.container_engine_pids({18990})
+    assert ours == {41}
+    gpu_ownership.check_gpu_ownership(SLOT, ours)
+    assert gpu_ownership.container_engine_pids({18991}) == set()
+    with pytest.raises(StartupFailureError, match="PID 41"):
+        gpu_ownership.check_gpu_ownership(SLOT)
+
+
+def test_llama_cpp_upkeep_leaves_bline_models_alone(cfg: Config) -> None:
+    canary = pick_canary_model(cfg)
+    assert canary is not None and canary.name == "llama"
+    tuner = Autotuner(cfg, MagicMock(), version="test")
+    for _ in range(cfg.tune.min_uses + 1):
+        tuner.bump_use("qwen4")
+    assert tuner._pick_candidate() is None
+
+
+async def test_tuning_bline_says_why_not(cfg: Config) -> None:
+    report = await tune_model("http://127.0.0.1:1", "qwen4", cfg=cfg)
+    assert report.error == bline.NO_TUNING
+
+
+def test_the_page_gets_plain_sentences_for_tune_and_edit(cfg: Config, tmp_path: Path) -> None:
+    app = create_app(cfg, config_path=tmp_path / "config.toml")
+    headers = {"Authorization": "Bearer secret"}
+    with TestClient(app, client=("127.0.0.1", 5), base_url="http://127.0.0.1") as client:
+        tune = client.post("/admin/tune/qwen4", headers=headers)
+        assert (tune.status_code, tune.json()["detail"]) == (400, bline.NO_TUNING)
+        edit = client.post("/admin/models/qwen4/edit", headers=headers, json={"ctx": 4096})
+        assert edit.status_code == 400 and "B-Line sets itself up" in edit.json()["detail"]
+        idle = client.post("/admin/models/qwen4/edit", headers=headers, json={"idle_unload_minutes": 5})
+        assert idle.status_code == 200, idle.text
+        assert cfg.models[0].recipe == {}
+        vector = client.post("/v1/embeddings", headers=headers, json={"model": "qwen4", "input": "x"})
+        assert vector.status_code == 400 and "no embeddings" in vector.json()["detail"]
+        listed = {m["id"]: m for m in client.get("/v1/models").json()["data"]}
+        assert "embedding" not in str(listed["qwen4"])
+        assert "embedding" in str(listed["llama"])
+
+
+def test_delete_takes_the_model_and_its_drafter_and_nothing_else(cfg: Config, tmp_path: Path) -> None:
+    model, root = cfg.models[0], tmp_path / "models" / "bline" / "qwen4"
+    model.path, model.drafter_path = str(root / "w4"), str(root / "drafter")
+    files = bline.model_files(model)
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 2_000_000 if path.name == "model.safetensors" else b"x")
+    assert file_readiness(model)["available"]
+    keep = root.parent / "mine.txt"
+    keep.write_text("not theirs")
+    assert set(deletable_files(cfg, model)) == set(files) and len(files) == 66
+    app = create_app(cfg, config_path=tmp_path / "config.toml")
+    with TestClient(app, client=("127.0.0.1", 5), base_url="http://127.0.0.1") as client:
+        gone = client.request(
+            "DELETE", "/admin/library/models/qwen4?delete_files=true", headers={"Authorization": "Bearer secret"},
+        )
+    assert gone.status_code == 200, gone.text
+    assert gone.json()["deleted_files"] == 66 and gone.json()["freed_mb"] == 1
+    assert not root.exists() and keep.exists()
+
+
+@LINUX
+def test_an_alias_reaches_bline_under_the_name_it_serves(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("arc_llama.launcher.stop_container", lambda *_a: True)
+    sent: list[tuple[str | None, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((json.loads(request.content)["model"], request.headers["authorization"]))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+
+    app = create_app(cfg, config_path=tmp_path / "config.toml")
+    with TestClient(app, client=("127.0.0.1", 5), base_url="http://127.0.0.1") as client:
+        router = app.state.router
+        srv = router._servers["qwen4"]
+
+        async def ready(*_a: object, **_k: object):
+            return cfg.models[0], srv
+
+        monkeypatch.setattr(router, "ensure_active", ready)
+        real = httpx.AsyncClient
+        monkeypatch.setattr(
+            "arc_llama.server.httpx.AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(respond)),
+        )
+        for name in ("qwen4", "q", "QWEN4"):
+            client.post("/v1/chat/completions", json={"model": name, "messages": [{"role": "user", "content": "hi"}]})
+    assert sent == [("qwen4", f"Bearer {srv.plan.auth_token}")] * 3

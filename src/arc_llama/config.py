@@ -42,6 +42,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import secrets
 import sys
 import threading
@@ -320,49 +321,18 @@ class GPUConfig:
 
 
 VALID_ENGINES: tuple[str, ...] = ("llama_cpp", "bline")
-VALID_BLINE_MODES: tuple[str, ...] = ("auto", "docker", "native", "wsl2")
-DEFAULT_BLINE_IMAGE = "ghcr.io/nxtlvlyt/b-line:latest"
 
 
 @dataclass
 class BLineConfig:
-    """Optional configuration for the B-Line inference engine backend."""
+    """The B-Line engine, once installed."""
 
-    mode: str = "auto"
-    image: str = DEFAULT_BLINE_IMAGE
-    binary: str = ""
-    wsl_distro: str = ""
+    image: str = ""
+    """Its container image, as ``name@sha256:...``. Empty until B-Line is installed."""
 
     def __post_init__(self) -> None:
-        if self.mode not in VALID_BLINE_MODES:
-            raise ValueError(
-                f"bline.mode must be one of {', '.join(VALID_BLINE_MODES)}, got {self.mode!r}"
-            )
-        if (
-            not isinstance(self.image, str)
-            or not self.image.strip()
-            or "\0" in self.image
-            or "\n" in self.image
-            or "\r" in self.image
-            or len(self.image) > 512
-        ):
-            raise ValueError("bline.image must be a non-empty container image reference")
-        if (
-            not isinstance(self.binary, str)
-            or "\0" in self.binary
-            or "\n" in self.binary
-            or "\r" in self.binary
-            or len(self.binary) > 4096
-        ):
-            raise ValueError("bline.binary must be an executable path or an empty string")
-        if (
-            not isinstance(self.wsl_distro, str)
-            or "\0" in self.wsl_distro
-            or "\n" in self.wsl_distro
-            or "\r" in self.wsl_distro
-            or len(self.wsl_distro) > 128
-        ):
-            raise ValueError("bline.wsl_distro must be a distro name or an empty string")
+        if not isinstance(self.image, str) or not re.fullmatch(r"[\w./:@-]{0,512}", self.image):
+            raise ValueError("bline.image must be a container image reference or an empty string")
 
 
 def validate_model_runtime(llama_server: Any, env: Any, oneapi_setvars: Any = "") -> None:

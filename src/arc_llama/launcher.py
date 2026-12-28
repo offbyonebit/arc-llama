@@ -12,6 +12,7 @@ the arc-llama parent dies hard — no orphan llama-servers holding VRAM.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import errno
 import logging
@@ -22,10 +23,11 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 try:  # pragma: no cover - import availability differs by platform
     fcntl = __import__("fcntl")
@@ -41,7 +43,7 @@ from arc_llama.binary import (
     pick_intel_by_memory,
     resolve_vulkan_index,
 )
-from arc_llama.bline_runtime import build_bline_launch_plan, redact_secret_argv
+from arc_llama.bline_runtime import build_bline_launch_plan, stop_container, write_key_file
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import has_mtp_heads, trained_context_length
@@ -315,13 +317,13 @@ class LaunchPlan:
     gpu_name: str = ""
     # Optional internal bearer token forwarded by the router (e.g. B-Line).
     auth_token: str | None = None
-    # Optional graceful stop command run before signalling the launcher subprocess
-    # (used by Docker-backed runtimes such as B-Line so the container exits cleanly).
-    stop_argv: list[str] | None = None
+    # The Docker container the engine runs in, when argv is a `docker run`. It
+    # outlives the docker command, so stopping has to name it.
+    container: str = ""
     # True for backends like xenithium-server whose /health returns HTTP 200 with an empty body.
     accept_empty_health: bool = False
-    # Ephemeral files (e.g. mode-0600 internal API key files) removed when the server stops.
-    cleanup_paths: list[Path] = field(default_factory=list)
+    # Holds auth_token for the engine to read. Written on every start, removed on stop.
+    key_file: Path | None = None
 
 
 # Environment variables that only make sense for the SYCL backend; they can
@@ -919,7 +921,7 @@ class LlamaServer:
                     f"llama-server lock ({lock_path})",
                 ) from exc
             self._resident_lock = lock_file
-        log.info("[%s] starting: %s", self.name, " ".join(redact_secret_argv(self.plan.argv)))
+        log.info("[%s] starting: %s", self.name, " ".join(self.plan.argv))
         popen_kwargs: dict[str, Any] = {}
         if _IS_WINDOWS:
             # Its own hidden console: no window to close by mistake, and stop
@@ -934,6 +936,8 @@ class LlamaServer:
             # before spawn. Legacy services may not participate in the lock.
             if self.plan.gpu_pci_slot is not None:
                 check_gpu_ownership(self.plan.gpu_pci_slot)
+            if self.plan.key_file is not None:
+                write_key_file(self.plan.key_file, self.plan.auth_token or "")
             self.process = subprocess.Popen(
                 self.plan.argv,
                 env=self.plan.env,
@@ -948,15 +952,33 @@ class LlamaServer:
                 except Exception:
                     pass
             self._log_path = None
-            for cleanup_path in self.plan.cleanup_paths:
-                try:
-                    cleanup_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self._remove_key_file()
             self._release_resident_lock()
             raise
         self._log_file = log_file
         self.started_at = time.time()
+
+    def clear_leftover(self) -> None:
+        """Stop a container that an earlier Arc Llama left running. Slow, so call it in a thread."""
+        if not self.plan.container or self.is_running:
+            return
+        lock_path = self.plan.resident_lock_path
+        assert lock_path is not None and fcntl is not None  # B-Line is Linux only and always has a lock
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # another Arc Llama is running a model, maybe this one
+            self._stop_our_container(default_stop_grace())
+
+    def _stop_our_container(self, grace: float) -> bool:
+        return stop_container(self.plan.container, urlsplit(self.plan.backend_url).port or 0, grace)
+
+    def _remove_key_file(self) -> None:
+        if self.plan.key_file is not None:
+            with contextlib.suppress(OSError):
+                self.plan.key_file.unlink(missing_ok=True)
 
     def _release_resident_lock(self) -> None:
         lock_file = self._resident_lock
@@ -1134,28 +1156,17 @@ class LlamaServer:
         if not self.is_running:
             # The child may have exited between the health check and cleanup;
             # release our parent-held coordination lock in that case too.
+            if self.process is not None and self.plan.container:
+                self._stop_container(self.process, drain_seconds)
             self._finish_stop()
             return
         proc = self.process
         assert proc is not None
         log.info("[%s] stopping pid=%s", self.name, proc.pid)
-        if self.plan.stop_argv:
-            try:
-                stop_kwargs: dict[str, Any] = {
-                    "capture_output": True,
-                    "timeout": max(5.0, drain_seconds),
-                }
-                if _IS_WINDOWS:
-                    stop_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.run(self.plan.stop_argv, **stop_kwargs)
-            except (subprocess.TimeoutExpired, OSError):
-                log.warning("[%s] stop command failed; falling back to signal", self.name)
-            try:
-                proc.wait(timeout=min(drain_seconds, 5.0))
-                self._finish_stop()
-                return
-            except subprocess.TimeoutExpired:
-                pass
+        if self.plan.container:
+            self._stop_container(proc, drain_seconds)
+            self._finish_stop()
+            return
         if _IS_WINDOWS:
             # proc.terminate()/kill() both just call TerminateProcess on Windows
             # and skip llama-server's own shutdown. Ctrl+C runs it; taskkill /T
@@ -1201,6 +1212,28 @@ class LlamaServer:
                     raise self._stop_timeout(proc.pid) from exc
         self._finish_stop()
 
+    def _stop_container(self, proc: subprocess.Popen[bytes], drain_seconds: float) -> None:
+        """Stop the container and its `docker run`, or raise if either is still there."""
+        # Stopped very early, `docker run` may only make the container after the first look for it.
+        for _ in range(3):
+            gone = self._stop_our_container(drain_seconds)
+            if not gone:
+                raise self._stop_timeout(proc.pid)
+            try:
+                proc.wait(timeout=min(drain_seconds, 5.0))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        else:
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired as exc:
+                raise self._stop_timeout(proc.pid) from exc
+            gone = self._stop_our_container(drain_seconds)
+        if not gone:
+            raise self._stop_timeout(proc.pid)
+
     def _stop_timeout(self, pid: int) -> StartupFailureError:
         # A killed process can remain blocked in driver reclaim. Keep both
         # its handle and resident lock until poll()/wait() confirms exit.
@@ -1220,11 +1253,7 @@ class LlamaServer:
             except Exception:
                 pass
             self._log_file = None
-        for cleanup_path in self.plan.cleanup_paths:
-            try:
-                cleanup_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        self._remove_key_file()
         self._release_resident_lock()
 
     async def astop(self, drain_seconds: float | None = None) -> None:

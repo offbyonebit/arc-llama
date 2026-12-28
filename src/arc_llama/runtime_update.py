@@ -207,7 +207,7 @@ def pick_canary_model(cfg: Config, name: str | None = None) -> ModelConfig | Non
         return cfg.find_model(name)
     present = []
     for model in cfg.models:
-        if model.llama_server:
+        if model.llama_server or model.engine != "llama_cpp":
             continue
         try:
             present.append((Path(model.path).stat().st_size, model.name, model))

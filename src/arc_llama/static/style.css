@@ -312,16 +312,8 @@ footer.error .status-dot { background: var(--red); }
 #panel-recipes .frontend-field { flex-wrap:wrap; align-items:center; }
 .recipe-controls select { flex:1; min-width:140px; }
 
-.bline-runtime-panel { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
-.bline-runtime-panel h3 { margin: 0 0 6px; font-size: 15px; }
-.bline-credit a { color: inherit; text-decoration: underline; }
-.bline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.bline-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; margin-top: 12px; }
-.bline-card { display: flex; flex-direction: column; gap: 6px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
-.bline-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.bline-card-head h3 { margin: 0; font-size: 14px; line-height: 1.3; }
-.bline-card-meta, .bline-card-notes { margin: 0; font-size: 12px; }
-.bline-card .bline-actions { margin-top: auto; padding-top: 6px; }
-.bline-badge { flex-shrink: 0; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); }
-.bline-badge-fit { color: #22c55e; border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.08); }
-.bline-badge-warn { color: var(--text-muted); background: transparent; }
+.bline { margin-top: 18px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; }
+.bline h3 { margin: 0 0 6px; font-size: 15px; }
+.bline a { color: inherit; text-decoration: underline; }
+.bline progress { width: min(100%, 320px); }
+.bline[hidden], #bline-job[hidden], #bline-install[hidden] { display: none; }

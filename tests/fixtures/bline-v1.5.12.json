@@ -1,0 +1,53 @@
+{
+ "source": "B-Line v1.5.12, Apache-2.0: scripts/data/models-catalog.json (one model) and models/presets/*.env (their XEN_MODEL)",
+ "models": [
+  {
+   "id": "qwen4-35b-a3b-int4",
+   "preset": "qwen4-35b-a3b",
+   "local_dir_name": "qwen4-35b-a3b-w4",
+   "repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-int4",
+   "drafter_repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4",
+   "manifest": "qwen4-35b-a3b-bline-int4.sha256",
+   "min_vram_per_card_gib": 24,
+   "cards_supported": [
+    1,
+    2
+   ]
+  }
+ ],
+ "presets": {
+  "deepseek41-flash-1214-iq-speed": "$HOME/models/deepseek41-flash-1214-iq",
+  "deepseek41-flash-1214-iq": "$HOME/models/deepseek41-flash-1214-iq",
+  "deepseek41-flash.pp1": "",
+  "deepseek41-flash.pp2": "",
+  "deepseek41-flash.pp4": "",
+  "flint-int4": "~/models/flint-int4",
+  "flint-int4.tp1": "",
+  "hy41-flash": "$HOME/models/hy41-flash/INT4-Main",
+  "nanbeige43-33b": "~/models/nanbeige43-33b-int4",
+  "nanbeige43-33b.tp1": "",
+  "qwen38-27b-intel": "~/models/Qwen3.8-27B-W4A16-AutoRound",
+  "qwen38-27b-intel.tp1": "",
+  "qwen38-27b-intel.tp2": "",
+  "qwen38-27b": "~/models/swift15-w4a16-autoround",
+  "qwen38-27b.tp1": "",
+  "qwen38-flash-next": "~/models/qwen38-w4a16",
+  "qwen38-flash-next.tp1": "",
+  "qwen38-flash-next.tp2": "",
+  "qwen38-flash-next.tp4": "",
+  "qwen38-w4a16-intel": "~/models/qwen38-w4a16-intel",
+  "qwen38-w4a16-intel.tp1": "",
+  "qwen38-w4a16-intel.tp2": "",
+  "qwen38-w4a16-intel.tp4": "",
+  "qwen4-35b-a3b-24gb-vision": "~/models/qwen4-35b-a3b-w4",
+  "qwen4-35b-a3b-24gb": "~/models/qwen4-35b-a3b-w4",
+  "qwen4-35b-a3b-small12": "~/models/qwen4-35b-a3b-w4",
+  "qwen4-35b-a3b-small16": "~/models/qwen4-35b-a3b-w4",
+  "qwen4-35b-a3b-w8": "~/models/qwen4-35b-a3b-w8",
+  "qwen4-35b-a3b-w8.tp2": "",
+  "qwen4-35b-a3b": "~/models/qwen4-35b-a3b-w4",
+  "qwen4-35b-a3b.tp2": "",
+  "swift15-27b-int4-baked-qsa": "~/models/swift15-27b-int4-baked",
+  "swift15-27b-int4-baked-qsa.tp2": ""
+ }
+}

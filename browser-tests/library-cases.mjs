@@ -428,3 +428,38 @@ export async function testDiscoverWaitsForAdminToken({ page, origin }) {
   await page.waitForFunction(() => document.querySelector(".discover-hardware")?.textContent.includes("Arc Pro B60"));
   if (auth.join() !== "Bearer tok") throw new Error(`unexpected featured auth ${auth}`);
 }
+
+export async function testBLineAsksBeforeDownloading({ page, origin }) {
+  const reply = body => ({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  const installs = [];
+  let job = { status: "idle" };
+  await page.route("**/api/bline/catalog", route => route.fulfill(reply({ available: true, models: [
+    { id: "q", display_name: "Qwen4 35B A3B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: false }] })));
+  await page.route("**/admin/bline/plan**", route => route.fulfill(reply({ model: "q", image: "i@sha256:1", version: "v1.5.12",
+    maker: "nxtlvltech", download_bytes: 46.1e9, free_bytes: 90e9, problem: "" })));
+  await page.route("**/admin/bline/job", route => route.fulfill(reply(job)));
+  await page.route("**/admin/bline/install", route => {
+    installs.push(route.request().postDataJSON());
+    job = { status: "running", step: "Getting the model", done: 2e9, total: 45e9 };
+    return route.fulfill(reply(job));
+  });
+  await page.route("**/admin/bline/cancel", route => { job = { status: "cancelled" }; return route.fulfill(reply({ cancelling: true })); });
+  await page.goto(origin);
+  await page.locator('.paper-rail a[aria-label="Discover"]').click();
+  await page.click("#bline-install");
+  await page.waitForSelector("#bline-confirm", { state: "visible" });
+  const question = await page.innerText("#bline-question");
+  if (!question.includes("46.1 GB") || !question.includes("not by Arc Llama")) throw new Error("the question left out the size or the maker");
+  await page.click("#bline-no");
+  if (installs.length) throw new Error("Not now started a download");
+  await page.click("#bline-install");
+  await page.click("#bline-yes");
+  await page.waitForSelector("#bline-progress", { state: "visible" });
+  if (installs.length !== 1 || installs[0].image !== "i@sha256:1") throw new Error("sent the wrong install");
+  await page.reload();
+  await page.locator('.paper-rail a[aria-label="Discover"]').click();
+  await page.waitForSelector("#bline-progress", { state: "visible" });
+  await page.click("#bline-cancel");
+  await page.waitForFunction(() => document.querySelector("#bline-status").textContent.startsWith("Cancelled."));
+  if (!await page.isVisible("#bline-install")) throw new Error("no way to try again after a cancel");
+}

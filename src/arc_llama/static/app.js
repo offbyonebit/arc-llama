@@ -929,6 +929,7 @@ async function fetchStatusRequest() {
       throw new Error(response.status === 401 ? "Local admin access is unavailable" : `Server returned ${response.status}`);
     }
     snapshot = await response.json();
+    blineController?.sync(snapshot.models || []);
     statusOnline = true;
     statusError = "";
     preserveSelection(snapshot.models || []);
