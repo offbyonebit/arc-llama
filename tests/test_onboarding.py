@@ -208,6 +208,7 @@ async def test_fresh_explicit_setup_prepares_registers_and_loads_exact_model(set
         ("panther_lake", "integrated"),
         ("wildcat_lake", "integrated"),
         ("unknown", "integrated"),
+        ("future_xe4", "integrated"),
         ("battlemage", "hardware"),
     ],
 )

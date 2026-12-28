@@ -19,6 +19,12 @@ class Arch(str, Enum):
     WILDCAT_LAKE = "wildcat_lake"  # Xe3 iGPU
     UNKNOWN = "unknown"
 
+    @classmethod
+    def _missing_(cls, value: object) -> Arch | None:
+        if isinstance(value, str):
+            return cls.UNKNOWN
+        return None
+
 
 class Backend(str, Enum):
     """Which llama.cpp compute backend to use for a GPU."""

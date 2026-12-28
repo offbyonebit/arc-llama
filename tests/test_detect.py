@@ -840,3 +840,51 @@ def test_scan_windows_lists_panther_and_wildcat_lake_without_affecting_b580(monk
     assert (by_id[0xFD80].arch, by_id[0xFD80].name) == (Arch.WILDCAT_LAKE.value, "Wildcat Lake iGPU")
     assert by_id[0xE20B].arch == Arch.BATTLEMAGE.value
     assert by_id[0xE20B].name == "Arc B580"
+
+
+def test_unknown_arch_falls_back_and_preserves_config_value(tmp_path):
+    from arc_llama.arch import Arch
+    from arc_llama.config import Config, GPUConfig, ModelConfig, load_config
+    from arc_llama.launcher import build_model_env
+    from arc_llama.models import add_local_model
+    from arc_llama.recipes import KVCacheType, new_model_kv_type
+
+    assert Arch("future_xe4") is Arch.UNKNOWN
+    assert Arch("") is Arch.UNKNOWN
+
+    cfg_path = tmp_path / "config.toml"
+    cfg = Config(
+        gpus=[
+            GPUConfig(
+                pci_slot="0000:00:02.0",
+                sycl_index=0,
+                arch="future_xe4",
+                vram_mb=16384,
+                backend="vulkan",
+            )
+        ]
+    )
+    cfg.save(cfg_path)
+    loaded = load_config(cfg_path)
+    gpu = loaded.gpus[0]
+    assert gpu.arch == "future_xe4"
+
+    model_path = tmp_path / "tiny.gguf"
+    model_path.write_bytes(b"GGUF" + b"\x00" * 64)
+    model = ModelConfig(
+        name="tiny",
+        path=str(model_path),
+        gpu_pci_slot=gpu.pci_slot,
+        port=8080,
+    )
+    env = build_model_env(loaded, model, gpu)
+    assert isinstance(env, dict)
+    assert new_model_kv_type(gpu.arch, gpu.backend) is KVCacheType.Q8_0
+
+    registered = add_local_model(
+        loaded, name="tiny", path=str(model_path), gpu_pci_slot=gpu.pci_slot
+    )
+    assert registered.name == "tiny"
+    loaded.save(cfg_path)
+    assert 'arch = "future_xe4"' in cfg_path.read_text(encoding="utf-8")
+

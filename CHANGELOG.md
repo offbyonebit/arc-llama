@@ -7,6 +7,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ## [Unreleased]
 
+### Added
+- Arc Pro B65 and B70 detection with the `bmg-g31` build target and 32 GB VRAM size.
+- Panther Lake and Wildcat Lake integrated GPU detection with conservative defaults.
+
 ### Fixed
 - Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
   by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
@@ -14,6 +18,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - A model you add gets a context that passes Arc Llama's own memory check, counting its vision file,
   a draft model and the SYCL buffer. If the vision file leaves no room on the card, it stays in
   normal RAM (images are slower). A refused load now names the largest context that would fit.
+- Context memory sizing for Muse Glimmer and Flint now accounts for their sliding-window layers.
+- Unknown GPU `arch` values in `config.toml` now fall back to `unknown` instead of stopping the app,
+  while keeping the original value when saved.
 
 ## [1.3.1] - 2026-12-22
 
