@@ -24,6 +24,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Changing one model setting in the web panel now keeps `parallel`, `idle_unload_minutes`, and any
   other untouched settings instead of resetting them to defaults. Clicking Apply with no changes
   now says "Nothing to change." without sending a request.
+- Split GGUF models now count every shard across sizes, draft pairing (including split drafters),
+  missing-model pruning, and auto-tune fingerprints.
 
 ## [1.3.1] - 2026-12-22
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from arc_llama import __version__
 from arc_llama.config import Config
 from arc_llama.detect import DetectedGPU
+from arc_llama.gguf_meta import gguf_total_bytes
 
 _SECRET_LINE = re.compile(
     r"(?im)^(\s*(?:admin_token|hf_token|token|password|secret|api_key)\s*=\s*).*$"
@@ -61,7 +62,9 @@ def _model_text(cfg: Config | None) -> str:
     for model in cfg.models:
         path = _safe_text(model.path)
         try:
-            size = str(Path(model.path).expanduser().stat().st_size)
+            model_path = Path(model.path).expanduser()
+            model_path.stat()
+            size = str(gguf_total_bytes(model_path))
         except OSError:
             size = "missing"
         lines.append(f"name={model.name} | path={path} | size_bytes={size} | port={model.port}")
