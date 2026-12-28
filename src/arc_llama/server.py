@@ -1294,6 +1294,7 @@ def create_app(
             transcript: list[ChatMessage] = [ChatMessage(role="user", content=task)]
             kept = False
             tracker_begun = False
+            runner_started = False
             tracker_finished = False
             runner: Any = None
             harness_counted = False
@@ -1306,7 +1307,7 @@ def create_app(
 
             async def _finalize_tracker() -> dict[str, Any] | None:
                 nonlocal kept, tracker_finished
-                if tracker is None or not tracker_begun or tracker_finished:
+                if tracker is None or not tracker_begun or not runner_started or tracker_finished:
                     return None
                 summary: dict[str, Any] | None = None
                 with anyio.CancelScope(shield=True):
@@ -1383,6 +1384,7 @@ def create_app(
                 active_harness_runs[harness] += 1
                 harness_counted = True
                 yield f"data: {json.dumps({'type': 'run', 'run_id': run_id})}\n\n"
+                runner_started = True
                 async for event in runner:
                     if event.get("type") == "harness_session" and work_session_id:
                         try:

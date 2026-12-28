@@ -163,6 +163,14 @@
     return !(p === f || p.startsWith(f + "/"));
   }
 
+  function turnKey(r, current) {
+    const open = (x) => (x && !x.answered ? 1 : 0);
+    const c = r.changes;
+    return JSON.stringify([current, r.status, r.task, r.error, (r.warnings || []).length, r.suggest, !!r.showSteps, !!r.showEarlier, r.endedAt, r.generationTokS,
+      r.steps.map((x) => x.state + (x.open ? "+" : "")).join(","), r.answer.length, r.answer.length ? r.answer[r.answer.length - 1].length : 0,
+      open(r.pending), open(r.question), c ? [c.files?.length, !!c.undoable, !!c.reopened, !!c.truncated, !!c.reviewing, !!c.undoing, c.undone?.text, Object.keys(c.reviews || {}).length] : null]);
+  }
+
   // A short title from the first sentence; whatever is left becomes the subtitle.
   function splitTask(task) {
     const text = String(task || "").trim();
@@ -609,13 +617,6 @@
     // Rebuilding all of them on every update made long sessions lag behind the stream.
     let drawnTurns = new Map();
     const drawnSteps = new WeakMap();   // run -> { key, node, observer }: the step list, kept while its steps are unchanged
-    function turnKey(r, current) {
-      const open = (x) => (x && !x.answered ? 1 : 0);
-      const c = r.changes;
-      return JSON.stringify([current, r.status, r.task, r.error, (r.warnings || []).length, r.suggest, !!r.showSteps, !!r.showEarlier, r.endedAt, r.generationTokS,
-        r.steps.map((x) => x.state + (x.open ? "+" : "")).join(","), r.answer.length, r.answer.length ? r.answer[r.answer.length - 1].length : 0,
-        open(r.pending), open(r.question), c ? [c.files?.length, !!c.reviewing, !!c.undoing, c.undone?.text, Object.keys(c.reviews || {}).length] : null]);
-    }
     function draw() {
       const host = $("#work-run");
       const intro = $("#work-intro");
@@ -1352,7 +1353,15 @@
         if (!r.ok) return false;
         const data = await r.json();
         if (!data.files || !data.files.length) return false;
-        target.changes = { type: "changes", ...data, run_id: data.run_id || runId, reopened: false };
+        const prev = target.changes;
+        target.changes = {
+          type: "changes",
+          ...data,
+          run_id: data.run_id || runId,
+          reopened: false,
+          ...(prev?.reviewing ? { reviewing: true } : {}),
+          ...(prev?.reviews ? { reviews: prev.reviews } : {}),
+        };
         return true;
       } catch (_) {
         return false;
@@ -1546,7 +1555,7 @@
         budgetKey = "";
         render();
         persist();
-        if (!finishedRun.changes && finishedRun.id && finishedRun.status !== "done") {
+        if (!finishedRun.changes && finishedRun.id) {
           if (await fetchRunChanges(finishedRun) && sessionId === finishedSession && runs.includes(finishedRun)) {
             render();
             persist();
@@ -1739,5 +1748,5 @@
 
   ArcChat.humanizeStep = humanizeStep;
   ArcChat.describeApproval = describeApproval;
-  if (typeof module !== "undefined" && module.exports) module.exports = { humanizeStep, describeApproval, elapsedText, splitTask, normalizeFolder, isOutside };
+  if (typeof module !== "undefined" && module.exports) module.exports = { humanizeStep, describeApproval, elapsedText, splitTask, normalizeFolder, isOutside, turnKey };
 })(typeof window !== "undefined" ? window : globalThis);
