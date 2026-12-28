@@ -959,6 +959,118 @@ def create_app(
             ],
         }
 
+    @app.post("/admin/bline/install")
+    async def admin_bline_install(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        """Install (or dry-run check) the B-Line runtime via Docker/WSL2 or native Linux build."""
+        from dataclasses import asdict
+
+        from arc_llama.bline_runtime import BLineInstallError, install_bline_runtime
+
+        body = await request.json() if await request.body() else {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+        native = bool(body.get("native", False))
+        tag = body.get("tag")
+        if tag is not None and not isinstance(tag, str):
+            raise HTTPException(status_code=400, detail="tag must be a string or null.")
+        force = bool(body.get("force", False))
+        dry_run = bool(body.get("dry_run", False))
+        set_default = bool(body.get("set_default", True))
+
+        c: Config = request.app.state.cfg
+        try:
+            result = await asyncio.to_thread(
+                install_bline_runtime,
+                c,
+                native=native,
+                tag=tag,
+                force=force,
+                dry_run=dry_run,
+            )
+        except BLineInstallError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if set_default and not dry_run:
+            c.bline.mode = result.mode
+            if result.mode == "native":
+                c.bline.binary = result.binary
+            else:
+                c.bline.image = result.image
+            try:
+                c.save(config_path or default_config_path())
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Failed to save config: {exc}") from exc
+        return asdict(result)
+
+    @app.post("/admin/bline/add")
+    async def admin_bline_add(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        """Download and register a curated B-Line model pack + DBlaze drafter."""
+        from arc_llama.bline_runtime import (
+            BLineInstallError,
+            download_bline_model_pack,
+            get_bline_catalog_entry,
+            register_bline_model,
+        )
+
+        body = await request.json() if await request.body() else {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+        catalog_id = body.get("catalog_id")
+        if not isinstance(catalog_id, str) or not catalog_id:
+            raise HTTPException(status_code=400, detail="catalog_id is required.")
+        dry_run = bool(body.get("dry_run", False))
+        custom_name = body.get("name")
+        if custom_name is not None and not isinstance(custom_name, str):
+            raise HTTPException(status_code=400, detail="name must be a string or null.")
+        custom_preset = body.get("preset", "")
+        if not isinstance(custom_preset, str):
+            raise HTTPException(status_code=400, detail="preset must be a string.")
+
+        c: Config = request.app.state.cfg
+        rt: Router = request.app.state.router
+        enabled = [g for g in c.gpus if g.enabled]
+        if not enabled:
+            raise HTTPException(status_code=400, detail="No enabled GPU configured.")
+        target_gpu = enabled[0]
+
+        try:
+            entry = get_bline_catalog_entry(catalog_id)
+            dl = await asyncio.to_thread(download_bline_model_pack, c, catalog_id, dry_run=dry_run)
+        except BLineInstallError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        model_name = custom_name or entry.id
+        chosen_preset = custom_preset or entry.preset
+        if dry_run:
+            return {
+                "model": model_name,
+                "preset": chosen_preset,
+                "dry_run": True,
+                "model_dir": str(dl.model_dir),
+                "drafter_dir": str(dl.drafter_dir),
+            }
+
+        model = register_bline_model(
+            c,
+            name=model_name,
+            model_dir=dl.model_dir,
+            drafter_dir=dl.drafter_dir,
+            gpu=target_gpu,
+            preset=chosen_preset,
+            display_name=entry.display_name,
+        )
+        try:
+            c.save(config_path or default_config_path())
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to save config: {exc}") from exc
+        rt._build_servers()
+        return {
+            "model": model.name,
+            "port": model.port,
+            "preset": model.bline_preset,
+            "dry_run": False,
+        }
+
     @app.post("/v1/agent")
     async def agent_endpoint(request: Request):
         """Run the local coding agent and stream tool-execution events.

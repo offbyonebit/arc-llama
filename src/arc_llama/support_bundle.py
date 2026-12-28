@@ -13,7 +13,7 @@ from arc_llama.config import Config
 from arc_llama.detect import DetectedGPU
 
 _SECRET_LINE = re.compile(
-    r"(?im)^(\s*(?:admin_token|hf_token|token|password|secret|api_key)\s*=\s*).*$"
+    r"(?im)^(\s*(?:admin_token|hf_token|xen_api_key|token|password|secret|api_key)\s*=\s*).*$"
 )
 _TOKEN_QUERY = re.compile(r"([?&](?:token|api[_-]?key|password|secret)=)[^&\s]+", re.I)
 
