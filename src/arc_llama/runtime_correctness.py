@@ -97,6 +97,8 @@ class RuntimeCorrectness:
 
     async def after_load(self, model: ModelConfig, backend_url: str) -> None:
         recipe = model.recipe or {}
+        if model.engine != "llama_cpp":
+            return
         if not self.cfg.server.runtime_self_check or recipe.get("embedding") or recipe.get("reranking"):
             return
         current = await asyncio.to_thread(fingerprint, self.cfg, model)
@@ -127,7 +129,7 @@ class RuntimeCorrectness:
 
     async def _check(self, model: ModelConfig, backend_url: str) -> list[str]:
         failures = []
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False, trust_env=False) as client:
             for prompt, expected in PROMPTS:
                 response = await client.post(backend_url + "/v1/chat/completions", json={
                     "model": model.name, "messages": [{"role": "user", "content": prompt}],

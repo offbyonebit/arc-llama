@@ -10,6 +10,7 @@ from typing import Any
 
 import click
 
+from arc_llama.bline_runtime import NO_TUNING
 from arc_llama.cli_support import unknown_model_message
 
 
@@ -325,7 +326,7 @@ def register_performance_commands(
 
         try:
             if all_models:
-                model_names = [m.name for m in cfg.models]
+                model_names = [m.name for m in cfg.models if m.engine == "llama_cpp"]
                 if not model_names:
                     console.print("[yellow]No models registered.[/yellow]")
                     sys.exit(0)
@@ -501,6 +502,8 @@ def register_performance_commands(
         target = cfg.find_model(model)
         if target is None:
             raise click.ClickException(unknown_model_message(cfg, model))
+        if target.engine == "bline":
+            raise click.ClickException(NO_TUNING)
         caps = probe_model_caps(cfg, target)
         if tune_mtp:
             from dataclasses import asdict

@@ -42,14 +42,14 @@ from typing import Any
 
 import anyio
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from starlette.types import Receive, Scope, Send
 
-from arc_llama import __version__
+from arc_llama import __version__, bline_runtime
 from arc_llama.agent import run_agent
 from arc_llama.agent.changes import ChangeTracker, sweep_orphans
 from arc_llama.agent.checkpoints import CheckpointStore
@@ -78,7 +78,7 @@ from arc_llama.agent.profiles import PROFILE_ID, ProfileStore
 from arc_llama.agent.questions import clean_answers
 from arc_llama.agent.repo_map import SemanticIndex
 from arc_llama.agent.sessions import SESSION_ID, SessionStore
-from arc_llama.api.attachments import register_attachment_routes
+from arc_llama.api.attachments import MAX_UPLOAD_BYTES, register_attachment_routes, uploaded_file
 from arc_llama.api.context_budget import register_context_budget_route
 from arc_llama.api.integration import register_integration_route
 from arc_llama.api.library import register_library_routes
@@ -87,6 +87,7 @@ from arc_llama.api.updates import register_update_routes
 from arc_llama.api.work import ensure_work, register_work_routes
 from arc_llama.api_keys import ApiKeyStore
 from arc_llama.benchmark import BENCHMARK_HEADER
+from arc_llama.bline_runtime import BLineError
 from arc_llama.chat_store import Chat, ChatMessage, ChatStore, validate_compaction
 from arc_llama.config import Config, default_config_path, load_config
 from arc_llama.failures import StartupFailureError
@@ -166,6 +167,9 @@ def _strip_response_headers(headers: dict[str, str]) -> dict[str, str]:
             "content-length",
             "connection",
         )
+        # llama-server lets every website read its answers by default. Our own
+        # CORS rules decide that, not the engine's.
+        and not k.lower().startswith("access-control-")
     }
 
 
@@ -217,19 +221,43 @@ def _origin_host(origin: str) -> str | None:
 
 
 def _is_cross_origin(request: Request) -> bool:
-    """True when the request carries an Origin header from a non-loopback host.
+    """True when the request carries an Origin header other than this server's own.
 
     Browsers attach an ``Origin`` header to cross-origin requests. A same-origin
     request (the bundled UI) or a non-browser client (curl, the TUI) sends no
     ``Origin``, so those are never treated as cross-origin. This lets us refuse
     cross-origin access to the token-leaking ``/admin/session-token`` endpoint
-    without breaking local development or the OpenAI-compatible ``/v1`` surface.
+    without breaking the OpenAI-compatible ``/v1`` surface. Another port on this
+    machine is another site, even one that CORS lets use the inference API.
     """
     origin = request.headers.get("Origin")
-    if not origin:
+    return bool(origin) and origin != f"{request.url.scheme}://{request.headers.get('host', '')}"
+
+
+def _from_foreign_website(request: Request) -> bool:
+    """True when a website that isn't ours made the browser send this request.
+
+    Any page can post to 127.0.0.1, and callers on this machine need no key, so
+    CORS alone only hides the answer. Programs send no ``Origin``. Desktop apps,
+    editors and browser add-ons send one with a scheme of their own, which a
+    website can't fake. ``null`` counts as a website: any page can send it.
+    """
+    origin = request.headers.get("origin")
+    # Only the browser can set Sec-Fetch-Site. It covers our own page behind a
+    # proxy that changes the Host header.
+    if not origin or request.headers.get("sec-fetch-site") == "same-origin":
         return False
-    host = _origin_host(origin)
-    return host is not None and host not in _LOOPBACK_HOSTS
+    allowed = _cors_origins()
+    if origin in allowed or "*" in allowed:
+        return False
+    scheme, separator, _ = origin.lower().partition("://")
+    if separator and scheme not in ("", "http", "https"):
+        return False
+    # Any port of the same computer is fine, and so are names that always mean
+    # this one: Windows desktop apps call themselves tauri.localhost.
+    site = _origin_host(origin)
+    own = {*_LOOPBACK_HOSTS, "0.0.0.0", _origin_host(f"http://{request.headers.get('host', '')}")}
+    return not site or (site not in own and not site.endswith(".localhost"))
 
 
 def _host_is_loopback(request: Request) -> bool:
@@ -281,7 +309,7 @@ def client_allowed(request: Request) -> bool:
     if store is None or not store:
         return True
     provided = _bearer(request)
-    if not provided and request.url.path == "/v1/messages":
+    if not provided and request.scope["path"] == "/v1/messages":
         provided = request.headers.get("x-api-key", "").strip()
     if not provided:
         return False
@@ -289,6 +317,21 @@ def client_allowed(request: Request) -> bool:
     if token and secrets.compare_digest(provided, token):
         return True
     return store.verify(provided) is not None
+
+
+def _chats_allowed(request: Request) -> bool:
+    """Whether a caller may use the saved chats (``/v1/chats*``).
+
+    Saved agent chats hold the file contents the agent read, so an API key is
+    not enough: callers need the admin token, or must be on this machine.
+    A web page open on this machine is not trusted just for that. DNS rebinding
+    makes its requests look local, but Host still names the page's own site.
+    """
+    token = request.app.state.cfg.server.admin_token
+    if not token or secrets.compare_digest(_bearer(request).encode(), token.encode()):
+        return True
+    peer = request.client.host if request.client else ""
+    return peer in _LOOPBACK_HOSTS and _host_is_loopback(request) and not _is_cross_origin(request)
 
 
 def _idle_busy(app: FastAPI, *, now: float | None = None) -> bool:
@@ -362,6 +405,23 @@ def create_app(
         discovery = PluginDiscovery()
         app_plugins = list(plugins)
 
+    async def _add_bline_model(entry: bline_runtime.BLineModel) -> None:
+        """Put a finished install into the config and the router."""
+        previous, models = cfg.bline.image, list(cfg.models)
+        cfg.bline.image = bline_runtime.BLINE_IMAGE
+        try:
+            if not any(m.name == entry.id and m.engine == "bline" for m in cfg.models):
+                gpu = bline_runtime.pick_gpu(cfg, entry)
+                problem = bline_runtime.unfit_reason(entry, gpu)
+                if gpu is None or problem:
+                    raise BLineError(problem)
+                bline_runtime.register_bline_model(cfg, entry, gpu=gpu)
+            cfg.save(config_path or default_config_path())
+        except Exception:
+            cfg.bline.image, cfg.models[:] = previous, models
+            raise
+        await app.state.router.rebuild_model(entry.id)
+
     @asynccontextmanager
     async def services(app: FastAPI):
         app.state.router = Router(cfg, log_dir=state_dir)
@@ -390,6 +450,7 @@ def create_app(
         app.state.active_harness_runs = collections.Counter()
         app.state.idle_holds = {}
         app.state.harness_installs = HarnessInstallManager(cfg, config_path or default_config_path())
+        app.state.bline_installer = bline_runtime.BLineInstaller(cfg, _add_bline_model)
         app.state.work_profiles = ProfileStore((state_dir / "work-profiles.json") if state_dir else Path(".arc_llama_work_profiles.json"))
         app.state.work_sessions = SessionStore((state_dir / "work-sessions") if state_dir else Path(".arc_llama_work_sessions"))
         app.state.work_undo_dir = (state_dir / "work-undo") if state_dir else Path(".arc_llama_work_undo")
@@ -432,6 +493,8 @@ def create_app(
                 except Exception:
                     log.exception("idle unload check failed")
 
+        if any(m.engine == "bline" for m in cfg.models):
+            await app.state.router.clear_leftovers()
         idle_task = asyncio.create_task(idle_loop())
         watchdog = getattr(app.state.router, "watchdog", None)
         if watchdog is not None:
@@ -462,6 +525,7 @@ def create_app(
             downloads = getattr(app.state, "downloads", None)
             if downloads is not None:
                 await downloads.shutdown()
+            await app.state.bline_installer.shutdown()
             await shutdown_plugins(app_plugins, app)
             if tuner is not None:
                 await tuner.stop()
@@ -546,8 +610,10 @@ def create_app(
 
     @app.middleware("http")
     async def require_client_key(request: Request, call_next):
-        if request.url.path.startswith(_CLIENT_PROTECTED_PREFIXES) and not client_allowed(request):
-            if request.url.path == "/v1/messages":
+        # Use the path the router sees; request.url also depends on client headers.
+        path = request.scope["path"]
+        if path.startswith(_CLIENT_PROTECTED_PREFIXES) and not client_allowed(request):
+            if path == "/v1/messages":
                 from arc_llama.messages_api import error_response
 
                 return error_response("An API key is required for remote access. Send x-api-key or Authorization: Bearer <key>.", 401)
@@ -562,6 +628,33 @@ def create_app(
                         ),
                         "type": "invalid_request_error",
                         "code": "invalid_api_key",
+                    }
+                },
+            )
+        # 403, not 401: the chat page answers 401 by asking for an API key.
+        if path.startswith("/v1/chats") and not _chats_allowed(request):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": (
+                        "Saved chats are only available on the computer running Arc Llama, "
+                        "at http://127.0.0.1 or http://localhost, or with the admin token."
+                    ),
+                    # history.js then keeps this browser's chats in the browser.
+                    "code": "saved_chats_not_shared",
+                },
+            )
+        if path.startswith(_CLIENT_PROTECTED_PREFIXES) and _from_foreign_website(request):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": (
+                            "Arc Llama doesn't take requests from this website. If you trust it, add "
+                            "its address to ARC_LLAMA_CORS_ORIGINS and restart Arc Llama."
+                        ),
+                        "type": "permission_error",
+                        "code": "website_not_allowed",
                     }
                 },
             )
@@ -599,7 +692,11 @@ def create_app(
         key_id: str, request: Request, _auth: None = Depends(_require_admin)
     ) -> dict[str, Any]:
         store: ApiKeyStore | None = request.app.state.api_keys
-        if store is None or not store.revoke(key_id):
+        try:
+            revoked = store is not None and store.revoke(key_id)
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        if not revoked:
             raise HTTPException(status_code=404, detail=f"Unknown API key: {key_id!r}")
         return {"revoked": key_id}
 
@@ -931,9 +1028,67 @@ def create_app(
             loaded.append(entry)
         return {"models": loaded}
 
+    @app.get("/api/bline/catalog")
+    async def bline_catalog() -> dict[str, Any]:
+        """What the page offers. Reads nothing slow and starts no program."""
+        offered = bline_runtime.bline_available()
+        return {
+            "available": offered,
+            "attribution": bline_runtime.BLINE_ATTRIBUTION,
+            "upstream_repo": bline_runtime.BLINE_UPSTREAM_REPO,
+            "models": [
+                {"id": m.id, "display_name": m.display_name, "needs": m.needs, "notes": m.notes,
+                 "added": any(have.name == m.id and have.engine == "bline" for have in cfg.models)}
+                for m in bline_runtime.BLINE_MODELS if offered
+            ],
+        }
+
+    @app.get("/admin/bline/plan")
+    async def bline_plan(model: str, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        """Everything a person should know before saying yes to the download."""
+        try:
+            return await asyncio.to_thread(bline_runtime.install_plan, cfg, bline_runtime.bline_model(model))
+        except BLineError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/admin/bline/job")
+    async def bline_job(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        return request.app.state.bline_installer.state
+
+    @app.post("/admin/bline/install")
+    async def bline_install(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        """Start the install the person agreed to. ``image`` is the one their plan showed."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or set(body) != {"model", "image"}:
+            raise HTTPException(status_code=400, detail="Send exactly 'model' and 'image', as shown by the plan.")
+        try:
+            entry = bline_runtime.bline_model(str(body["model"]))
+        except BLineError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        plan = await asyncio.to_thread(bline_runtime.install_plan, cfg, entry)
+        if body["image"] != plan["image"]:
+            raise HTTPException(status_code=409, detail="The offered version changed. Reload the page and look again.")
+        if plan["problem"]:
+            raise HTTPException(status_code=409, detail=plan["problem"])
+        installer: bline_runtime.BLineInstaller = request.app.state.bline_installer
+        try:
+            installer.start(entry)
+        except BLineError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return installer.state
+
+    @app.post("/admin/bline/cancel")
+    async def bline_cancel(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, bool]:
+        return {"cancelling": request.app.state.bline_installer.cancel()}
+
     @app.post("/v1/agent")
-    async def agent_endpoint(request: Request):
+    async def agent_endpoint(request: Request, _auth: None = Depends(_require_admin)):
         """Run the local coding agent and stream tool-execution events.
+
+        Needs the admin token: the agent reads files anywhere ``root`` points.
 
         Request body:
             {
@@ -1046,12 +1201,8 @@ def create_app(
                     status_code=403,
                     detail="External harnesses are experimental. Enable Work in System settings or set ARC_LLAMA_EXPERIMENTAL_AGENT=1.",
                 )
-            # A harness can read the project and run tools; keep it behind the admin token when one is set.
-            await _require_admin(request)
 
         auto_confirm = bool(body.get("auto_confirm", False))
-        if auto_confirm:
-            await _require_admin(request)
         plan_mode = bool(body.get("plan_mode", False))
         # Only a client that shows questions may let the model ask; anyone else would leave it waiting.
         answers_questions = bool(body.get("questions", False))
@@ -2024,7 +2175,7 @@ def create_app(
         result = network_payload(server, await asyncio.to_thread(local_addresses))
         store: ApiKeyStore | None = request.app.state.api_keys
         # With keys on, the QR carries one so a scan signs the phone in.
-        if result["addresses"] and store:
+        if result["addresses"] and store and not store.damaged:
             result["login_key"] = store.qr_key()
         return result
 
@@ -2241,6 +2392,8 @@ def create_app(
         if m is None:
             raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
         tuner = getattr(request.app.state, "tuner", None)
+        if m.engine == "bline":
+            raise HTTPException(status_code=400, detail=bline_runtime.NO_TUNING)
         if tuner is None:
             raise HTTPException(status_code=503, detail="Auto-tuner is not running")
         ok = tuner.queue_now(name)
@@ -2260,7 +2413,6 @@ def create_app(
     @app.post("/admin/parse-pdf")
     async def admin_parse_pdf(
         request: Request,
-        file: UploadFile,
         _auth: None = Depends(_require_admin),
     ) -> dict:
         """Extract text from an uploaded PDF using pypdf.
@@ -2277,23 +2429,18 @@ def create_app(
                 detail="PDF parsing is not available; install pypdf: pip install pypdf",
             ) from e
 
-        if not file.filename or not file.filename.lower().endswith(".pdf"):
-            raise HTTPException(status_code=400, detail="Only PDF files are supported")
-
-        try:
-            content = await file.read()
-            if len(content) > 50 * 1024 * 1024:
+        async with uploaded_file(request) as file:
+            if not file.filename or not file.filename.lower().endswith(".pdf"):
+                raise HTTPException(status_code=400, detail="Only PDF files are supported")
+            content = await file.read(MAX_UPLOAD_BYTES + 1)
+            if len(content) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="PDF must be under 50 MB")
-            reader = PdfReader(io.BytesIO(content))
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=422, detail=f"Could not parse PDF: {e}") from e
-        finally:
-            await file.close()
-
-        return {"filename": file.filename, "text": text}
+            try:
+                reader = PdfReader(io.BytesIO(content))
+                text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            except Exception as e:
+                raise HTTPException(status_code=422, detail=f"Could not parse PDF: {e}") from e
+            return {"filename": file.filename, "text": text}
 
     reload_tasks: set[asyncio.Task[None]] = set()
 
@@ -2663,6 +2810,11 @@ def create_app(
             changed.append("split_mode")
         if not changed:
             raise HTTPException(status_code=400, detail="no recognised fields to edit")
+        if model.engine == "bline" and set(changed) - {"env", "idle_unload_minutes"}:
+            raise HTTPException(
+                status_code=400,
+                detail="B-Line sets itself up. Only its idle time and environment can be changed here.",
+            )
         if body.get("preview") is True:
             # Validate through the same edit path, then estimate a copy without saving or stopping.
             draft = copy.deepcopy(model)
@@ -3169,6 +3321,8 @@ def model_capabilities(model: Any) -> list[str]:
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("reranking"):
         return ["rerank"]
+    if getattr(model, "engine", "") == "bline":
+        return ["chat", "completion"]
     caps = ["chat", "completion", "embedding"]
     flags = [str(f) for f in recipe.get("extra_flags") or []]
     if recipe.get("mmproj") or any(f in ("--mmproj", "-mm") or f.startswith("--mmproj=") for f in flags):
@@ -3184,6 +3338,12 @@ def _check_local_capabilities(
     if model is None:
         return
     caps = model_capabilities(model)
+    if target_path == "/v1/embeddings" and getattr(model, "engine", "") == "bline":
+        raise HTTPException(status_code=400, detail=f"{model.name} runs on B-Line, which has no embeddings.")
+    if getattr(model, "engine", "") == "bline" and bline_runtime.endless_schema(body):
+        raise HTTPException(
+            status_code=400, detail="A tool or answer format in this request only refers back to itself, so it can't be used."
+        )
     if target_path == "/v1/rerank" and "rerank" not in caps:
         raise HTTPException(
             status_code=400,
@@ -3350,8 +3510,14 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             tuner.bump_use(model.name)
         target_url = f"{srv.plan.backend_url}{target_path}"
         want_stream = streaming_ok and bool(body.get("stream"))
+        if model.engine == "bline":
+            # B-Line answers 404 to anything but its own served name.
+            body = {**body, "model": model.name}
         body_bytes = _local_request_body(body, target_path)
         fwd_headers = {"Content-Type": "application/json"}
+        auth_token = getattr(srv.plan, "auth_token", None)
+        if auth_token:
+            fwd_headers["Authorization"] = f"Bearer {auth_token}"
 
         async def _complete() -> None:
             """Mark the completion of request handling as router activity.
@@ -3367,7 +3533,7 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             first_timeout = policy.inference_first_response_seconds
             idle_timeout = policy.inference_stream_idle_seconds
             first_deadline = time.monotonic() + first_timeout if first_timeout else None
-            client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0))
+            client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0), trust_env=False)
             try:
                 req = client.build_request(
                     "POST",
@@ -3499,7 +3665,7 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
                 # generator late still settles promptly. _release is idempotent.
                 background=BackgroundTask(_release),
             )
-        async with httpx.AsyncClient(timeout=600.0) as client:
+        async with httpx.AsyncClient(timeout=600.0, trust_env=False) as client:
             r = await client.post(target_url, content=body_bytes, headers=fwd_headers)
         timings = getattr(rt, "timings", None)
         if timings is not None and r.status_code < 400:

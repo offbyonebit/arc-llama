@@ -59,6 +59,8 @@ Release notes for every version are in the [changelog](https://github.com/offbyo
   default.
 - **Background autotune** measures a faster recipe in the next idle window and
   steps aside when a real request arrives.
+- **B-Line for Battlemage (Linux).** One click adds [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, an
+  engine made for these cards, with Qwen4 35B on a 24 GB card. See [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md).
 - **No lock-in.** It uses your `llama-server` binary, and plugins add routes
   without touching the inference core.
 
@@ -129,6 +131,7 @@ install, are in [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/d
 - <a name="container"></a>[Container](https://github.com/offbyonebit/arc-llama/blob/main/docs/container.md)
 - <a name="configuration-reference"></a><a name="update-check-off-by-default"></a>[Configuration reference](https://github.com/offbyonebit/arc-llama/blob/main/docs/configuration.md), including the opt-in update check and [per-model runtimes](https://github.com/offbyonebit/arc-llama/blob/main/docs/per-model-runtimes.md)
 - [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/docs/gpu-setup.md), [security](https://github.com/offbyonebit/arc-llama/blob/main/docs/security.md) and [upgrading](https://github.com/offbyonebit/arc-llama/blob/main/docs/upgrading.md)
+- [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md): what it needs, what it does on your PC, how to remove it
 - <a name="architecture"></a>[Architecture](https://github.com/offbyonebit/arc-llama/blob/main/docs/architecture.md)
 - <a name="why-not-just-use-ollama--vllm"></a>[Why not just use Ollama / vLLM?](https://github.com/offbyonebit/arc-llama/blob/main/docs/comparison.md)
 - <a name="path-to-10"></a>[1.0 release plan](https://github.com/offbyonebit/arc-llama/blob/main/docs/1.0-plan.md) and the [changelog](https://github.com/offbyonebit/arc-llama/blob/main/CHANGELOG.md)

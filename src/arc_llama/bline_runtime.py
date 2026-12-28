@@ -1,0 +1,650 @@
+"""B-Line as an engine beside llama.cpp, in its own Docker container. Linux only.
+
+B-Line is made by nxtlvltech, not by Arc Llama. Only the image named here runs,
+and only model files on the lists in ``data/`` are accepted: both were picked by
+hand, and a moved tag or a changed upload can't slip in.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cache, partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
+
+import httpx
+
+from arc_llama.arch import Arch
+from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
+from arc_llama.gpu_ownership import container_engine_pids
+from arc_llama.harness_install import HarnessInstallError, InstallCancelledError, _Context, _run
+from arc_llama.models import _next_free_port
+from arc_llama.runtime import RuntimeAsset, RuntimeInstallError, download_asset
+
+if TYPE_CHECKING:
+    from arc_llama.launcher import LaunchPlan
+
+log = logging.getLogger(__name__)
+
+BLINE_AUTHOR = "nxtlvltech"
+BLINE_UPSTREAM_REPO = "https://github.com/nxtlvlyt/b-line"
+BLINE_LICENSE = "Apache-2.0"
+BLINE_ATTRIBUTION = (
+    f"B-Line by {BLINE_AUTHOR} ({BLINE_UPSTREAM_REPO}, {BLINE_LICENSE}), built on Niluthon's Xenithium."
+)
+BLINE_VERSION = "v1.5.12"
+BLINE_IMAGE = "ghcr.io/nxtlvlyt/b-line@sha256:7dad4326f031e68b0ba0e4618669cf7fe6f32f78c396d42dfda411b5f73382ca"
+"""The image of BLINE_VERSION. A digest can't be moved to other contents, a tag can."""
+BLINE_IMAGE_BYTES = 1_069_546_346
+NO_TUNING = "B-Line sets itself up, so there's nothing to tune."
+
+_LOW_RAM_BELOW_GIB = 56.0  # B-Line says 40; launcher.py also wants 12 GiB kept free while a model loads
+_MIN_RAM_GIB = 28.0  # a 32 GB PC reports a little less
+_SPARE_DISK_BYTES = 5 * 1024**3
+_SCHEMA_STEPS = 100_000  # a hundred large tools need about a third of this
+
+
+class BLineError(RuntimeError):
+    """B-Line can't be installed or started; the message says why."""
+
+
+@dataclass(frozen=True)
+class BLineFiles:
+    repo: str
+    revision: str
+    files: tuple[RuntimeAsset, ...]
+
+    @property
+    def size(self) -> int:
+        return sum(item.size for item in self.files)
+
+
+@dataclass(frozen=True)
+class BLineModel:
+    """A model whose every file we can check, with B-Line's own drafter for it."""
+
+    id: str
+    display_name: str
+    needs: str
+    min_vram_mb: int
+    preset: str
+    folder: str
+    """The folder name B-Line's preset expects under ~/models."""
+    notes: str
+    file_list: str
+
+    @property
+    def parts(self) -> dict[str, BLineFiles]:
+        return _load_file_list(self.file_list)
+
+
+BLINE_MODELS: tuple[BLineModel, ...] = (
+    BLineModel(
+        id="qwen4-35b-a3b-24gb",
+        display_name="Qwen4 35B A3B (B-Line)",
+        needs="A Battlemage card with 24 GB, like the Arc Pro B60",
+        min_vram_mb=22528,
+        preset="qwen4-35b-a3b-24gb",
+        folder="qwen4-35b-a3b-w4",
+        notes="128K context, text only.",
+        file_list="bline-qwen4-35b-a3b.json",
+    ),
+)
+
+
+@cache
+def _load_file_list(name: str) -> dict[str, BLineFiles]:
+    raw = json.loads((Path(__file__).parent / "data" / name).read_text(encoding="utf-8"))
+    return {
+        part: BLineFiles(
+            repo=raw[part]["repo"],
+            revision=raw[part]["revision"],
+            files=tuple(
+                RuntimeAsset(
+                    name=file,
+                    url=f"https://huggingface.co/{raw[part]['repo']}/resolve/{raw[part]['revision']}/{file}",
+                    size=size,
+                    tag=raw[part]["revision"],
+                    digest=digest,
+                )
+                for file, size, digest in raw[part]["files"]
+            ),
+        )
+        for part in ("model", "drafter")
+    }
+
+
+def bline_model(model_id: str) -> BLineModel:
+    for entry in BLINE_MODELS:
+        if entry.id == model_id:
+            return entry
+    raise BLineError(f"Unknown B-Line model {model_id!r}. Available: {', '.join(m.id for m in BLINE_MODELS)}.")
+
+
+def bline_available() -> bool:
+    """Whether to offer B-Line here at all. Reads the file system only."""
+    return sys.platform == "linux" and Path("/dev/dri").is_dir()
+
+
+def endless_schema(body: dict[str, Any]) -> bool:
+    """Whether a tool or answer format in a chat never gets anywhere.
+
+    Trees and lists that hold more of themselves are fine: an object or array sits
+    in between. One whose ``$ref`` or ``anyOf`` only leads back to itself isn't, and
+    neither is one with more branches than anybody writes.
+    """
+    asked = [body.get(key) for key in ("tools", "functions", "response_format", "guided_json", "structured_outputs")]
+    steps = 0
+    todo: list[tuple[Any, Any]] = [(item, None) for item in asked if item]
+    while todo:
+        node, root = todo.pop()
+        steps += 1
+        if steps > _SCHEMA_STEPS:
+            return True
+        if isinstance(node, str) and root is None:
+            try:
+                node = json.loads(node)  # guided_json may come as text
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(node, list):
+            todo += [(item, root) for item in node]
+        if not isinstance(node, dict):
+            continue
+        if root is None and not {"$ref", "$defs", "definitions", "properties", "items", "anyOf", "oneOf", "allOf"}.isdisjoint(node):
+            root = node
+        if root is not None:
+            # Follow only what leads on without an object or array in between.
+            trail: list[tuple[dict[str, Any], tuple[int, ...]]] = [(node, ())]
+            while trail:
+                at, seen = trail.pop()
+                steps += 1
+                if id(at) in seen or len(seen) > 200 or steps > _SCHEMA_STEPS:
+                    return True
+                branches = [_schema_ref(root, at.get("$ref"))]
+                for key in ("anyOf", "oneOf", "allOf"):
+                    if isinstance(at.get(key), list):
+                        branches += at[key]
+                trail += [(b, (*seen, id(at))) for b in branches if isinstance(b, dict)]
+        todo += [(value, root) for value in node.values() if isinstance(value, (dict, list))]
+    return False
+
+
+def _schema_ref(root: Any, ref: Any) -> Any:
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    for part in unquote(ref[1:]).split("/")[1:]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(root, dict):
+            root = root.get(part)
+        elif isinstance(root, list) and part.isdecimal() and int(part) < len(root):
+            root = root[int(part)]
+        else:
+            return None
+    return root
+
+
+def unfit_reason(entry: BLineModel, gpu: GPUConfig | None) -> str:
+    if gpu is None:
+        return "No graphics card is set up."
+    if gpu.arch != Arch.BATTLEMAGE.value:
+        return "B-Line only runs on Battlemage cards (B-series)."
+    if (gpu.vram_mb or 0) < entry.min_vram_mb:
+        return f"Needs more graphics memory. {entry.needs}."
+    return ""
+
+
+def pick_gpu(cfg: Config, entry: BLineModel) -> GPUConfig | None:
+    enabled = [gpu for gpu in cfg.gpus if gpu.enabled]
+    return next((gpu for gpu in enabled if not unfit_reason(entry, gpu)), enabled[0] if enabled else None)
+
+
+def _managed_folders(cfg: Config, entry: BLineModel) -> dict[str, Path]:
+    root = Path(cfg.paths.models_dir).expanduser() / "bline" / entry.id
+    return {"model": root / entry.folder, "drafter": root / "drafter"}
+
+
+def _folders(cfg: Config, entry: BLineModel, own: dict[str, Path] | None) -> dict[str, Path]:
+    """Where each part lives: a folder the person named, the one it's already added from, or ours."""
+    added = next((m for m in cfg.models if m.name == entry.id and m.engine == "bline"), None)
+    where = {"model": Path(added.path), "drafter": Path(added.drafter_path)} if added and not own else {}
+    return {**_managed_folders(cfg, entry), **where, **(own or {})}
+
+
+def model_files(model: ModelConfig) -> list[Path]:
+    """The files of an added model, by name, so nothing else in its folders is ever counted or deleted."""
+    entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
+    if entry is None:
+        return []
+    where = {"model": model.path, "drafter": model.drafter_path}
+    return [
+        Path(where[part]).expanduser() / item.name
+        for part, files in entry.parts.items() if where[part]
+        for item in files.files
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Docker
+# ---------------------------------------------------------------------------
+
+
+def _docker(*args: str, timeout: float = 15) -> subprocess.CompletedProcess[str]:
+    docker = shutil.which("docker")
+    if docker is None:
+        raise BLineError("B-Line needs Docker. Install Docker, then try again.")
+    try:
+        return subprocess.run([docker, *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BLineError("Docker didn't answer. Check that it's running, then try again.") from exc
+
+
+def _check_docker() -> None:
+    result = _docker("version", "--format", "{{.Server.Version}}")
+    if result.returncode != 0:
+        detail = (result.stderr.strip().splitlines() or ["no answer"])[-1][:200]
+        raise BLineError(f"Docker is installed, but you can't use it yet: {detail}")
+
+
+def docker_answers() -> bool:
+    try:
+        return _docker("version", "--format", "{{.Server.Version}}", timeout=5).returncode == 0
+    except BLineError:
+        return False
+
+
+def _has_image() -> bool:
+    return _docker("image", "inspect", "--format", "{{.Id}}", BLINE_IMAGE).returncode == 0
+
+
+def stop_container(name: str, port: int, grace_seconds: float) -> bool:
+    """Stop our container if there is one. True once it's gone."""
+    wait = max(1, math.ceil(grace_seconds))
+
+    def exists() -> bool:
+        found = _docker("ps", "-a", "--filter", f"name=^/{re.escape(name)}$", "--format", "{{.ID}}", timeout=5)
+        if found.returncode != 0:
+            raise BLineError(found.stderr.strip()[:200] or "Docker didn't answer")
+        return bool(found.stdout.strip())
+
+    try:
+        if not exists():
+            return True
+        for _ in range(3):  # again, because a container that is only just starting can miss the first
+            # Longer than Docker's own wait. Giving up sooner leaves the engine
+            # on the card while we report it gone.
+            _docker("stop", "-t", str(wait), name, timeout=wait + 15)
+            for _ in range(12):
+                if not exists():
+                    return True
+                time.sleep(0.25)
+        _docker("rm", "-f", name)
+        return not exists()
+    except BLineError as exc:
+        # Docker can't say, so go by the engine's own process.
+        gone = not container_engine_pids({port})
+        log.warning("Docker didn't confirm that %s stopped (%s); its engine is %s", name, exc, "gone" if gone else "still there")
+        return gone
+
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+
+
+def install_plan(
+    cfg: Config, entry: BLineModel, *, own: dict[str, Path] | None = None, name: str = "", gpu: GPUConfig | None = None
+) -> dict[str, Any]:
+    """What an install would do, for the person to agree to. Asks Docker, so keep it off the event loop."""
+    folders = _folders(cfg, entry, own)
+    name = name or entry.id
+    existing = next((m for m in cfg.models if m.name == name), None)
+    problem = "" if bline_available() else "B-Line only runs on Linux with an Intel card."
+    problem = problem or unfit_reason(entry, gpu or pick_gpu(cfg, entry))
+    if not problem and (_host_ram_gib() or 32) < _MIN_RAM_GIB:
+        problem = "B-Line keeps part of this model in normal memory, so it needs a PC with 32 GB."
+    if not problem and existing is not None and existing.engine != "bline":
+        problem = f"You already have another model named {name}. Rename or remove it first."
+    have_image = False
+    if not problem:
+        try:
+            _check_docker()
+            have_image = _has_image()
+        except BLineError as exc:
+            problem = str(exc)
+    missing = sum(
+        item.size
+        for part, files in entry.parts.items()
+        for item in files.files
+        if not _right_size(folders[part] / item.name, item.size)
+    ) + (0 if have_image else BLINE_IMAGE_BYTES)
+    probe = Path(cfg.paths.models_dir).expanduser()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free
+    if not problem and missing and free < missing + _SPARE_DISK_BYTES:
+        problem = (
+            f"Not enough disk space: this needs {_gb(missing + _SPARE_DISK_BYTES)} free "
+            f"and {probe} has {_gb(free)}."
+        )
+    return {
+        "model": entry.id,
+        "display_name": entry.display_name,
+        "maker": BLINE_AUTHOR,
+        "version": BLINE_VERSION,
+        "image": BLINE_IMAGE,
+        "license": BLINE_LICENSE,
+        "sources": [BLINE_UPSTREAM_REPO, *(f"https://huggingface.co/{f.repo}" for f in entry.parts.values())],
+        "folders": {part: str(path) for part, path in folders.items()},
+        "download_bytes": missing,
+        "free_bytes": free,
+        "installed": existing is not None and not missing and cfg.bline.image == BLINE_IMAGE,
+        "problem": problem,
+    }
+
+
+def _gb(count: int) -> str:
+    return f"{count / 1e9:.0f} GB"
+
+
+def _right_size(path: Path, size: int) -> bool:
+    try:
+        return path.is_file() and not path.is_symlink() and path.stat().st_size == size
+    except OSError:
+        return False
+
+
+def _sha256(path: Path, on_bytes: Callable[[int], None]) -> str:
+    digest, done = hashlib.sha256(), 0
+    with path.open("rb") as source:
+        while chunk := source.read(4 * 1024 * 1024):
+            digest.update(chunk)
+            done += len(chunk)
+            on_bytes(done)
+    return digest.hexdigest()
+
+
+def fetch_files(
+    files: BLineFiles, folder: Path, ctx: _Context, client: httpx.Client | None, *, label: str
+) -> None:
+    """Make ``folder`` hold exactly the files on the list, downloading what is missing or wrong.
+
+    Without a ``client`` nothing is written: the folder has to be right already.
+    """
+    known = {item.name for item in files.files}
+    if folder.is_dir():
+        found = (p.relative_to(folder) for p in folder.rglob("*") if not p.is_dir())
+        extra = sorted(
+            p.as_posix() for p in found
+            if not p.parts[0].startswith(".") and p.as_posix() not in known and p.name != "SHA256SUMS"
+            and p.as_posix().removesuffix(".part") not in known
+        )
+        if extra:
+            raise BLineError(f"{folder} holds files that don't belong to this model: {', '.join(extra[:3])}.")
+
+    def report(before: int, done: int, _total: int = 0) -> None:
+        ctx.progress(label, before + done, files.size)
+        ctx.check()
+
+    finished = 0
+    for item in files.files:
+        path, on_bytes = folder / item.name, partial(report, finished)
+        on_bytes(0)
+        finished += item.size
+        try:
+            if _right_size(path, item.size) and _sha256(path, on_bytes) == item.digest:
+                continue
+            if client is None:
+                raise BLineError(f"{path} is missing or isn't the file B-Line lists for this model.")
+            part = path.with_name(f"{path.name}.part")
+            for attempt in range(3):
+                try:
+                    download_asset(client, item, part, on_progress=on_bytes)
+                    break
+                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    if attempt == 2:
+                        raise BLineError(f"Couldn't download {item.name}: {exc}. Try again to go on from here.") from exc
+                    ctx.cancel.wait(2**attempt)
+                    ctx.check()
+            os.replace(part, path)
+        except RuntimeInstallError as exc:
+            raise BLineError(str(exc)) from exc
+        except OSError as exc:
+            raise BLineError(f"Couldn't save {item.name}: {exc.strerror or exc}.") from exc
+
+
+def install_bline(
+    cfg: Config,
+    entry: BLineModel | None = None,
+    *,
+    folders: dict[str, Path] | None = None,
+    progress: Callable[[str, int | None, int | None], None] = lambda *_: None,
+    cancel: threading.Event | None = None,
+    client: httpx.Client | None = None,
+) -> None:
+    """Fetch the image, then every file of ``entry``. Finished files are kept, so a retry goes on.
+
+    ``folders`` names folders of the person's own: those are checked, never written to.
+    """
+    ctx = _Context(
+        progress=progress, log_line=lambda line: log.debug("docker: %s", line),
+        cancel=cancel or threading.Event(), runner=subprocess.Popen,
+    )
+    _check_docker()
+    try:
+        if not _has_image():
+            progress("Downloading B-Line", None, None)
+            _run(ctx, [shutil.which("docker") or "docker", "pull", BLINE_IMAGE], step="Downloading B-Line")
+    except InstallCancelledError:
+        raise
+    except HarnessInstallError as exc:
+        raise BLineError(str(exc)) from exc
+    if entry is None:
+        return
+    where, managed = _folders(cfg, entry, folders), _managed_folders(cfg, entry)
+    # No tokens: these repos are public, and a proxy or redirect has no business seeing one.
+    with client or httpx.Client(follow_redirects=True, timeout=30.0) as http:
+        for part, files in entry.parts.items():
+            label = "Getting the model" if part == "model" else "Getting its helper model"
+            source = http if where[part] == managed[part] else None
+            fetch_files(files, where[part], ctx, source, label=label)
+
+
+def register_bline_model(
+    cfg: Config, entry: BLineModel, *, name: str = "", folders: dict[str, Path] | None = None,
+    gpu: GPUConfig, port: int | None = None,
+) -> ModelConfig:
+    """Add the model to ``cfg``. A name that is taken is refused, never overwritten."""
+    name = name or entry.id
+    if any(m.name == name for m in cfg.models):
+        raise BLineError(f"You already have a model named {name}.")
+    where = _folders(cfg, entry, folders)
+    model = ModelConfig(
+        name=name,
+        path=str(where["model"]),
+        port=port or _next_free_port({m.port for m in cfg.models}),
+        gpu_pci_slot=gpu.pci_slot,
+        display_name=entry.display_name,
+        engine="bline",
+        drafter_path=str(where["drafter"]),
+        bline_preset=entry.preset,
+    )
+    cfg.models.append(model)
+    return model
+
+
+class BLineInstaller:
+    """The one install job a server runs. It outlives the page that started it."""
+
+    def __init__(self, cfg: Config, finish: Callable[[BLineModel], Any],
+                 install: Callable[..., None] = install_bline) -> None:
+        self.cfg = cfg
+        self._finish = finish
+        self._install = install
+        self._cancel = threading.Event()
+        self._task: asyncio.Task[None] | None = None
+        self.state: dict[str, Any] = {"status": "idle"}
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def start(self, entry: BLineModel) -> None:
+        if self.running:
+            raise BLineError("B-Line is already being installed.")
+        self._cancel.clear()
+        self.state = {"status": "running", "model": entry.id, "step": "Starting", "done": None, "total": None}
+        self._task = asyncio.create_task(self._work(entry))
+
+    def cancel(self) -> bool:
+        if not self.running:
+            return False
+        self._cancel.set()
+        return True
+
+    async def _work(self, entry: BLineModel) -> None:
+        def progress(step: str, done: int | None, total: int | None) -> None:
+            self.state.update(step=step, done=done, total=total)
+
+        try:
+            await asyncio.to_thread(self._install, self.cfg, entry, progress=progress, cancel=self._cancel)
+            await self._finish(entry)
+        except InstallCancelledError:
+            self.state = {"status": "cancelled", "model": entry.id}
+        except Exception as exc:  # noqa: BLE001 - every failure is shown on the job
+            log.warning("B-Line install failed: %s", exc)
+            self.state = {"status": "error", "model": entry.id, "error": str(exc)[:500]}
+        else:
+            self.state = {"status": "done", "model": entry.id}
+
+    async def shutdown(self) -> None:
+        if self.cancel() and self._task is not None:
+            await self._task
+
+
+# ---------------------------------------------------------------------------
+# Launch
+# ---------------------------------------------------------------------------
+
+
+def write_key_file(path: Path, token: str) -> None:
+    """Write the engine's key where only this user can read it."""
+    if not token:
+        raise BLineError("B-Line never starts without a key.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    if path.is_dir():
+        # Docker makes an empty folder here when it starts without the key file.
+        path.rmdir()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(token)
+
+
+def _dri_group_ids() -> list[int]:
+    """Groups that own the card's device files, for a container that runs as this user."""
+    try:
+        return sorted({node.stat().st_gid for node in Path("/dev/dri").glob("*") if not node.is_dir()})
+    except OSError:
+        return []
+
+
+def _host_ram_gib() -> float | None:
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="utf-8")
+        return int(text.split("MemTotal:", 1)[1].split()[0]) / 1024**2
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def build_bline_launch_plan(cfg: Config, model: ModelConfig, gpu: GPUConfig, *, host: str = "127.0.0.1") -> LaunchPlan:
+    """The docker command for one B-Line model. Raises BLineError when it can't run here."""
+    from arc_llama.launcher import LaunchPlan
+
+    if sys.platform != "linux":
+        raise BLineError("B-Line only runs on Linux.")
+    docker = shutil.which("docker")
+    if docker is None:
+        raise BLineError("B-Line needs Docker. Install Docker, then try again.")
+    if "@sha256:" not in cfg.bline.image:
+        raise BLineError("B-Line isn't installed yet. Install it from the Discover page.")
+    entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
+    if entry is None:
+        raise BLineError(f"B-Line has no settings named {model.bline_preset!r} here. Remove this model and add it again.")
+
+    state_dir = Path(getattr(cfg.paths, "state_dir", None) or default_state_dir()).expanduser()
+    # Two Arc Llamas on one PC must never stop each other's container.
+    owner = hashlib.sha256(str(state_dir.resolve()).encode()).hexdigest()[:8]
+    slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", model.name).strip("-") or "model"
+    container = f"arc-llama-bline-{slug}-{model.port}-{owner}"
+    key_file = state_dir / "bline-keys" / f"{container}.key"
+    cache_dir = state_dir / "bline-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    model_dir = f"/models/models/{entry.folder}"
+    settings = {
+        "HOME": "/models",
+        "XEN_HOST": "0.0.0.0",  # inside the container; the port is published on this PC only
+        "XEN_PORT": str(model.port),
+        "XEN_SERVED_NAME": model.name,
+        "XEN_MODEL_ENV": entry.preset,
+        "XEN_MODEL": model_dir,
+        "XEN_DRAFTER_MODEL": "/models/drafter",
+        # Pictures, links and video stay off, whatever a later B-Line defaults to.
+        "XEN_VISION": "0",
+        "XEN_MEDIA_URLS": "0",
+        "XEN_VISION_FFMPEG": "",
+        # B-Line counts the cards itself, before SYCL's own filter applies.
+        "ZE_AFFINITY_MASK": str(gpu.sycl_index),
+    }
+    ram = _host_ram_gib()
+    if ram is not None and ram < _LOW_RAM_BELOW_GIB:
+        # Their advice for PCs with less memory. The model's own env still wins.
+        settings |= {k: v for k, v in {"XEN_PLE_RESIDENT": "0", "XEN_PREFIX_CACHE_GIB": "3"}.items()
+                     if k not in model.env}
+    argv = [
+        docker, "run", "--rm", "--init", "--pull=never", "--name", container,
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--ulimit", "memlock=-1",
+        "--device", "/dev/dri", "--user", f"{os.getuid()}:{os.getgid()}",
+        "-p", f"{host}:{model.port}:{model.port}",
+        "-v", f"{Path(model.path).expanduser()}:{model_dir}:ro",
+        "-v", f"{Path(model.drafter_path).expanduser()}:/models/drafter:ro",
+        "-v", f"{key_file}:/run/xen/api-key:ro",
+        "-v", f"{cache_dir}:/opt/xenithium/.cache",
+    ]
+    for gid in _dri_group_ids():
+        argv += ["--group-add", str(gid)]
+    for name in model.env:
+        if name not in settings:
+            argv += ["-e", name]  # by name only: docker takes the value from env, so no secret shows in a process list
+    for name, value in settings.items():
+        argv += ["-e", f"{name}={value}"]
+    argv += [cfg.bline.image, "scripts/start-server.sh", "--api-key-file", "/run/xen/api-key"]
+    backend_url = f"http://{host}:{model.port}"
+    return LaunchPlan(
+        argv=argv,
+        env={**os.environ, **model.env},
+        backend_url=backend_url,
+        health_url=f"{backend_url}/health",
+        # Without the shared lock it still needs one of its own, so a second Arc Llama leaves it alone.
+        resident_lock_path=state_dir / "llama-server.lock" if cfg.server.single_resident else key_file.with_suffix(".lock"),
+        gpu_pci_slot=gpu.pci_slot,
+        gpu_name=gpu.name,
+        auth_token=secrets.token_urlsafe(32),
+        accept_empty_health=True,
+        container=container,
+        key_file=key_file,
+    )

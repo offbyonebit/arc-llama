@@ -1,0 +1,368 @@
+"""Installing B-Line: what is offered, what is asked, and that only the files on our list get in."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from click.testing import CliRunner
+from fastapi.testclient import TestClient
+
+from arc_llama import bline_runtime as bline
+from arc_llama.cli import cli
+from arc_llama.config import Config, GPUConfig, ModelConfig, load_config
+from arc_llama.harness_install import InstallCancelledError
+from arc_llama.runtime import RuntimeAsset
+from arc_llama.server import create_app
+
+SLOT = "0000:03:00.0"
+ENTRY = bline.BLINE_MODELS[0]
+HEADERS = {"Authorization": "Bearer secret"}
+CONTENT = {"model": {"config.json": b"{}", "runtime/a.safetensors": b"a" * 5000}, "drafter": {"d.safetensors": b"d" * 900}}
+NODE = shutil.which("node")
+
+
+def _files(part: str) -> bline.BLineFiles:
+    return bline.BLineFiles("maker/repo", "abc", tuple(
+        RuntimeAsset(name, f"https://huggingface.co/maker/{part}/{name}", len(data), "abc", hashlib.sha256(data).hexdigest())
+        for name, data in CONTENT[part].items()
+    ))
+
+
+class Hub:
+    """Hugging Face, and Docker's answers, for the small model above."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.headers: list[httpx.Headers] = []
+        self.docker: list[tuple[str, ...]] = []
+        self.have_image = False
+        self.replies: list[httpx.Response | Exception] = []
+        self.hold: threading.Event | None = None
+
+    def client(self, **_kwargs: object) -> httpx.Client:
+        return self.real(transport=httpx.MockTransport(self.answer))
+
+    real = httpx.Client
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        if self.hold is not None:
+            self.hold.wait(20)
+        part, name = request.url.path.removeprefix("/maker/").split("/", 1)
+        self.asked.append(name)
+        self.headers.append(request.headers)
+        if self.replies:
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        return httpx.Response(200, content=CONTENT[part][name])
+
+
+@pytest.fixture
+def hub(monkeypatch: pytest.MonkeyPatch) -> Hub:
+    hub = Hub()
+
+    def docker(*args: str) -> subprocess.CompletedProcess[str]:
+        hub.docker.append(args)
+        ok = hub.have_image if args[:2] == ("image", "inspect") else True
+        return subprocess.CompletedProcess(args, 0 if ok else 1, "", "")
+
+    def pull(_ctx: object, args: list[str], **_kwargs: object) -> None:
+        hub.docker.append(tuple(args[1:]))
+        hub.have_image = True
+
+    monkeypatch.setattr(bline, "_docker", docker)
+    monkeypatch.setattr(bline, "_run", pull)
+    monkeypatch.setattr(bline, "bline_available", lambda: True)
+    monkeypatch.setattr(bline, "_host_ram_gib", lambda: 62.0)
+    monkeypatch.setattr(bline.shutil, "which", lambda name, **_k: f"/usr/bin/{name}")
+    monkeypatch.setattr(bline.httpx, "Client", hub.client)
+    monkeypatch.setattr(bline, "_load_file_list", lambda _name: {part: _files(part) for part in CONTENT})
+    return hub
+
+
+@pytest.fixture
+def cfg(tmp_path: Path) -> Config:
+    cfg = Config(gpus=[GPUConfig(pci_slot=SLOT, name="B60", vram_mb=24382, sycl_index=0, arch="battlemage")])
+    cfg.paths.models_dir = str(tmp_path / "models")
+    cfg.paths.state_dir = str(tmp_path / "state")
+    cfg.server.admin_token = "secret"
+    cfg.save(tmp_path / "config.toml")
+    return cfg
+
+
+def _client(cfg: Config, tmp_path: Path) -> TestClient:
+    app = create_app(cfg, config_path=tmp_path / "config.toml")
+    return TestClient(app, client=("127.0.0.1", 5), base_url="http://127.0.0.1")
+
+
+def _wait(client: TestClient, status: str) -> dict:
+    for _ in range(200):
+        job = client.get("/admin/bline/job", headers=HEADERS).json()
+        if job["status"] == status:
+            return job
+        time.sleep(0.05)
+    raise AssertionError(job)
+
+
+# -- what we offer ------------------------------------------------------------
+
+
+def test_what_we_offer_exists_in_the_bline_version_we_run() -> None:
+    theirs = json.loads((Path(__file__).parent / "fixtures" / f"bline-{bline.BLINE_VERSION}.json").read_text())
+    assert re.fullmatch(r"ghcr\.io/nxtlvlyt/b-line@sha256:[0-9a-f]{64}", bline.BLINE_IMAGE)
+    for entry in bline.BLINE_MODELS:
+        # The preset only counts when its own XEN_MODEL is the folder we mount.
+        assert theirs["presets"][entry.preset] == f"~/models/{entry.folder}"
+        [listed] = [m for m in theirs["models"] if m["repo"] == entry.parts["model"].repo]
+        assert listed["local_dir_name"] == entry.folder
+        assert listed["drafter_repo"] == entry.parts["drafter"].repo
+        assert 1 in listed["cards_supported"]
+        for files in entry.parts.values():
+            assert re.fullmatch(r"[0-9a-f]{40}", files.revision)
+            assert files.files and all(re.fullmatch(r"[0-9a-f]{64}", f.digest or "") and f.size > 0 for f in files.files)
+            assert all(f"/{files.revision}/" in f.url and ".." not in f.name for f in files.files)
+
+
+@pytest.mark.parametrize(("change", "says"), [
+    ({"arch": "alchemist"}, "Battlemage"),
+    ({"vram_mb": 12288}, "more graphics memory"),
+    ({"vram_mb": None}, "more graphics memory"),
+    ({"enabled": False}, "No graphics card"),
+])
+def test_a_card_that_cant_run_it_is_refused(hub: Hub, cfg: Config, change: dict, says: str) -> None:
+    for name, value in change.items():
+        setattr(cfg.gpus[0], name, value)
+    assert says in bline.install_plan(cfg, ENTRY)["problem"]
+    assert hub.docker == []
+
+
+def test_the_plan_names_the_maker_the_size_and_a_full_disk(
+    hub: Hub, cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = bline.install_plan(cfg, ENTRY)
+    assert (plan["maker"], plan["version"], plan["image"]) == ("nxtlvltech", bline.BLINE_VERSION, bline.BLINE_IMAGE)
+    assert plan["download_bytes"] == 5902 + bline.BLINE_IMAGE_BYTES
+    assert plan["problem"] == ""
+    monkeypatch.setattr(bline.shutil, "disk_usage", lambda _p: shutil._ntuple_diskusage(9, 9, 10**9))
+    assert "Not enough disk space" in bline.install_plan(cfg, ENTRY)["problem"]
+
+
+def test_a_small_pc_and_a_taken_name_are_refused(hub: Hub, cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bline, "_host_ram_gib", lambda: 15.0)
+    assert "32 GB" in bline.install_plan(cfg, ENTRY)["problem"]
+    monkeypatch.setattr(bline, "_host_ram_gib", lambda: 62.0)
+    cfg.models.append(ModelConfig(name=ENTRY.id, path="/m.gguf", port=18080, gpu_pci_slot=SLOT))
+    assert "already have" in bline.install_plan(cfg, ENTRY)["problem"]
+    with pytest.raises(bline.BLineError, match="already have"):
+        bline.register_bline_model(cfg, ENTRY, gpu=cfg.gpus[0])
+    assert cfg.models[0].path == "/m.gguf"
+
+
+# -- downloads ----------------------------------------------------------------
+
+
+def test_an_install_pulls_the_pinned_image_and_sends_no_token(
+    hub: Hub, cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("HF_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.setenv(name, "hush")
+    bline.install_bline(cfg, ENTRY)
+    assert ("pull", bline.BLINE_IMAGE) in hub.docker
+    root = tmp_path / "models" / "bline" / ENTRY.id
+    assert (root / ENTRY.folder / "runtime" / "a.safetensors").read_bytes() == b"a" * 5000
+    assert (root / "drafter" / "d.safetensors").exists()
+    assert all("authorization" not in headers for headers in hub.headers)
+    hub.asked.clear()
+    bline.install_bline(cfg, ENTRY)
+    assert hub.asked == []
+
+
+def test_a_changed_upload_is_never_kept(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    hub.replies = [httpx.Response(200, content=b"[]")]  # the right size, other contents
+    with pytest.raises(bline.BLineError, match="SHA-256"):
+        bline.install_bline(cfg, ENTRY)
+    assert not [p for p in (tmp_path / "models").rglob("*") if p.is_file()]
+
+
+def test_a_damaged_file_is_fetched_again_and_the_rest_is_kept(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    bline.install_bline(cfg, ENTRY)
+    hub.asked.clear()
+    (tmp_path / "models" / "bline" / ENTRY.id / ENTRY.folder / "config.json").write_bytes(b"[]")
+    bline.install_bline(cfg, ENTRY)
+    assert hub.asked == ["config.json"]
+
+
+def test_a_dropped_connection_is_tried_again(hub: Hub, cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(threading.Event, "wait", lambda *_a: False)
+    hub.replies = [httpx.ConnectError("gone"), httpx.Response(503)]
+    bline.install_bline(cfg, ENTRY)
+    assert hub.asked[:3] == ["config.json"] * 3
+    hub.replies = [httpx.ConnectError("gone")] * 3
+    shutil.rmtree(Path(cfg.paths.models_dir))
+    with pytest.raises(bline.BLineError, match="Try again"):
+        bline.install_bline(cfg, ENTRY)
+
+
+def test_an_unknown_file_next_to_the_model_stops_it(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    folder = tmp_path / "models" / "bline" / ENTRY.id / ENTRY.folder
+    folder.mkdir(parents=True)
+    (folder / "modeling.py").write_text("print()")
+    with pytest.raises(bline.BLineError, match="modeling.py"):
+        bline.install_bline(cfg, ENTRY)
+
+
+def test_a_folder_of_ones_own_is_checked_and_never_written(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    mine = tmp_path / "mine"
+    for name, data in CONTENT["model"].items():
+        (mine / name).parent.mkdir(parents=True, exist_ok=True)
+        (mine / name).write_bytes(data)
+    bline.install_bline(cfg, ENTRY, folders={"model": mine})
+    assert hub.asked == ["d.safetensors"]
+    (mine / "config.json").write_bytes(b"[]")
+    with pytest.raises(bline.BLineError, match="isn't the file"):
+        bline.install_bline(cfg, ENTRY, folders={"model": mine})
+    assert (mine / "config.json").read_bytes() == b"[]"
+
+
+# -- the page's routes --------------------------------------------------------
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_the_catalog_starts_no_program_and_windows_sees_no_offer(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    def refuse(*_a: object, **_k: object) -> None:
+        raise AssertionError("the catalog started a program")
+
+    monkeypatch.setattr(bline, "sys", SimpleNamespace(platform=platform))
+    is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self, **kw: self == Path("/dev/dri") or is_dir(self, **kw))
+    with _client(cfg, tmp_path) as client:
+        monkeypatch.setattr(subprocess, "Popen", refuse)
+        reply = client.get("/api/bline/catalog").json()
+    assert reply["available"] == (platform == "linux")
+    assert [m["id"] for m in reply["models"]] == ([ENTRY.id] if platform == "linux" else [])
+
+
+def test_install_asks_first_shows_progress_and_adds_the_model(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    hub.hold = threading.Event()
+    with _client(cfg, tmp_path) as client:
+        plan = client.get("/admin/bline/plan", params={"model": ENTRY.id}, headers=HEADERS).json()
+        body = {"model": plan["model"], "image": plan["image"]}
+        assert client.post("/admin/bline/install", json=body).status_code in (401, 403)
+        for bad, code in (({}, 400), ({**body, "dest": "/"}, 400), ({**body, "image": "x:latest"}, 409),
+                          ({**body, "model": "other"}, 404)):
+            assert client.post("/admin/bline/install", json=bad, headers=HEADERS).status_code == code
+        assert client.get("/admin/bline/job", headers=HEADERS).json() == {"status": "idle"}
+        assert client.post("/admin/bline/install", json=body, headers=HEADERS).json()["status"] == "running"
+        again = client.post("/admin/bline/install", json=body, headers=HEADERS)
+        assert again.status_code == 409 and "already being installed" in again.json()["detail"]
+        hub.hold.set()
+        _wait(client, "done")
+        assert client.get("/api/bline/catalog").json()["models"][0]["added"]
+        assert client.get("/admin/bline/plan", params={"model": ENTRY.id}, headers=HEADERS).json()["installed"]
+    saved = load_config(tmp_path / "config.toml")
+    assert saved.bline.image == bline.BLINE_IMAGE
+    assert [(m.name, m.engine, m.bline_preset) for m in saved.models] == [(ENTRY.id, "bline", ENTRY.preset)]
+
+
+def test_cancel_keeps_finished_files_and_adds_nothing(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    hub.hold = threading.Event()
+    with _client(cfg, tmp_path) as client:
+        body = {"model": ENTRY.id, "image": bline.BLINE_IMAGE}
+        client.post("/admin/bline/install", json=body, headers=HEADERS)
+        assert client.post("/admin/bline/cancel", headers=HEADERS).json() == {"cancelling": True}
+        hub.hold.set()
+        _wait(client, "cancelled")
+        assert client.post("/admin/bline/cancel", headers=HEADERS).json() == {"cancelling": False}
+    assert load_config(tmp_path / "config.toml").models == []
+    with pytest.raises(InstallCancelledError):
+        cancelled = threading.Event()
+        cancelled.set()
+        bline.install_bline(cfg, ENTRY, cancel=cancelled)
+
+
+def test_a_failed_save_leaves_the_config_as_it_was(
+    hub: Hub, cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _client(cfg, tmp_path) as client:
+        def full(*_a: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(Config, "save", full)
+        client.post("/admin/bline/install", json={"model": ENTRY.id, "image": bline.BLINE_IMAGE}, headers=HEADERS)
+        assert "disk full" in _wait(client, "error")["error"]
+    assert cfg.models == [] and cfg.bline.image == ""
+
+
+# -- the command line ---------------------------------------------------------
+
+
+def _cli(tmp_path: Path, *args: str, answer: str | None = None):
+    return CliRunner().invoke(cli, ["--config", str(tmp_path / "config.toml"), *args], input=answer)
+
+
+def test_add_asks_before_it_downloads(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    dry = _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", "--dry-run")
+    assert dry.exit_code == 0 and "nxtlvltech, not by Arc Llama" in dry.output
+    assert _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", answer="n\n").exit_code == 1
+    assert hub.asked == []
+    yes = _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", answer="y\n")
+    assert yes.exit_code == 0, yes.output
+    assert load_config(tmp_path / "config.toml").models[0].engine == "bline"
+    twice = _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", "--yes")
+    assert twice.exit_code == 1 and "already have" in twice.output
+
+
+def test_changes_made_during_the_download_are_kept(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    path, reply = tmp_path / "config.toml", hub.answer
+
+    def meanwhile(request: httpx.Request) -> httpx.Response:
+        if not hub.asked:
+            cfg.models.append(ModelConfig(name="new", path="/n.gguf", port=18080, gpu_pci_slot=SLOT))
+            cfg.save(path)
+        return reply(request)
+
+    hub.answer = meanwhile  # type: ignore[method-assign]
+    done = _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", "--yes")
+    assert done.exit_code == 0, done.output
+    assert [(m.name, m.port) for m in load_config(path).models] == [("new", 18080), (ENTRY.id, 18081)]
+
+
+def test_install_runtime_has_no_way_around_the_pin(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    done = _cli(tmp_path, "install-runtime", "--engine", "bline")
+    assert done.exit_code == 0, done.output
+    assert [call for call in hub.docker if call[0] == "pull"] == [("pull", bline.BLINE_IMAGE)]
+    assert _cli(tmp_path, "install-runtime", "--engine", "bline", "--native").exit_code == 2
+
+
+# -- the page -----------------------------------------------------------------
+
+
+@pytest.mark.skipif(NODE is None, reason="needs node")
+def test_the_page_asks_follows_the_job_and_survives_a_reload(tmp_path: Path) -> None:
+    script = Path(__file__).parent / "fixtures" / "bline_page.mjs"
+    done = subprocess.run([str(NODE), str(script)], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr[-3000:]
+
+
+def test_the_page_has_every_part_the_script_uses() -> None:
+    static = Path(sys.modules["arc_llama"].__file__ or "").parent / "static"
+    page = (static / "index.html").read_text(encoding="utf-8")
+    script = (static / "dashboard" / "bline.js").read_text(encoding="utf-8")
+    for name in set(re.findall(r'el\("([^"]+)"\)', script)):
+        assert f'id="{name}"' in page, name
+    assert "innerHTML" not in script
+    assert re.search(r'<div id="bline"[^>]* hidden>', page)

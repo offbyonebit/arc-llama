@@ -100,6 +100,7 @@ import {
   testDiscoverShelves,
   testDiscoverShelvesOffline,
   testDiscoverWaitsForAdminToken,
+  testBLineAsksBeforeDownloading,
 } from "./library-cases.mjs";
 
 import {
@@ -242,6 +243,7 @@ const TESTS = [
   ["discover-shelves", testDiscoverShelves],
   ["discover-shelves-offline", testDiscoverShelvesOffline],
   ["discover-waits-for-admin-token", testDiscoverWaitsForAdminToken],
+  ["bline-asks-before-downloading", testBLineAsksBeforeDownloading],
   ["dashboard-plugin-layout-controller", testDashboardPluginLayoutController],
   ["frontend-integration-controller", testFrontendIntegrationController],
   ["frontend-recipes", testFrontendRecipes],

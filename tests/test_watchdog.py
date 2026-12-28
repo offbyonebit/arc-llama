@@ -303,3 +303,72 @@ async def test_loop_waits_sixty_seconds_and_shutdown_cancels(resident, monkeypat
     assert slept == [60]
     await rt.shutdown()
     assert task.done() and rt.watchdog.task is None
+
+
+def test_is_health_response_ok_shared_semantics():
+    from arc_llama.launcher import is_health_response_ok
+
+    assert is_health_response_ok(httpx.Response(200, json={"status": "ok"})) is True
+    assert is_health_response_ok(httpx.Response(200, json={"status": "loading"})) is False
+    assert is_health_response_ok(httpx.Response(503, content=b"")) is False
+    assert is_health_response_ok(httpx.Response(200, content=b""), accept_empty_health=False) is False
+    assert is_health_response_ok(httpx.Response(200, content=b""), accept_empty_health=True) is True
+    assert is_health_response_ok(httpx.Response(200, content=b"   \n"), accept_empty_health=True) is True
+    assert is_health_response_ok(httpx.Response(200, content=b"not-json"), accept_empty_health=True) is False
+    assert is_health_response_ok(httpx.Response(503, content=b""), accept_empty_health=True) is False
+    assert is_health_response_ok(httpx.Response(200, json=["ok"]), accept_empty_health=True) is False
+
+
+@pytest.mark.asyncio
+async def test_watchdog_keeps_bline_empty_200_server_up_and_forwards_auth(resident, monkeypatch):
+    rt, srv, _ = resident
+    srv.plan.accept_empty_health = True
+    srv.plan.auth_token = "bline-internal-key"
+    seen_headers = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs == {"timeout": 2.0, "trust_env": False}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, headers=None):
+            seen_headers.append(headers)
+            return httpx.Response(200, content=b"")
+
+    monkeypatch.setattr("arc_llama.watchdog.httpx.AsyncClient", Client)
+    for _ in range(10):
+        await rt.watchdog.tick()
+    assert FakeServer.starts == FakeServer.stops == []
+    assert rt.watchdog.states[srv.name].failures == 0
+    assert seen_headers == [{"Authorization": "Bearer bline-internal-key"}] * 10
+
+
+@pytest.mark.asyncio
+async def test_watchdog_restarts_unresponsive_bline_server_after_three_ticks(resident, monkeypatch):
+    rt, srv, _ = resident
+    srv.plan.accept_empty_health = True
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, headers=None):
+            raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("arc_llama.watchdog.httpx.AsyncClient", Client)
+    await rt.watchdog.tick()
+    await rt.watchdog.tick()
+    assert FakeServer.starts == []
+    await rt.watchdog.tick()
+    assert FakeServer.starts == FakeServer.stops == [srv.name]

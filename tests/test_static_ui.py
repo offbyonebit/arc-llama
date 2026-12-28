@@ -383,6 +383,106 @@ def test_chat_components_load_before_coordinator_and_start_explicitly():
     assert "activeAbort.abort()" in chat
 
 
+@pytest.mark.skipif(NODE is None, reason="Node.js is needed to run history.js")
+def test_chat_history_stays_in_the_browser_when_the_server_refuses_saved_chats():
+    program = f"""
+      const fs = require("fs");
+      globalThis.window = globalThis;
+      (0, eval)(fs.readFileSync({json.dumps(str(STATIC / "chat" / "history.js"))}, "utf8"));
+      const element = () => ({{ dataset: {{}}, setAttribute() {{}}, addEventListener() {{}}, appendChild() {{}},
+        insertAdjacentHTML() {{}}, querySelector: element }});
+      globalThis.document = {{ createElement: element }};
+      const saved = {{}};
+      const requests = [], errors = [];
+      let room = Infinity;
+      const seen = {{ id: "seen", title: "Opened here", messages: [{{ role: "user", content: "Tea or coffee" }}], message_count: 1, createdAt: 1000, updatedAt: 1000 }};
+      const listed = {{ id: "listed", title: "Somebody else's", messages: [], message_count: 9, createdAt: 1000, updatedAt: 1000 }};
+      saved["arc-llama-chats"] = JSON.stringify([seen, listed]);
+      const ctx = {{
+        storage: {{ getItem: k => saved[k] ?? null, setItem: (k, v) => {{ if (v.length > room) throw new Error("full"); saved[k] = v; }} }},
+        request: async (url, options) => {{ requests.push(url);
+          return new Response(JSON.stringify({{ detail: "refused", ...(requests.length > 1 && {{ code: "saved_chats_not_shared" }}) }}), {{ status: 403 }}); }},
+        parseStructuredFailure: async () => ({{ message: "refused" }}),
+        historyPanel: {{ querySelector: () => null, classList: {{ contains: () => false }} }},
+        hList: {{ innerHTML: "", appendChild() {{}} }},
+        allowChatChange: () => true, showError: m => errors.push(m), escapeHtml: String,
+        currentChatId: null, selectedModel: "m", thinkingEnabled: true, newChat() {{}},
+      }};
+      const h = ArcChat.createHistory(ctx);
+      h.start();
+      (async () => {{
+        const out = {{}};
+        await h.syncChatsFromServer();
+        out.afterStray403 = h.getChats().map(c => c.id);
+        await h.syncChatsFromServer();
+        out.afterSync = h.getChats().map(c => c.id);
+        await h.ensureServerChat("Hello there", "");
+        const id = ctx.currentChatId, path = "/v1/chats/" + id;
+        out.created = h.getChats()[0].id === id && h.getChats()[0].title;
+        // The question is kept before any reply arrives.
+        await h.serverAppendMessages(id, [{{ role: "user", content: "Question" }}]);
+        out.question = JSON.parse(saved["arc-llama-chats"])[0].messages;
+        out.search = (await h.apiRequest("/v1/chats/search", {{ method: "POST", body: JSON.stringify({{ query: "TEA" }}) }})).data.map(r => r.chat.id);
+        out.folders = (await h.apiRequest("/v1/chats/folders")).data;
+        out.exported = (await h.apiRequest("/v1/chats/export")).chats.length;
+        const state = {{ boundary: 1, summary: "s" }};
+        out.compaction = (await h.apiRequest(path, {{ method: "PUT", body: JSON.stringify({{ compaction: state }}) }})).compaction;
+        out.cleared = (await h.apiRequest(path, {{ method: "PUT", body: JSON.stringify({{ compaction: null }}) }})).compaction;
+        out.opened = (await h.apiRequest("/v1/chats/seen")).messages[0].content;
+        out.renamed = (await h.apiRequest(path, {{ method: "PATCH", body: JSON.stringify({{ title: "New" }}) }})).title;
+        out.deleted = await h.deleteChat("seen");
+        out.kept = JSON.parse(saved["arc-llama-chats"]).map(c => c.id === id);
+        out.note = ctx.hList.innerHTML;
+        // Another tab saves a chat; this tab's next save keeps it.
+        const other = JSON.parse(saved["arc-llama-chats"]);
+        saved["arc-llama-chats"] = JSON.stringify([...other, {{ ...seen, id: "other-tab" }}]);
+        await h.serverAppendMessages(id, [{{ role: "assistant", content: "Answer" }}]);
+        out.tabs = h.getChats().map(c => [c.id === id ? "mine" : c.id, c.messages.length]);
+        const many = Array.from({{ length: 60 }}, (_, i) => ({{ id: "import-" + i, title: "T", messages: [], updated_at: 1 }}));
+        const imported = await h.apiRequest("/v1/chats/import", {{ method: "POST", body: JSON.stringify({{ chats: [...many, {{ id: "other-tab", title: "T", messages: [] }}, {{ id: 7 }}, null] }}) }});
+        out.imported = [imported.imported, imported.skipped, h.trimChats(h.loadChats()).length];
+        // Storage fills up: photos make room, and the text stays.
+        room = saved["arc-llama-chats"].length + 200;
+        await h.serverAppendMessages(id, [{{ role: "user", content: "Look", images: ["x".repeat(500)] }}]);
+        out.full = [errors.length, JSON.parse(saved["arc-llama-chats"]).find(c => c.id === id).messages[2]];
+        // No room even without photos: say so, and lose none of the ones already saved.
+        room = Infinity;
+        await h.serverAppendMessages(id, [{{ role: "user", content: "Small", images: ["y"] }}]);
+        room = saved["arc-llama-chats"].length + 200;
+        await h.serverAppendMessages(id, [{{ role: "user", content: "z".repeat(500) }}]);
+        const kept = JSON.parse(saved["arc-llama-chats"]).find(c => c.id === id).messages;
+        out.noRoom = [errors.length, kept.length, kept[3].images];
+        // Signed in with the admin token later, the server is asked again.
+        h.askServerAgain();
+        const asked = requests.length;
+        await h.syncChatsFromServer();
+        out.askedAgain = requests.length - asked;
+        process.stdout.write(JSON.stringify({{ ...out, requests, errors }}));
+      }})().catch(error => {{ console.error(error); process.exit(1); }});
+    """
+    completed = subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True, encoding="utf-8")
+    result = json.loads(completed.stdout)
+    # Only the server's own refusal counts, and after it nothing about these chats leaves the browser.
+    assert result["afterStray403"] == ["seen", "listed"]
+    assert result["requests"] == ["/v1/chats"] * 3
+    assert result["question"] == [{"role": "user", "content": "Question"}]
+    assert result["tabs"] == [["mine", 2], ["other-tab", 1]]
+    assert result["imported"] == [60, 3, 62]
+    assert result["full"] == [1, {"role": "user", "content": "Look"}]
+    assert result["noRoom"] == [2, 4, ["y"]]
+    assert "photos were removed" in result["errors"][0] and "not being saved" in result["errors"][1]
+    assert result["askedAgain"] == 1
+    assert result["afterSync"] == ["seen"]
+    assert result["created"] == "Hello there"
+    assert result["search"] == ["seen"]
+    assert result["folders"] == [{"name": "", "count": 2}]
+    assert result["exported"] == 2
+    assert result["compaction"] == {"boundary": 1, "summary": "s"} and result["cleared"] is None
+    assert result["opened"] == "Tea or coffee" and result["renamed"] == "New"
+    assert result["deleted"] is True and result["kept"] == [True]
+    assert "saved in this browser only" in result["note"]
+
+
 def test_chat_uses_clear_on_demand_model_status():
     chat_html = (STATIC / "chat.html").read_text(encoding="utf-8")
     chat_js = (STATIC / "chat.js").read_text(encoding="utf-8")
