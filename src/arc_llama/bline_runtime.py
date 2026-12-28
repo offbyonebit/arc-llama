@@ -149,7 +149,8 @@ def endless_schema(body: dict[str, Any]) -> bool:
     neither is one with more branches than anybody writes.
     """
     asked = [body.get(key) for key in ("tools", "functions", "response_format", "guided_json", "structured_outputs")]
-    steps, todo = 0, [(item, None) for item in asked if item]
+    steps = 0
+    todo: list[tuple[Any, Any]] = [(item, None) for item in asked if item]
     while todo:
         node, root = todo.pop()
         steps += 1
