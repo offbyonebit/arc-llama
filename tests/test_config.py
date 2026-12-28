@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from arc_llama.arch import Arch
 from arc_llama.config import (
     Config,
     GPUConfig,
@@ -506,3 +507,82 @@ def test_model_load_budget_defaults_to_300_and_must_be_positive():
     for bad in (0, -1, float("inf"), True, "600"):
         with pytest.raises(ValueError, match="model_load_seconds"):
             ServerConfig(model_load_seconds=bad)  # type: ignore[arg-type]
+
+
+def _detected(pci_slot: str, arch: Arch | str, vram_mb: int, name: str, idx: int = 0):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        pci_slot=pci_slot,
+        sycl_index_hint=idx,
+        arch=arch,
+        vram_mb=vram_mb,
+        name=name,
+    )
+
+
+def test_init_config_picks_largest_discrete_arc_gpu():
+    from arc_llama.arch import Arch
+    from arc_llama.config import init_config_from_detection
+
+    cfg = init_config_from_detection(
+        [
+            _detected("0000:01:00.0", Arch.ALCHEMIST, 6144, "Intel Arc A380", 0),
+            _detected("0000:03:00.0", Arch.BATTLEMAGE, 12288, "Intel Arc B580", 1),
+        ]
+    )
+    assert [g.enabled for g in cfg.gpus] == [False, True]
+    assert cfg.gpus[1].pci_slot == "0000:03:00.0"
+
+
+def test_init_config_breaks_vram_tie_by_first_slot():
+    from arc_llama.arch import Arch
+    from arc_llama.config import init_config_from_detection
+
+    cfg = init_config_from_detection(
+        [
+            _detected("0000:01:00.0", Arch.ALCHEMIST, 12288, "Arc Card A", 0),
+            _detected("0000:03:00.0", Arch.BATTLEMAGE, 12288, "Arc Card B", 1),
+        ]
+    )
+    assert [g.enabled for g in cfg.gpus] == [True, False]
+
+
+def test_init_config_prefers_discrete_arc_over_larger_igpu():
+    from arc_llama.arch import Arch
+    from arc_llama.config import init_config_from_detection
+
+    cfg = init_config_from_detection(
+        [
+            _detected("0000:00:02.0", Arch.LUNAR_LAKE, 16384, "Intel Arc 140V", 0),
+            _detected("0000:03:00.0", Arch.BATTLEMAGE, 12288, "Intel Arc B580", 1),
+        ]
+    )
+    assert [g.enabled for g in cfg.gpus] == [False, True]
+
+
+def test_init_config_falls_back_to_first_slot_when_only_igpu():
+    from arc_llama.arch import Arch
+    from arc_llama.config import init_config_from_detection
+
+    cfg = init_config_from_detection(
+        [
+            _detected("0000:00:02.0", Arch.LUNAR_LAKE, 8192, "Intel Arc 130V", 0),
+            _detected("0000:00:03.0", Arch.PANTHER_LAKE, 16384, "Intel Panther Lake", 1),
+        ]
+    )
+    assert [g.enabled for g in cfg.gpus] == [True, False]
+
+
+def test_existing_config_keeps_enabled_gpu_unchanged(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = Config(
+        gpus=[
+            GPUConfig(pci_slot="0000:01:00.0", sycl_index=0, arch="alchemist", vram_mb=6144, enabled=True, name="A380"),
+            GPUConfig(pci_slot="0000:03:00.0", sycl_index=1, arch="battlemage", vram_mb=12288, enabled=False, name="B580"),
+        ]
+    )
+    cfg.save(path)
+    loaded = load_config(path)
+    assert [g.enabled for g in loaded.gpus] == [True, False]
+
