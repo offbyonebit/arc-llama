@@ -29,6 +29,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - VRAM checks now count standalone DFlash drafter weights and KV cache, MTP tuning prompt files
   accept UTF-8 BOMs and report invalid UTF-8 clearly (and fdinfo reads tolerate non-UTF-8 bytes),
   and the serve banner no longer guesses `bmg-g21` for unknown Battlemage GPUs.
+- On Windows with Vulkan, Arc Llama now defaults `GGML_VK_KEEPALIVE=30` (unless already set) to
+  help prevent the Intel driver from evicting idle models off the GPU when no display is attached.
 
 ## [1.3.1] - 2026-12-22
 
