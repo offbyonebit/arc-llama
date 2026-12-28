@@ -335,6 +335,8 @@ function installClientAuth() {
     if (retry.status === 401) {
       rememberApiKey(null);
       apiKeyPrompted = false;
+    } else {
+      historyComponent.askServerAgain(); // it may be the admin token, which opens saved chats
     }
     return retry;
   };
@@ -639,13 +641,12 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
   const chats = loadChats();
   const idx = chats.findIndex(c => c.id === currentChatId);
   if (idx >= 0) {
-    chats[idx] = { ...chats[idx], ...chatDoc };
+    chats[idx] = { ...chats[idx], ...chatDoc, createdAt: chats[idx].createdAt || now };
   } else {
     chats.unshift(chatDoc);
   }
   chats.sort((a, b) => b.updatedAt - a.updatedAt);
-  while (chats.length > historyComponent.maxHistory()) chats.pop();
-  saveChats(chats);
+  saveChats(historyComponent.trimChats(chats));
 }
 
 async function newChat() {
@@ -817,6 +818,8 @@ async function fetchStatus() {
         m.state         = s.state;
         m.ctx           = s.ctx           ?? m.ctx;
         m.cache_type_k  = s.cache_type_k  ?? m.cache_type_k;
+        if (Object.hasOwn(s, "parallel")) m.parallel = s.parallel;
+        if (Object.hasOwn(s, "idle_unload_minutes")) m.idle_unload_minutes = s.idle_unload_minutes;
         if (Object.hasOwn(s, "reasoning_budget")) m.reasoning_budget = s.reasoning_budget;
         m.cache_type_v  = s.cache_type_v  ?? m.cache_type_v;
         m.kv_class      = s.kv_class      ?? m.kv_class;

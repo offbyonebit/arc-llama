@@ -60,7 +60,7 @@ class _Client:
     stream_factory = staticmethod(lambda: _Stream())
     send_raises: BaseException | None = None
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, trust_env=True):
         self.timeout = timeout
         self.closed = False
         self.stream = None

@@ -7,6 +7,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ## [Unreleased]
 
+### Added
+- Arc Pro B65 and B70 detection with the `bmg-g31` build target and 32 GB VRAM size.
+- Panther Lake and Wildcat Lake integrated GPU detection with conservative defaults.
+
 ### Fixed
 - Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
   by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
@@ -14,9 +18,68 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - A model you add gets a context that passes Arc Llama's own memory check, counting its vision file,
   a draft model and the SYCL buffer. If the vision file leaves no room on the card, it stays in
   normal RAM (images are slower). A refused load now names the largest context that would fit.
+- Context memory sizing for Muse Glimmer and Flint now accounts for their sliding-window layers.
+- Unknown GPU `arch` values in `config.toml` now fall back to `unknown` instead of stopping the app,
+  while keeping the original value when saved.
+- Changing one model setting in the web panel now keeps `parallel`, `idle_unload_minutes`, and any
+  other untouched settings instead of resetting them to defaults. Clicking Apply with no changes
+  now says "Nothing to change." without sending a request.
+- Split GGUF models now count every shard across sizes, draft pairing (including split drafters),
+  missing-model pruning, and auto-tune fingerprints.
+- VRAM checks now count standalone DFlash drafter weights and KV cache, MTP tuning prompt files
+  accept UTF-8 BOMs and report invalid UTF-8 clearly (and fdinfo reads tolerate non-UTF-8 bytes),
+  and the serve banner no longer guesses `bmg-g21` for unknown Battlemage GPUs.
+- On Windows with Vulkan, Arc Llama now defaults `GGML_VK_KEEPALIVE=30` (unless already set) to
+  help prevent the Intel driver from evicting idle models off the GPU when no display is attached.
 - `restore_checkpoint` now restores file by file instead of deleting top-level folders, keeping
   nested skipped folders (`build`, `node_modules`, `.git`), files listed in the manifest but not
   copied, and Arc Llama's own state folder intact, and reports which folders were left untouched.
+
+## [1.3.2] - 2026-12-28
+
+Security fixes, and B-Line as a second engine on Linux. **Update if other devices can reach
+Arc Llama**: LAN mode, Docker, or any `server.host` other than this machine. The browser fixes
+matter on any PC. 1.3.1 and older are affected. If people you don't fully trust could reach it,
+also change the admin token after updating: remove `admin_token` from `config.toml` (or change
+`ARC_LLAMA_ADMIN_TOKEN`) and restart.
+
+### Added
+- [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech as an engine next to llama.cpp, for
+  Battlemage cards with 24 GB on Linux with Docker. The Discover page offers Qwen4 35B on it:
+  it shows the size and your free space, asks, then downloads with progress and a cancel button.
+  Or use `arc-llama add qwen4-35b-a3b-24gb --engine bline`. The version is pinned and every model
+  file is verified. `docs/b-line.md` has what it needs, its limits and how to remove it.
+
+### Security
+- The built-in agent (`POST /v1/agent`) now always needs the admin token, like the rest of the
+  agent API. API keys are for chat and inference only.
+- Saved chats (`/v1/chats`) need the admin token too, unless the request comes from the computer
+  running Arc Llama. Saved agent chats hold the file contents the agent read.
+- Requests from other websites open in a browser on this computer are refused, so they can't use the
+  loaded model that way. Reading saved chats and getting the admin token are closed to websites
+  too. If you use a web app from another address straight from the browser, add that address to
+  `ARC_LLAMA_CORS_ORIGINS`.
+- A damaged or unreadable `api-keys.json` no longer opens the server to remote callers, and is no
+  longer overwritten. Restore it, or delete it and create new keys.
+- Keys revoked with `arc-llama keys revoke` stay revoked when a running server stops.
+- The API key check no longer depends on request headers.
+- PDF and Office uploads are only taken in after the login is checked, up to 50 MB.
+- `arc-llama support-bundle` hides credentials everywhere in the config, not only in a few fields,
+  and leaves out a config it can't parse.
+- The agent's file search stays inside the project folder.
+
+### Changed
+- Scripts that call `POST /v1/agent` must send `Authorization: Bearer <admin token>`, also from
+  the same machine. Scripts on other devices that use `/v1/chats` must send it too. The bundled
+  web page and the `arc-llama` commands need no change.
+- Chat on a phone or another device keeps its history in that browser. It no longer lists the chats
+  saved on the server and no longer saves there. Nothing already saved is deleted. The same goes
+  for Docker's published port, and for this computer's own browser under any address other than
+  `127.0.0.1` or `localhost`. Chats that browser had already opened stay in it. To give a device
+  you fully trust the shared history, sign it in with the admin token: `docs/security.md` has the
+  steps, which start with exporting its own chats.
+- Requests to models on this computer no longer go through a proxy set in the environment.
+>>>>>>> work/1.4
 
 ## [1.3.1] - 2026-12-22
 

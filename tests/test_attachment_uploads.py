@@ -1,6 +1,7 @@
 """Office uploads exercise the existing readers with small, in-test documents."""
 from __future__ import annotations
 
+import asyncio
 import io
 import zipfile
 
@@ -9,8 +10,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from arc_llama.api import attachments
-from arc_llama.config import Config, ServerConfig
-from arc_llama.server import _require_admin
+from arc_llama.config import Config, PathsConfig, ServerConfig
+from arc_llama.server import _require_admin, create_app
 
 HEADERS = {"Authorization": "Bearer secret"}
 
@@ -90,3 +91,86 @@ def test_missing_optional_reader_is_clear(client, monkeypatch):
     response = client.post("/admin/parse-document", files={"file": ("x.docx", content)}, headers=HEADERS)
     assert response.status_code == 501
     assert "arc-llama[documents]" in response.json()["detail"]
+
+
+UPLOADS = ["/admin/parse-document", "/admin/parse-pdf"]
+
+
+@pytest.fixture
+def app(tmp_path):
+    return create_app(
+        Config(server=ServerConfig(admin_token="secret"), paths=PathsConfig(state_dir=tmp_path))
+    )
+
+
+def upload_bytes_read(app, path, headers, chunks=8, keep=None):
+    """Send an upload piece by piece and count what the app takes in before it answers."""
+    chunk = b"x" * 65536
+    head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.pdf"\r\n\r\n'
+    pieces = [head, *[chunk] * chunks, b"\r\n--b--\r\n"]
+    size = str(sum(map(len, pieces)))
+    del pieces[keep:]
+    sent = {"bytes": 0, "status": None}
+
+    async def receive():
+        if sent["status"] or not pieces:
+            return {"type": "http.disconnect"}
+        piece = pieces.pop(0)
+        sent["bytes"] += len(piece)
+        return {"type": "http.request", "body": piece, "more_body": bool(pieces) or keep is not None}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            sent["status"] = message["status"]
+
+    fields = {"content-type": "multipart/form-data; boundary=b", "content-length": size, **headers}
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": path, "raw_path": path.encode(), "root_path": "", "query_string": b"",
+        "headers": [(k.encode(), v.encode()) for k, v in fields.items() if v is not None],
+        "client": ("192.0.2.7", 5000), "server": ("192.0.2.1", 11437),
+    }
+    asyncio.run(app(scope, receive, send))
+    return sent["status"], sent["bytes"]
+
+
+@pytest.mark.parametrize("path", UPLOADS)
+@pytest.mark.parametrize("headers,status", [
+    ({}, 401),
+    ({"authorization": "Bearer wrong"}, 403),
+    ({"authorization": "Bearer secret", "content-length": str(60 * 1024 * 1024)}, 413),
+    ({"authorization": "Bearer secret", "content-length": "9" * 5000}, 413),
+    ({"authorization": "Bearer secret", "content-length": None}, 411),
+    ({"authorization": "Bearer secret", "transfer-encoding": "chunked"}, 411),
+])
+def test_refused_upload_is_not_read(app, path, headers, status):
+    assert upload_bytes_read(app, path, headers) == (status, 0)
+
+
+@pytest.mark.parametrize("path", UPLOADS)
+def test_cut_off_upload_is_no_crash(app, path):
+    status, _ = upload_bytes_read(app, path, {"authorization": "Bearer secret"}, keep=3)
+    assert status == 400
+
+
+def test_no_route_takes_in_a_body_before_its_checks(app):
+    # A body parameter makes FastAPI read the body before it runs Depends(...).
+    found = {route.path for route in app.routes if getattr(route, "body_field", None)}
+    assert not found
+    assert set(UPLOADS) <= {getattr(route, "path", None) for route in app.routes}
+
+
+def test_pdf_upload_still_works(app):
+    pypdf = pytest.importorskip("pypdf")
+    writer, stream = pypdf.PdfWriter(), io.BytesIO()
+    writer.add_blank_page(width=72, height=72)
+    writer.write(stream)
+    client = TestClient(app, headers=HEADERS)
+
+    def post(name, content, field="file"):
+        return client.post("/admin/parse-pdf", files={field: (name, content)})
+
+    assert post("page.pdf", stream.getvalue()).json() == {"filename": "page.pdf", "text": ""}
+    assert post("page.txt", b"x").status_code == 400
+    assert post("page.pdf", b"broken").status_code == 422
+    assert post("page.pdf", b"x", field="other").status_code == 422

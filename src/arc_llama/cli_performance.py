@@ -10,6 +10,7 @@ from typing import Any
 
 import click
 
+from arc_llama.bline_runtime import NO_TUNING
 from arc_llama.cli_support import unknown_model_message
 
 
@@ -325,7 +326,7 @@ def register_performance_commands(
 
         try:
             if all_models:
-                model_names = [m.name for m in cfg.models]
+                model_names = [m.name for m in cfg.models if m.engine == "llama_cpp"]
                 if not model_names:
                     console.print("[yellow]No models registered.[/yellow]")
                     sys.exit(0)
@@ -501,6 +502,8 @@ def register_performance_commands(
         target = cfg.find_model(model)
         if target is None:
             raise click.ClickException(unknown_model_message(cfg, model))
+        if target.engine == "bline":
+            raise click.ClickException(NO_TUNING)
         caps = probe_model_caps(cfg, target)
         if tune_mtp:
             from dataclasses import asdict
@@ -517,7 +520,10 @@ def register_performance_commands(
                 raise click.ClickException("MTP tuning requires --min-speedup >= 0.05")
             try:
                 validate_mtp(target, caps)
-                prompt = prompt_file.read_text() if prompt_file else DEFAULT_PROMPT
+                try:
+                    prompt = prompt_file.read_text(encoding="utf-8-sig") if prompt_file else DEFAULT_PROMPT
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"Prompt file is not valid UTF-8: {prompt_file}") from exc
                 if not prompt.strip():
                     raise ValueError("Benchmark prompt must not be empty")
                 if dry_run:

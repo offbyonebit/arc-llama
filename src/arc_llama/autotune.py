@@ -47,12 +47,18 @@ LOOP_INTERVAL_SECONDS = 15
 
 
 def _file_fingerprint(path: str) -> str:
-    """Stable identifier for a file: size + mtime, or empty if missing."""
-    try:
-        st = os.stat(path)
-        return f"{st.st_size}:{st.st_mtime}"
-    except OSError:
-        return ""
+    """Stable identifier for a file or split GGUF shards: size + mtime, or empty if missing."""
+    from arc_llama.gguf_meta import gguf_shards
+
+    shards = gguf_shards(Path(path).expanduser())
+    parts: list[str] = []
+    for shard in shards:
+        try:
+            st = os.stat(shard)
+        except OSError:
+            return ""
+        parts.append(f"{st.st_size}:{st.st_mtime}")
+    return ";".join(parts)
 
 
 # Libraries whose upgrade changes kernel code generation or scheduling, and
@@ -442,7 +448,7 @@ class Autotuner:
         for m in self.cfg.models:
             if self.cfg.find_gpu(m.gpu_pci_slot) is None:
                 continue
-            if m.tune_state == "failed":
+            if m.tune_state == "failed" or m.engine != "llama_cpp":
                 continue
             if self._use_count(m.name) < self.cfg.tune.min_uses:
                 continue

@@ -19,8 +19,9 @@ from arc_llama.model_compatibility import runtime_identity
 log = logging.getLogger(__name__)
 PROMPTS = (("What is 2 + 2? Reply with only the digit.", "4"),
            ("Repeat only this word: lantern", "lantern"))
-# A first SYCL inference after a cold start pays about 20 s of kernel compile
-# (docs/gpu-setup.md), so a good runtime needs room for it before a timeout warns.
+# A first SYCL launch, or one where the kernels aren't cached, can take about
+# 20 s longer for kernel compile (docs/gpu-setup.md), so a good runtime needs
+# room for it before a timeout warns.
 REQUEST_TIMEOUT = 60
 CHECK_TIMEOUT = 90
 
@@ -96,6 +97,8 @@ class RuntimeCorrectness:
 
     async def after_load(self, model: ModelConfig, backend_url: str) -> None:
         recipe = model.recipe or {}
+        if model.engine != "llama_cpp":
+            return
         if not self.cfg.server.runtime_self_check or recipe.get("embedding") or recipe.get("reranking"):
             return
         current = await asyncio.to_thread(fingerprint, self.cfg, model)
@@ -126,7 +129,7 @@ class RuntimeCorrectness:
 
     async def _check(self, model: ModelConfig, backend_url: str) -> list[str]:
         failures = []
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False, trust_env=False) as client:
             for prompt, expected in PROMPTS:
                 response = await client.post(backend_url + "/v1/chat/completions", json={
                     "model": model.name, "messages": [{"role": "user", "content": prompt}],

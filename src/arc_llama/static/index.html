@@ -123,6 +123,22 @@
     </form>
     <div id="library-results" class="library-results" aria-live="polite"></div>
     <div id="discover-featured" class="discover-featured" aria-live="polite"></div>
+    <div id="bline" class="bline" role="group" aria-labelledby="bline-title" hidden>
+      <h3 id="bline-title"></h3>
+      <p id="bline-about" class="section-copy"></p>
+      <p class="section-copy">Runs on <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
+      <button id="bline-install" class="secondary" type="button">Install</button>
+      <div id="bline-confirm" class="runtime-confirm" role="group" aria-label="Confirm the B-Line download" hidden>
+        <p id="bline-question"></p>
+        <button id="bline-yes" class="primary" type="button">Download and add it</button>
+        <button id="bline-no" class="ghost" type="button">Not now</button>
+      </div>
+      <div id="bline-job" hidden>
+        <progress id="bline-progress" aria-label="B-Line install progress"></progress>
+        <button id="bline-cancel" class="ghost" type="button">Cancel</button>
+      </div>
+      <p id="bline-status" class="section-copy" role="status" aria-live="polite"></p>
+    </div>
     <p id="library-recovery-status" class="section-copy" role="status" tabindex="-1" hidden></p>
     <div id="library-jobs" class="library-jobs" aria-live="polite"></div>
 
@@ -328,6 +344,7 @@
     <script src="/dashboard/measurements.js?v=ui-0.25"></script>
     <script src="/dashboard/plugins.js?v=ui-0.21"></script>
     <script src="/dashboard/integration.js?v=ui-0.21"></script>
+    <script src="/dashboard/bline.js?v=bline-1"></script>
     <script src="/dashboard/report.js?v=report-1"></script>
     <script src="/harnesses.js?v=harness-2"></script>
     <script src="/ui-flags.js"></script>

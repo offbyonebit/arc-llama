@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from arc_llama import bline_runtime
 from arc_llama.config import Config, ModelConfig
 from arc_llama.gguf_meta import gguf_shards, split_info
 from arc_llama.models import is_auxiliary_gguf, is_mmproj_gguf
@@ -446,7 +447,9 @@ def folder_report(raw: str) -> dict[str, Any]:
 
 
 def model_files(model: ModelConfig) -> list[Path]:
-    """Every file a model owns on disk: its shards and its projector."""
+    """Every file a model owns on disk: its shards and its projector, or B-Line's folders."""
+    if model.engine == "bline":
+        return [p for p in bline_runtime.model_files(model) if p.exists()]
     paths = [p for p in gguf_shards(Path(model.path).expanduser()) if p.exists()]
     mmproj = (model.recipe or {}).get("mmproj")
     if mmproj and Path(mmproj).expanduser().exists():
@@ -533,6 +536,8 @@ def file_readiness(model: ModelConfig) -> dict[str, Any]:
         files = gguf_shards(primary) if split is not None else [primary]
     except (OSError, ValueError):
         files = [primary]
+    if model.engine == "bline":
+        files = bline_runtime.model_files(model) or [primary]
     projector_raw = (model.recipe or {}).get("mmproj")
     if projector_raw:
         files.append(Path(projector_raw).expanduser())

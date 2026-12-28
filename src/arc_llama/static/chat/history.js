@@ -12,6 +12,7 @@
     let searchEpoch = 0;
     let searchTimer;
     let searching = false;
+    let localOnly = false; // see answerLocally
 
     function searchHistory() {
       clearTimeout(searchTimer);
@@ -53,16 +54,46 @@
     }
 
     function loadChats() {
+      // Another tab may have saved since; without the server nothing merges them.
+      if (localOnly) chatCache = loadChatsFromStorage();
       return chatCache;
+    }
+
+    function store(chats) {
+      try {
+        ctx.storage.setItem(HISTORY_KEY, JSON.stringify(chats));
+        return true;
+      } catch (e) {
+        return false; // storage may be full / disabled
+      }
     }
 
     function saveChats(chats) {
       chatCache = chats;
-      try {
-        ctx.storage.setItem(HISTORY_KEY, JSON.stringify(chats));
-      } catch (e) {
-        // storage may be full / disabled
+      if (localOnly) for (const c of chats) c.onlyHere = true;
+      if (store(chats)) { storageWarning = ""; return; }
+      if (!localOnly) return;
+      // This is the only copy, so make room: photos go first, the biggest first.
+      const size = c => JSON.stringify((c.messages || []).map(m => m.images)).length;
+      const photos = chats.filter(c => c.messages?.some(m => m.images)).sort((a, b) => size(b) - size(a));
+      const before = photos.map(c => c.messages);
+      for (const c of photos) {
+        c.messages = c.messages.map(({ images, ...rest }) => rest);
+        if (store(chats)) return warnStorage("This browser's storage is full, so the biggest photos were removed from chats saved here.");
       }
+      photos.forEach((c, index) => { c.messages = before[index]; });
+      warnStorage("This browser's storage is full, so new messages are not being saved. Export or delete some chats.");
+    }
+
+    let storageWarning = "";
+    function warnStorage(text) {
+      if (text !== storageWarning) ctx.showError(text);
+      storageWarning = text;
+    }
+
+    // The server keeps older chats beyond the cap; chats that exist only here stay.
+    function trimChats(chats) {
+      return chats.filter((c, index) => c.onlyHere || index < MAX_HISTORY);
     }
 
     function serverChatToLocal(data, modelHint) {
@@ -80,8 +111,66 @@
       };
     }
 
+    // The server keeps saved chats to its own computer and the admin token, and
+    // answers everyone else, such as a phone with an API key, with 403. Those
+    // browsers keep their own chats, and the same calls are answered from there.
+    function keepChatsLocal() {
+      localOnly = true;
+      // Listed from the server before it refused; they can't be opened here.
+      saveChats(loadChats().filter(c => c.messages?.length || c.message_count === undefined));
+    }
+
+    function localChatToServer(chat) {
+      return { id: chat.id, title: chat.title, folder: chat.folder || "",
+        created_at: chat.createdAt / 1000, updated_at: chat.updatedAt / 1000, messages: chat.messages || [],
+        compaction: chat.compaction || null, thinking_enabled: chat.thinking_enabled !== false };
+    }
+
+    function answerLocally(path, options) {
+      const method = options.method || "GET";
+      const body = options.body ? JSON.parse(options.body) : {};
+      const chats = loadChats();
+      if (path === "/v1/chats/search") {
+        const query = body.query.toLowerCase();
+        const texts = c => [c.title, ...(c.messages || []).map(m => m.content)];
+        return { data: chats.filter(c => texts(c).some(t => String(t || "").toLowerCase().includes(query)))
+          .map(c => ({ chat: localChatToServer(c) })) };
+      }
+      if (path === "/v1/chats/folders") {
+        const counts = new Map();
+        for (const c of chats) counts.set(c.folder || "", (counts.get(c.folder || "") || 0) + 1);
+        return { data: [...counts].map(([name, count]) => ({ name, count })) };
+      }
+      if (path === "/v1/chats/export") return { version: 1, exported_at: Date.now() / 1000, chats: chats.map(localChatToServer) };
+      if (path === "/v1/chats/import") {
+        const text = value => typeof value === "string";
+        const ids = new Set(chats.map(c => c.id));
+        const added = body.chats.filter(c => c && text(c.id) && /^[\w.-]+$/.test(c.id) && text(c.title) && Array.isArray(c.messages)
+          && c.messages.every(m => m && text(m.role) && text(m.content) && (!m.images || Array.isArray(m.images) && m.images.every(text)))
+          && !ids.has(c.id) && ids.add(c.id));
+        saveChats([...added.map(c => serverChatToLocal(c)), ...chats].sort((a, b) => b.updatedAt - a.updatedAt));
+        return { imported: added.length, skipped: body.chats.length - added.length };
+      }
+      if (path === "/v1/chats") return method === "POST" ? { ...body, id: generateId() } : { data: [] };
+      const chat = chats.find(c => path === `/v1/chats/${encodeURIComponent(c.id)}`);
+      if (!chat && method === "GET") throw new Error("This chat is not saved in this browser.");
+      // Deleting, and saving a chat that isn't listed yet, is finished by the caller.
+      if (!chat || method === "DELETE") return { ...body, compaction: body.compaction || null };
+      if (method !== "GET") {
+        const messages = body.messages && method === "PATCH" ? [...(chat.messages || []), ...body.messages] : body.messages;
+        Object.assign(chat, body, { messages: messages || chat.messages, updatedAt: Date.now() });
+        saveChats(chats);
+      }
+      return localChatToServer(chat);
+    }
+
     async function apiRequest(path, options = {}) {
+      if (localOnly) return answerLocally(path, options);
       const r = await ctx.request(path, options);
+        if (r.status === 403 && (await r.clone().json().catch(() => null))?.code === "saved_chats_not_shared") {
+          keepChatsLocal();
+          return answerLocally(path, options);
+        }
         if (!r.ok) {
           const structured = await ctx.parseStructuredFailure(r);
           if (structured) {
@@ -124,8 +213,8 @@
             });
           }
         }
-        const merged = Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_HISTORY);
-        saveChats(merged);
+        const merged = Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+        saveChats(trimChats(merged));
         if (ctx.historyPanel.classList.contains("open")) renderHistoryPanel();
       } catch (e) {
         console.warn("Could not sync chats from server:", e.message);
@@ -220,10 +309,11 @@
 
     function renderHistoryPanel() {
       const chats = (searchMatches || loadChats()).filter(c => currentFolder === ALL_FOLDERS || c.folder === currentFolder);
-      ctx.hList.innerHTML = "";
+      const note = localOnly ? '<div class="h-empty">Chats on this device are saved in this browser only.</div>' : "";
+      ctx.hList.innerHTML = note;
       if (chats.length === 0) {
         const empty = searching ? "Searching…" : searchMatches ? "No matching chats." : "No chats in this folder yet.";
-        ctx.hList.innerHTML = `<div class="h-empty">${empty}</div>`;
+        ctx.hList.innerHTML = `${note}<div class="h-empty">${empty}</div>`;
         return;
       }
       for (const c of chats) {
@@ -429,8 +519,11 @@
       try {
         await apiRequest(`/v1/chats/${encodeURIComponent(id)}`, { method: "DELETE" });
       } catch (e) {
-        ctx.showError("Could not delete chat: " + e.message);
-        return false;
+        // A chat from before this browser got the admin token was never on the server.
+        if (!loadChats().find(c => c.id === id)?.onlyHere) {
+          ctx.showError("Could not delete chat: " + e.message);
+          return false;
+        }
       }
       const chats = loadChats().filter(c => c.id !== id);
       if (searchMatches) searchMatches = searchMatches.filter(c => c.id !== id);
@@ -536,9 +629,16 @@
 
     async function exportChatMarkdown(id) {
       try {
-        const response = await ctx.request(`/v1/chats/export?chat_id=${encodeURIComponent(id)}&format=markdown`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const blob = new Blob([await response.text()], { type: "text/markdown;charset=utf-8" });
+        let text;
+        if (localOnly) {
+          const chat = await apiRequest(`/v1/chats/${encodeURIComponent(id)}`);
+          text = [`# ${chat.title}`, ...chat.messages.map(m => `## ${m.role.charAt(0).toUpperCase()}${m.role.slice(1)}\n\n${m.content}`)].join("\n\n") + "\n";
+        } else {
+          const response = await ctx.request(`/v1/chats/export?chat_id=${encodeURIComponent(id)}&format=markdown`);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          text = await response.text();
+        }
+        const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
         link.href = url;
@@ -586,13 +686,11 @@
         return;
       }
       try {
-        const r = await ctx.request("/v1/chats/import", {
+        const data = await apiRequest("/v1/chats/import", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ chats, overwrite: false }),
         });
-        const data = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
         await syncChatsFromServer();
         ctx.showError(`Imported ${data.imported || 0}, skipped ${data.skipped || 0}, errors ${data.errors || 0}.`);
       } catch (e) {
@@ -628,7 +726,8 @@
     return {
       getChats: () => chatCache,
       getCurrentFolder: () => currentFolder,
-      maxHistory: () => MAX_HISTORY,
+      trimChats,
+      askServerAgain: () => { localOnly = false; },
       loadChatsFromStorage,
       loadChats,
       saveChats,

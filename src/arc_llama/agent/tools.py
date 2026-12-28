@@ -732,9 +732,11 @@ def search_files(pattern: str, root: Path, path_glob: str = "*") -> ToolResult:
     Uses a simple line-by-line grep. *path_glob* filters files, e.g. '*.py'.
     """
     matches: list[str] = []
+    root = root.resolve()
     try:
         for p in sorted(root.rglob(path_glob)):
-            if not p.is_file():
+            # A link or a ".." in the glob can lead outside the project.
+            if not p.is_file() or not p.resolve().is_relative_to(root):
                 continue
             # Skip very large files and binary files.
             if p.stat().st_size > 2 * 1024 * 1024:

@@ -67,6 +67,32 @@ def _check_gguf(path_value: str, *, draft: bool = False, kind: str | None = None
         ) from exc
 
 
+def _check_model_dir(path_value: str, *, kind: str = "model") -> None:
+    path = Path(path_value).expanduser()
+    label, category, action = _GGUF_KINDS[kind]
+    if not path.exists():
+        raise StartupFailureError(
+            category,
+            f"{label} path not found: {path}. {action}",
+            action,
+            details={"path": str(path)},
+        )
+    if not path.is_dir():
+        raise StartupFailureError(
+            category,
+            f"{label} path is not a directory: {path}. {action}",
+            action,
+            details={"path": str(path)},
+        )
+    if not os.access(path, os.R_OK | os.X_OK):
+        raise StartupFailureError(
+            category,
+            f"{label} directory is not readable: {path}. {action}",
+            action,
+            details={"path": str(path)},
+        )
+
+
 def _check_shards(path_value: str) -> None:
     """A split model needs every shard; llama.cpp only reports this late."""
     missing = missing_shards(Path(path_value).expanduser())
@@ -165,14 +191,19 @@ def preflight_launch(
             "Install a compatible runtime or update this model's llama_server override or paths.llama_server.",
         )
     _check_runtime(plan.argv[0])
-    _check_gguf(model.path)
-    _check_shards(model.path)
-    mmproj_path = _argv_value(plan.argv, "--mmproj")
-    if mmproj_path:
-        _check_gguf(mmproj_path, kind="mmproj")
-    draft_path = _argv_value(plan.argv, "--spec-draft-model")
-    if draft_path:
-        _check_gguf(draft_path, draft=True)
+    if model.engine == "bline":
+        _check_model_dir(model.path, kind="model")
+        if model.drafter_path:
+            _check_model_dir(model.drafter_path, kind="draft")
+    else:
+        _check_gguf(model.path)
+        _check_shards(model.path)
+        mmproj_path = _argv_value(plan.argv, "--mmproj")
+        if mmproj_path:
+            _check_gguf(mmproj_path, kind="mmproj")
+        draft_path = _argv_value(plan.argv, "--spec-draft-model")
+        if draft_path:
+            _check_gguf(draft_path, draft=True)
     # Managed residents are intentionally excluded: the router drains them
     # after this preflight. External conflicts must not evict a healthy one.
     check_gpu_ownership(gpu.pci_slot, managed_pids)

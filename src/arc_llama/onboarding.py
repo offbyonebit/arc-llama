@@ -152,7 +152,12 @@ class FirstAnswerSetup:
         if not gpu or not gpu.vram_mb:
             # Integrated GPUs (Lunar Lake, or no Arc ID match) report no VRAM and
             # aren't tuned for; say so instead of "memory capacity unavailable".
-            integrated = gpu is not None and gpu.arch in (Arch.LUNAR_LAKE.value, Arch.UNKNOWN.value)
+            integrated = gpu is not None and Arch(gpu.arch) in (
+                Arch.LUNAR_LAKE,
+                Arch.PANTHER_LAKE,
+                Arch.WILDCAT_LAKE,
+                Arch.UNKNOWN,
+            )
             self.discovery_status = "integrated" if integrated else "hardware"
             self.discovery_at = time.monotonic()
             return

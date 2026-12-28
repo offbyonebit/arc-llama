@@ -34,6 +34,7 @@ from typing import Any
 import httpx
 
 from arc_llama.benchmark import DEFAULT_GEN_TOKENS, BenchmarkResult, benchmark_model
+from arc_llama.bline_runtime import NO_TUNING
 from arc_llama.config import Config, ModelConfig, load_config
 from arc_llama.gguf_meta import (
     override_tensor_saved_bytes,
@@ -461,6 +462,9 @@ async def tune_model(
     model = cfg.find_model(model_name)
     if model is None:
         report.error = f"Model '{model_name}' not found in config"
+        return report
+    if model.engine == "bline":
+        report.error = NO_TUNING
         return report
     gpu = cfg.find_gpu(model.gpu_pci_slot)
 

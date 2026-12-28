@@ -23,15 +23,21 @@ from arc_llama.detect import (
 
 
 def test_battlemage_pro_ids_from_intel_xe_table():
-    from arc_llama.arch import arch_for_device_id, known_vram_mib
+    from arc_llama.arch import aot_arch_for, arch_for_device_id, known_vram_mib
 
     assert arch_for_device_id(0xE212) == (Arch.BATTLEMAGE, "Arc Pro B50")
     assert known_vram_mib(0xE212) == 16384
     assert arch_for_device_id(0xE222) == (Arch.BATTLEMAGE, "Arc Pro B65")
     assert arch_for_device_id(0xE223) == (Arch.BATTLEMAGE, "Arc Pro B70")
-    # No sourced VRAM size for B65/B70 yet: leave it to sysfs/registry/clinfo.
-    assert known_vram_mib(0xE222) is None
-    assert known_vram_mib(0xE223) is None
+    assert known_vram_mib(0xE222) == 32768
+    assert known_vram_mib(0xE223) == 32768
+    assert aot_arch_for(0xE222) == "bmg-g31"
+    assert aot_arch_for(0xE223) == "bmg-g31"
+    # Existing BMG-G21 cards remain unchanged.
+    assert (aot_arch_for(0xE20C), known_vram_mib(0xE20C)) == ("bmg-g21", 10240)
+    assert (aot_arch_for(0xE20B), known_vram_mib(0xE20B)) == ("bmg-g21", 12288)
+    assert (aot_arch_for(0xE212), known_vram_mib(0xE212)) == ("bmg-g21", 16384)
+    assert (aot_arch_for(0xE211), known_vram_mib(0xE211)) == ("bmg-g21", 24576)
 
 
 def test_hardware_support_distinguishes_validation_from_detection():
@@ -743,3 +749,142 @@ AdapterRAM=2147479552
         # The known-size table (16 GiB) overrides the parsed AdapterRAM.
         assert gpus[0].vram_mb == 16384
         assert any(c[0] == "powershell.exe" for c in calls)
+
+
+def test_panther_and_wildcat_lake_ids_resolve_as_detected():
+    from arc_llama.arch import (
+        PANTHER_LAKE_IDS,
+        WILDCAT_LAKE_IDS,
+        Arch,
+        Backend,
+        arch_for_device_id,
+        hardware_support,
+        profile_for,
+    )
+
+    assert len(PANTHER_LAKE_IDS) == 13
+    for dev_id in PANTHER_LAKE_IDS:
+        arch, name = arch_for_device_id(dev_id)
+        assert arch is Arch.PANTHER_LAKE
+        assert name == "Panther Lake iGPU"
+        assert hardware_support(dev_id, arch, Backend.SYCL).status == "detected"
+        assert profile_for(arch).arch is Arch.PANTHER_LAKE
+
+    assert len(WILDCAT_LAKE_IDS) == 2
+    for dev_id in WILDCAT_LAKE_IDS:
+        arch, name = arch_for_device_id(dev_id)
+        assert arch is Arch.WILDCAT_LAKE
+        assert name == "Wildcat Lake iGPU"
+        assert hardware_support(dev_id, arch, Backend.SYCL).status == "detected"
+        assert profile_for(arch).arch is Arch.WILDCAT_LAKE
+
+
+def test_existing_gpu_id_tables_unchanged_and_no_overlap():
+    from arc_llama.arch import (
+        ALCHEMIST_IDS,
+        BATTLEMAGE_IDS,
+        LUNAR_LAKE_IDS,
+        PANTHER_LAKE_IDS,
+        WILDCAT_LAKE_IDS,
+        Arch,
+        arch_for_device_id,
+    )
+
+    existing = (
+        (ALCHEMIST_IDS, Arch.ALCHEMIST),
+        (BATTLEMAGE_IDS, Arch.BATTLEMAGE),
+        (LUNAR_LAKE_IDS, Arch.LUNAR_LAKE),
+    )
+    existing_keys: set[int] = set()
+    for table, expected_arch in existing:
+        for dev_id, expected_name in table.items():
+            assert dev_id not in existing_keys
+            existing_keys.add(dev_id)
+            assert arch_for_device_id(dev_id) == (expected_arch, expected_name)
+    assert existing_keys.isdisjoint(PANTHER_LAKE_IDS)
+    assert existing_keys.isdisjoint(WILDCAT_LAKE_IDS)
+    assert set(PANTHER_LAKE_IDS).isdisjoint(WILDCAT_LAKE_IDS)
+
+
+def test_scan_windows_lists_panther_and_wildcat_lake_without_affecting_b580(monkeypatch):
+    from arc_llama import detect
+    from arc_llama.arch import Arch
+
+    def _run(dev_ids: list[int]):
+        slots = [
+            {
+                "device_id": dev_id,
+                "pci_slot": f"0000:{i:02x}:00.0",
+                "bus": i,
+                "dev": 0,
+                "func": 0,
+            }
+            for i, dev_id in enumerate(dev_ids)
+        ]
+        monkeypatch.setattr(detect, "_winreg_display_class_entries", lambda: [])
+        monkeypatch.setattr(detect, "_enum_pci_locations", lambda: slots)
+        return detect._scan_windows()
+
+    ptl = _run([0xB080])
+    assert len(ptl) == 1
+    assert (ptl[0].arch, ptl[0].name) == (Arch.PANTHER_LAKE.value, "Panther Lake iGPU")
+
+    wcl = _run([0xFD80])
+    assert len(wcl) == 1
+    assert (wcl[0].arch, wcl[0].name) == (Arch.WILDCAT_LAKE.value, "Wildcat Lake iGPU")
+
+    mixed = _run([0xB080, 0xFD80, 0xE20B])
+    by_id = {g.device_id: g for g in mixed}
+    assert set(by_id) == {0xB080, 0xFD80, 0xE20B}
+    assert (by_id[0xB080].arch, by_id[0xB080].name) == (Arch.PANTHER_LAKE.value, "Panther Lake iGPU")
+    assert (by_id[0xFD80].arch, by_id[0xFD80].name) == (Arch.WILDCAT_LAKE.value, "Wildcat Lake iGPU")
+    assert by_id[0xE20B].arch == Arch.BATTLEMAGE.value
+    assert by_id[0xE20B].name == "Arc B580"
+
+
+def test_unknown_arch_falls_back_and_preserves_config_value(tmp_path):
+    from arc_llama.arch import Arch
+    from arc_llama.config import Config, GPUConfig, ModelConfig, load_config
+    from arc_llama.launcher import build_model_env
+    from arc_llama.models import add_local_model
+    from arc_llama.recipes import KVCacheType, new_model_kv_type
+
+    assert Arch("future_xe4") is Arch.UNKNOWN
+    assert Arch("") is Arch.UNKNOWN
+
+    cfg_path = tmp_path / "config.toml"
+    cfg = Config(
+        gpus=[
+            GPUConfig(
+                pci_slot="0000:00:02.0",
+                sycl_index=0,
+                arch="future_xe4",
+                vram_mb=16384,
+                backend="vulkan",
+            )
+        ]
+    )
+    cfg.save(cfg_path)
+    loaded = load_config(cfg_path)
+    gpu = loaded.gpus[0]
+    assert gpu.arch == "future_xe4"
+
+    model_path = tmp_path / "tiny.gguf"
+    model_path.write_bytes(b"GGUF" + b"\x00" * 64)
+    model = ModelConfig(
+        name="tiny",
+        path=str(model_path),
+        gpu_pci_slot=gpu.pci_slot,
+        port=8080,
+    )
+    env = build_model_env(loaded, model, gpu)
+    assert isinstance(env, dict)
+    assert new_model_kv_type(gpu.arch, gpu.backend) is KVCacheType.Q8_0
+
+    registered = add_local_model(
+        loaded, name="tiny", path=str(model_path), gpu_pci_slot=gpu.pci_slot
+    )
+    assert registered.name == "tiny"
+    loaded.save(cfg_path)
+    assert 'arch = "future_xe4"' in cfg_path.read_text(encoding="utf-8")
+

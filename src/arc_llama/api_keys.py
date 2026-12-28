@@ -7,6 +7,8 @@ Enforcement (see ``server._require_client``): once at least one key exists,
 callers that are not on loopback must present a key or the admin token as
 ``Authorization: Bearer <key>``. Loopback callers are always allowed, so the
 bundled UI, the TUI, and local tools keep working without configuration.
+A key file that exists but can't be read counts as "keys exist": remote callers
+stay out and the file is left alone until someone restores or deletes it.
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ class ApiKeyStore:
         self.path = path
         self._lock = threading.Lock()
         self._keys: dict[str, ApiKey] = {}
+        self._damaged = False
         self._dirty = False
         self._last_flush = time.monotonic()
         self._file_version: tuple[int, int, int, int] | None = None
@@ -77,7 +80,7 @@ class ApiKeyStore:
 
     def _refresh_locked(self) -> None:
         """Pick up keys created or revoked by another process (the CLI)."""
-        if self._file_stamp() != self._file_version:
+        if self._damaged or self._file_stamp() != self._file_version:
             usage = {k.id: (k.requests, k.last_used_at) for k in self._keys.values()}
             self._keys = {}
             self._load()
@@ -91,16 +94,20 @@ class ApiKeyStore:
 
     def _load(self) -> None:
         self._file_version = self._file_stamp()
+        was_damaged, self._damaged = self._damaged, True
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            entries = json.loads(self.path.read_text(encoding="utf-8-sig"))["keys"]
+            if not isinstance(entries, list):
+                raise ValueError("'keys' is not a list")
         except FileNotFoundError:
+            self._damaged = False
             return
-        except (OSError, ValueError) as exc:
-            # Refusing to start would lock out every remote client; an empty
-            # store is safer only if we also make the failure loud.
-            log.error("could not read %s (%s); no API keys are active", self.path, exc)
+        except Exception as exc:  # whatever is wrong with it, don't open the server
+            if not was_damaged:
+                log.error("%s (%s)", self._damaged_message(), exc)
             return
-        for entry in raw.get("keys", []) if isinstance(raw, dict) else []:
+        self._damaged = False
+        for entry in entries:
             try:
                 key = ApiKey(
                     id=str(entry["id"]),
@@ -112,9 +119,25 @@ class ApiKeyStore:
                     ),
                     requests=int(entry.get("requests", 0)),
                 )
-            except (KeyError, TypeError, ValueError):
+            except Exception:
+                self._damaged = True
                 continue
             self._keys[key.id] = key
+        if self._damaged and not was_damaged:
+            log.error("%s", self._damaged_message())
+
+    def _damaged_message(self) -> str:
+        return (
+            f"The API key file {self.path} is damaged or can't be read, so remote access needs "
+            "the admin token. Restore the file, or delete it and create new keys."
+        )
+
+    @property
+    def damaged(self) -> str:
+        """Why keys can't be changed right now, or an empty string."""
+        with self._lock:
+            self._refresh_locked()
+            return self._damaged_message() if self._damaged else ""
 
     def _save_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,13 +147,16 @@ class ApiKeyStore:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())  # a power cut must not leave an empty key file
         os.replace(tmp, self.path)
         self._file_version = self._file_stamp()
         self._dirty = False
         self._last_flush = time.monotonic()
 
     def __bool__(self) -> bool:
-        return len(self) > 0
+        """Whether remote callers need a key."""
+        return len(self) > 0 or self._damaged
 
     def __len__(self) -> int:
         with self._lock:
@@ -156,6 +182,8 @@ class ApiKeyStore:
         )
         with self._lock:
             self._refresh_locked()
+            if self._damaged:
+                raise ValueError(self._damaged_message())
             while key.id in self._keys:
                 key.id = secrets.token_hex(4)
             self._keys[key.id] = key
@@ -165,6 +193,8 @@ class ApiKeyStore:
     def revoke(self, key_id: str) -> bool:
         with self._lock:
             self._refresh_locked()
+            if self._damaged:
+                raise ValueError(self._damaged_message())
             if self._keys.pop(key_id, None) is None:
                 return False
             self._save_locked()
@@ -216,6 +246,8 @@ class ApiKeyStore:
             return match
 
     def _flush_locked(self) -> None:
+        if self._damaged:
+            return
         try:
             self._save_locked()
         except OSError as exc:
@@ -223,5 +255,8 @@ class ApiKeyStore:
 
     def flush(self) -> None:
         with self._lock:
-            if self._dirty:
+            # Pick up keys created or revoked since the last request; saving
+            # the old list would undo that. Don't bring back a deleted file.
+            self._refresh_locked()
+            if self._dirty and self._file_version is not None:
                 self._flush_locked()

@@ -62,6 +62,7 @@ from arc_llama.config import (
     load_config,
 )
 from arc_llama.detect import DetectedGPU, detect_gpus
+from arc_llama.gguf_meta import gguf_total_bytes
 from arc_llama.models import (
     add_local_model,
     download_from_hf,
@@ -548,14 +549,15 @@ def _print_serve_banner(cfg: Config) -> None:
                     a = Arch(gpu.arch) if gpu.arch else None
                 except ValueError:
                     a = None
-                if a == Arch.BATTLEMAGE:
-                    aot = "bmg-g21"
-                elif a == Arch.ALCHEMIST:
+                # Battlemage spans multiple chips (bmg-g21, bmg-g31) that cannot
+                # be distinguished safely from configured VRAM alone, so drop the
+                # AOT target hint when the live PCI slot is unavailable.
+                if a == Arch.ALCHEMIST:
                     aot = "acm-g10"
             if aot is not None:
-                parts.append(f"JIT cold-start ~20s (AOT: -DGGML_SYCL_DEVICE_ARCH={aot})")
+                parts.append(f"first/uncached JIT launch ~20s (AOT: -DGGML_SYCL_DEVICE_ARCH={aot})")
             else:
-                parts.append("JIT cold-start")
+                parts.append("first/uncached JIT launch")
         console.print("  " + " · ".join(parts))
     for m in cfg.models:
         recipe = m.recipe or {}
@@ -729,7 +731,8 @@ def _choose_registered_model(models: list[ModelConfig]) -> ModelConfig | None:
     for index, model in enumerate(models, start=1):
         path = Path(model.path).expanduser()
         try:
-            size = f" · {path.stat().st_size / (1024**3):.1f} GiB"
+            path.stat()
+            size = f" · {gguf_total_bytes(path) / (1024**3):.1f} GiB"
         except OSError:
             size = ""
         console.print(f"  {index}. {model.display_name or model.name}{size}")
@@ -856,7 +859,9 @@ def _print_run_readiness(cfg: Config, model: ModelConfig) -> bool:
         logging.getLogger("arc_llama.cli").debug("VRAM readiness estimate failed: %s", exc)
 
     try:
-        file_gib = Path(model.path).stat().st_size / (1024**3)
+        model_path = Path(model.path)
+        model_path.stat()
+        file_gib = gguf_total_bytes(model_path) / (1024**3)
     except OSError as exc:
         raise click.ClickException(f"Model file is not readable: {model.path}") from exc
     kv = (
@@ -1372,7 +1377,9 @@ def _prepare_lan(cfg: Config, port: int, assume_yes: bool) -> None:
     if not assume_yes and not click.confirm("Expose arc-llama to your network?", default=False):
         raise click.Abort()
     store = ApiKeyStore.for_state_dir(cfg.paths.state_dir)
-    if not store:
+    if store.damaged:
+        console.print(f"  [red]{store.damaged}[/red]")
+    elif not store:
         _key, plaintext = store.create("lan")
         console.print(
             "  Created API key [bold]lan[/bold] (shown once, store it now):\n"

@@ -1064,3 +1064,26 @@ async def test_stop_ends_a_model_that_is_still_loading(tmp_path, monkeypatch, ho
     assert caught.value.category == "load_stopped"
     assert not rt._servers["qwen"].is_running
     assert not rt._loading_futures and not rt._load_stopped
+
+
+def test_estimate_model_vram_mb_override_tensor_fallback_counts_all_shards(tmp_path, monkeypatch):
+    shard1 = tmp_path / "demo-00001-of-00002.gguf"
+    shard2 = tmp_path / "demo-00002-of-00002.gguf"
+    shard1.write_bytes(b"a" * (10 * 1024 * 1024))
+    shard2.write_bytes(b"b" * (20 * 1024 * 1024))
+    model = ModelConfig(
+        name="split-ot",
+        path=str(shard1),
+        gpu_pci_slot="0000:03:00.0",
+        port=18080,
+        recipe={"ctx": 128, "override_tensor": "exps=CPU"},
+    )
+    monkeypatch.setattr(router_mod, "weight_tensor_table", lambda _p: {})
+    monkeypatch.setattr(router_mod, "estimate_weight_vram_bytes", lambda _p: None)
+    monkeypatch.setattr(router_mod, "override_tensor_saved_bytes", lambda _t, _o: 0)
+    monkeypatch.setattr(router_mod, "_model_kv_mb", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(router_mod, "_recurrent_state_mb", lambda _m: 0)
+    monkeypatch.setattr(router_mod, "_mtp_draft_kv_mb", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(router_mod, "_sycl_fa_staging_mb", lambda *_a, **_kw: 0)
+    expected = 30 + router_mod._VRAM_COMPUTE_BUFFER_MB + router_mod._VRAM_SAFETY_MARGIN_MB
+    assert router_mod._estimate_model_vram_mb(model) == expected
