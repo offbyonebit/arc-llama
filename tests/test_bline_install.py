@@ -247,7 +247,8 @@ def test_the_catalog_starts_no_program_and_windows_sees_no_offer(
         raise AssertionError("the catalog started a program")
 
     monkeypatch.setattr(bline, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setattr(bline.Path, "is_dir", lambda self: True)
+    is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self, **kw: self == Path("/dev/dri") or is_dir(self, **kw))
     with _client(cfg, tmp_path) as client:
         monkeypatch.setattr(subprocess, "Popen", refuse)
         reply = client.get("/api/bline/catalog").json()
