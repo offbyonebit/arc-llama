@@ -23,15 +23,21 @@ from arc_llama.detect import (
 
 
 def test_battlemage_pro_ids_from_intel_xe_table():
-    from arc_llama.arch import arch_for_device_id, known_vram_mib
+    from arc_llama.arch import aot_arch_for, arch_for_device_id, known_vram_mib
 
     assert arch_for_device_id(0xE212) == (Arch.BATTLEMAGE, "Arc Pro B50")
     assert known_vram_mib(0xE212) == 16384
     assert arch_for_device_id(0xE222) == (Arch.BATTLEMAGE, "Arc Pro B65")
     assert arch_for_device_id(0xE223) == (Arch.BATTLEMAGE, "Arc Pro B70")
-    # No sourced VRAM size for B65/B70 yet: leave it to sysfs/registry/clinfo.
-    assert known_vram_mib(0xE222) is None
-    assert known_vram_mib(0xE223) is None
+    assert known_vram_mib(0xE222) == 32768
+    assert known_vram_mib(0xE223) == 32768
+    assert aot_arch_for(0xE222) == "bmg-g31"
+    assert aot_arch_for(0xE223) == "bmg-g31"
+    # Existing BMG-G21 cards remain unchanged.
+    assert (aot_arch_for(0xE20C), known_vram_mib(0xE20C)) == ("bmg-g21", 10240)
+    assert (aot_arch_for(0xE20B), known_vram_mib(0xE20B)) == ("bmg-g21", 12288)
+    assert (aot_arch_for(0xE212), known_vram_mib(0xE212)) == ("bmg-g21", 16384)
+    assert (aot_arch_for(0xE211), known_vram_mib(0xE211)) == ("bmg-g21", 24576)
 
 
 def test_hardware_support_distinguishes_validation_from_detection():

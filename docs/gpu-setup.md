@@ -95,7 +95,8 @@ launch. Pass your GPU's `ocloc` device string to CMake:
 
 | GPU | `GGML_SYCL_DEVICE_ARCH` |
 | --- | --- |
-| Battlemage: B570, B580, Pro B60 | `bmg-g21` |
+| Battlemage (BMG-G21): B570, B580, Pro B50, Pro B60 | `bmg-g21` |
+| Battlemage (BMG-G31): Pro B65, Pro B70 | `bmg-g31` |
 | Alchemist: A770, A750, A580, Pro A60 | `acm-g10` |
 | Alchemist: A380, A310 | `acm-g11` |
 

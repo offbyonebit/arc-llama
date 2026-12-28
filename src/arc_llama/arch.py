@@ -170,6 +170,8 @@ VRAM_BY_DEVICE_ID: dict[int, int] = {
     0xE20C: 10240,  # Arc B570
     0xE211: 24576,  # Arc Pro B60
     0xE212: 16384,  # Arc Pro B50
+    0xE222: 32768,  # Arc Pro B65 (32 GB GDDR6, 256-bit)
+    0xE223: 32768,  # Arc Pro B70 (32 GB GDDR6, 256-bit)
 }
 
 # ocloc -device strings for AOT (ahead-of-time) SYCL compilation, keyed by PCI
@@ -192,11 +194,14 @@ AOT_ARCH_BY_DEVICE_ID: dict[int, str] = {
     0x56A6: "acm-g11",
     0x56BA: "acm-g11",
     0x56BB: "acm-g11",
-    # Battlemage BMG-G21 (B570 / B580 / Pro B60)
+    # Battlemage BMG-G21 (B570 / B580 / Pro B60 / Pro B50)
     0xE20B: "bmg-g21",
     0xE20C: "bmg-g21",
     0xE211: "bmg-g21",
     0xE212: "bmg-g21",
+    # Battlemage BMG-G31 (Pro B65 / Pro B70)
+    0xE222: "bmg-g31",
+    0xE223: "bmg-g31",
 }
 
 
@@ -209,7 +214,7 @@ def aot_arch_for(device_id: int) -> str | None:
     """Return the ocloc -device string for AOT SYCL compilation, or None.
 
     Falls back to a generation-level default when the exact device ID isn't
-    listed (all known Battlemage dies are BMG-G21; Alchemist splits across
+    listed (Battlemage falls back to BMG-G21; Alchemist splits across
     ACM-G10 and ACM-G11, so the fallback uses the device-ID range heuristic).
     """
     exact = AOT_ARCH_BY_DEVICE_ID.get(device_id)
