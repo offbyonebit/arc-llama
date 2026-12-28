@@ -301,7 +301,9 @@ def test_the_second_model_installs_next_to_the_first(hub: Hub, cfg: Config, tmp_
             assert client.post("/admin/bline/install", json=body, headers=HEADERS).status_code == 200
             assert _wait(client, "done")["model"] == entry.id
         assert [m["added"] for m in client.get("/api/bline/catalog").json()["models"]] == [True, True]
-        assert [m.name for m in cfg.models if client.app.state.router.resolve(m.name)] == [ENTRY.id, GLIMMER.id]
+        assert [m.name for m in cfg.models] == [ENTRY.id, GLIMMER.id]
+        if sys.platform == "linux":  # nowhere else does it run B-Line
+            assert all(client.app.state.router.resolve(m.name) for m in cfg.models)
         gone = client.request("DELETE", f"/admin/library/models/{ENTRY.id}?delete_files=true", headers=HEADERS)
         assert gone.status_code == 200, gone.text
         assert [m["added"] for m in client.get("/api/bline/catalog").json()["models"]] == [False, True]
