@@ -718,3 +718,215 @@ def build_bline_launch_plan(
     )
 
 
+def _format_cmd_error(label: str, proc: subprocess.CompletedProcess[Any]) -> str:
+    raw = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace").strip()
+    snippet = raw.splitlines()[-1][:240] if raw else f"exit code {proc.returncode}"
+    return f"{label} failed: {snippet}"
+
+
+def install_bline_runtime(
+    cfg: Config,
+    *,
+    native: bool = False,
+    tag: str | None = None,
+    dest: Path | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    run: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    platform_name: str | None = None,
+    dri_exists: bool | None = None,
+    dxg_exists: bool | None = None,
+) -> BLineInstallResult:
+    """Install B-Line using Docker (Linux or Windows 11 WSL2) or native Linux source build."""
+    which_fn = shutil.which if which is None else which
+    run_fn = subprocess.run if run is None else run
+
+    if tag is not None and not _TAG_RE.match(tag):
+        raise BLineInstallError(f"Invalid B-Line tag {tag!r}.")
+
+    plat = sys.platform if platform_name is None else platform_name
+    is_linux = plat.startswith("linux")
+    is_windows = plat.startswith("win")
+    dri_present = (Path("/dev/dri").exists() if is_linux else False) if dri_exists is None else dri_exists
+    dxg_present = (Path("/dev/dxg").exists() if is_linux else False) if dxg_exists is None else dxg_exists
+
+    if is_windows:
+        if native:
+            raise BLineInstallError(
+                "Native bline-server builds are Linux-only; on Windows 11 use Docker inside WSL2 "
+                "(omit --native)."
+            )
+        wsl_exe = _find_wsl_exe(which_fn)
+        if not wsl_exe:
+            raise BLineInstallError(
+                "Windows 11 runs B-Line via Docker inside WSL2, but wsl.exe was not found."
+            )
+        image = f"{_BLINE_IMAGE_REPO}:{tag}" if tag else (cfg.bline.image or DEFAULT_BLINE_IMAGE)
+        docker_prefix = [*_wsl_prefix(cfg, wsl_exe), "docker"]
+        if not force:
+            inspect_proc = run_fn(
+                [*docker_prefix, "image", "inspect", image],
+                capture_output=True,
+                text=True,
+            )
+            if inspect_proc.returncode == 0:
+                return BLineInstallResult(
+                    mode="wsl2",
+                    image=image,
+                    binary="",
+                    already_installed=True,
+                    dry_run=dry_run,
+                    detail="Image already present in WSL2 Docker.",
+                )
+        if dry_run:
+            return BLineInstallResult(
+                mode="wsl2",
+                image=image,
+                binary="",
+                already_installed=False,
+                dry_run=True,
+                detail=f"Would pull {image} inside WSL2 Docker.",
+            )
+        pull_proc = run_fn([*docker_prefix, "pull", image], capture_output=True, text=True)
+        if pull_proc.returncode != 0:
+            raise BLineInstallError(_format_cmd_error(f"WSL2 docker pull {image}", pull_proc))
+        return BLineInstallResult(
+            mode="wsl2",
+            image=image,
+            binary="",
+            already_installed=False,
+            detail=f"Pulled {image} inside WSL2 Docker.",
+        )
+
+    if not is_linux:
+        raise BLineInstallError(
+            "B-Line supports Linux (Docker or native) and Windows 11 via WSL2 Docker."
+        )
+    if not dri_present and not dxg_present:
+        raise BLineInstallError(
+            "Missing /dev/dri render devices (Intel xe kernel driver required)."
+        )
+
+    if not native:
+        docker_path = which_fn("docker")
+        if not docker_path:
+            raise BLineInstallError(
+                "docker not found on PATH; install Docker to pull the prebuilt B-Line image, "
+                "or pass --native if you have oneAPI 2026.2+ (icpx)."
+            )
+        result_mode = "wsl2" if (not dri_present and dxg_present) else "docker"
+        image = f"{_BLINE_IMAGE_REPO}:{tag}" if tag else (cfg.bline.image or DEFAULT_BLINE_IMAGE)
+        if not force:
+            inspect_proc = run_fn(
+                [docker_path, "image", "inspect", image],
+                capture_output=True,
+                text=True,
+            )
+            if inspect_proc.returncode == 0:
+                detail = "Image already present locally."
+                if image.endswith(":latest"):
+                    detail = "Image already present locally. Pass --force to pull the latest release."
+                return BLineInstallResult(
+                    mode=result_mode,
+                    image=image,
+                    binary="",
+                    already_installed=True,
+                    dry_run=dry_run,
+                    detail=detail,
+                )
+        if dry_run:
+            return BLineInstallResult(
+                mode=result_mode,
+                image=image,
+                binary="",
+                already_installed=False,
+                dry_run=True,
+                detail=f"Would pull {image}.",
+            )
+        pull_proc = run_fn([docker_path, "pull", image], capture_output=True, text=True)
+        if pull_proc.returncode != 0:
+            raise BLineInstallError(_format_cmd_error(f"docker pull {image}", pull_proc))
+        return BLineInstallResult(
+            mode=result_mode,
+            image=image,
+            binary="",
+            already_installed=False,
+            detail=f"Pulled {image}.",
+        )
+
+    # native bline-server mode
+    existing = _find_native_binary(cfg, which_fn)
+    if existing and not force:
+        return BLineInstallResult(
+            mode="native",
+            image="",
+            binary=existing,
+            already_installed=True,
+            dry_run=dry_run,
+            detail="Existing bline-server found.",
+        )
+
+    required_tools = ("git", "bash")
+    resolved_tools: dict[str, str] = {}
+    missing: list[str] = []
+    for tool in required_tools:
+        found = which_fn(tool)
+        if found:
+            resolved_tools[tool] = found
+        else:
+            missing.append(tool)
+    if missing:
+        raise BLineInstallError(
+            f"Missing required tool(s) for native B-Line install: {', '.join(missing)}. "
+            "Use Docker mode (default) or install git and bash."
+        )
+
+    resolved_ref = tag if tag and tag != "latest" else "latest"
+    target_dir = dest or (Path(cfg.paths.state_dir) / "bline" / resolved_ref)
+    src_dir = target_dir / "src"
+    planned_bin = src_dir / "build" / "bline-server"
+    install_script = src_dir / "scripts" / "install.sh"
+    if dry_run:
+        return BLineInstallResult(
+            mode="native",
+            image="",
+            binary=str(planned_bin),
+            already_installed=False,
+            dry_run=True,
+            detail=(
+                f"Would clone {BLINE_UPSTREAM_REPO} ({resolved_ref}) and run official "
+                f"scripts/install.sh --no-serve --yes in {src_dir}."
+            ),
+        )
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if not (src_dir / ".git").exists():
+        clone_cmd = [resolved_tools["git"], "clone", "--depth", "1"]
+        if resolved_ref != "latest":
+            clone_cmd.extend(["--branch", resolved_ref])
+        clone_cmd.extend([BLINE_REPO_URL, str(src_dir)])
+        clone_proc = run_fn(clone_cmd, capture_output=True, text=True)
+        if clone_proc.returncode != 0:
+            raise BLineInstallError(_format_cmd_error(f"git clone {resolved_ref}", clone_proc))
+
+    install_proc = run_fn(
+        [resolved_tools["bash"], str(install_script), "--no-serve", "--yes"],
+        capture_output=True,
+        text=True,
+        cwd=str(src_dir),
+    )
+    if install_proc.returncode != 0:
+        raise BLineInstallError(_format_cmd_error("scripts/install.sh", install_proc))
+
+    return BLineInstallResult(
+        mode="native",
+        image="",
+        binary=str(planned_bin),
+        already_installed=False,
+        detail=f"Installed B-Line ({resolved_ref}) via official scripts/install.sh.",
+    )
+
+
