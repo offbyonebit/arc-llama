@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from arc_llama.config import Config, ModelConfig
-from arc_llama.gguf_meta import kv_bytes_per_token_f16, tokenizer_fingerprint
+from arc_llama.gguf_meta import gguf_total_bytes, kv_bytes_per_token_f16, tokenizer_fingerprint
 from arc_llama.recipes import estimate_kv_bytes
 
 _FAMILY_RE = re.compile(r"(qwen[\w.-]*|llama[\w.-]*|gemma[\w.-]*|mistral[\w.-]*|phi[\w.-]*)", re.I)
@@ -39,10 +39,12 @@ def _family(model: ModelConfig) -> str:
 
 
 def _weight_mb(model: ModelConfig) -> int:
+    path = Path(model.path)
     try:
-        return max(1, Path(model.path).stat().st_size // (1024 * 1024))
+        path.stat()
     except OSError:
         return 0
+    return max(1, gguf_total_bytes(path) // (1024 * 1024))
 
 
 def discover_drafts(cfg: Config, target: ModelConfig) -> list[DraftCandidate]:

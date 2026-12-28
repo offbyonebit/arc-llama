@@ -62,6 +62,7 @@ from arc_llama.config import (
     load_config,
 )
 from arc_llama.detect import DetectedGPU, detect_gpus
+from arc_llama.gguf_meta import gguf_total_bytes
 from arc_llama.models import (
     add_local_model,
     download_from_hf,
@@ -729,7 +730,8 @@ def _choose_registered_model(models: list[ModelConfig]) -> ModelConfig | None:
     for index, model in enumerate(models, start=1):
         path = Path(model.path).expanduser()
         try:
-            size = f" · {path.stat().st_size / (1024**3):.1f} GiB"
+            path.stat()
+            size = f" · {gguf_total_bytes(path) / (1024**3):.1f} GiB"
         except OSError:
             size = ""
         console.print(f"  {index}. {model.display_name or model.name}{size}")
@@ -856,7 +858,9 @@ def _print_run_readiness(cfg: Config, model: ModelConfig) -> bool:
         logging.getLogger("arc_llama.cli").debug("VRAM readiness estimate failed: %s", exc)
 
     try:
-        file_gib = Path(model.path).stat().st_size / (1024**3)
+        model_path = Path(model.path)
+        model_path.stat()
+        file_gib = gguf_total_bytes(model_path) / (1024**3)
     except OSError as exc:
         raise click.ClickException(f"Model file is not readable: {model.path}") from exc
     kv = (
