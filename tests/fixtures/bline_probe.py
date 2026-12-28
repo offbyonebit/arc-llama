@@ -17,7 +17,7 @@ from unittest import mock
 
 import httpx
 
-from arc_llama.bline_runtime import BLINE_IMAGE
+from arc_llama.bline_runtime import BLINE_IMAGE, BLINE_MODELS
 from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.failures import StartupFailureError
 from arc_llama.gpu_ownership import container_engine_pids
@@ -104,6 +104,19 @@ async def switch(cfg: Config) -> None:
         assert answers(router) and router.running_models() == ["qwen4"]
         await router.ensure_active("llama")
         assert gone(cfg, router) and router.running_models() == ["llama"]
+    await router.shutdown()
+
+
+async def two_models(cfg: Config) -> None:
+    glimmer = next(m for m in BLINE_MODELS if m.settings)
+    cfg.models.append(replace(cfg.models[0], name="glimmer", bline_preset=glimmer.preset, port=free_port()))
+    ports = {m.name: m.port for m in cfg.models}
+    router = Router(cfg)
+    for name in ("qwen4", "glimmer", "qwen4", "glimmer", "llama"):
+        await router.ensure_active(name)
+        assert router.running_models() == [name]
+        for other in ("qwen4", "glimmer"):
+            assert len(container_engine_pids({ports[other]})) == (other == name), (name, other)
     await router.shutdown()
 
 
@@ -264,7 +277,7 @@ async def main() -> None:
     cfg = make_config(Path(sys.argv[1]))
     with mock.patch("arc_llama.launcher.host_memory_pressure", lambda: None):
         await {
-            "reload": reload_model, "switch": switch, "crash": crash, "stop-while-loading": stop_while_loading,
+            "reload": reload_model, "switch": switch, "two-models": two_models, "crash": crash, "stop-while-loading": stop_while_loading,
             "died-while-loading": died_while_loading, "two-copies": two_copies, "load-forever": load_forever,
             "docker-down": docker_down, "docker-hangs": docker_hangs, "delete": delete,
             "website": website,

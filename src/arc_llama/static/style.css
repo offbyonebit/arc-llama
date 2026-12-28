@@ -316,4 +316,5 @@ footer.error .status-dot { background: var(--red); }
 .bline h3 { margin: 0 0 6px; font-size: 15px; }
 .bline a { color: inherit; text-decoration: underline; }
 .bline progress { width: min(100%, 320px); }
-.bline[hidden], #bline-job[hidden], #bline-install[hidden] { display: none; }
+.bline-model { margin-bottom: 14px; }
+.bline[hidden], .bline [hidden] { display: none; }

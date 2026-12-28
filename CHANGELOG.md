@@ -10,6 +10,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 ### Added
 - Arc Pro B65 and B70 detection with the `bmg-g31` build target and 32 GB VRAM size.
 - Panther Lake and Wildcat Lake integrated GPU detection with conservative defaults.
+- Muse Glimmer 1.5 30B as a second model for [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, next to
+  Qwen4 35B on the Discover page, or with `arc-llama add muse-glimmer-1.5-30b-24gb --engine bline`. It needs a 24 GB
+  Battlemage card, 16 GB of memory and about 43 GB of disk space on Linux with Docker. See `docs/b-line.md`.
 
 ### Fixed
 - Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits

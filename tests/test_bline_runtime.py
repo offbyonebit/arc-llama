@@ -117,6 +117,26 @@ def test_a_small_pc_gets_the_low_memory_settings_unless_the_model_says_otherwise
 
 
 @LINUX
+def test_glimmer_starts_with_our_settings_for_its_card(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    glimmer = next(m for m in bline.BLINE_MODELS if m.settings)
+    model, gpu = cfg.models[0], cfg.gpus[0]
+    qwen4 = _env(build_plan(cfg, model, gpu).argv)
+    assert qwen4["XEN_MODEL_ENV"] and not set(glimmer.settings) & set(qwen4)
+    model.bline_preset = glimmer.preset
+    plan = build_plan(cfg, model, gpu)
+    env = _env(plan.argv)
+    assert env["XEN_MODEL_ENV"] == ""  # no preset of theirs may change what we picked
+    assert env.items() >= glimmer.settings.items() and env["XEN_DRAFTER_TREE_WIDE"] == "15"
+    assert env["XEN_VISION"] == "0" and "scripts/start-server.sh" in plan.argv
+    assert f"{model.path}:/models/models/{glimmer.folder}:ro" in plan.argv
+    gpu.vram_mb = 32_624
+    model.env = {"XEN_SLOTS": "2", "XEN_VISION": "1"}
+    monkeypatch.setattr("arc_llama.bline_runtime._host_ram_gib", lambda: 31.0)
+    env = _env(build_plan(cfg, model, gpu).argv)
+    assert (env["XEN_DRAFTER_TREE_WIDE"], env["XEN_SLOTS"], env["XEN_VISION"]) == ("23", None, "0")
+
+
+@LINUX
 def test_two_arc_llamas_never_share_a_container_name(cfg: Config, tmp_path: Path) -> None:
     first = build_plan(cfg, cfg.models[0], cfg.gpus[0]).container
     cfg.paths.state_dir = str(tmp_path / "test-copy")
@@ -166,7 +186,7 @@ def test_the_key_file_is_private_and_replaces_the_folder_docker_leaves(tmp_path:
 
 @LINUX
 @pytest.mark.parametrize(
-    "scenario", ["reload", "switch", "crash", "stop-while-loading", "died-while-loading", "two-copies",
+    "scenario", ["reload", "switch", "two-models", "crash", "stop-while-loading", "died-while-loading", "two-copies",
                  "docker-down", "docker-hangs", "delete", "website"]
 )
 def test_real_starts_and_stops(tmp_path: Path, scenario: str) -> None:

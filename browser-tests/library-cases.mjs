@@ -434,7 +434,8 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
   const installs = [];
   let job = { status: "idle" };
   await page.route("**/api/bline/catalog", route => route.fulfill(reply({ available: true, models: [
-    { id: "q", display_name: "Qwen4 35B A3B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: false }] })));
+    { id: "q", display_name: "Qwen4 35B A3B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: false },
+    { id: "g", display_name: "Muse Glimmer 1.5 30B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: true }] })));
   await page.route("**/admin/bline/plan**", route => route.fulfill(reply({ model: "q", image: "i@sha256:1", version: "v1.5.12",
     maker: "nxtlvltech", download_bytes: 46.1e9, free_bytes: 90e9, problem: "" })));
   await page.route("**/admin/bline/job", route => route.fulfill(reply(job)));
@@ -446,13 +447,15 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
   await page.route("**/admin/bline/cancel", route => { job = { status: "cancelled" }; return route.fulfill(reply({ cancelling: true })); });
   await page.goto(origin);
   await page.locator('.paper-rail a[aria-label="Discover"]').click();
-  await page.click("#bline-install");
+  const button = page.getByRole("button", { name: "Install Qwen4 35B A3B (B-Line)" });
+  if (await page.locator("#bline-models button:visible").count() !== 1) throw new Error("a model that is added can be installed again");
+  await button.click();
   await page.waitForSelector("#bline-confirm", { state: "visible" });
   const question = await page.innerText("#bline-question");
   if (!question.includes("46.1 GB") || !question.includes("not by Arc Llama")) throw new Error("the question left out the size or the maker");
   await page.click("#bline-no");
   if (installs.length) throw new Error("Not now started a download");
-  await page.click("#bline-install");
+  await button.click();
   await page.click("#bline-yes");
   await page.waitForSelector("#bline-progress", { state: "visible" });
   if (installs.length !== 1 || installs[0].image !== "i@sha256:1") throw new Error("sent the wrong install");
@@ -461,5 +464,5 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
   await page.waitForSelector("#bline-progress", { state: "visible" });
   await page.click("#bline-cancel");
   await page.waitForFunction(() => document.querySelector("#bline-status").textContent.startsWith("Cancelled."));
-  if (!await page.isVisible("#bline-install")) throw new Error("no way to try again after a cancel");
+  if (!await button.isVisible()) throw new Error("no way to try again after a cancel");
 }

@@ -410,8 +410,8 @@ def register_model_commands(
         folder = Path(source).expanduser()
         try:
             if folder.is_dir():
-                entry = bline.BLINE_MODELS[0]
                 own["model"] = folder.resolve()
+                entry = bline.model_in(own["model"])
             else:
                 entry = bline.bline_model(source)
             name = name or entry.id
@@ -540,7 +540,7 @@ def register_model_commands(
         type=click.Choice(["llama_cpp", "bline"]),
         default="llama_cpp",
         show_default=True,
-        help="bline: SOURCE is qwen4-35b-a3b-24gb, or a folder that already holds that model.",
+        help="bline: SOURCE is qwen4-35b-a3b-24gb, muse-glimmer-1.5-30b-24gb, or a folder that already holds one of them.",
     )
     @click.option(
         "--drafter", type=click.Path(path_type=Path), default=None,

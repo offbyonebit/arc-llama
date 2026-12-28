@@ -7,22 +7,31 @@ new Function(readFileSync(new URL("../../src/arc_llama/static/dashboard/bline.js
 
 function page(server) {
   const parts = new Map();
+  const element = id => {
+    const on = {};
+    return {
+      id, textContent: "", hidden: ["bline", "bline-confirm", "bline-job"].includes(id), disabled: false, value: null,
+      children: [],
+      append(...items) { this.children.push(...items); },
+      addEventListener: (kind, fn) => { on[kind] = fn; },
+      setAttribute(name, value) { this[name] = value; },
+      removeAttribute(name) { this[name] = null; },
+      focus() {},
+      click: () => on.click(),
+    };
+  };
   const el = id => {
-    if (!parts.has(id)) {
-      const on = {};
-      parts.set(id, {
-        id, textContent: "", hidden: ["bline", "bline-confirm", "bline-job"].includes(id), disabled: false, value: null,
-        addEventListener: (kind, fn) => { on[kind] = fn; },
-        removeAttribute(name) { this[name] = null; },
-        focus() {},
-        click: () => on.click(),
-      });
-    }
+    if (!parts.has(id)) parts.set(id, element(id));
     return parts.get(id);
+  };
+  // One box for each model: its name, what it needs, "already added", and the button.
+  const box = n => {
+    const [title, about, mark, button] = el("bline-models").children[n].children;
+    return { title, about, mark, button };
   };
   const sent = [];
   const controller = window.ArcDashboard.createBLineController({
-    document: { getElementById: el },
+    document: { getElementById: el, createElement: element },
     authHeaders: (h = {}) => ({ ...h, Authorization: "Bearer t" }),
     fetchStatus: async () => { sent.push("refresh"); },
     wait: () => new Promise(resolve => setTimeout(resolve, 1)),
@@ -33,7 +42,7 @@ function page(server) {
     },
   });
   controller.bind();
-  return { el, sent, start: controller.start, sync: controller.sync };
+  return { el, box, sent, start: controller.start, sync: controller.sync };
 }
 const until = async check => {
   for (let i = 0; i < 500; i += 1) {
@@ -42,7 +51,10 @@ const until = async check => {
   }
   assert.fail(`never happened: ${check}`);
 };
-const catalog = { models: [{ id: "q", display_name: "Qwen4", needs: "A B60", notes: "Text only.", added: false }] };
+const catalog = { models: [
+  { id: "q", display_name: "Qwen4", needs: "A B60", notes: "Text only.", added: false },
+  { id: "g", display_name: "Glimmer", needs: "A B60", notes: "Thinks.", added: false },
+] };
 const plan = { model: "q", image: "i@sha256:1", version: "v1", maker: "them", download_bytes: 46.1e9, free_bytes: 90e9, problem: "" };
 
 // Not offered here: the box stays hidden.
@@ -60,22 +72,26 @@ const server = path => (path === "/admin/bline/job" ? [200, nextJob()] : {
 view = page(server);
 await view.start();
 assert.equal(view.el("bline").hidden, false);
-view.el("bline-install").click();
+assert.deepEqual([0, 1].map(n => view.box(n).title.textContent), ["Qwen4", "Glimmer"]);
+assert.equal(view.box(1).about.textContent, "Thinks. A B60.");
+assert.equal(view.box(1).button["aria-label"], "Install Glimmer");
+view.box(0).button.click();
+assert.ok(view.box(1).button.disabled);
 await until(() => !view.el("bline-confirm").hidden);
-for (const words of ["46.1 GB", "90.0 GB free", "v1", "made by them, not by Arc Llama"]) {
+for (const words of ["46.1 GB for Qwen4", "90.0 GB free", "v1", "made by them, not by Arc Llama"]) {
   assert.ok(view.el("bline-question").textContent.includes(words), words);
 }
 view.el("bline-no").click();
 assert.equal(view.el("bline-confirm").hidden, true);
 assert.deepEqual(view.sent, []);
-view.el("bline-install").click();
+view.box(0).button.click();
 await until(() => !view.el("bline-confirm").hidden);
-jobs = [{ status: "running", step: "Getting the model", done: 2e9, total: 45e9 }];
+jobs = [{ status: "running", model: "q", step: "Getting the model", done: 2e9, total: 45e9 }];
 view.el("bline-yes").click();
-await until(() => view.el("bline-status").textContent === "Getting the model: 2.0 GB of 45.0 GB");
+await until(() => view.el("bline-status").textContent === "Qwen4. Getting the model: 2.0 GB of 45.0 GB");
 assert.deepEqual(view.sent, [["/admin/bline/install", { model: "q", image: "i@sha256:1" }]]);
 assert.equal(view.el("bline-progress").value, 2e9);
-assert.equal(view.el("bline-install").hidden, true);
+assert.ok(view.box(0).button.hidden && view.box(1).button.hidden);
 
 // A reload in the middle picks the same job up, and Cancel reaches the server.
 const reloaded = page(server);
@@ -84,28 +100,30 @@ await until(() => !reloaded.el("bline-job").hidden);
 reloaded.el("bline-cancel").click();
 await until(() => reloaded.sent.length === 1);
 assert.equal(reloaded.sent[0][0], "/admin/bline/cancel");
-jobs = [{ status: "done" }];
+jobs = [{ status: "done", model: "q" }];
 await until(() => view.sent.includes("refresh") && reloaded.sent.includes("refresh"));
-assert.equal(view.el("bline-install").hidden, true);
+// Only the one that was installed counts as added; the other can be installed next.
+assert.ok(view.box(0).button.hidden && !view.box(0).mark.hidden);
+assert.ok(!view.box(1).button.hidden && !view.box(1).button.disabled && view.box(1).mark.hidden);
 
 // A refusal is said as it is, and trying again stays possible.
 view = page(path => (path === "/admin/bline/plan" ? [200, { ...plan, problem: "Not enough disk space." }]
   : path === "/admin/bline/job" ? [200, { status: "error", error: "SHA-256 mismatch" }] : [200, structuredClone(catalog)]));
 await view.start();
 assert.equal(view.el("bline-status").textContent, "SHA-256 mismatch");
-view.el("bline-install").click();
+view.box(1).button.click();
 await until(() => view.el("bline-status").textContent === "Not enough disk space.");
-assert.equal(view.el("bline-install").hidden, false);
+assert.equal(view.box(1).button.hidden, false);
 assert.equal(view.el("bline-confirm").hidden, true);
 
 // An install from before doesn't count as one now, and deleting the model brings the offer back.
 view = page(path => (path === "/admin/bline/job" ? [200, { status: "done" }] : [200, structuredClone(catalog)]));
 await view.start();
-assert.equal(view.el("bline-install").hidden, false);
-view.sync([{ name: "q" }]);
-assert.equal(view.el("bline-install").hidden, true);
+assert.equal(view.box(1).button.hidden, false);
+view.sync([{ name: "g" }]);
+assert.ok(view.box(1).button.hidden && !view.box(0).button.hidden);
 view.sync([]);
-assert.equal(view.el("bline-install").hidden, false);
+assert.equal(view.box(1).button.hidden, false);
 
 // Arc Llama restarted in the middle: no frozen progress bar.
 jobs = [{ status: "running", step: "Getting the model", done: 1, total: 2 }, { status: "idle" }];
@@ -113,14 +131,14 @@ view = page(server);
 await view.start();
 assert.equal(view.el("bline-job").hidden, true);
 assert.ok(view.el("bline-status").textContent.startsWith("The download stopped."));
-assert.equal(view.el("bline-install").hidden, false);
+assert.equal(view.box(0).button.hidden, false);
 
 // Everything was there already, so the job is over before the first look.
 jobs = [{ status: "idle" }];
 view = page(server);
 await view.start();
-view.el("bline-install").click();
+view.box(0).button.click();
 await until(() => !view.el("bline-confirm").hidden);
-jobs = [{ status: "done" }];
+jobs = [{ status: "done", model: "q" }];
 view.el("bline-yes").click();
-await until(() => view.el("bline-status").textContent === "Added to Your models.");
+await until(() => view.el("bline-status").textContent === "Added Qwen4 to Your models.");

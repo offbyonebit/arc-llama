@@ -1,5 +1,5 @@
 {
- "source": "B-Line v1.5.12, Apache-2.0: scripts/data/models-catalog.json (one model) and models/presets/*.env (their XEN_MODEL)",
+ "source": "B-Line v1.5.12, Apache-2.0: scripts/data/models-catalog.json (two models), models/presets/*.env (their XEN_MODEL), and the names scripts/start-server.sh and the engine read",
  "models": [
   {
    "id": "qwen4-35b-a3b-int4",
@@ -12,6 +12,19 @@
    "cards_supported": [
     1,
     2
+   ]
+  },
+  {
+   "id": "muse-glimmer",
+   "preset": "muse-glimmer",
+   "local_dir_name": "muse-glimmer-1.5-30b",
+   "repo": "nxtlvltech/Muse-Glimmer-1.5-30B-B-Line",
+   "min_vram_per_card_gib": 24,
+   "ram_gib": 16,
+   "cards_supported": [
+    1,
+    2,
+    4
    ]
   }
  ],
@@ -49,5 +62,17 @@
   "qwen4-35b-a3b.tp2": "",
   "swift15-27b-int4-baked-qsa": "~/models/swift15-27b-int4-baked",
   "swift15-27b-int4-baked-qsa.tp2": ""
- }
+ },
+ "settings": [
+  "XEN_CONTEXT",
+  "XEN_DFLASH_TREE_TEMP",
+  "XEN_DRAFTER_CUT",
+  "XEN_DRAFTER_TREE_WIDE",
+  "XEN_DRAFTER_WIDE",
+  "XEN_DRAFT_VOCAB",
+  "XEN_KV",
+  "XEN_PREFIX_CACHE_GIB",
+  "XEN_Q38_TP",
+  "XEN_SLOTS"
+ ]
 }
