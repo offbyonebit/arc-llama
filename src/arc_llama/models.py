@@ -27,6 +27,7 @@ from arc_llama.config import (
 )
 from arc_llama.gguf_meta import (
     gguf_shards,
+    gguf_total_bytes,
     gguf_weight_bytes,
     has_mtp_heads,
     is_hybrid_ssm,
@@ -381,7 +382,8 @@ def find_draft_model(main_path: Path | str, siblings: list[Path] | None = None) 
     """
     main = Path(main_path)
     try:
-        main_size = main.stat().st_size
+        main.stat()
+        main_size = gguf_total_bytes(main)
     except OSError:
         return None
     if siblings is None:
@@ -393,7 +395,8 @@ def find_draft_model(main_path: Path | str, siblings: list[Path] | None = None) 
         if s.name == main.name or not _DRAFT_PREFIX_RE.match(s.name):
             continue
         try:
-            if s.stat().st_size >= main_size:  # a draft is smaller than its target
+            s.stat()
+            if gguf_total_bytes(s) >= main_size:  # a draft is smaller than its target
                 continue
         except OSError:
             continue
