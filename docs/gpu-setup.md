@@ -72,16 +72,18 @@ llama-server fails with a symbol lookup error. To stay on 2026.1, use
 
 ## First request is slow on SYCL (about 20 seconds)
 
-With the SYCL backend, the first inference after each cold start can take
-roughly **20 seconds** longer than later requests. This is expected, not a
-hang.
+With the SYCL backend, the first inference can take roughly **20 seconds**
+longer than later requests when the GPU kernels aren't cached on disk yet.
+This is expected, not a hang.
 
 SYCL `llama-server` builds compile GPU kernels at runtime ("JIT"). Normally
 the compiled kernels are cached on disk, but on Battlemage Arc Llama sets
 `SYCL_CACHE_PERSISTENT=0`. With the cache enabled, `llama-server` crashed
 with a `SIGSEGV` in `PersistentDeviceCodeCache::getItemFromDisc` using
-`libsycl.so.9` from oneAPI 2026.0. So every fresh launch pays the compile
-again. A model that stays loaded pays it once.
+`libsycl.so.9` from oneAPI 2026.0. Intel's compute runtime still keeps its own
+on-disk compiler cache (`neo_compiler_cache`, enabled by default with a 1 GB
+limit), so a later launch can reuse kernels that are still in it and only
+compiles the rest. A model that stays loaded pays the compile once.
 
 Arc Llama's cold-start budget is 300 seconds by default, so a 20 second warm-up
 does not trigger a timeout. `arc-llama benchmark` reports it separately as
@@ -95,7 +97,8 @@ launch. Pass your GPU's `ocloc` device string to CMake:
 
 | GPU | `GGML_SYCL_DEVICE_ARCH` |
 | --- | --- |
-| Battlemage: B570, B580, Pro B60 | `bmg-g21` |
+| Battlemage (BMG-G21): B570, B580, Pro B50, Pro B60 | `bmg-g21` |
+| Battlemage (BMG-G31): Pro B65, Pro B70 | `bmg-g31` |
 | Alchemist: A770, A750, A580, Pro A60 | `acm-g10` |
 | Alchemist: A380, A310 | `acm-g11` |
 

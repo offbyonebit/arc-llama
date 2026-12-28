@@ -19,8 +19,9 @@ from arc_llama.model_compatibility import runtime_identity
 log = logging.getLogger(__name__)
 PROMPTS = (("What is 2 + 2? Reply with only the digit.", "4"),
            ("Repeat only this word: lantern", "lantern"))
-# A first SYCL inference after a cold start pays about 20 s of kernel compile
-# (docs/gpu-setup.md), so a good runtime needs room for it before a timeout warns.
+# A first SYCL launch, or one where the kernels aren't cached, can take about
+# 20 s longer for kernel compile (docs/gpu-setup.md), so a good runtime needs
+# room for it before a timeout warns.
 REQUEST_TIMEOUT = 60
 CHECK_TIMEOUT = 90
 

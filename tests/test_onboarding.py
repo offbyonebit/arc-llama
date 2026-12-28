@@ -203,7 +203,14 @@ async def test_fresh_explicit_setup_prepares_registers_and_loads_exact_model(set
 
 @pytest.mark.parametrize(
     "arch,expected",
-    [("lunar_lake", "integrated"), ("unknown", "integrated"), ("battlemage", "hardware")],
+    [
+        ("lunar_lake", "integrated"),
+        ("panther_lake", "integrated"),
+        ("wildcat_lake", "integrated"),
+        ("unknown", "integrated"),
+        ("future_xe4", "integrated"),
+        ("battlemage", "hardware"),
+    ],
 )
 async def test_igpu_without_memory_says_integrated_not_supported(setup, arch, expected):
     manager, *_ = setup

@@ -553,9 +553,9 @@ def _print_serve_banner(cfg: Config) -> None:
                 elif a == Arch.ALCHEMIST:
                     aot = "acm-g10"
             if aot is not None:
-                parts.append(f"JIT cold-start ~20s (AOT: -DGGML_SYCL_DEVICE_ARCH={aot})")
+                parts.append(f"first/uncached JIT launch ~20s (AOT: -DGGML_SYCL_DEVICE_ARCH={aot})")
             else:
-                parts.append("JIT cold-start")
+                parts.append("first/uncached JIT launch")
         console.print("  " + " · ".join(parts))
     for m in cfg.models:
         recipe = m.recipe or {}
