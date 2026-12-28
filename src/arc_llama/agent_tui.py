@@ -393,6 +393,7 @@ def run_agent_tui(
             state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints"),
             state_dir=state_dir,
         )
+        await asyncio.to_thread(checkpoint_store.cleanup)
 
         load_skills(cfg.paths.skills_dir)
         manager = MCPClientManager(cfg.active_mcp_servers(profile))

@@ -18,7 +18,8 @@ from arc_llama.agent.tools import (
     ToolError,
     ToolRegistry,
     ToolResult,
-    _ensure_checkpoint,
+    _append_skipped_note,
+    _ensure_checkpoint_async,
     _resolve_path,
 )
 
@@ -167,11 +168,16 @@ def _read_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
 # ---------------------------------------------------------------------------
 
 
-def _save_checkpointed(ctx: ToolContext, target: Path, save: Any) -> ToolResult:
-    checkpoint_id = _ensure_checkpoint(ctx)
+async def _save_checkpointed(ctx: ToolContext, target: Path, save: Any) -> ToolResult:
+    checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
     target.parent.mkdir(parents=True, exist_ok=True)
     save(str(target))
-    return ToolResult(f"Wrote {target.relative_to(ctx.root.resolve())}", checkpoint_id=checkpoint_id)
+    content = _append_skipped_note(
+        f"Wrote {target.relative_to(ctx.root.resolve())}",
+        checkpoint_id,
+        skipped_files,
+    )
+    return ToolResult(content, checkpoint_id=checkpoint_id)
 
 
 @_tool(
@@ -191,7 +197,7 @@ def _save_checkpointed(ctx: ToolContext, target: Path, save: Any) -> ToolResult:
     },
     confirm=True,
 )
-def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     target = _target(str(arguments.get("path", "")), ctx, ".docx")
     docx = _library("docx")
     blocks = arguments.get("blocks")
@@ -226,7 +232,7 @@ def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
             document.add_page_break()
         else:
             return ToolResult(f"Unknown block type: {kind}", error=True)
-    return _save_checkpointed(ctx, target, document.save)
+    return await _save_checkpointed(ctx, target, document.save)
 
 
 @_tool(
@@ -253,7 +259,7 @@ def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     },
     confirm=True,
 )
-def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     target = _target(str(arguments.get("path", "")), ctx, ".xlsx")
     openpyxl = _library("openpyxl")
     sheets = arguments.get("sheets")
@@ -268,7 +274,7 @@ def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResu
         worksheet = book.create_sheet(title=name)
         for row in sheet["rows"]:
             worksheet.append(list(row) if isinstance(row, list) else [row])
-    return _save_checkpointed(ctx, target, book.save)
+    return await _save_checkpointed(ctx, target, book.save)
 
 
 @_tool(
@@ -296,7 +302,7 @@ def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResu
     },
     confirm=True,
 )
-def _create_presentation(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def _create_presentation(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     target = _target(str(arguments.get("path", "")), ctx, ".pptx")
     pptx = _library("pptx")
     slides = arguments.get("slides")
@@ -317,7 +323,7 @@ def _create_presentation(arguments: dict[str, Any], ctx: ToolContext) -> ToolRes
                 frame.add_paragraph().text = line
         if slide.get("notes"):
             made.notes_slide.notes_text_frame.text = str(slide["notes"])
-    return _save_checkpointed(ctx, target, deck.save)
+    return await _save_checkpointed(ctx, target, deck.save)
 
 
 # ---------------------------------------------------------------------------

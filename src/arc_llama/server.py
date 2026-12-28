@@ -468,6 +468,7 @@ def create_app(
             app.state.chat_store = ChatStore(Path(".arc_llama_chats"))
             app.state.checkpoint_store = CheckpointStore(Path(".arc_llama_checkpoints"))
             app.state.semantic_index = SemanticIndex(Path(".arc_llama_semantic_index"))
+        app.state.checkpoint_store.cleanup()
         app.state.work = None
         if state_dir and (state_dir / "work" / "work.sqlite3").exists():
             await ensure_work(app)
