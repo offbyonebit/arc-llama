@@ -47,6 +47,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   Probe crashes, timeouts, or unrecognized output do not block setup.
 - `arc-llama serve`, and the service that runs it, now start on a PC that only has B-Line models.
   They used to stop with "llama-server binary not found".
+- When multiple Intel Arc GPUs are detected during initial setup, Arc Llama now enables the
+  Battlemage or Alchemist card with the most VRAM (ties go to the first slot). Existing configs
+  are unchanged.
 
 ## [1.3.2] - 2026-12-28
 
