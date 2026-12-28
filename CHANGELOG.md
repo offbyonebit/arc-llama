@@ -13,6 +13,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   Saved agent chats hold the file contents the agent read.
 - A web page open on that computer can no longer reach saved chats by pointing its own name at
   127.0.0.1 (DNS rebinding) or with a cross-site request.
+- PDF and Office uploads are only taken in after the admin token is checked, and files over 50 MB
+  are refused before they are read. Before, a device that could reach Arc Llama could fill the disk
+  with uploads without logging in.
 
 ### Changed
 - Chat on a phone or another device keeps its history in that browser. It no longer lists the chats

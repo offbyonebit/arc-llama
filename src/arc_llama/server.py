@@ -42,7 +42,7 @@ from typing import Any
 
 import anyio
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -78,7 +78,7 @@ from arc_llama.agent.profiles import PROFILE_ID, ProfileStore
 from arc_llama.agent.questions import clean_answers
 from arc_llama.agent.repo_map import SemanticIndex
 from arc_llama.agent.sessions import SESSION_ID, SessionStore
-from arc_llama.api.attachments import register_attachment_routes
+from arc_llama.api.attachments import MAX_UPLOAD_BYTES, register_attachment_routes, uploaded_file
 from arc_llama.api.context_budget import register_context_budget_route
 from arc_llama.api.integration import register_integration_route
 from arc_llama.api.library import register_library_routes
@@ -2289,7 +2289,6 @@ def create_app(
     @app.post("/admin/parse-pdf")
     async def admin_parse_pdf(
         request: Request,
-        file: UploadFile,
         _auth: None = Depends(_require_admin),
     ) -> dict:
         """Extract text from an uploaded PDF using pypdf.
@@ -2306,23 +2305,18 @@ def create_app(
                 detail="PDF parsing is not available; install pypdf: pip install pypdf",
             ) from e
 
-        if not file.filename or not file.filename.lower().endswith(".pdf"):
-            raise HTTPException(status_code=400, detail="Only PDF files are supported")
-
-        try:
-            content = await file.read()
-            if len(content) > 50 * 1024 * 1024:
+        async with uploaded_file(request) as file:
+            if not file.filename or not file.filename.lower().endswith(".pdf"):
+                raise HTTPException(status_code=400, detail="Only PDF files are supported")
+            content = await file.read(MAX_UPLOAD_BYTES + 1)
+            if len(content) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="PDF must be under 50 MB")
-            reader = PdfReader(io.BytesIO(content))
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=422, detail=f"Could not parse PDF: {e}") from e
-        finally:
-            await file.close()
-
-        return {"filename": file.filename, "text": text}
+            try:
+                reader = PdfReader(io.BytesIO(content))
+                text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            except Exception as e:
+                raise HTTPException(status_code=422, detail=f"Could not parse PDF: {e}") from e
+            return {"filename": file.filename, "text": text}
 
     reload_tasks: set[asyncio.Task[None]] = set()
 
