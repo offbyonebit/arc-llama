@@ -390,7 +390,8 @@ def run_agent_tui(
 
         chat_store = ChatStore(state_dir / "chats" if state_dir else Path(".arc_llama_chats"))
         checkpoint_store = CheckpointStore(
-            state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints")
+            state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints"),
+            state_dir=state_dir,
         )
 
         load_skills(cfg.paths.skills_dir)

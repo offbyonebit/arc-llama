@@ -31,6 +31,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   and the serve banner no longer guesses `bmg-g21` for unknown Battlemage GPUs.
 - On Windows with Vulkan, Arc Llama now defaults `GGML_VK_KEEPALIVE=30` (unless already set) to
   help prevent the Intel driver from evicting idle models off the GPU when no display is attached.
+- `restore_checkpoint` now restores file by file instead of deleting top-level folders, keeping
+  nested skipped folders (`build`, `node_modules`, `.git`), files listed in the manifest but not
+  copied, and Arc Llama's own state folder intact, and reports which folders were left untouched.
 
 ## [1.3.2] - 2026-12-28
 
