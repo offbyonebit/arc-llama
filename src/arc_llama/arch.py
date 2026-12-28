@@ -210,8 +210,9 @@ VRAM_BY_DEVICE_ID: dict[int, int] = {
 # ocloc -device strings for AOT (ahead-of-time) SYCL compilation, keyed by PCI
 # device ID. Building llama-server with -DGGML_SYCL_DEVICE_ARCH=<string> bakes
 # device code for your GPU generation and eliminates the ~20s SYCL JIT
-# recompile paid on every cold start — doubly important on Battlemage, where
-# the JIT cache is disabled (SYCL_CACHE_PERSISTENT=0) to dodge a SIGSEGV.
+# compile paid on uncached cold starts — especially helpful on Battlemage,
+# where SYCL's own cache is disabled (SYCL_CACHE_PERSISTENT=0) to dodge a
+# SIGSEGV (Intel compute-runtime's neo_compiler_cache remains enabled).
 # Source: Intel oneAPI ocloc device naming.
 AOT_ARCH_BY_DEVICE_ID: dict[int, str] = {
     # Alchemist ACM-G10 (A770 / A750 / A580)
