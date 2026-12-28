@@ -961,6 +961,28 @@ def _verify_hf_download(path: Path, sibling: Any) -> None:
         raise ValueError(f"Downloaded file checksum mismatch: {path.name}")
 
 
+def download_error(repo: str, exc: Exception) -> str:
+    """One line a person can act on for a failed Hugging Face download."""
+    if type(exc) in (RuntimeError, FileNotFoundError, ValueError):
+        return str(exc)
+    from huggingface_hub.utils import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
+
+    log.debug("download of %s failed", repo, exc_info=exc)
+    if isinstance(exc, GatedRepoError):
+        return (
+            f"{repo} asks you to accept its terms first. Do that on https://huggingface.co/{repo}, "
+            "then pass a token from your account with --hf-token."
+        )
+    if isinstance(exc, RepositoryNotFoundError):
+        return (
+            f"No model repo '{repo}' on Hugging Face. Check the spelling. "
+            "A private repo needs --hf-token."
+        )
+    if isinstance(exc, HfHubHTTPError):
+        return f"Hugging Face returned an error for {repo}: {' '.join(str(exc).split())}"
+    return f"Could not download {repo} from Hugging Face: {str(exc) or type(exc).__name__}"
+
+
 def download_from_hf(
     spec: HFModelSpec,
     *,

@@ -30,7 +30,7 @@ from arc_llama.gguf_meta import (
     trained_context_length,
 )
 from arc_llama.launcher import default_stop_grace
-from arc_llama.models import parse_hf_spec, scan_models
+from arc_llama.models import download_error, parse_hf_spec, scan_models
 from arc_llama.recipes import KV_PER_TOKEN_F16_BYTES, KVCacheType, estimate_kv_bytes, suggest_ctx
 from arc_llama.router import estimate_model_vram_quick_mb
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
@@ -542,7 +542,15 @@ def register_model_commands(
 
         # Resolve source → file path. Local file wins if it exists; otherwise try HF.
         local_candidate = Path(source).expanduser()
-        treat_as_hf = from_hf or (not local_candidate.exists() and "/" in source)
+        # "Downloads/typo.gguf" is a wrong path, not a repo; "org/repo:file.gguf" is a repo.
+        looks_local = (
+            source.lower().endswith(".gguf")
+            and ":" not in source
+            and not source.lower().startswith(("hf.co/", "huggingface.co/"))
+        )
+        treat_as_hf = from_hf or (
+            not local_candidate.exists() and "/" in source and not looks_local
+        )
         if treat_as_hf:
             try:
                 spec = parse_hf_spec(source)
@@ -553,14 +561,15 @@ def register_model_commands(
             console.print(f"[bold]Downloading[/bold] {spec.repo} → {target_dir}")
             try:
                 path = download_from_hf(spec, target_dir=target_dir, token=hf_token)
-            except (RuntimeError, FileNotFoundError, ValueError) as e:
-                console.print(f"[red]{e}[/red]")
+            except Exception as e:
+                console.print(f"[red]{download_error(spec.repo, e)}[/red]")
                 sys.exit(1)
             derived_name = name or _slugify_for_name(target_dir.name, path.name)
         else:
             path = local_candidate.resolve()
             if not path.exists():
                 console.print(f"[red]File not found: {path}[/red]")
+                console.print("If that's a Hugging Face repo, add --from-hf.")
                 sys.exit(1)
             derived_name = name or _slugify_for_name(path.parent.name, path.name)
 

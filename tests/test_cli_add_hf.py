@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from click.testing import CliRunner
+from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
 
 from arc_llama.cli import cli
 from arc_llama.config import Config, GPUConfig, PathsConfig
@@ -345,3 +346,51 @@ def test_cli_add_from_hf_with_token(monkeypatch, tmp_path, cli_runner):
 
     assert result.exit_code == 0, result.output
     assert captured.get("token") == "hf_secret_123"
+
+
+def _hub_error(kind):
+    # Built without __init__: its arguments differ between huggingface_hub versions.
+    return kind.__new__(kind, "404 Client Error")
+
+
+@pytest.mark.parametrize("command", ["add", "run"])
+@pytest.mark.parametrize(
+    ("make_error", "expected"),
+    [
+        (lambda: _hub_error(RepositoryNotFoundError), "No model repo 'org/typo'"),
+        (lambda: _hub_error(GatedRepoError), "accept its terms"),
+        (lambda: ConnectionError("no route to host"), "Could not download org/typo"),
+    ],
+)
+def test_failed_hub_download_is_one_clear_line(
+    monkeypatch, tmp_path, cli_runner, command, make_error, expected
+):
+    cfg = _make_test_config(tmp_path)
+    monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
+    monkeypatch.setattr("arc_llama.cli._ensure_run_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "arc_llama.cli.download_from_hf", MagicMock(side_effect=make_error())
+    )
+
+    result = cli_runner.invoke(
+        cli, ["-c", str(tmp_path / "c.toml"), command, "org/typo:Q4_K_M"]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # not a traceback
+    assert expected in " ".join(result.output.split())
+
+
+def test_add_with_a_mistyped_path_does_not_ask_hugging_face(monkeypatch, tmp_path, cli_runner):
+    cfg = _make_test_config(tmp_path)
+    monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
+    download = MagicMock()
+    monkeypatch.setattr("arc_llama.cli.download_from_hf", download)
+
+    result = cli_runner.invoke(
+        cli, ["-c", str(tmp_path / "c.toml"), "add", "Downloads/nope.gguf"]
+    )
+
+    assert result.exit_code == 1
+    assert "File not found" in result.output
+    download.assert_not_called()

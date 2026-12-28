@@ -64,6 +64,7 @@ from arc_llama.config import (
 from arc_llama.detect import DetectedGPU, detect_gpus
 from arc_llama.models import (
     add_local_model,
+    download_error,
     download_from_hf,
     parse_hf_spec,
 )
@@ -758,6 +759,12 @@ def _validate_run_source(cfg: Config, source: str | None) -> None:
             "Check the path and quote it if it contains spaces. "
             "For a download, use a Hugging Face spec such as org/repo:Q4_K_M."
         )
+    if "/" not in source and not path.exists():
+        raise click.ClickException(
+            f"Unknown model {source!r}. Pass a registered name, local GGUF path, "
+            "or Hugging Face `org/repo:Q4_K_M` spec. Already have it in Ollama or LM Studio? "
+            "Run `arc-llama import --from ollama` (or `--from lmstudio`) first."
+        )
 
 
 def _prepare_run_model(
@@ -811,8 +818,8 @@ def _prepare_run_model(
         console.print(f"[bold blue]3/4[/bold blue] Downloading {spec.repo} → {target_dir}")
         try:
             path = download_from_hf(spec, target_dir=target_dir, token=hf_token)
-        except (RuntimeError, FileNotFoundError, ValueError) as exc:
-            raise click.ClickException(str(exc)) from exc
+        except Exception as exc:
+            raise click.ClickException(download_error(spec.repo, exc)) from exc
         derived_name = name or _slugify_for_name(target_dir.name, path.name)
     else:
         raise click.ClickException(

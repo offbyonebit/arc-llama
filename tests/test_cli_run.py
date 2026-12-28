@@ -317,3 +317,16 @@ def test_hf_filename_spec_is_not_misclassified_as_local_file(tmp_path):
     from arc_llama.cli import _validate_run_source
 
     _validate_run_source(_config(tmp_path), "org/repo:model.gguf")
+
+
+def test_run_unknown_bare_name_stops_before_the_runtime_download(tmp_path, monkeypatch):
+    cfg = _config(tmp_path, models=0)
+    monkeypatch.setattr("arc_llama.cli.load_config", lambda _path: cfg)
+    install = MagicMock()
+    monkeypatch.setattr("arc_llama.cli._ensure_run_runtime", install)
+
+    result = CliRunner().invoke(cli, ["--config", str(tmp_path / "c.toml"), "run", "llama3.2"])
+
+    assert result.exit_code == 1
+    assert "import --from ollama" in " ".join(result.output.split())
+    install.assert_not_called()
