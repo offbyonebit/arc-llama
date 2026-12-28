@@ -14,6 +14,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - A model you add gets a context that passes Arc Llama's own memory check, counting its vision file,
   a draft model and the SYCL buffer. If the vision file leaves no room on the card, it stays in
   normal RAM (images are slower). A refused load now names the largest context that would fit.
+- Changing one model setting in the web panel now keeps `parallel`, `idle_unload_minutes`, and any
+  other untouched settings instead of resetting them to defaults. Clicking Apply with no changes
+  now says "Nothing to change." without sending a request.
 
 ## [1.3.1] - 2026-12-22
 

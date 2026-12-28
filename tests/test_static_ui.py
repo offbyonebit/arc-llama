@@ -1098,3 +1098,184 @@ def test_ambient_dates_and_once_per_browser():
         html = (STATIC / page).read_text(encoding="utf-8")
         assert '<script src="/ambient.js?v=ambient-1"></script>' in html
         assert html.index("/turkey.js") < html.index("/ambient.js")  # it checks the November week first
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_settings_panel_preserves_untouched_fields_and_skips_noop():
+    """fetchStatus copies parallel/idle and Apply sends only touched fields."""
+    chat_js = json.dumps(str(STATIC / "chat.js"))
+    program = f"""
+      const fs = require("fs");
+      const vm = require("vm");
+      function runScenario(statusBody, interact) {{
+        const elements = new Map();
+        const listeners = new Map();
+        const calls = [];
+        const fieldIds = ["#s-ctx","#s-ctk","#s-ctv","#s-par","#s-rbudget","#s-kvc","#s-idle","#s-llama-server","#s-runtime-env"];
+        function el(sel) {{
+          if (!elements.has(sel)) {{
+            const obj = {{
+              id: sel.startsWith("#") ? sel.slice(1) : sel,
+              value: "",
+              placeholder: "",
+              textContent: "",
+              hidden: false,
+              disabled: false,
+              style: {{}},
+              dataset: {{}},
+              _html: "",
+              classList: {{
+                _s: new Set(),
+                add(k) {{ this._s.add(k); }},
+                remove(k) {{ this._s.delete(k); }},
+                contains(k) {{ return this._s.has(k); }},
+                toggle(k, force) {{
+                  const on = force === undefined ? !this._s.has(k) : !!force;
+                  if (on) this._s.add(k); else this._s.delete(k);
+                  return on;
+                }},
+              }},
+              contains() {{ return false; }},
+              addEventListener(kind, fn) {{
+                const m = listeners.get(sel) || {{}};
+                (m[kind] = m[kind] || []).push(fn);
+                listeners.set(sel, m);
+              }},
+              dispatch(kind) {{
+                for (const fn of (listeners.get(sel)?.[kind] || [])) fn({{ target: obj }});
+              }},
+              async click() {{
+                for (const fn of (listeners.get(sel)?.click || [])) await fn({{ target: obj }});
+              }},
+              querySelectorAll() {{ return fieldIds.map(id => el(id)); }},
+              querySelector(s) {{ return el(s); }},
+              setAttribute() {{}},
+              getAttribute() {{ return null; }},
+              removeAttribute() {{}},
+              appendChild(n) {{ return n; }},
+              replaceChildren() {{}},
+            }};
+            Object.defineProperty(obj, "innerHTML", {{
+              get() {{ return this._html; }},
+              set(v) {{
+                this._html = String(v);
+                for (const match of this._html.matchAll(/id="(s-[^"]+)"[^>]*value="([^"]*)"/g)) {{
+                  el("#" + match[1]).value = match[2];
+                }}
+                for (const fid of ["#s-apply", "#s-reload-now"]) {{
+                  const m = listeners.get(fid);
+                  if (m) m.click = [];
+                }}
+                for (const fid of fieldIds) {{
+                  const m = listeners.get(fid);
+                  if (m) {{ m.input = []; m.change = []; }}
+                }}
+              }},
+            }});
+            elements.set(sel, obj);
+          }}
+          return elements.get(sel);
+        }}
+        const sandbox = {{
+          console,
+          JSON,
+          Object,
+          Number,
+          String,
+          Array,
+          Map,
+          Set,
+          Date,
+          Math,
+          Error,
+          Promise,
+          AbortController,
+          TextEncoder,
+          encodeURIComponent,
+          parseInt,
+          setTimeout: () => 1,
+          clearTimeout: () => {{}},
+          location: {{ search: "" }},
+          performance: {{ now: () => 0 }},
+          sessionStorage: {{ _s: {{}}, getItem(k) {{ return this._s[k] ?? null; }}, setItem(k, v) {{ this._s[k] = String(v); }} }},
+          dispatchEvent: () => {{}},
+          Event: class Event {{ constructor(t) {{ this.type = t; }} }},
+          document: {{
+            hidden: false,
+            activeElement: null,
+            documentElement: el("#documentElement"),
+            querySelector: (s) => el(s),
+            querySelectorAll: () => [],
+            createElement: (tag) => el("#created-" + tag + "-" + elements.size),
+            addEventListener: () => {{}},
+          }},
+          fetch: async (url, init) => {{
+            calls.push({{ url, method: init?.method || "GET", body: init?.body ? JSON.parse(init.body) : null }});
+            if (url === "/admin/status") return {{ ok: true, status: 200, json: async () => statusBody }};
+            if (url === "/admin/library/jobs") return {{ ok: true, status: 200, json: async () => ({{ jobs: [] }}) }};
+            return {{ ok: true, status: 200, json: async () => ({{ reloading: false }}) }};
+          }},
+        }};
+        sandbox.localStorage = sandbox.sessionStorage;
+        sandbox.window = sandbox;
+        sandbox.globalThis = sandbox;
+        const ctx = vm.createContext(sandbox);
+        for (const extra of ["rendering.js", "attachments.js", "history.js", "compaction.js", "work.js", "settings.js"]) {{
+          const p = {json.dumps(str(STATIC / "chat"))} + "/" + extra;
+          vm.runInContext(fs.readFileSync(p, "utf8"), ctx, {{ filename: extra }});
+        }}
+        const src = fs.readFileSync({chat_js}, "utf8");
+        vm.runInContext(src.slice(0, src.indexOf("(async function init()")), ctx, {{ filename: "chat.js" }});
+        return interact({{ ctx, el, calls, run: (code) => vm.runInContext(code, ctx) }});
+      }}
+      (async () => {{
+        const statusBody = {{
+          models: [{{
+            name: "qwen",
+            loaded: false,
+            state: "idle",
+            ctx: 32768,
+            parallel: 4,
+            idle_unload_minutes: 30,
+            kv_class: "default",
+            gpu_pci_slot: "0000:03:00.0",
+          }}],
+          gpus: [],
+        }};
+        const first = await runScenario(statusBody, async ({{ el, calls, run }}) => {{
+          run('models = [{{ id: "qwen" }}]; selectedModel = "qwen";');
+          await run("fetchStatus()");
+          run("renderSettingsPanel()");
+          const initialPar = el("#s-par").value;
+          const initialIdle = el("#s-idle").value;
+          calls.length = 0;
+          await el("#s-apply").click();
+          const noopCalls = calls.length;
+          const noopFeedback = el("#s-feedback").textContent;
+          el("#s-ctx").value = "16384";
+          el("#s-ctx").dispatch("input");
+          await el("#s-apply").click();
+          const editCall = calls.find(c => c.url === "/admin/models/qwen/edit");
+          const modelAfterEdit = run("({{ parallel: models[0].parallel, idle_unload_minutes: models[0].idle_unload_minutes }})");
+          return {{ initialPar, initialIdle, noopCalls, noopFeedback, editBody: editCall?.body || null, modelAfterEdit }};
+        }});
+        const reloaded = await runScenario(statusBody, async ({{ el, run }}) => {{
+          run('models = [{{ id: "qwen" }}]; selectedModel = "qwen";');
+          await run("fetchStatus()");
+          run("renderSettingsPanel()");
+          return {{ reloadedPar: el("#s-par").value, reloadedIdle: el("#s-idle").value }};
+        }});
+        console.log(JSON.stringify({{ ...first, ...reloaded }}));
+      }})().catch(err => {{ console.error(err); process.exit(1); }});
+    """
+    completed = subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True)
+    out = json.loads(completed.stdout)
+    assert out["initialPar"] == "4"
+    assert out["initialIdle"] == "30"
+    assert out["noopCalls"] == 0
+    assert out["noopFeedback"] == "Nothing to change."
+    assert out["editBody"] == {"reload": True, "ctx": 16384}
+    assert out["modelAfterEdit"] == {"parallel": 4, "idle_unload_minutes": 30}
+    assert out["reloadedPar"] == "4"
+    assert out["reloadedIdle"] == "30"
+

@@ -1958,6 +1958,7 @@ def create_app(
                     "ctx": r.get("ctx"),
                     "cache_type_k": r.get("cache_type_k"),
                     "cache_type_v": r.get("cache_type_v"),
+                    "parallel": r.get("parallel"),
                     "reasoning_budget": r.get("reasoning_budget"),
                     "flash_attn": r.get("flash_attn"),
                     "ubatch_size": r.get("ubatch_size"),

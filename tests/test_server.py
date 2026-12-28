@@ -2162,3 +2162,36 @@ def test_model_edit_preview_validates_estimates_without_mutation(monkeypatch, tm
     assert seen[-1][1] == "moe_a3b"
     assert cfg.models[0] == before
     assert cfg.model_saved_settings == {}
+
+
+def test_admin_status_and_ctx_only_edit_preserve_untouched_settings(monkeypatch, tmp_path):
+    from arc_llama.config import load_config
+
+    monkeypatch.setattr(FakeRouterWithRebuild, "all_models", lambda self: self.cfg.models)
+    app, cfg = _edit_app(monkeypatch, tmp_path)
+    cfg.models[0].recipe = {"ctx": 32768, "parallel": 4}
+    cfg.models[0].idle_unload_minutes = 30
+    cfg_path = tmp_path / "config" / "arc-llama" / "config.toml"
+    cfg.save(cfg_path)
+    app.state.config_path = cfg_path
+
+    with TestClient(app) as client:
+        status = client.get("/admin/status")
+        assert status.status_code == 200
+        m = status.json()["models"][0]
+        assert m["parallel"] == 4
+        assert m["idle_unload_minutes"] == 30
+        assert m["cache_type_k"] is None
+        assert m["cache_type_v"] is None
+
+        edited = client.post("/admin/models/qwen/edit", json={"ctx": 16384, "reload": True})
+        assert edited.status_code == 200
+
+    reloaded = load_config(cfg_path)
+    saved = reloaded.models[0]
+    assert saved.recipe["ctx"] == 16384
+    assert saved.recipe["parallel"] == 4
+    assert saved.idle_unload_minutes == 30
+    assert "cache_type_k" not in saved.recipe
+    assert "cache_type_v" not in saved.recipe
+
