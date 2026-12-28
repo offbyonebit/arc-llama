@@ -20,7 +20,7 @@ from arc_llama import __version__
 from arc_llama.arch import Arch, Backend, aot_arch_for, hardware_support
 from arc_llama.binary import detect_backends, detect_llama_server_backend
 from arc_llama.config import Config
-from arc_llama.detect import lspci_intel_gpus
+from arc_llama.detect import NO_GPU_MESSAGE, lspci_intel_gpus
 from arc_llama.platform_checks import (
     DoctorReport,
     format_bytes,
@@ -265,15 +265,23 @@ def register_diagnostic_commands(
                     )
             report.add("gpus", True, f"{len(gpus)} Intel GPU(s)")
         else:
-            console.print("\n  [red]no Intel GPUs detected via sysfs[/red]")
-            report.add("gpus", False, "no Intel GPUs via sysfs", severity="fail")
             raw = lspci_intel_gpus()
+            if raw:
+                message = "An Intel graphics device is there, but it couldn't be read."
+                gpu_hint = "Check that its kernel driver is loaded, or report it with arc-llama report."
+            else:
+                message = NO_GPU_MESSAGE
+                gpu_hint = "If this PC has an Arc card, check that it is seated and enabled in the BIOS."
+            console.print(f"\n  [red]{message}[/red]")
+            report.add("gpus", False, "no usable Intel graphics card found", severity="fail", hint=gpu_hint)
             if raw:
                 console.print("\n  raw lspci output for Intel display devices:")
                 for line in raw.splitlines():
                     console.print(f"    {line}")
-            else:
+            elif shutil.which("lspci"):
                 console.print("    lspci shows no Intel display devices either.")
+            elif sys.platform != "win32":
+                console.print("    lspci isn't installed, so there's no second check (package: pciutils).")
 
         # External tools
         console.print("\n  external tools:")

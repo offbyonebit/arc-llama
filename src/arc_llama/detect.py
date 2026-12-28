@@ -39,6 +39,13 @@ PCI_CLASS_VGA = 0x030000  # 0x03_00_00 — VGA-compatible controller
 PCI_CLASS_DISPLAY = 0x038000  # 0x03_80_00 — other display controller
 
 _IS_WINDOWS = sys.platform == "win32"
+
+#: Said wherever detection comes back empty, so a visitor without an Arc card
+#: learns that first instead of being sent to install Intel drivers.
+NO_GPU_MESSAGE = (
+    "No Intel graphics card found. Arc Llama needs an Intel Arc card; "
+    "it doesn't use NVIDIA or AMD cards."
+)
 # Mirrors of winreg type constants; defined here so VRAM decoding can run
 # without importing winreg on non-Windows paths.
 _REG_QWORD = 11

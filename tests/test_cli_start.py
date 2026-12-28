@@ -127,11 +127,12 @@ def test_start_scan_save_keeps_saved_lan_host_and_port(tmp_path, monkeypatch):
     assert [m.name for m in saved.models] == ["new"]
 
 
-def _serve_output(tmp_path, monkeypatch, args, *, models=False, write_config=True):
+def _serve_output(tmp_path, monkeypatch, args, *, models=False, write_config=True, gpus=True):
     cfg = Config()
     cfg.paths.models_dir = str(tmp_path / "models")
     cfg.paths.state_dir = str(tmp_path / "state")
-    cfg.gpus = [GPUConfig("gpu", 0, "battlemage", vram_mb=24576, name="Arc Pro B60")]
+    if gpus:
+        cfg.gpus = [GPUConfig("gpu", 0, "battlemage", vram_mb=24576, name="Arc Pro B60")]
     if models:
         cfg.models = [ModelConfig("mine", "/synthetic/model.gguf", 1, "gpu")]
     path = tmp_path / "config.toml"
@@ -200,3 +201,9 @@ def test_plain_serve_on_an_empty_home_detects_and_saves_the_gpu(tmp_path, monkey
     # A configured GPU is never re-detected.
     CliRunner().invoke(cli, ["--config", str(path), "serve"])
     assert probe.call_args_list.count(call()) == 1
+
+
+def test_start_without_an_intel_card_says_so_instead_of_offering_a_download(tmp_path, monkeypatch):
+    out = " ".join(_serve_output(tmp_path, monkeypatch, ["start", "--no-open"], gpus=False).split())
+    assert "No Intel graphics card found" in out and "NVIDIA" in out
+    assert "Download and start" not in out

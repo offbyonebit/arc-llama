@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -153,3 +154,31 @@ def test_eight_character_env_secret_and_short_admin_tokens_still_redact(environm
     report = DoctorReport()
     report.add("tokens", True, "abcdefgh adm fil")
     assert _doctor_json(report, [], environment.cfg)["checks"][0]["message"] == "[REDACTED] [REDACTED] [REDACTED]"
+
+
+def test_doctor_does_not_deny_a_card_that_lspci_sees(tmp_path, monkeypatch):
+    import arc_llama.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "detect_gpus", lambda **_: [])
+    monkeypatch.setattr("arc_llama.cli_diagnostics.lspci_intel_gpus", lambda: "03:00.0 VGA Intel Arc")
+    result = CliRunner().invoke(cli_mod.cli, ["-c", str(tmp_path / "c.toml"), "doctor"])
+    assert "03:00.0 VGA Intel Arc" in result.output
+    assert "No Intel graphics card found" not in result.output
+    assert "BIOS" not in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="lspci is Linux only")
+@pytest.mark.parametrize("installed", [True, False])
+def test_doctor_only_quotes_lspci_when_it_is_installed(tmp_path, monkeypatch, installed):
+    import arc_llama.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "detect_gpus", lambda **_: [])
+    monkeypatch.setattr("arc_llama.cli_diagnostics.lspci_intel_gpus", lambda: "")
+    monkeypatch.setattr(
+        "arc_llama.cli_diagnostics.shutil.which",
+        lambda tool: "/usr/bin/lspci" if installed and tool == "lspci" else None,
+    )
+    result = CliRunner().invoke(cli_mod.cli, ["-c", str(tmp_path / "c.toml"), "doctor"])
+    assert "No Intel graphics card found" in result.output
+    assert ("lspci shows no Intel display devices" in result.output) is installed
+    assert ("lspci isn't installed" in result.output) is not installed

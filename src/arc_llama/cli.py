@@ -61,7 +61,7 @@ from arc_llama.config import (
     init_config_from_detection,
     load_config,
 )
-from arc_llama.detect import DetectedGPU, detect_gpus
+from arc_llama.detect import NO_GPU_MESSAGE, DetectedGPU, detect_gpus
 from arc_llama.models import (
     add_local_model,
     download_from_hf,
@@ -389,12 +389,12 @@ def init(
     if not gpus:
         if _IS_WINDOWS:
             console.print(
-                "[yellow]No Intel GPUs detected. Check the Intel graphics driver "
+                f"[yellow]{NO_GPU_MESSAGE} If you have one, check the Intel graphics driver "
                 "and Windows Device Manager, then run `arc-llama doctor`.[/yellow]"
             )
         else:
-            console.print("[red]No Intel GPUs detected.[/red]")
-            console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
+            console.print(f"[red]{NO_GPU_MESSAGE}[/red]")
+            console.print("If you have one, run [bold]arc-llama doctor[/bold] for a diagnosis.")
         sys.exit(2)
     kept_runtime = _configured_runtime(previous) if previous is not None else None
     server_path = _resolve_llama_server(
@@ -589,7 +589,7 @@ def _bootstrap_run_config(config_path: Path) -> Config:
     detected = detect_gpus()
     if not detected:
         raise click.ClickException(
-            "No Intel Arc GPU was detected. Run `arc-llama doctor` for driver, "
+            f"{NO_GPU_MESSAGE} If you have one, run `arc-llama doctor` for driver, "
             "permissions, and ReBAR guidance."
         )
     detected_cfg = init_config_from_detection(detected, llama_server_path=None)
@@ -1230,7 +1230,10 @@ def serve(
     if not guided or cfg.models:
         _print_autotune_banner(cfg)
     if not cfg.models:
-        if guided:
+        if guided and not cfg.gpus:
+            console.print(f"[yellow]{NO_GPU_MESSAGE}[/yellow]")
+            console.print("If you have one, run [bold]arc-llama doctor[/bold] in another terminal.")
+        elif guided:
             # `start` already printed the address; the browser offers the
             # download, so CLI registration hints would contradict it.
             console.print(

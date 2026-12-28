@@ -22,6 +22,7 @@ from arc_llama.config import (
     _filter_fields,
     read_config_file,
 )
+from arc_llama.detect import NO_GPU_MESSAGE
 from arc_llama.gguf_meta import (
     estimate_weight_vram_bytes,
     gguf_total_bytes,
@@ -60,7 +61,7 @@ def register_model_commands(
         """List detected Intel GPUs."""
         gpus = detect_gpus()
         if not gpus:
-            console.print("[red]No Intel GPUs detected.[/red]")
+            console.print(f"[red]{NO_GPU_MESSAGE}[/red]")
             sys.exit(2)
         print_gpu_table(gpus)
 
