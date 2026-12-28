@@ -390,3 +390,70 @@ def test_serve_banner_battlemage_known_live_devices_emit_exact_aot_target(monkey
 def test_serve_banner_alchemist_without_live_pci_keeps_acm_g10_hint(monkeypatch):
     out = _capture_serve_banner(_sycl_cfg("alchemist"), [], monkeypatch)
     assert "-DGGML_SYCL_DEVICE_ARCH=acm-g10" in out
+
+
+def test_setup_and_run_stop_before_download_when_no_intel_gpu_listed(tmp_path, monkeypatch):
+    import subprocess
+
+    for subcommand in (["setup", "hf/some-model"], ["run", "hf/some-model", "--setup-only"]):
+        cfg = _config(tmp_path)
+        prepare = MagicMock(side_effect=AssertionError("model download should not start"))
+        monkeypatch.setattr("arc_llama.cli.load_config", lambda _path, _c=cfg: _c)
+        monkeypatch.setattr("arc_llama.cli.detect_backends", lambda _path: {Backend.VULKAN})
+        monkeypatch.setattr("arc_llama.cli._prepare_run_model", prepare)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a, 0, stdout="Available devices:\n  (none)\n", stderr=""
+            ),
+        )
+
+        result = CliRunner().invoke(
+            cli,
+            ["--config", str(tmp_path / "config.toml"), *subcommand],
+        )
+
+        assert result.exit_code != 0, result.output
+        assert "mesa-vulkan-drivers" in result.output
+        assert "/dev/dri/renderD*" in result.output
+        assert "No model weights were downloaded." in result.output
+        prepare.assert_not_called()
+
+
+def test_setup_proceeds_when_intel_gpu_listed_or_probe_crashes(tmp_path, monkeypatch):
+    import subprocess
+
+    for proc in (
+        subprocess.CompletedProcess(
+            ["llama-server", "--list-devices"],
+            0,
+            stdout=(
+                "Available devices:\n"
+                "  Vulkan0: Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (24480 MiB, 21994 MiB free)\n"
+            ),
+            stderr="",
+        ),
+        subprocess.CompletedProcess(
+            ["llama-server", "--list-devices"],
+            1,
+            stdout="Available devices:\n  (none)\n",
+            stderr="crash",
+        ),
+    ):
+        cfg = _config(tmp_path)
+        monkeypatch.setattr("arc_llama.cli.load_config", lambda _path, _c=cfg: _c)
+        monkeypatch.setattr("arc_llama.cli.detect_backends", lambda _path: {Backend.VULKAN})
+        monkeypatch.setattr(
+            "arc_llama.router.estimate_model_vram_quick_mb", lambda _model, **_kw: 12288
+        )
+        monkeypatch.setattr(subprocess, "run", lambda *a, _p=proc, **kw: _p)
+
+        result = CliRunner().invoke(
+            cli,
+            ["--config", str(tmp_path / "config.toml"), "setup", "model-0"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Arc inference is ready" in result.output
+

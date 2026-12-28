@@ -332,3 +332,46 @@ async def test_deadline_cancels_inflight_catalog_requests(monkeypatch):
     with pytest.raises(asyncio.TimeoutError):
         await discover(12288, timeout=0.02)
     assert cancelled.is_set()
+
+
+async def test_check_runtime_verifies_intel_gpu_without_blocking_on_probe_errors(hub, monkeypatch):
+    import subprocess
+
+    selected = await candidate(hub[0][0], 12288)
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.runtime_identity",
+        lambda command: ("binary", "fingerprint"),
+    )
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.probe_architecture",
+        AsyncMock(return_value="recognized"),
+    )
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a, 0, stdout="Available devices:\n  (none)\n", stderr=""
+        ),
+    )
+    with pytest.raises(ValueError, match="No model weights were downloaded"):
+        await check_runtime(selected, "binary")
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a,
+            0,
+            stdout="Available devices:\n  Vulkan0: Intel(R) Arc(tm) B580 Graphics (12216 MiB, 12000 MiB free)\n",
+            stderr="",
+        ),
+    )
+    await check_runtime(selected, "binary")
+
+    def raise_timeout(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd="binary", timeout=1)
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    await check_runtime(selected, "binary")
+
