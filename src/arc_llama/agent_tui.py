@@ -35,6 +35,7 @@ from arc_llama.agent.interactive import InteractiveAgent
 from arc_llama.agent.mcp_client import MCPClientManager
 from arc_llama.chat_store import ChatMessage, ChatStore
 from arc_llama.config import Config
+from arc_llama.network_info import own_url
 from arc_llama.skills import load_skills
 
 
@@ -362,7 +363,7 @@ def run_agent_tui(
 
         nonlocal base_url, model
         if base_url is None:
-            base_url = f"http://{cfg.server.host}:{cfg.server.port}"
+            base_url = own_url(cfg.server)
 
         try:
             health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)

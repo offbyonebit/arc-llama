@@ -101,3 +101,10 @@ def network_payload(server: ServerConfig, addresses: list[tuple[str, str]]) -> d
         if urls else "No address was found for this bind interface. Check its local adapter configuration."
         if enabled else "Run arc-llama serve --lan to enable phone access."
     )}
+
+
+def own_url(server: ServerConfig) -> str:
+    """Where a program on this computer reaches the server. 0.0.0.0 only works as an address on Linux."""
+    host = server.host.strip("[]")
+    host = {"0.0.0.0": "127.0.0.1", "": "127.0.0.1", "localhost": "127.0.0.1", "::": "::1"}.get(host, host)
+    return f"http://[{host}]:{server.port}" if ":" in host else f"http://{host}:{server.port}"

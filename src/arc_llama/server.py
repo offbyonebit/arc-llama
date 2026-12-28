@@ -107,6 +107,7 @@ from arc_llama.model_library import (
     repo_options,
     search_repos,
 )
+from arc_llama.network_info import own_url
 from arc_llama.perf_history import METRICS as PERF_METRICS
 from arc_llama.perf_history import PerfHistory
 from arc_llama.plugin_api import PLUGIN_API_VERSION, _event_bus
@@ -1101,7 +1102,7 @@ def create_app(
 
         pending_questions = request.app.state.pending_questions
 
-        base_url = f"http://{cfg.server.host}:{cfg.server.port}"
+        base_url = own_url(cfg.server)
         chat_store: ChatStore = request.app.state.chat_store
         checkpoint_store: CheckpointStore = request.app.state.checkpoint_store
         semantic_index: SemanticIndex = request.app.state.semantic_index

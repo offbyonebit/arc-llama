@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from arc_llama.network_info import own_url
+
 if TYPE_CHECKING:
     from arc_llama.config import Config, GPUConfig, ModelConfig
     from arc_llama.router import Router
@@ -567,7 +569,7 @@ class Autotuner:
             if self.cfg.server.admin_token:
                 headers["Authorization"] = f"Bearer {self.cfg.server.admin_token}"
             async with httpx.AsyncClient(
-                base_url=f"http://{self.cfg.server.host}:{self.cfg.server.port}",
+                base_url=own_url(self.cfg.server),
                 timeout=600.0,
                 headers=headers,
             ) as client:
@@ -585,7 +587,7 @@ class Autotuner:
         error: str | None = None
         try:
             report = await _tune_model(
-                f"http://{self.cfg.server.host}:{self.cfg.server.port}",
+                own_url(self.cfg.server),
                 model.name,
                 target=workload.tune_target(self.cfg),
                 prompt_tokens=self.cfg.tune.prompt_tokens,

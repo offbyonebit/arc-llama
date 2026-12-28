@@ -13,6 +13,7 @@ import httpx
 from rich.console import Console
 
 from arc_llama.config import Config, load_config
+from arc_llama.network_info import own_url
 
 
 def register_agent_commands(cli: click.Group, *, console: Console) -> None:
@@ -133,7 +134,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
 
         cfg = load_config(ctx.obj["config_path"])
         if base_url is None:
-            base_url = f"http://{cfg.server.host}:{cfg.server.port}"
+            base_url = own_url(cfg.server)
 
         try:
             health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)
@@ -254,7 +255,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
 
         cfg = load_config(ctx.obj["config_path"])
         if base_url is None:
-            base_url = f"http://{cfg.server.host}:{cfg.server.port}"
+            base_url = own_url(cfg.server)
 
         try:
             health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)

@@ -19,6 +19,7 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - An upstream that is switched off no longer adds 5 seconds to every message. Only the first try after
   start is waited for. A model that is new on an upstream is found right away.
 - Two upstreams without a name keep their own addresses and models when the config is saved.
+- In LAN mode on Windows, auto-tune, the built-in agent and `arc-llama agent` reach Arc Llama again.
 
 ## [1.3.1] - 2026-12-22
 
