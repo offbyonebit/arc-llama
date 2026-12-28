@@ -491,6 +491,29 @@ def register_model_commands(
         help="Treat SOURCE as a Hugging Face spec (`org/repo` or `org/repo:Q4_K_M`).",
     )
     @click.option("--hf-token", default=None, help="HF token for gated repos.")
+    @click.option(
+        "--engine",
+        type=click.Choice(["llama_cpp", "bline"]),
+        default="llama_cpp",
+        show_default=True,
+        help="Inference engine backend for this model.",
+    )
+    @click.option(
+        "--drafter",
+        default="",
+        help="For --engine bline: local DBlaze speculative drafter directory.",
+    )
+    @click.option(
+        "--preset",
+        default="",
+        help="For --engine bline: optional B-Line preset name.",
+    )
+    @click.option(
+        "--dry-run",
+        is_flag=True,
+        default=False,
+        help="For --engine bline: preview download/registration without writing files.",
+    )
     @click.pass_context
     def add(
         ctx: click.Context,
@@ -511,8 +534,12 @@ def register_model_commands(
         batch_size: int | None,
         from_hf: bool,
         hf_token: str | None,
+        engine: str,
+        drafter: str,
+        preset: str,
+        dry_run: bool,
     ) -> None:
-        """Register a model. SOURCE is either a local GGUF path or a HF spec."""
+        """Register a model. SOURCE is either a local GGUF path, a HF spec, or a B-Line catalog id."""
         cfg_path: Path = ctx.obj["config_path"]
         cfg = load_config(cfg_path)
         if not cfg.gpus:
@@ -528,6 +555,78 @@ def register_model_commands(
             gpu_pci_slot = enabled[0].pci_slot
 
         selected_gpu = cfg.find_gpu(gpu_pci_slot)
+        if engine == "bline":
+            from arc_llama.bline_runtime import (
+                CURATED_BLINE_MODELS,
+                BLineInstallError,
+                download_bline_model_pack,
+                register_bline_model,
+            )
+
+            if selected_gpu is None:
+                raise click.ClickException(f"GPU {gpu_pci_slot!r} not found in config.")
+            catalog_ids = {entry.id for entry in CURATED_BLINE_MODELS}
+            if source in catalog_ids:
+                try:
+                    dl = download_bline_model_pack(
+                        cfg, source, dry_run=dry_run, token=hf_token
+                    )
+                except BLineInstallError as exc:
+                    raise click.ClickException(str(exc)) from exc
+                model_name = name or dl.entry.id
+                chosen_preset = preset or dl.entry.preset
+                chosen_display = display_name or dl.entry.display_name
+                if dry_run:
+                    console.print(f"[yellow]Dry run[/yellow] B-Line model {model_name}:")
+                    console.print(f"  model:   {dl.model_dir}")
+                    console.print(f"  drafter: {dl.drafter_dir}")
+                    console.print(f"  preset:  {chosen_preset or '(none)'}")
+                    return
+                model = register_bline_model(
+                    cfg,
+                    name=model_name,
+                    model_dir=dl.model_dir,
+                    drafter_dir=dl.drafter_dir,
+                    gpu=selected_gpu,
+                    preset=chosen_preset,
+                    display_name=chosen_display,
+                    port=port,
+                )
+            else:
+                local_dir = Path(source).expanduser()
+                if not local_dir.exists():
+                    raise click.ClickException(
+                        f"B-Line source {source!r} is neither a local path nor a catalog id "
+                        f"({', '.join(sorted(catalog_ids))})."
+                    )
+                drafter_dir = Path(drafter).expanduser() if drafter else None
+                model_name = name or _slugify_for_name(local_dir.name, local_dir.name)
+                if dry_run:
+                    console.print(f"[yellow]Dry run[/yellow] B-Line model {model_name}:")
+                    console.print(f"  model:   {local_dir}")
+                    console.print(f"  drafter: {drafter_dir or '(none)'}")
+                    console.print(f"  preset:  {preset or '(none)'}")
+                    return
+                model = register_bline_model(
+                    cfg,
+                    name=model_name,
+                    model_dir=local_dir,
+                    drafter_dir=drafter_dir,
+                    gpu=selected_gpu,
+                    preset=preset,
+                    display_name=display_name or model_name,
+                    port=port,
+                )
+            from arc_llama.bline_runtime import BLINE_ATTRIBUTION
+
+            save_or_die(cfg, cfg_path)
+            console.print(
+                f"[green]Registered[/green] B-Line model [bold]{model.name}[/bold] "
+                f"(port {model.port}, preset {model.bline_preset or 'none'})"
+            )
+            console.print(f"  [dim]{BLINE_ATTRIBUTION}[/dim]")
+            return
+
         runtime_override = None
         if backend is not None and selected_gpu is not None and backend != selected_gpu.backend:
             candidates = [item for item in installed_runtimes(cfg) if item[1] == backend]

@@ -931,6 +931,34 @@ def create_app(
             loaded.append(entry)
         return {"models": loaded}
 
+    @app.get("/api/bline/catalog")
+    async def bline_catalog(request: Request):
+        from dataclasses import asdict
+
+        from arc_llama.bline_runtime import (
+            BLINE_ATTRIBUTION,
+            BLINE_AUTHOR,
+            BLINE_LICENSE,
+            BLINE_UPSTREAM_REPO,
+            CURATED_BLINE_MODELS,
+            check_bline_preflight,
+        )
+
+        cfg_obj = request.app.state.cfg
+        max_vram_mb = max((g.vram_mb or 0 for g in cfg_obj.gpus if g.enabled), default=0)
+        preflight = check_bline_preflight(cfg_obj)
+        return {
+            "author": BLINE_AUTHOR,
+            "upstream_repo": BLINE_UPSTREAM_REPO,
+            "license": BLINE_LICENSE,
+            "attribution": BLINE_ATTRIBUTION,
+            "preflight": asdict(preflight),
+            "models": [
+                {**asdict(entry), "fits": entry.min_vram_mb <= max_vram_mb}
+                for entry in CURATED_BLINE_MODELS
+            ],
+        }
+
     @app.post("/v1/agent")
     async def agent_endpoint(request: Request):
         """Run the local coding agent and stream tool-execution events.

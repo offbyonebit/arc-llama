@@ -930,3 +930,105 @@ def install_bline_runtime(
     )
 
 
+@dataclass(frozen=True)
+class BLineDownloadResult:
+    """Paths produced (or planned, on dry run) for a curated B-Line model pack."""
+
+    entry: BLineCatalogEntry
+    model_dir: Path
+    drafter_dir: Path
+    dry_run: bool = False
+
+
+def get_bline_catalog_entry(entry_id: str) -> BLineCatalogEntry:
+    """Look up a curated B-Line model entry by ID."""
+    for entry in CURATED_BLINE_MODELS:
+        if entry.id == entry_id:
+            return entry
+    available = ", ".join(e.id for e in CURATED_BLINE_MODELS)
+    raise BLineInstallError(f"Unknown B-Line catalog model {entry_id!r}. Available: {available}.")
+
+
+def download_bline_model_pack(
+    cfg: Config,
+    entry_id: str,
+    *,
+    dest_root: Path | None = None,
+    dry_run: bool = False,
+    token: str | None = None,
+    snapshot_download: Callable[..., str] | None = None,
+) -> BLineDownloadResult:
+    """Download a curated B-Line model pack and its matching DBlaze drafter from Hugging Face."""
+    entry = get_bline_catalog_entry(entry_id)
+    root = dest_root or (Path(cfg.paths.models_dir).expanduser() / "bline" / entry.id)
+    model_dir = root / entry.model_subdir if entry.model_subdir else root / "model"
+    same_repo = entry.drafter_repo == entry.model_repo
+    drafter_dir = model_dir if same_repo or not entry.drafter_repo else root / "drafter"
+    if dry_run:
+        return BLineDownloadResult(
+            entry=entry,
+            model_dir=model_dir,
+            drafter_dir=drafter_dir,
+            dry_run=True,
+        )
+
+    dl_fn = snapshot_download
+    if dl_fn is None:
+        try:
+            from huggingface_hub import snapshot_download as hf_snapshot_download
+        except ImportError as exc:
+            raise BLineInstallError(
+                "huggingface_hub is required to download B-Line model packs."
+            ) from exc
+        dl_fn = hf_snapshot_download
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        dl_fn(repo_id=entry.model_repo, local_dir=str(model_dir), token=token)
+        if entry.drafter_repo and not same_repo:
+            drafter_dir.mkdir(parents=True, exist_ok=True)
+            dl_fn(repo_id=entry.drafter_repo, local_dir=str(drafter_dir), token=token)
+    except Exception as exc:
+        raise BLineInstallError(f"Failed to download B-Line pack {entry.id!r}: {exc}") from exc
+
+    return BLineDownloadResult(
+        entry=entry,
+        model_dir=model_dir,
+        drafter_dir=drafter_dir,
+        dry_run=False,
+    )
+
+
+def register_bline_model(
+    cfg: Config,
+    *,
+    name: str,
+    model_dir: Path,
+    drafter_dir: Path | None,
+    gpu: GPUConfig,
+    preset: str = "",
+    display_name: str = "",
+    port: int | None = None,
+) -> ModelConfig:
+    """Create or replace a `ModelConfig(engine='bline', ...)` entry in ``cfg``."""
+    existing = next((m for m in cfg.models if m.name == name), None)
+    chosen_port = (
+        port
+        if port is not None
+        else (existing.port if existing is not None else max([18080, *(m.port for m in cfg.models)]) + 1)
+    )
+    model = ModelConfig(
+        name=name,
+        path=str(model_dir),
+        port=chosen_port,
+        gpu_pci_slot=gpu.pci_slot,
+        display_name=display_name or name,
+        engine="bline",
+        drafter_path=str(drafter_dir) if drafter_dir else "",
+        bline_preset=preset,
+    )
+    if existing is not None:
+        cfg.models[cfg.models.index(existing)] = model
+    else:
+        cfg.models.append(model)
+    return model
