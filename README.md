@@ -17,6 +17,14 @@ pip install arc-llama
 arc-llama start
 ```
 
+On Windows, install Python from [python.org](https://www.python.org/downloads/)
+first. Then run this in PowerShell:
+
+```powershell
+py -m pip install arc-llama
+py -m arc_llama start
+```
+
 That opens a browser page that walks you from "card detected" to your first
 answer. Prefer the terminal? `arc-llama run unsloth/Qwen3-8B-GGUF:Q4_K_M`
 does the same in one line. See [Quick start](#quick-start) for more.

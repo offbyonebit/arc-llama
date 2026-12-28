@@ -9,6 +9,17 @@ pip install arc-llama
 arc-llama start
 ```
 
+On Windows, install Python from [python.org](https://www.python.org/downloads/)
+first. Then run this in PowerShell:
+
+```powershell
+py -m pip install arc-llama
+py -m arc_llama start
+```
+
+If Windows doesn't find the `arc-llama` command, use `py -m arc_llama` in its
+place in every example here.
+
 Keep the terminal open while you use it. The browser shows your detected GPU,
 searches the current public Hugging Face catalog for a chat model with known
 GGUF file sizes and estimated memory fit,

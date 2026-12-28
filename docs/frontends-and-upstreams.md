@@ -55,6 +55,31 @@ setup docs. Replace the key placeholder using the localhost/LAN guidance in the
 panel; no actual key is included in a recipe. Custom frontend capabilities still
 depend on the chosen model.
 
+### Apps that run in Docker
+
+Inside a container, `127.0.0.1` is the container itself, so an app there can't
+reach Arc Llama at that address. Use this base URL instead:
+
+```text
+http://host.docker.internal:11437/v1
+```
+
+- **Docker Desktop (Windows, macOS):** that address works as is.
+- **Docker on Linux:** start the container with
+  `--add-host=host.docker.internal:host-gateway`, start Arc Llama with
+  `arc-llama serve --lan`, and put the API key it creates into the app
+  (`arc-llama keys create NAME` makes another one).
+
+### Apps that speak Ollama's API
+
+Set their Ollama address to `http://127.0.0.1:11437`. Chat, generate and the
+model list work; pulling models and embeddings don't. The
+[compatibility page](compatibility.md#ollama-compatible-api) has the full list.
+
+To reuse models you already
+downloaded with Ollama or LM Studio, see
+[`arc-llama import`](usage.md#quick-start).
+
 ## Open WebUI
 
 [Open WebUI](https://github.com/open-webui/open-webui) is a self-hosted ChatGPT-style interface. arc-llama speaks the OpenAI API, so they wire together directly.
@@ -78,6 +103,9 @@ The first time you open `http://localhost:3000` you'll create a local admin acco
    - **Base URL:** `http://127.0.0.1:11437/v1`
    - **API Key:** any non-empty string for loopback access; remote clients need a valid client key or admin token once client keys are configured
 3. Models appear immediately in the chat model picker.
+
+If Open WebUI runs in Docker, use the address from
+[Apps that run in Docker](#apps-that-run-in-docker).
 
 If Open WebUI and arc-llama are on different machines, replace `127.0.0.1` with the host IP and run `arc-llama serve --host 0.0.0.0` (or set `ARC_LLAMA_HOST=0.0.0.0`).
 
