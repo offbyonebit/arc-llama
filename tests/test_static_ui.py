@@ -1379,3 +1379,15 @@ def test_settings_panel_preserves_untouched_fields_and_skips_noop():
     assert out["reloadedPar"] == "4"
     assert out["reloadedIdle"] == "30"
 
+
+def test_work_js_recovers_undo_after_stop_or_reopen_and_warns_on_unload() -> None:
+    work_js = (STATIC / "chat" / "work.js").read_text(encoding="utf-8")
+    assert 'case "run":' in work_js
+    assert "if (event.run_id) { run.id = event.run_id; persist(); }" in work_js
+    assert "/v1/agent/${encodeURIComponent(runId)}/changes" in work_js
+    assert 'if (!finishedRun.changes && finishedRun.id && finishedRun.status !== "done")' in work_js
+    assert "fetchRunChanges(finishedRun)" in work_js
+    assert "refreshTargets.map((r) => fetchRunChanges(r))" in work_js
+    assert "Undo is no longer available for this run (its backup is no longer on the server)." in work_js
+    assert 'window.addEventListener("beforeunload"' in work_js
+    assert 'if (run && run.status === "running")' in work_js

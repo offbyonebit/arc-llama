@@ -53,6 +53,11 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Requests to Arc Llama, local model servers, Ollama, and OpenCode on this computer now bypass
   system proxy settings (and OpenCode receives loopback hosts in `NO_PROXY` alongside any
   existing entries), while keeping proxies for internet downloads and remote hosts.
+- Stopping a Work task, losing its connection, or reopening a session no longer discards the
+  change list and Undo backup: the server sends the run ID as the first stream event, closes the
+  runner and saves the change summary on stop or disconnect, exposes `GET /v1/agent/{run_id}/changes`,
+  refreshes Undo availability when reopening a session, and warns before closing the page while a
+  task is running.
 
 ## [1.3.2] - 2026-12-28
 

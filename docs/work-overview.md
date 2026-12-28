@@ -63,10 +63,11 @@ finishes to summarize earlier context. The full session stays saved, but a
 summary can omit details.
 
 Conversational Work operates in the selected project folder. Review the file
-changes after a task and use **Undo** while the run's backup is available.
+changes after a task—including after pressing **Stop** or losing the
+connection—and use **Undo** while the server still holds the run's backup.
 Undo refuses to overwrite later independent edits and may be unavailable for
-large projects or files. Reopened sessions retain change history, but cannot
-restore the original run's Undo backup. On Linux, the built-in agent's shell
+large projects or files. Reopened sessions retain change history and keep
+**Undo** available while the run's backup is still on the server. On Linux, the built-in agent's shell
 commands run under Landlock (kernel 5.19+; `arc-llama doctor` shows whether it
 is on, and each command's output says so when it isn't): they can only create, change or
 delete files inside the project folder, temp folders and your cache folder

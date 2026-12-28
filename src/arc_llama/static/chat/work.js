@@ -568,7 +568,7 @@
       if (!undone) {
         actions.append(el("button", { class: "work-btn", type: "button", onclick: () => review(changes) }, changes.reviewing ? "Hide review" : "Review"));
         if (changes.undoable) actions.append(el("button", { class: "work-btn", type: "button", disabled: changes.undoing, onclick: () => undo(changes) }, changes.undoing ? "Undoing…" : "Undo"));
-        else actions.append(el("span", { class: "work-note" }, changes.reopened ? "Undo is only offered right after a task runs." : "Undo is unavailable for this run (project too large or a file was too big to keep)."));
+        else actions.append(el("span", { class: "work-note" }, changes.reopened ? "Undo is no longer available for this run (its backup is no longer on the server)." : "Undo is unavailable for this run (project too large or a file was too big to keep)."));
       } else {
         actions.append(el("span", { class: "work-note" }, undone.text));
       }
@@ -1192,8 +1192,8 @@
         }
         const record = await r.json();
         runs = (record.runs || []).map((x) => {
-          // Undo needs the files kept in memory right after a run, so it is only offered then.
-          if (x.changes) x.changes = { ...x.changes, undoable: false, reopened: true };
+          // Assume saved backups may be gone until the server confirms they are still held.
+          if (x.changes && !x.changes.undone) x.changes = { ...x.changes, undoable: false, reopened: true };
           return { ...x, pending: null, question: null, showSteps: false };
         });
         run = runs[runs.length - 1] || null;
@@ -1213,6 +1213,13 @@
         window.dispatchEvent(new Event("arc-paper-work-mode"));
         if (record.native) notice(`Opened ${record.harness === "opencode" ? "OpenCode" : "Hermes"} text history. Follow-ups save a Work copy using your selected local model; the original session stays in its harness.${record.folder ? "" : " Choose a project folder to continue."}`);
         $("#work-task").focus();
+        const openedSession = sessionId, openedRuns = runs;
+        const refreshTargets = openedRuns.filter((r) => (r.id || r.changes?.run_id) && !r.changes?.undone);
+        if (refreshTargets.length) {
+          Promise.all(refreshTargets.map((r) => fetchRunChanges(r))).then((updated) => {
+            if (updated.some(Boolean) && sessionId === openedSession && runs === openedRuns) { render(); persist(); }
+          });
+        }
       } catch (e) {
         problem(`Could not reopen that session: ${e.message}`);
       }
@@ -1337,9 +1344,27 @@
       render();
     }
 
+    async function fetchRunChanges(target) {
+      const runId = target && (target.id || target.changes?.run_id);
+      if (!runId || target.changes?.undone) return false;
+      try {
+        const r = await ctx.request(`/v1/agent/${encodeURIComponent(runId)}/changes`);
+        if (!r.ok) return false;
+        const data = await r.json();
+        if (!data.files || !data.files.length) return false;
+        target.changes = { type: "changes", ...data, run_id: data.run_id || runId, reopened: false };
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
     function handle(event) {
       const step = (id) => run.steps.find((s) => s.id === id);
       switch (event.type) {
+        case "run":
+          if (event.run_id) { run.id = event.run_id; persist(); }
+          break;
         case "activity": {
           if (["generating", "thinking", "answering"].includes(event.phase)) {
             run.activity = event.phase;
@@ -1510,16 +1535,23 @@
           run.error = e && e.message ? e.message : String(e);
         }
       } finally {
+        const finishedRun = run, finishedSession = sessionId;
         loadedAt = 0;
         preferLoadedModel();              // the model is in memory now; update the note under the box
-        run.endedAt = Date.now();
+        finishedRun.endedAt = Date.now();
         clearInterval(tick);
-        for (const s of run.steps) if (s.state === "running" || s.state === "waiting") s.state = run.status === "done" ? "done" : "failed";
-        run.pending = null;
-        run.question = null;
+        for (const s of finishedRun.steps) if (s.state === "running" || s.state === "waiting") s.state = finishedRun.status === "done" ? "done" : "failed";
+        finishedRun.pending = null;
+        finishedRun.question = null;
         budgetKey = "";
         render();
         persist();
+        if (!finishedRun.changes && finishedRun.id && finishedRun.status !== "done") {
+          if (await fetchRunChanges(finishedRun) && sessionId === finishedSession && runs.includes(finishedRun)) {
+            render();
+            persist();
+          }
+        }
       }
     }
 
@@ -1564,6 +1596,9 @@
       $("#work-model").addEventListener("change", () => { budgetKey = ""; refreshWorkContext(); });
       window.addEventListener("arc-paper-models", refreshWorkContext);
       window.addEventListener("arc-paper-sessions-open", loadRecent);
+      window.addEventListener("beforeunload", (e) => {
+        if (run && run.status === "running") { e.preventDefault(); e.returnValue = ""; }
+      });
       $("#work-auto").addEventListener("click", () => setAuto(!autoOn));
       renderAutoChip();
       $("#work-model").addEventListener("change", () => { modelPicked = true; store(MODEL_KEY, $("#work-model").value); modelNote(); });

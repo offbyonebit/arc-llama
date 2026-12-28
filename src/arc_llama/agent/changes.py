@@ -174,6 +174,14 @@ class ChangeTracker:
         if not self.complete:
             self.undoable = False
 
+    def summary(self) -> dict[str, Any]:
+        """Return the serializable change summary for this run."""
+        return {
+            "files": list(self.changes),
+            "undoable": self.undoable,
+            "truncated": not self.complete,
+        }
+
     def finish(self) -> dict[str, Any]:
         """Compare with the pre-run tree. Blocking; call from a thread."""
         after, complete = self._walk()
@@ -200,7 +208,7 @@ class ChangeTracker:
             c["status"] == "added" or self.before[c["path"]].backed_up for c in changes
         )
         self.undoable = bool(changes) and undoable
-        return {"files": changes, "undoable": self.undoable, "truncated": not self.complete}
+        return self.summary()
 
     def _describe(self, rel: str, status: str, old: _Entry | None) -> dict[str, Any]:
         new_lines = self._lines(self.root / rel) if status != "deleted" else []
