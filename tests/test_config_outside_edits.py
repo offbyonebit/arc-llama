@@ -24,6 +24,7 @@ from arc_llama.config import (
     PathsConfig,
     ServerConfig,
     TuneConfig,
+    UpstreamConfig,
     _toml_load,
     load_config,
 )
@@ -296,3 +297,27 @@ def test_model_adopted_from_the_file_can_be_deleted(monkeypatch, tmp_path):
         assert client.post("/admin/models/reload", headers=headers).json() == {"added": ["gemma"]}
         assert client.delete("/admin/library/models/gemma", headers=headers).status_code == 200
     assert [m["name"] for m in _on_disk(path)["models"]] == ["qwen"]
+
+
+def test_upstreams_without_a_name_keep_their_own_address(tmp_path) -> None:
+    path = tmp_path / "config.toml"
+    urls = ["http://127.0.0.1:1", "http://127.0.0.1:2"]
+    cfg = Config(upstreams=[UpstreamConfig(url=u) for u in urls])
+    for _ in range(2):
+        cfg.save(path)
+    assert [u.url for u in load_config(path).upstreams] == urls
+
+
+def test_an_unnamed_upstream_added_by_hand_survives_a_save(tmp_path) -> None:
+    path = tmp_path / "config.toml"
+    Config(upstreams=[UpstreamConfig(url="http://127.0.0.1:1")]).save(path)
+    cfg = load_config(path)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + '\n[[upstreams]]\nurl = "http://127.0.0.1:2"\nlater_key = 1\n', encoding="utf-8")
+    cfg.server.port = 12345
+    cfg.save(path)
+    again = load_config(path)
+    again.save(path)
+    assert [u.url for u in again.upstreams] == ["http://127.0.0.1:1", "http://127.0.0.1:2"]
+    assert again.server.port == 12345
+    assert "later_key = 1" in path.read_text(encoding="utf-8")

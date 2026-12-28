@@ -787,12 +787,12 @@ def _merge_entries(key: str, base: list[Any], mine: list[Any], theirs: list[Any]
     """Merge a list of tables (models, gpus, ...) entry by entry, matched on ``key``."""
 
     def by_id(entries: list[Any]) -> dict[str, dict[str, Any]]:
-        return {str(e[key]): e for e in entries if isinstance(e, dict) and e.get(key)}
+        return {ident: e for e in entries if isinstance(e, dict) and (ident := _entry_id(e, key))}
 
     b, t = by_id(base), by_id(theirs)
     out: list[Any] = []
     for entry in mine:
-        ident = str(entry.get(key) or "") if isinstance(entry, dict) else ""
+        ident = _entry_id(entry, key) if isinstance(entry, dict) else ""
         if not ident:
             out.append(entry)
         elif ident in t:
@@ -800,7 +800,7 @@ def _merge_entries(key: str, base: list[Any], mine: list[Any], theirs: list[Any]
         elif ident not in b or b[ident] != entry:
             out.append(entry)  # added here, or changed here after the file dropped it
         # else: removed from the file and untouched here, so stay removed
-    mine_ids = {str(e.get(key)) for e in mine if isinstance(e, dict) and e.get(key)}
+    mine_ids = by_id(mine)
     out.extend(e for ident, e in t.items() if ident not in mine_ids and ident not in b)
     return out
 
@@ -816,10 +816,10 @@ def _update_toml(target: Any, values: dict[str, Any]) -> None:
             _update_toml(old, value)
         elif key in _ENTRY_KEYS and isinstance(value, list) and isinstance(old, tomlkit.items.AoT):
             identity = _ENTRY_KEYS[key]
-            entries = {entry.get(identity): entry for entry in old}
+            entries = {_entry_id(entry, identity): entry for entry in old}
             updated = tomlkit.aot()
             for entry in value:
-                table = entries.get(entry[identity], tomlkit.table())
+                table = entries.pop(_entry_id(entry, identity), None) or tomlkit.table()
                 _update_toml(table, entry)
                 updated.append(table)
             target[key] = updated
@@ -869,6 +869,13 @@ _ENTRY_KEYS = {
     "mcp_servers": "name",
     "profiles": "name",
 }
+
+
+def _entry_id(entry: dict[str, Any], key: str) -> str:
+    """An upstream may have no name; its address tells it apart then."""
+    return str(entry.get(key) or (key == "name" and entry.get("url")) or "")
+
+
 _SECTION_CLASSES: dict[str, type] = {}  # filled after the dataclasses below exist
 
 
@@ -894,11 +901,11 @@ def _unknown_keys(raw: dict[str, Any]) -> dict[str, Any]:
         known = {f.name for f in fields(_SECTION_CLASSES[section])}
         by_id: dict[str, dict[str, Any]] = {}
         for entry in raw.get(section) or []:
-            if not isinstance(entry, dict) or not entry.get(key):
+            if not isinstance(entry, dict) or not _entry_id(entry, key):
                 continue
             extra = {k: v for k, v in entry.items() if k not in known}
             if extra:
-                by_id[str(entry[key])] = extra
+                by_id[_entry_id(entry, key)] = extra
         if by_id:
             kept[section] = by_id
     if not kept["top"]:
@@ -918,7 +925,7 @@ def _restore_unknown_keys(d: dict[str, Any], kept: dict[str, Any]) -> dict[str, 
         if not extras:
             continue
         for entry in d.get(section, []):
-            for k, v in extras.get(str(entry.get(key, "")), {}).items():
+            for k, v in extras.get(_entry_id(entry, key), {}).items():
                 entry.setdefault(k, v)
     return d
 
