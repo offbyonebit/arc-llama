@@ -34,6 +34,7 @@ from arc_llama.gguf_meta import (
     is_moe,
     is_secondary_shard,
     kv_bytes_per_token_f16,
+    missing_shards,
     read_gguf_meta,
     split_info,
     trained_context_length,
@@ -360,15 +361,19 @@ def _sibling_ggufs(directory: Path) -> list[Path]:
     return sorted(directory / n for n in names if n.lower().endswith(".gguf"))
 
 
+_SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+
+
 def _model_key(name: str) -> str:
     """Normalise a GGUF filename to a comparable base key.
 
-    Drops the extension, a leading draft marker, quant-tier tokens, and every
-    non-alphanumeric, so `mtp-gemma-4-26B-A4B-it.gguf` and
-    `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` reduce to comparable stems
+    Drops the extension, a split-shard suffix, a leading draft marker,
+    quant-tier tokens, and every non-alphanumeric, so `mtp-gemma-4-26B-A4B-it.gguf`
+    and `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` reduce to comparable stems
     (`gemma426ba4bit` vs `gemma426ba4bitqat`).
     """
     stem = name[:-5] if name.lower().endswith(".gguf") else name
+    stem = _SHARD_SUFFIX_RE.sub("", stem)
     stem = _DRAFT_PREFIX_RE.sub("", stem)
     stem = _QUANT_TIER_RE.sub("", stem)
     return re.sub(r"[^a-z0-9]", "", stem.lower())
@@ -396,6 +401,8 @@ def find_draft_model(main_path: Path | str, siblings: list[Path] | None = None) 
             continue
         try:
             s.stat()
+            if s != gguf_shards(s)[0] or missing_shards(s):
+                continue
             if gguf_total_bytes(s) >= main_size:  # a draft is smaller than its target
                 continue
         except OSError:
@@ -420,7 +427,7 @@ def looks_like_draft(path: Path | str, siblings: list[Path] | None = None) -> bo
         if s.name == p.name:
             continue
         d = find_draft_model(s, siblings)
-        if d is not None and d.name == p.name:
+        if d is not None and (d.name == p.name or p.name in {x.name for x in gguf_shards(d)}):
             return True
     return False
 
@@ -883,6 +890,14 @@ class ScanResult:
         return ", ".join(parts)
 
 
+def _model_files_exist(path: str) -> bool:
+    try:
+        p = Path(path).expanduser()
+        return p.exists() and not missing_shards(p)
+    except OSError:
+        return False
+
+
 def prune_missing_models(cfg: Config) -> list[ModelConfig]:
     """Drop registered models whose backing GGUF no longer exists.
 
@@ -892,11 +907,7 @@ def prune_missing_models(cfg: Config) -> list[ModelConfig]:
     stale: list[ModelConfig] = []
     kept: list[ModelConfig] = []
     for m in cfg.models:
-        try:
-            exists = Path(m.path).expanduser().exists()
-        except OSError:
-            exists = False
-        if exists:
+        if _model_files_exist(m.path):
             kept.append(m)
         else:
             stale.append(m)
@@ -909,11 +920,7 @@ def find_stale_models(cfg: Config) -> list[ModelConfig]:
     """Registered models whose backing GGUF no longer exists (no mutation)."""
     stale: list[ModelConfig] = []
     for m in cfg.models:
-        try:
-            exists = Path(m.path).expanduser().exists()
-        except OSError:
-            exists = False
-        if not exists:
+        if not _model_files_exist(m.path):
             stale.append(m)
     return stale
 
