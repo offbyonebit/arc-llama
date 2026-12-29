@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -200,3 +201,21 @@ def test_sessions_prune_ignores_non_session_filenames(
 
     assert stray.exists()
     assert [item["id"] for item in store.list()] == ["good_sess_2"]
+
+
+def test_quick_saves_never_prune_the_newest_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows two quick saves can get the same file time."""
+    real_write = SessionStore._write
+
+    def same_file_time(path: Path, blob: str) -> None:
+        real_write(path, blob)
+        os.utime(path, (1, 1))
+
+    monkeypatch.setattr(sessions_mod, "MAX_SESSIONS", 1)
+    monkeypatch.setattr(SessionStore, "_write", staticmethod(same_file_time))
+    store = SessionStore(tmp_path)
+    for i in range(12):
+        store.save(f"good_sess_{i}", {"title": "x"})
+        assert [item["id"] for item in store.list()] == [f"good_sess_{i}"]

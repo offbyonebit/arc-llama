@@ -49,6 +49,8 @@ class SessionStore:
         if len(blob.encode()) > MAX_SESSION_BYTES:
             raise ValueError("session is too large to save")
         self._write(path, blob)
+        # Pruning goes by file time, and Windows can give two quick saves the same one.
+        os.utime(path, (record["updated"], record["updated"]))
         self._prune()
         return self._summary(record)
 
