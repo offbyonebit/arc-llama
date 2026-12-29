@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -43,6 +44,21 @@ _IS_WINDOWS = sys.platform == "win32"
 # without importing winreg on non-Windows paths.
 _REG_QWORD = 11
 _REG_BINARY = 3
+
+WSL_INSTALL_ON_WINDOWS_HINT = (
+    "Running inside WSL: install Arc Llama on Windows itself to use your Intel Arc GPU. "
+    "From WSL, 127.0.0.1 does not reach Windows by default. It works with "
+    "`networkingMode=mirrored` in `.wslconfig` (Windows 11 22H2 or newer); otherwise run "
+    "Arc Llama on Windows in LAN mode (`arc-llama serve --lan`, with its API key) and "
+    "connect to the default gateway address from `ip route show`."
+)
+
+
+def is_wsl() -> bool:
+    """Return True when running inside Windows Subsystem for Linux."""
+    if sys.platform == "win32":
+        return False
+    return "microsoft" in platform.release().lower()
 
 
 @dataclass

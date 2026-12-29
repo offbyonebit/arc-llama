@@ -20,7 +20,7 @@ from arc_llama import __version__
 from arc_llama.arch import Arch, Backend, aot_arch_for, hardware_support
 from arc_llama.binary import detect_backends, detect_llama_server_backend
 from arc_llama.config import Config
-from arc_llama.detect import lspci_intel_gpus
+from arc_llama.detect import WSL_INSTALL_ON_WINDOWS_HINT, is_wsl, lspci_intel_gpus
 from arc_llama.platform_checks import (
     DoctorReport,
     format_bytes,
@@ -267,7 +267,17 @@ def register_diagnostic_commands(
             report.add("gpus", True, f"{len(gpus)} Intel GPU(s)")
         else:
             console.print("\n  [red]no Intel GPUs detected via sysfs[/red]")
-            report.add("gpus", False, "no Intel GPUs via sysfs", severity="fail")
+            if is_wsl():
+                console.print(f"  [yellow]{WSL_INSTALL_ON_WINDOWS_HINT}[/yellow]")
+                report.add(
+                    "gpus",
+                    False,
+                    "no Intel GPUs via sysfs",
+                    severity="fail",
+                    hint=WSL_INSTALL_ON_WINDOWS_HINT,
+                )
+            else:
+                report.add("gpus", False, "no Intel GPUs via sysfs", severity="fail")
             raw = lspci_intel_gpus()
             if raw:
                 console.print("\n  raw lspci output for Intel display devices:")

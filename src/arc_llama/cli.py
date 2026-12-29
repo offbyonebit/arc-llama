@@ -65,7 +65,12 @@ from arc_llama.config import (
     init_config_from_detection,
     load_config,
 )
-from arc_llama.detect import DetectedGPU, detect_gpus
+from arc_llama.detect import (
+    WSL_INSTALL_ON_WINDOWS_HINT,
+    DetectedGPU,
+    detect_gpus,
+    is_wsl,
+)
 from arc_llama.gguf_meta import gguf_total_bytes
 from arc_llama.models import (
     add_local_model,
@@ -397,6 +402,10 @@ def init(
                 "[yellow]No Intel GPUs detected. Check the Intel graphics driver "
                 "and Windows Device Manager, then run `arc-llama doctor`.[/yellow]"
             )
+        elif is_wsl():
+            console.print("[red]No Intel GPUs detected.[/red]")
+            console.print(WSL_INSTALL_ON_WINDOWS_HINT)
+            console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
         else:
             console.print("[red]No Intel GPUs detected.[/red]")
             console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
@@ -594,6 +603,10 @@ def _bootstrap_run_config(config_path: Path) -> Config:
     console.print("[bold blue]1/4[/bold blue] Detecting Intel Arc hardware ...")
     detected = detect_gpus()
     if not detected:
+        if is_wsl():
+            raise click.ClickException(
+                f"No Intel Arc GPU was detected. {WSL_INSTALL_ON_WINDOWS_HINT}"
+            )
         raise click.ClickException(
             "No Intel Arc GPU was detected. Run `arc-llama doctor` for driver, "
             "permissions, and ReBAR guidance."

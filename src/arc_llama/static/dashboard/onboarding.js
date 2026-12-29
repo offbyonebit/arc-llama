@@ -39,7 +39,7 @@ window.ArcDashboard.createOnboardingController = function ({ document: doc, requ
     $("model").textContent = starter ? starter.name : discovering ? "Finding a model for your card…" : "Choose a model";
     $("description").textContent = starter
       ? `A chat model from the current public catalog. Download: approximately ${size(starter.size_mb)}. Estimated to fit with conversation memory; actual use varies. Ranked by catalog popularity and estimated fit, not benchmarked quality.`
-      : discoveryLabels[data.discovery?.status] || "Run arc-llama doctor to check drivers and permissions. If GPU memory is unknown, use Discover to compare models.";
+      : discoveryLabels[data.discovery?.status] || data.wsl_hint || "Run arc-llama doctor to check drivers and permissions. If GPU memory is unknown, use Discover to compare models.";
     const source = $("source"); source.hidden = !starter;
     if (starter) { source.href = starter.source; source.textContent = `Model details · License: ${starter.license || "Not stated"}`; }
     const phase = data.phase;
