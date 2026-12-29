@@ -18,6 +18,7 @@ from urllib.parse import quote
 from arc_llama.arch import Arch, Backend
 from arc_llama.binary import detect_backends
 from arc_llama.config import Config, GPUConfig
+from arc_llama.detect import WSL_INSTALL_ON_WINDOWS_HINT, is_wsl
 from arc_llama.failures import StartupFailureError
 from arc_llama.model_library import (
     DownloadJob,
@@ -219,6 +220,9 @@ class FirstAnswerSetup:
             "download": self.download.public() if self.download else None,
             "chat_url": f"/chat?model={quote(self.model, safe='')}&welcome=1"
             if self.model
+            else None,
+            "wsl_hint": WSL_INSTALL_ON_WINDOWS_HINT
+            if (gpu is None and is_wsl())
             else None,
         }
 
