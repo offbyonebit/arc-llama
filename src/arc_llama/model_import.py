@@ -41,7 +41,7 @@ def _is_linux() -> bool:
 
 
 def _group_name(gid: int) -> str | None:
-    if _is_windows():
+    if sys.platform == "win32":  # mypy only skips Linux-only code after this exact check
         return None
     try:
         import grp
