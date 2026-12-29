@@ -302,6 +302,8 @@ footer.error .status-dot { background: var(--red); }
 .update-notice[hidden] { display: none; }
 .runtime-confirm { margin-block: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; }
 .runtime-confirm[hidden], #runtime-rollback[hidden] { display: none; }
+.runtime-build-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+.runtime-remove-btn { padding: 2px 8px; font-size: 12px; }
 
 .network-addresses { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:20px; }
 .network-address { display:grid; gap:10px; justify-items:start; min-width:0; }

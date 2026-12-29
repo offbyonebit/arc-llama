@@ -39,6 +39,15 @@ def _busy_reason(state: Any, *, own_lease: bool = False) -> str | None:
     return None
 
 
+def _extra_disk_configs(config_path: Path) -> list[Any]:
+    from arc_llama.config import load_config
+
+    try:
+        return [load_config(config_path)] if config_path.is_file() else []
+    except Exception:  # noqa: BLE001 - best-effort extra protection against concurrent config writes
+        return []
+
+
 def register_runtime_routes(
     app: FastAPI, *, require_admin: Callable[..., Any],
     read_json_body: Callable[[Request], Awaitable[dict[str, Any]]], config_path: Path,
@@ -48,9 +57,45 @@ def register_runtime_routes(
     @app.get("/admin/runtime/history")
     async def history(request: Request, _auth: None = Depends(require_admin)) -> dict[str, Any]:
         state = request.app.state
-        result = await asyncio.to_thread(runtime_update.runtime_history, state.cfg)
+        extra = await asyncio.to_thread(_extra_disk_configs, config_path)
+        result = await asyncio.to_thread(
+            runtime_update.runtime_history,
+            state.cfg,
+            running_server_path=state.cfg.paths.llama_server,
+            extra_configs=extra,
+        )
         result["busy_reason"] = _busy_reason(state)
         return result
+
+    @app.post("/admin/runtime/remove")
+    async def remove(request: Request, _auth: None = Depends(require_admin)) -> dict[str, Any]:
+        body = await read_json_body(request)
+        path = body.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise HTTPException(status_code=400, detail="path must be a non-empty string")
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="Another runtime operation is already running.")
+        async with lock:
+            state = request.app.state
+            extra = await asyncio.to_thread(_extra_disk_configs, config_path)
+            try:
+                removed = await asyncio.to_thread(
+                    runtime_update.remove_runtime,
+                    state.cfg,
+                    path,
+                    running_server_path=state.cfg.paths.llama_server,
+                    extra_configs=extra,
+                )
+            except runtime_update.RuntimeRemoveError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            history_after = await asyncio.to_thread(
+                runtime_update.runtime_history,
+                state.cfg,
+                running_server_path=state.cfg.paths.llama_server,
+                extra_configs=extra,
+            )
+            history_after["busy_reason"] = _busy_reason(state)
+            return {**removed, "history": history_after}
 
     @app.post("/admin/runtime/rollback")
     async def rollback(request: Request, _auth: None = Depends(require_admin)) -> dict[str, Any]:

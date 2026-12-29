@@ -26,6 +26,7 @@ import re
 import shutil
 import socket
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,8 +65,277 @@ class UpdateResult:
         return self.status == "switched"
 
 
+class RuntimeRemoveError(RuntimeError):
+    """Raised when a runtime cannot be removed safely."""
+
+
+def _runtime_root(cfg: Config) -> Path:
+    return Path(cfg.paths.state_dir).expanduser() / "runtime"
+
+
+def _physical_runtime_path(binary: str) -> Path:
+    return Path(shutil.which(binary) or binary).expanduser().resolve()
+
+
+def _read_marker(folder: Path) -> dict[str, Any] | None:
+    marker_path = folder / ".arc-llama-runtime.json"
+    try:
+        data = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def runtime_install_dir(path: Path, root: Path) -> Path | None:
+    """Return the direct child folder under *root* managed by Arc Llama, or None."""
+    try:
+        root_resolved = root.resolve()
+        target_resolved = path.resolve()
+        rel = target_resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+    if not rel.parts:
+        return None
+    top = rel.parts[0]
+    if top.startswith("."):
+        return None
+    candidate = root_resolved / top
+    if not candidate.is_dir() or candidate.is_symlink():
+        return None
+    if _read_marker(candidate) is None:
+        return None
+    return candidate
+
+
+def dir_size_bytes(path: Path) -> int:
+    """Sum regular file sizes beneath *path* without following symlinks."""
+    total = 0
+    if not path.is_dir():
+        try:
+            return path.stat().st_size if path.is_file() else 0
+        except OSError:
+            return 0
+    for entry in path.rglob("*"):
+        try:
+            if not entry.is_symlink() and entry.is_file():
+                total += entry.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def format_size(size_bytes: int | None) -> str:
+    """Format a byte count for CLI display."""
+    if size_bytes is None:
+        return "unknown"
+    if size_bytes >= 1024**3:
+        return f"{size_bytes / 1024**3:.1f} GB"
+    if size_bytes >= 1024**2:
+        return f"{size_bytes / 1024**2:.0f} MB"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.0f} KB"
+    return f"{size_bytes} B"
+
+
+def _local_server_url(cfg: Config) -> str:
+    host = (cfg.server.host or "127.0.0.1").strip()
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{cfg.server.port}"
+
+
+def running_server_runtime(cfg: Config, *, timeout: float = 2.0) -> str | None:
+    """Ask a running Arc Llama server which llama-server binary it currently uses."""
+    import httpx
+
+    from arc_llama.http_client import sync_http_client
+
+    url = _local_server_url(cfg)
+    headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+    try:
+        with sync_http_client(base_url=url, timeout=timeout) as client:
+            resp = client.get("/admin/runtime/history", headers=headers)
+    except httpx.HTTPError:
+        return None
+    if resp.status_code in (401, 403):
+        raise RuntimeRemoveError(
+            "A server is running on this port, but its admin token did not match; "
+            "stop it or check server.admin_token before removing runtimes."
+        )
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    current = data.get("current") if isinstance(data, dict) else None
+    path = current.get("path") if isinstance(current, dict) else None
+    return path if isinstance(path, str) and path else None
+
+
+def _rollback_target_path(cfg: Config, entries: list[dict[str, Any]], current_path: Path) -> Path | None:
+    for entry in reversed(entries):
+        raw = entry.get("previous")
+        if not isinstance(raw, str) or not raw:
+            continue
+        if raw == "llama-server" or Path(raw).expanduser().exists():
+            path = _physical_runtime_path(raw)
+            if path != current_path and path.is_file():
+                return path
+            break
+    return None
+
+
+def protected_runtimes(
+    cfg: Config,
+    *,
+    running_server_path: str | None = None,
+    extra_configs: list[Config] | None = None,
+) -> dict[Path, list[str]]:
+    """Map resolved binary paths and managed install folders to keep reasons."""
+    root = _runtime_root(cfg)
+    protected: dict[Path, list[str]] = {}
+
+    def mark(raw: str | None, reason: str) -> None:
+        if not raw:
+            return
+        try:
+            phys = _physical_runtime_path(raw)
+        except OSError:
+            return
+        keys = [phys]
+        install_dir = runtime_install_dir(phys, root)
+        if install_dir is not None and install_dir != phys:
+            keys.append(install_dir)
+        for key in keys:
+            reasons = protected.setdefault(key, [])
+            if reason not in reasons:
+                reasons.append(reason)
+
+    configs = [cfg, *(extra_configs or [])]
+    for item in configs:
+        mark(item.paths.llama_server, "current")
+        for model in item.models:
+            if model.llama_server:
+                mark(model.llama_server, f"used by model {model.name}")
+    current_path = _physical_runtime_path(cfg.paths.llama_server)
+    rollback_path = _rollback_target_path(cfg, read_history(cfg), current_path)
+    if rollback_path is not None:
+        mark(str(rollback_path), "rollback")
+    if running_server_path:
+        mark(running_server_path, "running server")
+    return protected
+
+
+def _remove_install_dir(install_dir: Path) -> None:
+    """Remove a managed runtime folder without leaving it half-deleted on error.
+
+    Renames the folder aside first so a locked DLL/EXE on Windows fails before
+    any file inside is deleted; if deletion still fails, renames it back.
+    """
+    trash_dir = install_dir.parent / f".{install_dir.name}.removing-{uuid.uuid4().hex[:8]}"
+    try:
+        install_dir.rename(trash_dir)
+    except OSError as exc:
+        raise RuntimeRemoveError(
+            f"Could not remove {install_dir.name}: a file is in use or access was denied "
+            f"({exc}). Stop Arc Llama and any running llama-server, then try again."
+        ) from exc
+    try:
+        shutil.rmtree(trash_dir)
+    except OSError as exc:
+        try:
+            if not install_dir.exists():
+                trash_dir.rename(install_dir)
+        except OSError:
+            pass
+        raise RuntimeRemoveError(
+            f"Could not finish removing {install_dir.name}: a file is in use or access was denied "
+            f"({exc}). Stop Arc Llama and any running llama-server, then try again."
+        ) from exc
+
+
+def remove_runtime(
+    cfg: Config,
+    path_or_dir: str | Path,
+    *,
+    running_server_path: str | None = None,
+    extra_configs: list[Config] | None = None,
+) -> dict[str, Any]:
+    """Safely remove one Arc Llama-managed runtime folder if not protected."""
+    root = _runtime_root(cfg)
+    target = _physical_runtime_path(str(path_or_dir))
+    install_dir = runtime_install_dir(target, root)
+    if install_dir is None:
+        raise RuntimeRemoveError(
+            "Only Arc Llama-managed runtimes inside the runtime folder can be removed."
+        )
+    protected = protected_runtimes(
+        cfg, running_server_path=running_server_path, extra_configs=extra_configs
+    )
+    reasons = protected.get(install_dir) or protected.get(target)
+    if reasons:
+        raise RuntimeRemoveError(
+            f"Cannot remove {install_dir.name}: it is kept because it is {', '.join(reasons)}."
+        )
+    marker = _read_marker(install_dir) or {}
+    tag = str(marker.get("tag") or install_dir.name)
+    size_bytes = dir_size_bytes(install_dir)
+    _remove_install_dir(install_dir)
+    return {"removed": str(install_dir), "tag": tag, "size_bytes": size_bytes}
+
+
+def clean_runtimes(
+    cfg: Config,
+    *,
+    running_server_path: str | None = None,
+    extra_configs: list[Config] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Remove unused Arc Llama-managed runtime folders while keeping protected ones."""
+    root = _runtime_root(cfg)
+    removed: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    freed_bytes = 0
+    if not root.is_dir():
+        return {"removed": removed, "kept": kept, "failed": failed, "freed_bytes": freed_bytes}
+    protected = protected_runtimes(
+        cfg, running_server_path=running_server_path, extra_configs=extra_configs
+    )
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
+            continue
+        marker = _read_marker(entry)
+        if marker is None:
+            continue
+        resolved = entry.resolve()
+        tag = str(marker.get("tag") or entry.name)
+        size_bytes = dir_size_bytes(resolved)
+        reasons = protected.get(resolved)
+        if reasons:
+            kept.append({"path": str(resolved), "tag": tag, "size_bytes": size_bytes, "reasons": reasons})
+            continue
+        if dry_run:
+            removed.append({"path": str(resolved), "tag": tag, "size_bytes": size_bytes})
+            freed_bytes += size_bytes
+            continue
+        try:
+            _remove_install_dir(resolved)
+        except RuntimeRemoveError as exc:
+            failed.append({"path": str(resolved), "tag": tag, "error": str(exc)})
+            continue
+        removed.append({"path": str(resolved), "tag": tag, "size_bytes": size_bytes})
+        freed_bytes += size_bytes
+    return {"removed": removed, "kept": kept, "failed": failed, "freed_bytes": freed_bytes}
+
+
 def _history_path(cfg: Config) -> Path:
-    return Path(cfg.paths.state_dir).expanduser() / "runtime" / HISTORY_FILE
+    return _runtime_root(cfg) / HISTORY_FILE
 
 
 def read_history(cfg: Config) -> list[dict[str, Any]]:
@@ -76,24 +346,29 @@ def read_history(cfg: Config) -> list[dict[str, Any]]:
     return [entry for entry in data if isinstance(entry, dict)] if isinstance(data, list) else []
 
 
-def runtime_history(cfg: Config) -> dict[str, Any]:
+def runtime_history(
+    cfg: Config,
+    *,
+    running_server_path: str | None = None,
+    extra_configs: list[Config] | None = None,
+) -> dict[str, Any]:
     """Describe retained files without executing them or fetching releases."""
     entries = read_history(cfg)
-
-    def physical(binary: str) -> Path:
-        return Path(shutil.which(binary) or binary).expanduser().resolve()
+    root = _runtime_root(cfg)
+    protected = protected_runtimes(
+        cfg, running_server_path=running_server_path, extra_configs=extra_configs
+    )
 
     recorded = {}
-    candidates = {physical(cfg.paths.llama_server)}
+    candidates = {_physical_runtime_path(cfg.paths.llama_server)}
     for entry in entries:
         for key in ("previous", "installed"):
             if isinstance(entry.get(key), str) and entry[key]:
-                candidates.add(physical(entry[key]))
+                candidates.add(_physical_runtime_path(entry[key]))
         stamp = entry.get("at")
         if (isinstance(entry.get("installed"), str) and entry["installed"]
                 and isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(stamp)):
-            recorded[physical(entry["installed"])] = (entry.get("tag"), stamp)
-    root = Path(cfg.paths.state_dir).expanduser() / "runtime"
+            recorded[_physical_runtime_path(entry["installed"])] = (entry.get("tag"), stamp)
     try:
         for name in ("llama-server", "llama-server.exe"):
             candidates.update(path.resolve() for path in root.rglob(name)
@@ -116,22 +391,44 @@ def runtime_history(cfg: Config) -> dict[str, Any]:
                 break
             except (OSError, ValueError):
                 continue
-        return {"path": str(path), "build": tag if isinstance(tag, str) and tag else "Unknown build",
-                "installed_at": stamp, "date_source": source, "available": path.is_file()}
+        install_dir = runtime_install_dir(path, root)
+        if install_dir is not None:
+            size_bytes: int | None = dir_size_bytes(install_dir)
+        elif path.is_file():
+            try:
+                size_bytes = path.stat().st_size
+            except OSError:
+                size_bytes = None
+        else:
+            size_bytes = None
+        reasons = protected.get(install_dir) if install_dir is not None else protected.get(path)
+        if install_dir is None:
+            removable = False
+            keep_reason: str | None = ", ".join(reasons) if reasons else "outside Arc Llama runtime folder"
+        elif reasons:
+            removable = False
+            keep_reason = ", ".join(reasons)
+        else:
+            removable = True
+            keep_reason = None
+        return {
+            "path": str(path),
+            "build": tag if isinstance(tag, str) and tag else "Unknown build",
+            "installed_at": stamp,
+            "date_source": source,
+            "available": path.is_file(),
+            "size_bytes": size_bytes,
+            "removable": removable,
+            "keep_reason": keep_reason,
+        }
 
-    current_path = physical(cfg.paths.llama_server)
+    current_path = _physical_runtime_path(cfg.paths.llama_server)
     rows = {path: describe(path) for path in candidates if path == current_path or path.is_file()}
     previous = None
     # Match rollback_runtime's stack selection, including its PATH fallback.
-    for entry in reversed(entries):
-        raw = entry.get("previous")
-        if not isinstance(raw, str) or not raw:
-            continue
-        if raw == "llama-server" or Path(raw).expanduser().exists():
-            path = physical(raw)
-            if path != current_path and path.is_file():
-                previous = rows.get(path) or describe(path)
-            break
+    previous_path = _rollback_target_path(cfg, entries, current_path)
+    if previous_path is not None:
+        previous = rows.get(previous_path) or describe(previous_path)
     builds = sorted(rows.values(), key=lambda row: (row["path"] != str(current_path),
                                                    -(row["installed_at"] or 0), row["path"]))
     return {"current": rows[current_path], "previous": previous, "builds": builds}
