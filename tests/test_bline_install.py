@@ -393,6 +393,58 @@ def test_changes_made_during_the_download_are_kept(hub: Hub, cfg: Config, tmp_pa
     assert [(m.name, m.port) for m in load_config(path).models] == [("new", 18080), (ENTRY.id, 18081)]
 
 
+def _ready(hub: Hub, cfg: Config) -> tuple[ModelConfig, Path]:
+    """An installed model, and the list of its checked files."""
+    bline.install_bline(cfg, ENTRY)
+    model = bline.register_bline_model(cfg, ENTRY, gpu=cfg.gpus[0])
+    time.sleep(0.02)  # a file system's clock ticks every few milliseconds
+    return model, Path(cfg.paths.state_dir) / bline.CHECKED_FILES
+
+
+def test_a_start_reads_only_what_changed(hub: Hub, cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    model, record = _ready(hub, cfg)
+    read: list[str] = []
+    real = bline._sha256
+    monkeypatch.setattr(bline, "_sha256", lambda path, on: read.append(path.name) or real(path, on))
+    bline.check_files(model, record)
+    assert read == []  # the install has just read them all
+    (Path(model.path) / "config.json").touch()
+    bline.check_files(model, record)
+    bline.check_files(model, record)
+    assert read == ["config.json"]
+    record.write_text("broken")
+    bline.check_files(model, record)
+    assert sorted(read[1:]) == ["a.safetensors", "config.json", "d.safetensors"]
+
+
+@pytest.mark.parametrize("harm, says", [
+    (lambda root: (root / "runtime" / "a.safetensors").write_bytes(b"b" + b"a" * 4999), "changed since"),
+    (lambda root: (root / "config.json").unlink(), "is missing"),
+    (lambda root: (root / "extra.json").write_text("{}"), "extra.json"),
+    (lambda root: (root / ".hidden.safetensors").write_text("x"), "hidden"),
+    (lambda root: (root / "more").symlink_to(root.parent, target_is_directory=True), "more"),
+], ids=["one byte", "missing", "extra", "hidden", "linked folder"])
+def test_nothing_starts_on_files_that_arent_the_listed_ones(hub: Hub, cfg: Config, harm, says: str) -> None:
+    model, record = _ready(hub, cfg)
+    try:
+        harm(Path(model.path))
+    except OSError:
+        pytest.skip("this PC can't make links")
+    with pytest.raises(bline.BLineError, match=says):
+        bline.check_files(model, record)
+
+
+def test_install_runtime_puts_a_changed_file_right(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    model, record = _ready(hub, cfg)
+    cfg.save(tmp_path / "config.toml")
+    (Path(model.path) / "config.json").write_bytes(b"[]")
+    hub.asked.clear()
+    done = _cli(tmp_path, "install-runtime", "--engine", "bline")
+    assert done.exit_code == 0, done.output
+    assert hub.asked == ["config.json"]
+    bline.check_files(model, record)
+
+
 def test_install_runtime_has_no_way_around_the_pin(hub: Hub, cfg: Config, tmp_path: Path) -> None:
     done = _cli(tmp_path, "install-runtime", "--engine", "bline")
     assert done.exit_code == 0, done.output

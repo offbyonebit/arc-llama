@@ -93,6 +93,18 @@ def _check_model_dir(path_value: str, *, kind: str = "model") -> None:
         )
 
 
+def _check_bline_files(model: ModelConfig, plan: LaunchPlan) -> None:
+    from arc_llama.bline_runtime import CHECKED_FILES, BLineError, check_files
+
+    if plan.key_file is None:
+        return
+    try:
+        check_files(model, plan.key_file.parent.with_name(CHECKED_FILES))
+    except BLineError as exc:
+        action = "Fix that, then load the model again."
+        raise StartupFailureError("model_missing", f"{exc} {action}", action, details={"model": model.name}) from exc
+
+
 def _check_shards(path_value: str) -> None:
     """A split model needs every shard; llama.cpp only reports this late."""
     missing = missing_shards(Path(path_value).expanduser())
@@ -195,6 +207,7 @@ def preflight_launch(
         _check_model_dir(model.path, kind="model")
         if model.drafter_path:
             _check_model_dir(model.drafter_path, kind="draft")
+        _check_bline_files(model, plan)
     else:
         _check_gguf(model.path)
         _check_shards(model.path)

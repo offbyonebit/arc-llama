@@ -32,6 +32,9 @@ SLOT = "0000:03:00.0"
 LINUX = pytest.mark.skipif(sys.platform != "linux", reason="B-Line only runs on Linux")
 
 
+NO_FILES = bline.BLineFiles("maker/repo", "abc", ())
+
+
 def make_cfg(tmp_path: Path) -> Config:
     for folder in ("pack", "drafter"):
         (tmp_path / folder).mkdir()
@@ -188,7 +191,7 @@ def test_the_key_file_is_private_and_replaces_the_folder_docker_leaves(tmp_path:
 @LINUX
 @pytest.mark.parametrize(
     "scenario", ["reload", "switch", "two-models", "crash", "stop-while-loading", "died-while-loading", "two-copies",
-                 "docker-down", "docker-hangs", "delete", "website"]
+                 "docker-down", "docker-hangs", "delete", "website", "changed-file"]
 )
 def test_real_starts_and_stops(tmp_path: Path, scenario: str) -> None:
     if scenario == "died-while-loading" and shutil.which("pgrep") is None:
@@ -229,6 +232,7 @@ def test_preflight_wants_the_model_folder(cfg: Config, monkeypatch: pytest.Monke
     monkeypatch.setattr("arc_llama.preflight._check_runtime", lambda *_a: None)
     monkeypatch.setattr("arc_llama.preflight._check_port", lambda *_a: None)
     model, gpu = cfg.models[0], cfg.gpus[0]
+    monkeypatch.setattr(bline, "_load_file_list", lambda _name: {"model": NO_FILES, "drafter": NO_FILES})
     plan = build_plan(cfg, model, gpu)
     preflight_launch(model, gpu, plan)
     Path(model.drafter_path).rmdir()

@@ -331,7 +331,8 @@ def register_runtime_commands(
         type=click.Choice(["llama_cpp", "bline"]),
         default="llama_cpp",
         show_default=True,
-        help="bline: fetch the B-Line version this Arc Llama is made for, by nxtlvltech (Linux, Docker).",
+        help="bline: fetch the B-Line version this Arc Llama is made for, by nxtlvltech (Linux, Docker), "
+        "and put its models' files right.",
     )
     @click.option(
         "--backend",
@@ -413,6 +414,12 @@ def register_runtime_commands(
             console.print(f"Getting B-Line {bline_runtime.BLINE_VERSION}")
             try:
                 bline_runtime.install_bline(cfg)
+                for model in (m for m in cfg.models if m.engine == "bline"):
+                    entry = next((e for e in bline_runtime.BLINE_MODELS if e.preset == model.bline_preset), None)
+                    if entry is not None:
+                        console.print(f"Checking the files of {model.name}", markup=False)
+                        own = {"model": Path(model.path).expanduser(), "drafter": Path(model.drafter_path).expanduser()}
+                        bline_runtime.install_bline(cfg, entry, folders=own)
             except bline_runtime.BLineError as exc:
                 raise click.ClickException(str(exc)) from exc
             cfg = load_config(ctx.obj["config_path"])  # the page may have changed it meanwhile

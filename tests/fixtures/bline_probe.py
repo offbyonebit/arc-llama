@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -17,11 +18,12 @@ from unittest import mock
 
 import httpx
 
-from arc_llama.bline_runtime import BLINE_IMAGE, BLINE_MODELS
+from arc_llama.bline_runtime import BLINE_IMAGE, BLINE_MODELS, BLineFiles
 from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.failures import StartupFailureError
 from arc_llama.gpu_ownership import container_engine_pids
 from arc_llama.router import Router
+from arc_llama.runtime import RuntimeAsset
 from arc_llama.server import create_app
 
 SLOT = "0000:03:00.0"
@@ -35,6 +37,13 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'{{"status": "ok"}}')
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
 '''
+
+
+FILES = {"model": b"model", "drafter": b"drafter"}
+LISTED = {
+    part: BLineFiles("maker/repo", "abc", (RuntimeAsset("a.bin", "", len(data), "abc", hashlib.sha256(data).hexdigest()),))
+    for part, data in FILES.items()
+}
 
 
 def free_port() -> int:
@@ -54,6 +63,8 @@ def make_config(root: Path) -> Config:
         (root / "llama-server").chmod(0o755)
         (root / "model").mkdir()
         (root / "drafter").mkdir()
+        for part, data in FILES.items():
+            (root / part / "a.bin").write_bytes(data)
         (root / "small.gguf").write_bytes(b"GGUF" + bytes(200))
         ports.write_text(json.dumps([free_port(), free_port()]))
     os.environ["FAKE_DOCKER"] = str(root)
@@ -95,6 +106,25 @@ async def reload_model(cfg: Config) -> None:
         assert answers(router)
         assert await router.stop_one("qwen4")
         assert gone(cfg, router)
+
+
+async def changed_file(cfg: Config) -> None:
+    """A model file that isn't what was checked starts nothing, and the model works again once it's right."""
+    router, path = Router(cfg), Path(cfg.models[0].path) / "a.bin"
+    await router.ensure_active("qwen4")
+    await router.stop_one("qwen4")
+    path.write_bytes(b"m0del")
+    try:
+        await router.ensure_active("qwen4")
+    except StartupFailureError as exc:
+        assert "changed since it was checked" in exc.message, exc.message
+    else:
+        raise AssertionError("started on a changed file")
+    assert gone(cfg, router)
+    path.write_bytes(FILES["model"])
+    await router.ensure_active("qwen4")
+    assert answers(router)
+    await router.shutdown()
 
 
 async def switch(cfg: Config) -> None:
@@ -275,12 +305,15 @@ async def load_forever(cfg: Config) -> None:
 
 async def main() -> None:
     cfg = make_config(Path(sys.argv[1]))
-    with mock.patch("arc_llama.launcher.host_memory_pressure", lambda: None):
+    with (
+        mock.patch("arc_llama.launcher.host_memory_pressure", lambda: None),
+        mock.patch("arc_llama.bline_runtime._load_file_list", lambda _name: LISTED),
+    ):
         await {
             "reload": reload_model, "switch": switch, "two-models": two_models, "crash": crash, "stop-while-loading": stop_while_loading,
             "died-while-loading": died_while_loading, "two-copies": two_copies, "load-forever": load_forever,
             "docker-down": docker_down, "docker-hangs": docker_hangs, "delete": delete,
-            "website": website,
+            "website": website, "changed-file": changed_file,
         }[sys.argv[2]](cfg)
 
 

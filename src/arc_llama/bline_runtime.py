@@ -53,6 +53,7 @@ BLINE_IMAGE_BYTES = 1_069_546_346
 NO_TUNING = "B-Line sets itself up, so there's nothing to tune."
 
 _LOW_RAM_BELOW_GIB = 56.0  # B-Line says 40; launcher.py also wants 12 GiB kept free while a model loads
+CHECKED_FILES = "bline-checked.json"
 _SPARE_DISK_BYTES = 5 * 1024**3
 _SCHEMA_STEPS = 100_000  # a hundred large tools need about a third of this
 
@@ -445,23 +446,92 @@ def _sha256(path: Path, on_bytes: Callable[[int], None]) -> str:
     return digest.hexdigest()
 
 
-def fetch_files(
-    files: BLineFiles, folder: Path, ctx: _Context, client: httpx.Client | None, *, label: str
-) -> None:
-    """Make ``folder`` hold exactly the files on the list, downloading what is missing or wrong.
+def _state_dir(cfg: Config) -> Path:
+    return Path(getattr(cfg.paths, "state_dir", None) or default_state_dir()).expanduser()
 
-    Without a ``client`` nothing is written: the folder has to be right already.
-    """
+
+def _seen(path: Path, digest: str | None) -> list[Any]:
+    """What a checked file looks like. Any write changes it, and reading this is free, unlike reading 45 GB."""
+    info = path.stat()
+    return [digest, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _read_checked(record: Path) -> dict[str, Any]:
+    try:
+        known = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+
+def _write_checked(record: Path, known: dict[str, Any]) -> None:
+    """Remember checked files. Losing this only costs reading them once more."""
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        part = record.with_name(f"{record.name}.part")
+        part.write_text(json.dumps({path: seen for path, seen in known.items() if Path(path).exists()}), encoding="utf-8")
+        os.replace(part, record)
+    except OSError as exc:
+        log.warning("Couldn't save which B-Line files are checked: %s", exc)
+
+
+def check_files(model: ModelConfig, record: Path) -> None:
+    """Refuse to start on anything but the listed files. Only a file that changed since its last check is read."""
+    entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
+    if entry is None:
+        return
+    before = _read_checked(record)
+    known = dict(before)
+    for part, files in entry.parts.items():
+        folder = Path(model.path if part == "model" else model.drafter_path).expanduser()
+        try:
+            _refuse_extra_files(files, folder)
+        except OSError as exc:
+            raise BLineError(f"Couldn't read {folder}: {exc.strerror or exc}.") from exc
+        for item in files.files:
+            path = folder / item.name
+            try:
+                seen = _seen(path, item.digest) if _right_size(path, item.size) else []
+                if seen and before.get(str(path)) != seen:
+                    log.info("checking %s", path)
+                    seen = seen if _sha256(path, lambda _done: None) == item.digest else []
+            except OSError as exc:
+                raise BLineError(f"Couldn't read {path}: {exc.strerror or exc}.") from exc
+            if not seen:
+                raise BLineError(
+                    f"{path} is missing or changed since it was checked. "
+                    "If Arc Llama downloaded it, `arc-llama install-runtime --engine bline` fetches it again."
+                )
+            known[str(path)] = seen
+    if known != before:
+        _write_checked(record, known)
+
+
+def _refuse_extra_files(files: BLineFiles, folder: Path) -> None:
     known = {item.name for item in files.files}
     if folder.is_dir():
-        found = (p.relative_to(folder) for p in folder.rglob("*") if not p.is_dir())
+        found = (p.relative_to(folder) for p in folder.rglob("*") if p.is_symlink() or not p.is_dir())
         extra = sorted(
             p.as_posix() for p in found
-            if not p.parts[0].startswith(".") and p.as_posix() not in known and p.name != "SHA256SUMS"
+            if (not p.parts[0].startswith(".") or p.suffix == ".safetensors")  # B-Line loads those, hidden or not
+            and p.as_posix() not in known and p.name != "SHA256SUMS"
             and p.as_posix().removesuffix(".part") not in known
         )
         if extra:
             raise BLineError(f"{folder} holds files that don't belong to this model: {', '.join(extra[:3])}.")
+
+
+def fetch_files(
+    files: BLineFiles, folder: Path, ctx: _Context, client: httpx.Client | None, *, label: str,
+    checked: dict[str, Any] | None = None,
+) -> None:
+    """Make ``folder`` hold exactly the files on the list, downloading what is missing or wrong.
+
+    Without a ``client`` nothing is written: the folder has to be right already.
+    ``checked`` collects what each file looked like once it was found right.
+    """
+    _refuse_extra_files(files, folder)
+    checked = {} if checked is None else checked
 
     def report(before: int, done: int, _total: int = 0) -> None:
         ctx.progress(label, before + done, files.size)
@@ -473,8 +543,11 @@ def fetch_files(
         on_bytes(0)
         finished += item.size
         try:
-            if _right_size(path, item.size) and _sha256(path, on_bytes) == item.digest:
-                continue
+            if _right_size(path, item.size):
+                seen = _seen(path, item.digest)
+                if _sha256(path, on_bytes) == item.digest:
+                    checked[str(path)] = seen
+                    continue
             if client is None:
                 raise BLineError(f"{path} is missing or isn't the file B-Line lists for this model.")
             part = path.with_name(f"{path.name}.part")
@@ -488,6 +561,7 @@ def fetch_files(
                     ctx.cancel.wait(2**attempt)
                     ctx.check()
             os.replace(part, path)
+            checked[str(path)] = _seen(path, item.digest)
         except RuntimeInstallError as exc:
             raise BLineError(str(exc)) from exc
         except OSError as exc:
@@ -523,12 +597,15 @@ def install_bline(
     if entry is None:
         return
     where, managed = _folders(cfg, entry, folders), _managed_folders(cfg, entry)
+    checked: dict[str, Any] = {}
     # No tokens: these repos are public, and a proxy or redirect has no business seeing one.
     with client or httpx.Client(follow_redirects=True, timeout=30.0) as http:
         for part, files in entry.parts.items():
             label = "Getting the model" if part == "model" else "Getting its helper model"
             source = http if where[part] == managed[part] else None
-            fetch_files(files, where[part], ctx, source, label=label)
+            fetch_files(files, where[part], ctx, source, label=label, checked=checked)
+    record = _state_dir(cfg) / CHECKED_FILES
+    _write_checked(record, _read_checked(record) | checked)
 
 
 def register_bline_model(
@@ -653,7 +730,7 @@ def build_bline_launch_plan(cfg: Config, model: ModelConfig, gpu: GPUConfig, *, 
     if entry is None:
         raise BLineError(f"B-Line has no settings named {model.bline_preset!r} here. Remove this model and add it again.")
 
-    state_dir = Path(getattr(cfg.paths, "state_dir", None) or default_state_dir()).expanduser()
+    state_dir = _state_dir(cfg)
     # Two Arc Llamas on one PC must never stop each other's container.
     owner = hashlib.sha256(str(state_dir.resolve()).encode()).hexdigest()[:8]
     slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", model.name).strip("-") or "model"
