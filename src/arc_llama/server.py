@@ -505,8 +505,8 @@ def create_app(
             watchdog.busy = lambda: bool(tuner and tuner.is_sweep_running)
             watchdog.start()
         try:
-            await app.state.mcp_manager.start()
             await startup_plugins(app_plugins, app)
+            app.state.mcp_manager.start_background()
             yield
         finally:
             idle_task.cancel()
@@ -2279,6 +2279,28 @@ def create_app(
             "api_version": PLUGIN_API_VERSION,
             "plugins": build_catalog(app_plugins, statuses, extra=extra),
         }
+
+    @app.get("/admin/mcp")
+    async def admin_mcp(
+        request: Request, _auth: None = Depends(_require_admin)
+    ) -> dict[str, Any]:
+        """Status of configured MCP tool servers without exposing secrets."""
+        manager = getattr(request.app.state, "mcp_manager", None)
+        return {"servers": manager.status() if manager is not None else []}
+
+    @app.post("/admin/mcp/{name}/retry")
+    async def admin_mcp_retry(
+        name: str, request: Request, _auth: None = Depends(_require_admin)
+    ) -> dict[str, Any]:
+        """Restart one configured MCP server in a fresh background task."""
+        manager = getattr(request.app.state, "mcp_manager", None)
+        if manager is None:
+            raise HTTPException(status_code=404, detail=f"MCP server {name!r} not found.")
+        try:
+            server = await manager.retry(name)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"MCP server {name!r} not found.") from None
+        return {"server": server, "servers": manager.status()}
 
     def _ui_layout_path() -> Path:
         base = state_dir or Path(".arc_llama_state")

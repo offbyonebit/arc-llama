@@ -849,6 +849,13 @@ const pluginsController = window.ArcDashboard.createPluginsController({
 function fetchPlugins() { return pluginsController.poll(); }
 function renderPlugins() { return pluginsController.render(); }
 
+const mcpController = window.ArcDashboard.createMcpController?.({
+  document,
+  request: (...args) => fetch(...args),
+  authHeaders,
+  makeButton: button,
+});
+
 const harnessPanel = window.ArcHarnesses?.createPanel({
   document,
   request: (url, options = {}) => fetch(url, { ...options, headers: authHeaders(options.headers || {}) }),
@@ -1190,6 +1197,7 @@ $("#theme-toggle").addEventListener("click", () => { const next = document.docum
   await fetchStatus(true);
   await pluginsController.start();
   pluginsController.bind();
+  void mcpController?.start();
   harnessPanel?.refresh();
   await fetchMeasurements();
   libraryController.start();
