@@ -74,7 +74,9 @@ window.ArcDashboard.createBLineController = function createBLineController({
       el("bline-question").textContent =
         (plan.updates ? `This updates B-Line, and stops a B-Line model that is loaded. ` : "")
         + `Download ${gb(plan.download_bytes)} for ${model.display_name}? You have ${gb(plan.free_bytes)} free. `
-        + `B-Line ${plan.version} and this version of the model are made by ${plan.maker}, not by Arc Llama.`;
+        + `B-Line ${plan.version} and this version of the model are made by ${plan.maker}, not by Arc Llama (${plan.license}). `
+        + `We tried this version on ${plan.tried}, but didn't read all of its code. It runs in a Docker container as your user `
+        + `and can't open your other files, but it can use the graphics card and reach the network. The files go to ${plan.folders.model}.`;
       el("bline-yes").textContent = model.added ? "Update" : "Download and add it";
       show({ confirm: true });
       el("bline-yes").focus();

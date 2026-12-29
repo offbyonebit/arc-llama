@@ -57,7 +57,7 @@ the speed comes from.
   cut off leaves the old version in place. `arc-llama install-runtime --engine bline` does the same from a terminal, and
   fetches damaged model files again.
 - It runs in a Docker container as your own user, without extra rights. It sees the model (read only), its own cache
-  folder and the graphics card.
+  folder and your graphics cards, but none of your other files. Like any container it can reach the network.
 - It listens on this PC only, behind a key that Arc Llama makes for every start.
 
 ## Limits

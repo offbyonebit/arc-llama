@@ -447,7 +447,9 @@ def register_model_commands(
             plan = bline.install_plan(cfg, entry, own=own, name=name, gpu=gpu)
             console.print(f"[bold]{entry.display_name}[/bold], {plan['version']}")
             console.print(f"  Made by {plan['maker']}, not by Arc Llama ({plan['license']})")
+            console.print(f"  Tried by us on {plan['tried']}, but we didn't read all of its code")
             console.print(f"  From {', '.join(plan['sources'])}")
+            console.print(f"  To {plan['folders']['model']}", markup=False)
             console.print(f"  Download {plan['download_bytes'] / 1e9:.1f} GB, {plan['free_bytes'] / 1e9:.0f} GB free")
             if plan["updates"]:
                 console.print("  This updates B-Line for your other B-Line models too")

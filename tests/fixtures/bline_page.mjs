@@ -57,7 +57,8 @@ const catalog = { models: [
   { id: "q", display_name: "Qwen4", needs: "A B60", notes: "Text only.", added: false },
   { id: "g", display_name: "Glimmer", needs: "A B60", notes: "Thinks.", added: false },
 ] };
-const plan = { model: "q", image: "i@sha256:1", version: "v1", maker: "them", download_bytes: 46.1e9, free_bytes: 90e9, problem: "" };
+const plan = { model: "q", image: "i@sha256:1", version: "v1", maker: "them", download_bytes: 46.1e9, free_bytes: 90e9, problem: "",
+  license: "Apache-2.0", tried: "2026-12-28", folders: { model: "/models/q" } };
 
 // Not offered here: the box stays hidden.
 let view = page(() => [200, { models: [] }]);
@@ -80,7 +81,8 @@ assert.equal(view.box(1).button["aria-label"], "Install Glimmer");
 view.box(0).button.click();
 assert.ok(view.box(1).button.disabled);
 await until(() => !view.el("bline-confirm").hidden);
-for (const words of ["46.1 GB for Qwen4", "90.0 GB free", "v1", "made by them, not by Arc Llama"]) {
+for (const words of ["46.1 GB for Qwen4", "90.0 GB free", "v1", "made by them, not by Arc Llama (Apache-2.0)",
+  "tried this version on 2026-12-28, but didn't read all of its code", "in a Docker container as your user", "go to /models/q."]) {
   assert.ok(view.el("bline-question").textContent.includes(words), words);
 }
 view.el("bline-no").click();

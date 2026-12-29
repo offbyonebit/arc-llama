@@ -613,6 +613,7 @@ def _cli(tmp_path: Path, *args: str, answer: str | None = None):
 def test_add_asks_before_it_downloads(hub: Hub, cfg: Config, tmp_path: Path) -> None:
     dry = _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", "--dry-run")
     assert dry.exit_code == 0 and "nxtlvltech, not by Arc Llama" in dry.output
+    assert f"Tried by us on {NEWEST.tried}" in dry.output
     assert _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", answer="n\n").exit_code == 1
     assert hub.asked == []
     yes = _cli(tmp_path, "add", ENTRY.id, "--engine", "bline", answer="y\n")

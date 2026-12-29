@@ -437,7 +437,7 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
     { id: "q", display_name: "Qwen4 35B A3B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: false },
     { id: "g", display_name: "Muse Glimmer 1.5 30B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: true }] })));
   await page.route("**/admin/bline/plan**", route => route.fulfill(reply({ model: "q", image: "i@sha256:1", version: "v1.5.12",
-    maker: "nxtlvltech", download_bytes: 46.1e9, free_bytes: 90e9, problem: "" })));
+    maker: "nxtlvltech", download_bytes: 46.1e9, free_bytes: 90e9, problem: "", license: "Apache-2.0", tried: "2026-12-28", folders: { model: "/models/q" } })));
   await page.route("**/admin/bline/job", route => route.fulfill(reply(job)));
   await page.route("**/admin/bline/install", route => {
     installs.push(route.request().postDataJSON());
