@@ -1,6 +1,6 @@
 """Exercise an installed Arc Llama wheel using a pinned tiny CPU model.
 
-Run with Python 3.12+ from a core-only environment, not an editable checkout. Downloads are
+Run with Python 3.10+ from a core-only environment, not an editable checkout. Downloads are
 checksum-verified, all state is temporary, and no GPU layers are offloaded.
 """
 
@@ -33,9 +33,12 @@ WORK_MODEL_SHA = "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e940
 
 def download(url: str, path: Path, expected: str) -> Path:
     if path.exists():
+        existing_digest = hashlib.sha256()
         with path.open("rb") as existing:
-            if hashlib.file_digest(existing, "sha256").hexdigest() == expected:
-                return path
+            while chunk := existing.read(1024 * 1024):
+                existing_digest.update(chunk)
+        if existing_digest.hexdigest() == expected:
+            return path
     partial = path.with_suffix(".partial")
     try:
         digest = hashlib.sha256()
