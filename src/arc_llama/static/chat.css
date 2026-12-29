@@ -94,7 +94,7 @@
 [data-theme="light"] ::-webkit-scrollbar-thumb { background: rgba(30, 50, 80, .18); }
 
 * { box-sizing: border-box; }
-html, body, body * { transition: background-color .28s ease, color .28s ease, border-color .28s ease, box-shadow .28s ease; }
+button, a, .nav-link { transition: background-color .14s cubic-bezier(0.2, 0, 0, 1), color .14s cubic-bezier(0.2, 0, 0, 1), border-color .14s cubic-bezier(0.2, 0, 0, 1); }
 
 html, body {
   margin: 0;
@@ -1677,26 +1677,26 @@ main, .ctx-meter, .input-area { margin-inline: auto; }
 }
 
 /* Status indicators use a clear spinner while work is active and a check when ready. */
-.model-status.loading .indicator, .model-status.swapping .indicator { width: 10px; height: 10px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: status-spin .7s linear infinite; }
-.model-status.ready .indicator { width: 10px; height: 10px; border: 0; border-radius: 2px; background: var(--success, var(--fg-dim)); transform: rotate(45deg) scale(.72); }
-.model-status.idle .indicator, .model-status.unavailable .indicator { width: 8px; height: 8px; border: 1px solid currentColor; border-radius: 2px; transform: rotate(45deg) scale(.75); }
+.model-status.loading .indicator, .model-status.swapping .indicator { width: 12px; height: 12px; border: 1.5px solid var(--border); border-top-color: currentColor; border-radius: 50%; animation: status-spin .75s linear infinite; }
+.model-status.ready .indicator { width: 6px; height: 6px; border: 0; border-radius: 50%; background: var(--success, var(--fg-dim)); }
+.model-status.idle .indicator, .model-status.unavailable .indicator { width: 6px; height: 6px; border: 1.5px solid currentColor; border-radius: 50%; background: transparent; }
 @keyframes status-spin { to { transform: rotate(360deg); } }
 
 /* Modern surface polish: softer cards and controls without changing the layout. */
 button, .model-select, .input-wrap, .message, .code-block-wrapper, #settings-panel, #history-panel, .command-palette { border-radius: 12px; }
-button { padding: 8px 13px; border-color: color-mix(in srgb, var(--border) 78%, transparent); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
-button:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,.16); }
-.message { border-color: color-mix(in srgb, var(--border) 72%, transparent); box-shadow: 0 4px 16px rgba(0,0,0,.10); }
+button { padding: 8px 13px; border-color: color-mix(in srgb, var(--border) 78%, transparent); box-shadow: none; }
+button:hover:not(:disabled) { transform: none; box-shadow: none; }
+.message { border-color: color-mix(in srgb, var(--border) 72%, transparent); box-shadow: none; }
 .message.assistant { border-left: 0; padding: 17px 19px; }
 .message.user { padding: 13px 17px; }
-.input-wrap { padding: 11px 12px 11px 14px; box-shadow: 0 6px 20px rgba(0,0,0,.12); }
-.input-wrap:focus-within, .input-wrap.generating { box-shadow: 0 0 0 3px var(--accent-glow), 0 8px 24px rgba(0,0,0,.15); }
+.input-wrap { padding: 11px 12px 11px 14px; box-shadow: 0 2px 10px rgba(0,0,0,.06); }
+.input-wrap:focus-within, .input-wrap.generating { box-shadow: 0 0 0 2px var(--accent-glow); }
 #send-button { border-radius: 10px; }
 .model-select { padding-block: 8px; }
-[data-theme="light"] button { box-shadow: 0 1px 3px rgba(24,32,44,.10); }
-[data-theme="light"] button:hover:not(:disabled) { box-shadow: 0 5px 14px rgba(24,32,44,.14); }
-[data-theme="light"] .message { box-shadow: 0 4px 16px rgba(24,32,44,.08); }
-[data-theme="light"] .input-wrap { box-shadow: 0 6px 20px rgba(24,32,44,.10); }
+[data-theme="light"] button { box-shadow: none; }
+[data-theme="light"] button:hover:not(:disabled) { box-shadow: none; }
+[data-theme="light"] .message { box-shadow: none; }
+[data-theme="light"] .input-wrap { box-shadow: 0 2px 10px rgba(24,32,44,.06); }
 
 /* Icon-only buttons must not inherit the text-button padding above, which squeezes their glyph to a dot. */
 #send-button, #attach-button, .vision-mode-cancel, .icon-button { padding: 0; }
