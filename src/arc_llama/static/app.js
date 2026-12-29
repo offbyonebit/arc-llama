@@ -260,7 +260,7 @@ function createDetails(model, gpu) {
   const rows = [
     ["GPU", gpu?.name || "Not assigned"],
     ["PCI slot", model.gpu_pci_slot || "Not set"],
-    ["SYCL device", gpu ? `level_zero:${gpu.sycl_index}` : "Not set"],
+    ...(!model.llama_server ? [gpu?.backend === "sycl" ? ["SYCL device", `level_zero:${gpu.sycl_index}`] : ["Backend", gpu ? "Vulkan" : "Not set"]] : []),
     ["GPU memory", fmtGiB(gpu?.vram_mb)],
     ["Context", fmtCtx(model.ctx)],
     ["KV cache", `${model.cache_type_k || "default"} / ${model.cache_type_v || "default"}`],
@@ -375,8 +375,8 @@ function createModelCard(model) {
 function renderModels() {
   const list = $("#model-list");
   const models = snapshot?.models || [];
-  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check"];
-  const signature = JSON.stringify([selectedModel, models.map(model => fields.map(key => model[key])), (snapshot?.gpus || []).map(gpu => [gpu.pci_slot, gpu.name, gpu.sycl_index, gpu.vram_mb])]);
+  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "llama_server"];
+  const signature = JSON.stringify([selectedModel, models.map(model => fields.map(key => model[key])), (snapshot?.gpus || []).map(gpu => [gpu.pci_slot, gpu.name, gpu.sycl_index, gpu.vram_mb, gpu.backend])]);
   if (signature === renderedModelsSignature) return;
   list.replaceChildren();
   list.setAttribute("aria-busy", "false");

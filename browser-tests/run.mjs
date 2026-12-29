@@ -88,6 +88,7 @@ import {
   testPollingEfficiency,
   testQueuedStatusRefresh,
   testHiddenTabPolling,
+  testModelCardBackendDetails,
 } from "./dashboard-cases.mjs";
 import {
   testCompatibilityAbandonedChecks,
@@ -238,6 +239,7 @@ const TESTS = [
   ["dashboard-fit-and-empty-measurements", testDashboardFitAndEmptyMeasurements],
   ["dashboard-navigation-and-blocked-model", testDashboardNavigationAndBlockedModel],
   ["dashboard-generation-trend", testDashboardGenerationTrend],
+  ["model-card-backend-details", testModelCardBackendDetails],
   ["compatibility-abandoned-checks", testCompatibilityAbandonedChecks],
   ["runtime-compatibility-guidance", testRuntimeCompatibilityGuidance],
   ["library-publisher-avatars", testLibraryPublisherAvatars],
