@@ -13,8 +13,30 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Muse Glimmer 1.5 30B as a second model for [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, next to
   Qwen4 35B on the Discover page, or with `arc-llama add muse-glimmer-1.5-30b-24gb --engine bline`. It needs a 24 GB
   Battlemage card, 16 GB of memory and about 43 GB of disk space on Linux with Docker. See `docs/b-line.md`.
+- `arc-llama runtime remove TAG`, `arc-llama runtime clean`, runtime sizes, and a System page Remove
+  button with confirmation. Keeps the current, rollback, model-pinned, and running-server runtimes,
+  only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- Importing from Ollama on Linux now checks standard system model folders (`/usr/share/ollama/.ollama/models`,
+  `/var/lib/ollama/.ollama/models`, `/var/lib/ollama/models`, `/var/lib/ollama`, `/var/snap/ollama/common/models`),
+  handles locked folders without crashing, and gives group-appropriate permission hints or `--root` guidance.
+- `arc-llama systemd` and Linux `arc-llama autostart enable|status|disable` now pass and quote `--config`,
+  check `systemctl --user show -p UnitPath` before using `$XDG_CONFIG_HOME`, mention `loginctl enable-linger`,
+  and only modify or remove Arc Llama-managed unit files.
+- When no Intel Arc GPU is detected inside WSL, `init`, `run`, `doctor`, and the setup page now hint to install
+  Arc Llama on Windows and explain how to reach it (`networkingMode=mirrored` or `serve --lan`).
+- Four dashboard message bugs: redraw model cards when `correctness_check` changes, report delete failures and
+  leftover files in Disk usage, show clean chat imports as a system note instead of an error, and show `SYCL device`
+  only for SYCL cards (otherwise `Backend: Vulkan`, omitted for custom `llama_server`).
+- Chat image attachments are now resized in the browser to at most 2048 px (JPEG, or PNG when transparent,
+  converting WebP as well), and token budget requests send empty `image_url` placeholders while staying estimated.
+- Odd inputs (non-finite/huge numbers such as `Infinity` and `10**400`, non-ASCII tokens, invalid UTF-8 JSON bodies,
+  and stray or malformed session files) now return clear 4xx responses (or skip/log the bad session file) instead of 500s.
+- Broken, slow, or missing-package MCP servers no longer block or crash Arc Llama startup: each starts in a
+  background owner task and appears on the System page with its error and a Retry button.
+- The weekly published-wheel smoke workflow now covers Windows and Python 3.10/3.14 (removing the 3.11+
+  `hashlib.file_digest` call), and CI checks all browser and static JS/MJS scripts with a glob loop.
 - Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
   by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
   Options given to `serve` or `start` for one run are no longer saved either.
