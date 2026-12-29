@@ -167,4 +167,4 @@ If you'd like to support development, you can [sponsor me on GitHub](https://git
 
 ## License
 
-MIT , see [LICENSE](https://github.com/offbyonebit/arc-llama/blob/main/LICENSE).
+Apache-2.0, see [LICENSE](https://github.com/offbyonebit/arc-llama/blob/main/LICENSE).
