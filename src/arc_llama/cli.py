@@ -42,7 +42,14 @@ from rich.table import Table
 from arc_llama import __version__
 from arc_llama import benchmark as benchmark_mod
 from arc_llama.arch import Arch, Backend, aot_arch_for
-from arc_llama.autostart import register_autostart_commands
+from arc_llama.autostart import (
+    LINGER_HINT,
+    SYSTEMD_DESCRIPTION,
+    SYSTEMD_SERVICE_NAME,
+    build_systemd_unit,
+    register_autostart_commands,
+    systemd_unit_dir,
+)
 from arc_llama.binary import (
     detect_backends,
     detect_llama_server_backend,
@@ -1545,7 +1552,12 @@ _runtime_command_exports = register_runtime_commands(
 )
 runtime_group = _runtime_command_exports["runtime_group"]
 register_harness_commands(cli, console=console, load_config=lambda path: load_config(path))
-register_autostart_commands(cli, is_windows=lambda: _IS_WINDOWS)
+def _systemd_executable() -> str:
+    arc = shutil.which("arc-llama")
+    return arc if arc else str(Path(sys.argv[0]).resolve())
+
+
+register_autostart_commands(cli, is_windows=lambda: _IS_WINDOWS, executable=_systemd_executable)
 _installed_runtimes = _runtime_command_exports["_installed_runtimes"]
 runtime_list_cmd = _runtime_command_exports["runtime_list_cmd"]
 runtime_use_cmd = _runtime_command_exports["runtime_use_cmd"]
@@ -1580,35 +1592,21 @@ def mtp_info_cmd(path: Path) -> None:
 
 
 @cli.command("systemd")
-@click.option("--service-name", default="arc-llama.service", help="Filename for the written user service (default: arc-llama.service).")
-@click.option("--description", default="arc-llama OpenAI-compatible router", help="Description shown for the systemd service.")
-@click.option("--write", is_flag=True, help="Write the unit to ~/.config/systemd/user/")
-def systemd_unit(service_name: str, description: str, write: bool) -> None:
+@click.option("--service-name", default=SYSTEMD_SERVICE_NAME, help="Filename for the written user service (default: arc-llama.service).")
+@click.option("--description", default=SYSTEMD_DESCRIPTION, help="Description shown for the systemd service.")
+@click.option("--write", is_flag=True, help="Write the unit to the systemd user unit directory.")
+@click.pass_context
+def systemd_unit(ctx: click.Context, service_name: str, description: str, write: bool) -> None:
     """Print (or write) a systemd --user unit for `arc-llama serve`."""
     if _IS_WINDOWS:
         console.print("[red]systemd is not available on Windows.[/red]")
         sys.exit(1)
-    arc = shutil.which("arc-llama")
-    if not arc:
-        arc = str(Path(sys.argv[0]).resolve())
-    arc = '"' + arc.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
-    unit = f"""[Unit]
-Description={description}
-After=network.target
-
-[Service]
-Type=simple
-ExecStart={arc} serve
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-"""
+    config_path = Path(ctx.obj["config_path"]).expanduser().resolve()
+    unit = build_systemd_unit(_systemd_executable(), config_path, description=description)
     if not write:
         click.echo(unit)
         return
-    target = Path.home() / ".config" / "systemd" / "user" / service_name
+    target = systemd_unit_dir() / service_name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(unit, encoding="utf-8")
     console.print(f"[green]Wrote {target}[/green]")
@@ -1616,6 +1614,7 @@ WantedBy=default.target
         "Enable with: [bold]systemctl --user daemon-reload && "
         f"systemctl --user enable --now {service_name}[/bold]"
     )
+    console.print(LINGER_HINT, soft_wrap=True)
 
 
 # ===========================================================================
