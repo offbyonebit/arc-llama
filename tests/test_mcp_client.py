@@ -12,48 +12,59 @@ from arc_llama.agent.tools import TOOLS
 
 
 @pytest.mark.asyncio
-async def test_mcp_manager_raises_without_optional_dependency(monkeypatch) -> None:
+async def test_mcp_manager_records_error_without_optional_dependency(monkeypatch) -> None:
     monkeypatch.setattr(mcp_mod, "_MCP_AVAILABLE", False)
     monkeypatch.setattr(mcp_mod, "_MCP_IMPORT_ERROR", ImportError("missing mcp"), raising=False)
     manager = MCPClientManager([MCPServerConfig(name="test", command="echo")])
-    with pytest.raises(RuntimeError, match="mcp"):
-        await manager.start()
+    await manager.start()
+    status = manager.status()
+    assert len(status) == 1
+    assert status[0]["status"] == "error"
+    assert "mcp" in (status[0]["error"] or "").lower()
+    assert status[0]["tools"] == []
 
 
 @pytest.mark.asyncio
 async def test_failed_mcp_initialization_unwinds_session_and_stdio(monkeypatch) -> None:
-    exits = []
+    import asyncio
+
+    events: list[tuple[str, object]] = []
 
     class Stdio:
         async def __aenter__(self):
+            events.append(("stdio_enter", asyncio.current_task()))
             return "read", "write"
 
         async def __aexit__(self, *args):
-            exits.append("stdio")
+            events.append(("stdio_exit", asyncio.current_task()))
 
     class Session:
         def __init__(self, *args, **kwargs):
             pass
 
         async def __aenter__(self):
+            events.append(("session_enter", asyncio.current_task()))
             return self
 
         async def initialize(self):
             raise RuntimeError("handshake failed")
 
         async def __aexit__(self, *args):
-            exits.append("session")
+            events.append(("session_exit", asyncio.current_task()))
 
     monkeypatch.setattr(mcp_mod, "_MCP_AVAILABLE", True)
     monkeypatch.setattr(mcp_mod, "StdioServerParameters", lambda **kwargs: kwargs, raising=False)
     monkeypatch.setattr(mcp_mod, "stdio_client", lambda _params: Stdio(), raising=False)
     monkeypatch.setattr(mcp_mod, "ClientSession", Session, raising=False)
     manager = MCPClientManager([MCPServerConfig(name="test", command="unused")])
-    with pytest.raises(RuntimeError, match="handshake failed"):
-        await manager.start()
-    assert exits == ["session", "stdio"]
+    await manager.start()
+    assert [name for name, _ in events] == ["stdio_enter", "session_enter", "session_exit", "stdio_exit"]
+    assert len({task for _, task in events}) == 1
     assert manager._sessions == []
     assert manager._clients == []
+    status = manager.status()
+    assert status[0]["status"] == "error"
+    assert status[0]["error"] == "handshake failed"
 
 
 # ---------------------------------------------------------------------------
@@ -191,3 +202,115 @@ async def test_structured_content_already_in_text_is_not_sent_twice(monkeypatch,
         await manager.stop()
     assert out.content.startswith(text)
     assert (out.content != text) is duplicated
+
+
+@pytest.mark.asyncio
+async def test_bad_and_good_server_isolate_failures_and_retry(monkeypatch) -> None:
+    attempts = {"bad": 0}
+
+    class Stdio:
+        def __init__(self, params):
+            self.params = params
+
+        async def __aenter__(self):
+            if self.params["command"] == "bad":
+                attempts["bad"] += 1
+                if attempts["bad"] == 1:
+                    raise FileNotFoundError("command not found: bad")
+            return self.params["command"], "write"
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Session:
+        def __init__(self, read, *args, **kwargs):
+            self.kind = read
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self, cursor=None):
+            return SimpleNamespace(tools=[_tool("ping")], nextCursor=None)
+
+    monkeypatch.setattr(mcp_mod, "_MCP_AVAILABLE", True)
+    monkeypatch.setattr(mcp_mod, "StdioServerParameters", lambda **kwargs: kwargs, raising=False)
+    monkeypatch.setattr(mcp_mod, "stdio_client", Stdio, raising=False)
+    monkeypatch.setattr(mcp_mod, "ClientSession", Session, raising=False)
+
+    manager = MCPClientManager([
+        MCPServerConfig(name="bad", command="bad", env={"API_KEY": "secret"}),
+        MCPServerConfig(name="good", command="good"),
+    ])
+    await manager.start()
+    try:
+        by_name = {s["name"]: s for s in manager.status()}
+        assert by_name["good"]["status"] == "ready"
+        assert by_name["good"]["tools"] == ["mcp_good_ping"]
+        assert TOOLS.get("mcp_good_ping") is not None
+        assert by_name["bad"]["status"] == "error"
+        assert "command not found: bad" in (by_name["bad"]["error"] or "")
+        assert "env" not in by_name["bad"]
+
+        retried = await manager.retry("bad", wait=True)
+        assert retried["status"] == "ready"
+        assert retried["error"] is None
+        assert retried["tools"] == ["mcp_bad_ping"]
+        assert TOOLS.get("mcp_bad_ping") is not None
+    finally:
+        await manager.stop()
+    assert TOOLS.get("mcp_good_ping") is None
+    assert TOOLS.get("mcp_bad_ping") is None
+
+
+@pytest.mark.asyncio
+async def test_closing_during_slow_start_unwinds_in_owner_task_without_error(monkeypatch) -> None:
+    import asyncio
+
+    entered = asyncio.Event()
+    events: list[tuple[str, object]] = []
+
+    class Stdio:
+        async def __aenter__(self):
+            events.append(("stdio_enter", asyncio.current_task()))
+            return "read", "write"
+
+        async def __aexit__(self, *args):
+            events.append(("stdio_exit", asyncio.current_task()))
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            events.append(("session_enter", asyncio.current_task()))
+            return self
+
+        async def initialize(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def __aexit__(self, *args):
+            events.append(("session_exit", asyncio.current_task()))
+
+    monkeypatch.setattr(mcp_mod, "_MCP_AVAILABLE", True)
+    monkeypatch.setattr(mcp_mod, "StdioServerParameters", lambda **kwargs: kwargs, raising=False)
+    monkeypatch.setattr(mcp_mod, "stdio_client", lambda _params: Stdio(), raising=False)
+    monkeypatch.setattr(mcp_mod, "ClientSession", Session, raising=False)
+
+    manager = MCPClientManager([MCPServerConfig(name="slow", command="unused")])
+    manager.start_background()
+    await asyncio.wait_for(entered.wait(), 5)
+    assert manager.status()[0]["status"] == "starting"
+    await asyncio.wait_for(manager.stop(), 5)
+    assert [name for name, _ in events] == ["stdio_enter", "session_enter", "session_exit", "stdio_exit"]
+    assert len({task for _, task in events}) == 1
+    assert manager.status()[0]["status"] == "stopped"
+    assert manager.status()[0]["error"] is None
+    assert manager._sessions == []
+    assert manager._clients == []

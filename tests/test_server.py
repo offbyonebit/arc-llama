@@ -736,8 +736,11 @@ class CapturingMCPClientManager:
     def __init__(self, servers):
         self.servers = servers
 
-    async def start(self):
+    def start_background(self):
         CapturingMCPClientManager.started_servers = list(self.servers)
+
+    async def start(self):
+        self.start_background()
 
     async def stop(self):
         pass
@@ -767,35 +770,44 @@ async def test_server_lifespan_uses_active_profile_mcp_servers(monkeypatch):
     assert [s.name for s in CapturingMCPClientManager.started_servers] == ["fs"]
 
 
-class BlockingMCPClientManager:
-    """MCP start that holds startup open until the test releases it."""
+class BlockingStartupState:
+    """Shared gate for startup_plugins tests that hold startup open."""
 
     release: asyncio.Event
     error: Exception | None = None
-    stopped = False
+    mcp_stopped = False
 
+
+class TrackingMCPClientManager:
     def __init__(self, servers):
+        self.servers = servers
+
+    def start_background(self):
         pass
 
     async def start(self):
-        await BlockingMCPClientManager.release.wait()
-        if BlockingMCPClientManager.error is not None:
-            raise BlockingMCPClientManager.error
+        pass
 
     async def stop(self):
-        BlockingMCPClientManager.stopped = True
+        BlockingStartupState.mcp_stopped = True
 
 
 def _blocking_startup_app(monkeypatch, error: Exception | None = None):
     import arc_llama.server as server_mod
 
+    async def blocking_plugins(app_plugins, app):
+        await BlockingStartupState.release.wait()
+        if BlockingStartupState.error is not None:
+            raise BlockingStartupState.error
+
     monkeypatch.setattr(server_mod, "Router", FakeRouter)
     monkeypatch.setattr(server_mod, "UpstreamManager", FakeUpstreamManager)
-    monkeypatch.setattr(server_mod, "MCPClientManager", BlockingMCPClientManager)
+    monkeypatch.setattr(server_mod, "MCPClientManager", TrackingMCPClientManager)
+    monkeypatch.setattr(server_mod, "startup_plugins", blocking_plugins)
     monkeypatch.setattr(server_mod.httpx, "AsyncClient", FakeAsyncClient)
-    BlockingMCPClientManager.release = asyncio.Event()
-    BlockingMCPClientManager.error = error
-    BlockingMCPClientManager.stopped = False
+    BlockingStartupState.release = asyncio.Event()
+    BlockingStartupState.error = error
+    BlockingStartupState.mcp_stopped = False
     return create_app(Config(server=ServerConfig(admin_token=None)), plugins=[])
 
 
@@ -812,7 +824,7 @@ async def test_health_answers_starting_until_startup_finishes(monkeypatch):
             await asyncio.sleep(0.05)
             assert not models.done()
 
-            BlockingMCPClientManager.release.set()
+            BlockingStartupState.release.set()
             assert (await asyncio.wait_for(models, 5)).status_code == 200
             r = await client.get("/health")
             assert r.status_code == 200
@@ -828,30 +840,165 @@ async def test_shutdown_during_startup_cancels_and_cleans_up(monkeypatch):
 
     await asyncio.wait_for(enter_and_leave(), 5)
     assert not app.state.ready.is_set()
-    assert BlockingMCPClientManager.stopped
+    assert BlockingStartupState.mcp_stopped
 
 
 async def test_failed_startup_reports_error_instead_of_hanging(monkeypatch):
-    app = _blocking_startup_app(monkeypatch, error=RuntimeError("mcp broke"))
-    BlockingMCPClientManager.release.set()
+    app = _blocking_startup_app(monkeypatch, error=RuntimeError("plugin broke"))
+    BlockingStartupState.release.set()
     async with app.router.lifespan_context(app):
         await asyncio.wait_for(app.state.started.wait(), 5)
         transport = _ASGITransport(app=app)
         async with _HttpxAsyncClient(transport=transport, base_url="http://test") as client:
             r = await client.get("/health")
             assert r.status_code == 503
-            assert r.json() == {"status": "error", "detail": "mcp broke"}
+            assert r.json() == {"status": "error", "detail": "plugin broke"}
             assert (await client.get("/v1/models")).status_code == 503
 
 
 async def test_failed_startup_calls_the_serve_exit_hook(monkeypatch):
-    app = _blocking_startup_app(monkeypatch, error=RuntimeError("mcp broke"))
+    app = _blocking_startup_app(monkeypatch, error=RuntimeError("plugin broke"))
     calls = []
     app.state.on_startup_failure = lambda: calls.append(app.state.startup_error)
-    BlockingMCPClientManager.release.set()
+    BlockingStartupState.release.set()
     async with app.router.lifespan_context(app):
         await asyncio.wait_for(app.state.started.wait(), 5)
-    assert calls == ["mcp broke"]
+    assert calls == ["plugin broke"]
+
+
+async def test_server_starts_immediately_with_bad_and_good_mcp_and_exposes_retry(monkeypatch):
+    from types import SimpleNamespace
+
+    import arc_llama.agent.mcp_client as mcp_mod
+    import arc_llama.server as server_mod
+
+    attempts = {"bad": 0}
+
+    class Stdio:
+        def __init__(self, params):
+            self.params = params
+
+        async def __aenter__(self):
+            if self.params["command"] == "bad-cmd":
+                attempts["bad"] += 1
+                if attempts["bad"] == 1:
+                    raise FileNotFoundError("bad-cmd not installed")
+            return self.params["command"], "write"
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Session:
+        def __init__(self, read, *args, **kwargs):
+            self.read = read
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self, cursor=None):
+            return SimpleNamespace(
+                tools=[SimpleNamespace(name="hello", description="hi", inputSchema={"type": "object"})],
+                nextCursor=None,
+            )
+
+    monkeypatch.setattr(mcp_mod, "_MCP_AVAILABLE", True)
+    monkeypatch.setattr(mcp_mod, "StdioServerParameters", lambda **kwargs: kwargs, raising=False)
+    monkeypatch.setattr(mcp_mod, "stdio_client", Stdio, raising=False)
+    monkeypatch.setattr(mcp_mod, "ClientSession", Session, raising=False)
+    monkeypatch.setattr(server_mod, "Router", FakeRouter)
+    monkeypatch.setattr(server_mod, "UpstreamManager", FakeUpstreamManager)
+    monkeypatch.setattr(server_mod.httpx, "AsyncClient", FakeAsyncClient)
+
+    cfg = Config(server=ServerConfig(admin_token=None))
+    cfg.mcp_servers = [
+        MCPServerConfig(name="bad", command="bad-cmd", env={"TOKEN": "must-not-leak"}),
+        MCPServerConfig(name="good", command="good-cmd"),
+    ]
+    app = create_app(cfg, plugins=[])
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(app.state.ready.wait(), 5)
+        transport = _ASGITransport(app=app)
+        async with _HttpxAsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/health")).status_code == 200
+            for _ in range(50):
+                resp = await client.get("/admin/mcp")
+                assert resp.status_code == 200
+                by_name = {s["name"]: s for s in resp.json()["servers"]}
+                if by_name["bad"]["status"] == "error" and by_name["good"]["status"] == "ready":
+                    break
+                await asyncio.sleep(0.01)
+            assert "must-not-leak" not in resp.text
+            assert by_name["good"]["tools"] == ["mcp_good_hello"]
+            assert "bad-cmd not installed" in (by_name["bad"]["error"] or "")
+            assert (await client.post("/admin/mcp/unknown/retry")).status_code == 404
+            retry_resp = await client.post("/admin/mcp/bad/retry")
+            assert retry_resp.status_code == 200
+            for _ in range(50):
+                resp = await client.get("/admin/mcp")
+                by_name = {s["name"]: s for s in resp.json()["servers"]}
+                if by_name["bad"]["status"] == "ready":
+                    break
+                await asyncio.sleep(0.01)
+            assert by_name["bad"]["status"] == "ready"
+            assert by_name["bad"]["tools"] == ["mcp_bad_hello"]
+
+
+async def test_server_shutdown_during_slow_mcp_start_leaves_no_error(monkeypatch):
+    import arc_llama.agent.mcp_client as mcp_mod
+    import arc_llama.server as server_mod
+
+    entered = asyncio.Event()
+    closed = []
+
+    class SlowStdio:
+        async def __aenter__(self):
+            return "read", "write"
+
+        async def __aexit__(self, *args):
+            closed.append("stdio")
+
+    class SlowSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def initialize(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def __aexit__(self, *args):
+            closed.append("session")
+
+    monkeypatch.setattr(mcp_mod, "_MCP_AVAILABLE", True)
+    monkeypatch.setattr(mcp_mod, "StdioServerParameters", lambda **kwargs: kwargs, raising=False)
+    monkeypatch.setattr(mcp_mod, "stdio_client", lambda _params: SlowStdio(), raising=False)
+    monkeypatch.setattr(mcp_mod, "ClientSession", SlowSession, raising=False)
+    monkeypatch.setattr(server_mod, "Router", FakeRouter)
+    monkeypatch.setattr(server_mod, "UpstreamManager", FakeUpstreamManager)
+    monkeypatch.setattr(server_mod.httpx, "AsyncClient", FakeAsyncClient)
+
+    cfg = Config(server=ServerConfig(admin_token=None))
+    cfg.mcp_servers = [MCPServerConfig(name="slow", command="slow-cmd")]
+    app = create_app(cfg, plugins=[])
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(app.state.ready.wait(), 5)
+        await asyncio.wait_for(entered.wait(), 5)
+        transport = _ASGITransport(app=app)
+        async with _HttpxAsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/health")).status_code == 200
+            data = (await client.get("/admin/mcp")).json()
+            assert data["servers"][0]["status"] == "starting"
+    assert closed == ["session", "stdio"]
+    assert app.state.mcp_manager.status()[0]["status"] == "stopped"
+    assert app.state.mcp_manager.status()[0]["error"] is None
 
 
 class AgentFakeAsyncClient:
