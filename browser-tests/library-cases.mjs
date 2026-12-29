@@ -506,3 +506,76 @@ export async function testLibraryDiskDeleteMessages({ page, origin }) {
   await disk.getByRole("button", { name: "Delete" }).click();
   await page.waitForFunction(() => document.querySelector("#library-disk .library-note.error")?.textContent.includes("1 file(s) could not be deleted"), { timeout: 2000 });
 }
+
+export async function testDiscoverScopeAndRefresh({ page, origin }) {
+  const requests = [];
+  await page.route("**/admin/library/featured**", route => {
+    const url = new URL(route.request().url());
+    requests.push(url.pathname + url.search);
+    const scope = url.searchParams.get("scope") || "verified";
+    const entry = scope === "all"
+      ? {
+          id: "community/cool-model-GGUF",
+          repo: "community/cool-model-GGUF",
+          name: "Cool Model",
+          author: "community",
+          author_name: "community",
+          converter: null,
+          params: "",
+          description: "4-bit GGUF (Q4_K_M) from Hugging Face",
+          downloads: 1200,
+          likes: 45,
+          license: "mit",
+          vision: false,
+          pick: { file: "cool-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 4200, shards: 1, fit: "fits", need_mb: 5800 },
+        }
+      : {
+          id: "google/gemma-4-12B-it-GGUF",
+          repo: "google/gemma-4-12B-it-GGUF",
+          name: "Gemma 4 12B",
+          author: "google",
+          author_name: "Google",
+          converter: null,
+          params: "12B",
+          description: "4-bit GGUF (Q4_K_M) from Hugging Face",
+          downloads: 50000,
+          likes: 300,
+          license: "gemma",
+          vision: false,
+          pick: { file: "gemma-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 7000, shards: 1, fit: "fits", need_mb: 9000 },
+        };
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        vram_mb: 24576,
+        gpu_name: "Arc Pro B60",
+        offline: false,
+        live: true,
+        live_offline: false,
+        scope,
+        publishers: [{ id: "google", name: "Google", families: "Gemma" }],
+        shelves: [{ id: "trending", title: "Trending for your GPU capacity", subtitle: "Popular Hugging Face GGUF models", entries: [entry.id] }],
+        entries: [entry],
+      }),
+    });
+  });
+
+  await page.goto(`${origin}/#discover`);
+  await page.waitForFunction(() => document.querySelector("#discover-featured")?.textContent.includes("Trending for your GPU capacity"));
+  if (requests[0] !== "/admin/library/featured") throw new Error(`expected clean initial URL, got: ${requests[0]}`);
+  if (!(await page.locator(".discover-card").innerText()).includes("300 likes")) throw new Error("likes count missing on dynamic card");
+
+  await page.getByRole("button", { name: "All Hugging Face" }).click();
+  await page.waitForFunction(() => document.querySelector(".discover-card")?.textContent.includes("Cool Model"));
+  if (requests[1] !== "/admin/library/featured?scope=all") throw new Error(`expected scope=all URL, got: ${requests[1]}`);
+  if (await page.locator(".discover-params").count() !== 0) throw new Error("empty params rendered parameters badge");
+
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await page.waitForFunction(() => document.querySelector(".discover-refresh")?.textContent === "Refresh");
+  if (requests.length !== 3) throw new Error(`expected 3 requests after refresh, got ${requests.length}: ${requests}`);
+  if (requests[2] !== "/admin/library/featured?scope=all&refresh=true") throw new Error(`expected refresh URL, got: ${requests[2]}`);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("Discover controls overflow on mobile");
+}
