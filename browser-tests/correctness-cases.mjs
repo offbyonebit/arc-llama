@@ -11,3 +11,18 @@ export async function testRuntimeCorrectnessWarning({page,origin}) {
   assert.equal(await card.getByRole('link',{name:'System details'}).getAttribute('href'),'/#system');
   assert.equal(await page.locator('.model-card[data-model-name="gemma"]').getByText(/self-check warning/).count(),0);
 }
+
+export async function testRuntimeCorrectnessWarningUpdatesOnPoll({page,origin}) {
+  const warning={status:'warning',build:'b101',detail:'Garbled output detected'};
+  let currentWarning=null;
+  await page.route('**/admin/status',route=>route.fulfill({json:{...ADMIN_STATUS,models:ADMIN_STATUS.models.map(m=>({...m,loaded:true,correctness_check:m.name==='qwen'?currentWarning:null}))}}));
+  await page.goto(origin);
+  const card=page.locator('.model-card[data-model-name="qwen"]');
+  await card.waitFor();
+  assert.equal(await card.getByText(/self-check warning/).count(),0);
+
+  currentWarning=warning;
+  await page.evaluate(()=>fetchStatus(true));
+  await card.getByText(/self-check warning.*b101/).waitFor({timeout:2000});
+  assert.match(await card.innerText(),/Garbled output detected/);
+}

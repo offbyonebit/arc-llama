@@ -2,7 +2,7 @@ import { testChatQueueAutoSend, testChatQueueStopRestores, testChatQueueSwitchRe
 import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload } from "./settings-preview-cases.mjs";
 import { testOfficeTextAttachment } from "./office-attachment-cases.mjs";
 import { testKnownBadRuntimeRefusal } from "./onboarding-cases.mjs";
-import { testRuntimeCorrectnessWarning } from "./correctness-cases.mjs";
+import { testRuntimeCorrectnessWarning, testRuntimeCorrectnessWarningUpdatesOnPoll } from "./correctness-cases.mjs";
 import { testSpeechLocalOnlyAndToggle, testSpeechNoLocalVoice, testSpeechVoicePickerAndReplacement, testSpeechVoicesChangingNeverFallback, testSpeechBlockedPreferenceStorage } from "./speech-cases.mjs";
 import { testGuidedDynamicCatalogStates, testGuidedFirstAnswer, testGuidedPauseRetryAndErrors, testGuidedHardwareAndSmallScreen, testWelcomePreservesDraftAndDoesNotClaimFailureAsSuccess, testWelcomeNeedsCompleteNonemptyReply, testGuidedHidesEmptyLibraryUntilSetupAnswers, testGuidedLibraryReturnsWhenSetupStatusFails, testChatWithoutModelsPointsToSetup, testWorkNavHiddenWhenWorkIsOff, testWorkNavShownWhenWorkIsOn } from "./onboarding-cases.mjs";
 import { testChatSseFraming, testChatSseErrorsKeepPartial } from "./streaming-cases.mjs";
@@ -138,6 +138,7 @@ const TESTS = [
   ["office-text-attachment", testOfficeTextAttachment],
   ["known-bad-runtime-refusal", testKnownBadRuntimeRefusal],
   ["runtime-correctness-warning", testRuntimeCorrectnessWarning],
+  ["runtime-correctness-warning-redraw", testRuntimeCorrectnessWarningUpdatesOnPoll],
   ["speech-local-only-toggle", testSpeechLocalOnlyAndToggle],
   ["speech-no-local-voice", testSpeechNoLocalVoice],
   ["speech-picker-replacement", testSpeechVoicePickerAndReplacement],
