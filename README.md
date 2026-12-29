@@ -13,13 +13,18 @@ APIs. It handles the Arc specific gotchas so you don't have to find them the
 hard way.
 
 ```bash
-pip install arc-llama
+# Linux (Ubuntu/Mint/Debian: sudo apt install pipx; Fedora: sudo dnf install pipx; Arch: sudo pacman -S python-pipx)
+pipx install arc-llama
+# Or with uv (https://docs.astral.sh/uv/):
+uv tool install arc-llama
 arc-llama start
 ```
 
-That opens a browser page that walks you from "card detected" to your first
-answer. Prefer the terminal? `arc-llama run unsloth/Qwen3-8B-GGUF:Q4_K_M`
-does the same in one line. See [Quick start](#quick-start) for more.
+If your shell says `arc-llama: command not found`, run `pipx ensurepath` (or
+`uv tool update-shell`) and open a new terminal. On Windows, or if you prefer a
+virtual environment: `python3 -m venv .venv && .venv/bin/pip install arc-llama`
+(`python -m arc_llama` only works inside that venv). See [Quick start](#quick-start)
+for more.
 
 **Works with:** Arc B-series (Battlemage), A-series (Alchemist) and Lunar Lake,
 on Linux and Windows 11, Python 3.10 or newer. Validated hardware is listed in
@@ -69,9 +74,24 @@ The full list is in [What you get](https://github.com/offbyonebit/arc-llama/blob
 ## Quick start
 
 ```bash
-pip install arc-llama
+# Option 1: pipx (recommended on Linux)
+sudo apt install pipx          # Ubuntu / Mint / Debian (Fedora: sudo dnf install pipx; Arch: sudo pacman -S python-pipx)
+pipx install arc-llama
+
+# Option 2: uv (https://docs.astral.sh/uv/)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"   # or open a new terminal
+uv tool install arc-llama
+
+# Option 3: pip inside a virtual environment
+python3 -m venv .venv && .venv/bin/pip install arc-llama
+
 arc-llama start            # guided browser setup, from card detected to first answer
 ```
+
+If `arc-llama` is not found after installing, run `pipx ensurepath` or
+`uv tool update-shell`, then open a new terminal. `python -m arc_llama` only
+works inside the virtual environment from option 3.
 
 Or step by step:
 

@@ -110,6 +110,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   and Chat (once per load) now show the warning with a next step (`System` or `arc-llama doctor`).
   Models explicitly configured with `n_gpu_layers = 0` are not warned, and the warning clears on
   the next clean load.
+- Linux install docs now lead with `pipx install arc-llama` and `uv tool install arc-llama` (with
+  distro install commands for `pipx`/`uv`, PATH help, and extras/upgrade commands), keeping `pip`
+  inside a venv as the third option.
 
 ## [1.3.2] - 2026-12-28
 

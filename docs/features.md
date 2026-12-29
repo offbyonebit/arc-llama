@@ -35,7 +35,9 @@
   include load/stop, **inline ctx + KV-quant editing**, and GPU/VRAM information.
   Pure HTML/JS, no build step.
 - **A terminal UI** (`arc-llama tui`) using Textual , same load/stop/edit
-  controls, no browser needed. Optional install: `pip install 'arc-llama[tui]'`.
+  controls, no browser needed. Optional install: `pipx install --force "arc-llama[tui]"`,
+  `uv tool install --force "arc-llama[tui]"`, or (inside a venv) `pip install "arc-llama[tui]"`
+  (with `pipx` or `uv`, include any other extras you already use, e.g. `arc-llama[tui,documents]`).
 - **Background autotune.** Drop in a GGUF, use it once, and `arc-llama serve`
   measures a faster recipe in the next idle window — no manual `tune`. Sweeps
   abort at the next cancellation check if a real request arrives.

@@ -64,7 +64,8 @@ Arc Llama can tell you when a newer version is out. It is off unless you turn it
 **What it does.** Once a day, while the dashboard is open, Arc Llama asks PyPI
 for the latest arc-llama version number. If it is newer than yours, the
 dashboard shows a small notice with the upgrade command
-(`pip install -U arc-llama`), and `arc-llama doctor` shows it too. You can
+(`pipx upgrade arc-llama`, `uv tool upgrade arc-llama`, or `pip install -U arc-llama`
+inside a venv), and `arc-llama doctor` shows it too. You can
 dismiss the notice. Nothing is downloaded or installed for you.
 
 **What it sends.** One normal web request to PyPI
