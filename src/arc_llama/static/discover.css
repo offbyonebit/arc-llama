@@ -50,13 +50,13 @@
 .discover-cover { position:relative; height:104px; }
 .discover-wash {
   position:absolute; z-index:-2; left:-40px; top:-60px; width:calc(100% + 80px); height:280px;
-  object-fit:cover; filter:blur(34px) saturate(1.8); opacity:.85; transform:scale(1.15); pointer-events:none;
+  object-fit:cover; filter:blur(28px) saturate(1.1); opacity:.42; transform:scale(1.1); pointer-events:none;
 }
 .discover-sleeve {
-  position:absolute; right:16px; top:18px; width:84px; height:84px; border-radius:16px;
+  position:absolute; right:16px; top:18px; width:84px; height:84px; border-radius:12px;
   object-fit:cover; background:#fff;
-  box-shadow:0 10px 24px rgba(10,20,40,.28), 0 2px 6px rgba(10,20,40,.18);
-  transform:rotate(7deg); transition:transform .3s;
+  box-shadow:0 6px 16px rgba(10,20,40,.14), 0 1px 3px rgba(10,20,40,.10);
+  transform:none; transition:transform .2s cubic-bezier(0.2, 0, 0, 1);
 }
 .discover-sleeve-initial { display:grid; place-items:center; font-size:34px; font-weight:600; color:var(--t2); background:var(--cc); }
 .discover-params { position:absolute; left:14px; top:14px; font:600 30px/1 var(--font-mono); letter-spacing:-.04em; color:var(--tx); opacity:.85; font-variant-numeric:tabular-nums; }

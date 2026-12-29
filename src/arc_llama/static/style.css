@@ -33,7 +33,7 @@
 [data-theme="light"] .danger { color: #a63f32; }
 
 * { box-sizing: border-box; }
-html, body, body * { transition: background-color .28s ease, color .28s ease, border-color .28s ease, box-shadow .28s ease; }
+button, a, .model-card, .nav-link { transition: background-color .14s cubic-bezier(0.2, 0, 0, 1), color .14s cubic-bezier(0.2, 0, 0, 1), border-color .14s cubic-bezier(0.2, 0, 0, 1); }
 html, body { min-height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
 button, a { font: inherit; }

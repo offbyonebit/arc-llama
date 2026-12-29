@@ -34,9 +34,22 @@
     nav.append(link);
   }
   rail.append(nav,node('div','paper-spacer'));
-  const theme=$('#theme-toggle'); if (theme) { theme.classList.add('paper-rail-button'); rail.append(theme); }
+  const makeIcon = (markup, cls = 'paper-icon') => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 24 24'); svg.setAttribute('aria-hidden','true');
+    svg.classList.add(...cls.split(' ')); svg.innerHTML = markup;
+    return svg;
+  };
+  const themeIcons = () => [
+    makeIcon('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>', 'paper-icon paper-icon-moon'),
+    makeIcon('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>', 'paper-icon paper-icon-sun')
+  ];
+  const closeIcon = () => makeIcon('<path d="M18 6 6 18M6 6l12 12"/>', 'paper-icon paper-icon-sm');
+  const chevIcon = () => makeIcon('<polyline points="6 9 12 15 18 9"/>', 'paper-icon paper-icon-sm paper-chevron');
+  const reviewIcon = () => makeIcon('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>', 'paper-icon');
+  const theme=$('#theme-toggle'); if (theme) { theme.classList.add('paper-rail-button','paper-theme-button'); theme.replaceChildren(...themeIcons()); rail.append(theme); }
   document.body.prepend(rail);
-  const mobileTheme=node('button','paper-mobile-theme','◐'); mobileTheme.type='button'; mobileTheme.setAttribute('aria-label','Toggle theme'); mobileTheme.addEventListener('click',()=>theme?.click());
+  const mobileTheme=node('button','paper-mobile-theme paper-theme-button'); mobileTheme.type='button'; mobileTheme.setAttribute('aria-label','Toggle theme'); mobileTheme.append(...themeIcons()); mobileTheme.addEventListener('click',()=>theme?.click());
   const actions=$('header .meta') || $('header .header-actions');
   actions?.append(mobileTheme);
   const control=node('div','paper-model-control');
@@ -44,7 +57,7 @@
   const ring=node('span','paper-ring'); ring.setAttribute('aria-hidden','true');
   const modelName=node('span','paper-model-name','Choose a model');
   const modelState=node('span','paper-model-state');
-  pill.append(ring,modelName,modelState,node('span','','⌄'));
+  pill.append(ring,modelName,modelState,chevIcon());
   const menu=node('div','paper-model-menu'); menu.id='paper-model-menu'; menu.hidden=true; menu.setAttribute('aria-label','Choose model');
   const menuTitle=node('p','paper-menu-title','Your models');
   const count=node('span','paper-model-count'); menuTitle.append(count);
@@ -125,7 +138,7 @@
     const library=$('.library-section'); library.id='paper-discover'; library.setAttribute('aria-labelledby','library-title');
     const next=$('.next-step-section'); content.append(next,$("#library-jobs"),$("#library-recovery-status"),local,library);
     const inspector=$('.readiness-section'); inspector.classList.add('paper-inspector'); inspector.setAttribute('aria-label','Model details');
-    const close=node('button','paper-panel-close paper-inspector-close','×'); close.type='button'; close.setAttribute('aria-label','Close model details'); close.addEventListener('click',()=>{document.body.classList.remove('paper-model-sheet'); $('.model-card.selected')?.focus();}); inspector.prepend(close);
+    const close=node('button','paper-panel-close paper-inspector-close'); close.append(closeIcon()); close.type='button'; close.setAttribute('aria-label','Close model details'); close.addEventListener('click',()=>{document.body.classList.remove('paper-model-sheet'); $('.model-card.selected')?.focus();}); inspector.prepend(close);
     layout.append(content,inspector); dashboard.append(layout);
     api.view=view=>{
       title.textContent=view==='system'?'System':view==='discover'?'Discover':'Models';
@@ -192,20 +205,20 @@
     const closePanels=()=>{for(const panel of panels)panel.classList.remove('open');scrim.hidden=true;};
     scrim.addEventListener('click',closePanels);
     for(const panel of panels) {
-      const close=node('button','paper-panel-close','×');close.type='button';close.setAttribute('aria-label',panel.id==='history-panel'?'Close history':'Close settings');close.addEventListener('click',()=>{panel.classList.remove('open');$(panel.id==='history-panel'?'#history-toggle':'#settings-toggle')?.focus();});panel.prepend(close);
+      const close=node('button','paper-panel-close');close.append(closeIcon());close.type='button';close.setAttribute('aria-label',panel.id==='history-panel'?'Close history':'Close settings');close.addEventListener('click',()=>{panel.classList.remove('open');$(panel.id==='history-panel'?'#history-toggle':'#settings-toggle')?.focus();});panel.prepend(close);
       new MutationObserver(()=>{scrim.hidden=!panels.some(p=>p.classList.contains('open'));}).observe(panel,{attributes:true,attributeFilter:['class']});
     }
     $('#work-model').parentElement.hidden=true;
     $('#work-harness').parentElement.append(external('Connected agent tools may use external services'));
     const view=$('#work-view');
     const review=node('aside','paper-work-review');review.hidden=true;review.setAttribute('aria-label','Work review');
-    const closeReview=node('button','paper-panel-close','×');closeReview.type='button';closeReview.setAttribute('aria-label','Close review');
+    const closeReview=node('button','paper-panel-close');closeReview.append(closeIcon());closeReview.type='button';closeReview.setAttribute('aria-label','Close review');
     const reviewTabs=node('div','paper-review-tabs');reviewTabs.setAttribute('role','tablist');reviewTabs.setAttribute('aria-label','Work review');
     const changes=node('button','','Changes');changes.type='button';changes.setAttribute('role','tab');
     const recent=node('button','','Recent tasks');recent.type='button';recent.setAttribute('role','tab');
     const reviewBody=node('div','paper-review-body');reviewTabs.append(changes,recent);review.append(closeReview,reviewTabs,reviewBody);view.append(review);
     let reviewKind='changes'; let reviewSource=null; let recentSource=null;
-    const reviewToggle=node('button','icon-button','☷');reviewToggle.type='button';reviewToggle.id='paper-review-toggle';reviewToggle.title='Review work';reviewToggle.setAttribute('aria-label','Review work');reviewToggle.hidden=true;actions?.insertBefore(reviewToggle,mobileTheme);
+    const reviewToggle=node('button','icon-button');reviewToggle.append(reviewIcon());reviewToggle.type='button';reviewToggle.id='paper-review-toggle';reviewToggle.title='Review work';reviewToggle.setAttribute('aria-label','Review work');reviewToggle.hidden=true;actions?.insertBefore(reviewToggle,mobileTheme);
     const sessionsToggle=node('button','paper-labeled-control','Sessions');sessionsToggle.type='button';sessionsToggle.id='paper-sessions-toggle';sessionsToggle.title='Resume a saved Work session';sessionsToggle.setAttribute('aria-label','Work sessions');sessionsToggle.setAttribute('aria-expanded','false');sessionsToggle.hidden=true;actions?.insertBefore(sessionsToggle,reviewToggle);
     api.workSessions=()=>{if(!review.hidden&&reviewKind==='recent')drawReview();};
     document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!review.hidden){openReview(false);sessionsToggle.focus();}});

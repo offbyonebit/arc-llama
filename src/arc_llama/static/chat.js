@@ -4,7 +4,10 @@ function applyTheme(theme) {
   const dark = theme !== "light";
   if (document.documentElement) document.documentElement.dataset.theme = dark ? "dark" : "light";
   const toggle = $("#theme-toggle");
-  if (toggle) { toggle.textContent = dark ? "Light theme" : "Dark theme"; toggle.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme"); }
+  if (toggle) {
+    if (!toggle.querySelector("svg")) toggle.textContent = dark ? "Light theme" : "Dark theme";
+    toggle.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+  }
   if (document.querySelectorAll) document.querySelectorAll(".brand-logo").forEach((logo) => { logo.src = logo.dataset[dark ? "dark" : "light"] || logo.src; });
 }
 applyTheme(typeof localStorage === "undefined" ? "dark" : (localStorage.getItem(THEME_KEY) || (typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")));
@@ -740,7 +743,7 @@ function renderNoModelsHint(empty) {
   const title = emptyState?.querySelector(".title"), hint = emptyState?.querySelector(".hint");
   if (!title || !hint) return;
   title.textContent = empty ? "No models yet" : "Start a conversation";
-  hint.textContent = empty ? "" : "Select a model and send a message to begin chatting with arc-llama.";
+  hint.textContent = empty ? "" : "Choose a model and send a message.";
   if (empty) {
     hint.append("Chat needs a model. ");
     const link = document.createElement("a");
