@@ -3767,8 +3767,14 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
                         # Forward the original bytes immediately, including malformed
                         # or oversized events that the observer ignores.
                         yield chunk
-                    if timings is not None and observer.generation_tok_s is not None:
-                        timings.record_generation_tok_s(model.name, observer.generation_tok_s)
+                    if timings is not None:
+                        if observer.generation_tok_s is not None:
+                            timings.record_generation_tok_s(model.name, observer.generation_tok_s)
+                        else:
+                            est_rate = observer.estimated_generation_rate()
+                            if est_rate is not None and hasattr(timings, "record_generation_tok_s_estimated"):
+                                observer.generation_tok_s_estimated = True
+                                timings.record_generation_tok_s_estimated(model.name, est_rate)
                 except (asyncio.TimeoutError, httpx.HTTPError):
                     error = {
                         "error": {

@@ -960,3 +960,67 @@ export async function testFirstKeyLoadsModelsAfterConcurrent401({ page, origin }
   }
 }
 
+export async function testChatEngineSpeedAndCtxEstimates({ page, origin }) {
+  await page.addInitScript(() => {
+    window.__a9Mode = "exact";
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (url, init) => {
+      const target = typeof url === "string" ? url : url?.url || "";
+      if (!target.includes("/v1/chat/completions")) return origFetch(url, init);
+      const mode = window.__a9Mode;
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(ctrl) {
+          ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "hello " } }] })}\n\n`));
+          await new Promise(r => setTimeout(r, 120));
+          const last = { choices: [{ delta: { content: "world" }, finish_reason: "stop" }] };
+          if (mode === "exact") {
+            last.timings = { predicted_per_second: 42.5 };
+            last.usage = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
+          } else if (mode === "usage-only") {
+            last.usage = { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 };
+          }
+          ctrl.enqueue(enc.encode(`data: ${JSON.stringify(last)}\n\n`));
+          ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+          ctrl.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    };
+  });
+
+  await openChat(page, origin);
+  const sendAndRead = async (mode, promptText, count) => {
+    await page.evaluate((m) => { window.__a9Mode = m; }, mode);
+    await page.fill("#message-input", promptText);
+    await page.click("#send-button");
+    await page.waitForFunction((expected) => document.querySelectorAll(".message.assistant").length >= expected, count);
+    await page.waitForFunction(() => !document.querySelector("#send-button")?.classList.contains("stop"));
+    return page.evaluate(() => ({
+      tps: document.querySelector("#ctx-label-tps")?.textContent || "",
+      ctx: document.querySelector("#ctx-label-left")?.textContent || "",
+    }));
+  };
+
+  // 1) Exact llama.cpp timings: exact number, no '~', exact ctx count.
+  const exact = await sendAndRead("exact", "hi exact", 1);
+  if (exact.tps !== "42.5 tok/s") throw new Error(`expected exact '42.5 tok/s', got ${JSON.stringify(exact)}`);
+  if (exact.ctx.startsWith("~") || !exact.ctx.startsWith("30 / ")) {
+    throw new Error(`expected exact ctx meter starting '30 / ', got ${JSON.stringify(exact)}`);
+  }
+
+  // 2) Engine with usage only (no timings): estimated '~' speed, exact ctx count.
+  const usageOnly = await sendAndRead("usage-only", "hi usage", 2);
+  if (!/^~\d+\.\d+ tok\/s$/.test(usageOnly.tps)) {
+    throw new Error(`expected estimated '~X.Y tok/s', got ${JSON.stringify(usageOnly)}`);
+  }
+  if (usageOnly.ctx.startsWith("~") || !usageOnly.ctx.startsWith("20 / ")) {
+    throw new Error(`expected exact ctx meter starting '20 / ', got ${JSON.stringify(usageOnly)}`);
+  }
+
+  // 3) Engine with no usage and no timings: no speed shown, '~' estimated ctx count.
+  const noUsage = await sendAndRead("no-usage", "hi none", 3);
+  if (noUsage.tps !== "") throw new Error(`expected empty speed without usage, got ${JSON.stringify(noUsage)}`);
+  if (!noUsage.ctx.startsWith("~")) throw new Error(`expected estimated ctx starting '~', got ${JSON.stringify(noUsage)}`);
+}
+
