@@ -43,10 +43,12 @@ from typing import Any
 import anyio
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
 from arc_llama import __version__, bline_runtime, keep_alive
@@ -303,6 +305,28 @@ async def _require_admin(request: Request) -> None:
 
 
 _CLIENT_PROTECTED_PREFIXES = ("/v1/", "/api/")
+
+
+def _openai_error(status: int, message: str) -> dict[str, Any]:
+    return {
+        "error": {
+            "message": message,
+            "type": "server_error" if status >= 500 else "invalid_request_error",
+            "code": "model_not_found" if message.startswith("Unknown model") else None,
+            "category": "http_error",  # Chat offers Retry on an error that has one
+        }
+    }
+
+
+def _api_error(path: str, status: int, detail: Any, headers: Any = None) -> JSONResponse:
+    """An error in the shape that apps for this API look in. ``detail`` is for our own pages."""
+    from arc_llama.messages_api import error_response
+
+    message = detail if isinstance(detail, str) else json.dumps(detail)
+    if path.startswith("/v1/messages"):
+        return error_response(message, status)
+    error = {"error": message} if path.startswith("/api/") else _openai_error(status, message)
+    return JSONResponse({**error, "detail": detail}, status_code=status, headers=headers)
 
 
 def _bearer(request: Request) -> str:
@@ -627,6 +651,9 @@ def create_app(
             await started.wait()
             pending = _startup_pending(request)
             if pending is not None:
+                path = request.scope["path"]
+                if path.startswith(_CLIENT_PROTECTED_PREFIXES):
+                    return _api_error(path, 503, f"Arc Llama couldn't start: {request.app.state.startup_error or 'it is shutting down'}")
                 return pending
         return await call_next(request)
 
@@ -639,19 +666,15 @@ def create_app(
                 from arc_llama.messages_api import error_response
 
                 return error_response("An API key is required for remote access. Send x-api-key or Authorization: Bearer <key>.", 401)
+            message = (
+                "An API key is required for remote access. Send 'Authorization: Bearer <key>'; "
+                "create one with 'arc-llama keys create NAME'."
+            )
+            if path.startswith("/api/"):
+                return _api_error(path, 401, message)
             return JSONResponse(
                 status_code=401,
-                content={
-                    "error": {
-                        "message": (
-                            "An API key is required for remote access. Send "
-                            "'Authorization: Bearer <key>'; create one with "
-                            "'arc-llama keys create NAME'."
-                        ),
-                        "type": "invalid_request_error",
-                        "code": "invalid_api_key",
-                    }
-                },
+                content={"error": {"message": message, "type": "invalid_request_error", "code": "invalid_api_key"}},
             )
         # 403, not 401: the chat page answers 401 by asking for an API key.
         if path.startswith("/v1/chats") and not _chats_allowed(request):
@@ -681,6 +704,13 @@ def create_app(
                 },
             )
         return await call_next(request)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        path = request.scope["path"]
+        if not path.startswith(_CLIENT_PROTECTED_PREFIXES):
+            return await http_exception_handler(request, exc)
+        return _api_error(path, exc.status_code, exc.detail, exc.headers)
 
     @app.get("/admin/api-keys")
     async def list_api_keys(
@@ -3322,8 +3352,6 @@ async def _ollama_events(response: StreamingResponse) -> AsyncGenerator[dict[str
 
 def _openai_response_as_ollama(response: Response, model: str, *, generate: bool):
     if response.status_code >= 400:
-        if isinstance(response, StreamingResponse):
-            return response
         try:
             body = json.loads(bytes(response.body))
         except (TypeError, json.JSONDecodeError):
@@ -3522,11 +3550,6 @@ async def _drop(work: asyncio.Task[Response]) -> None:
             response = work.result()
             if isinstance(response, StreamingResponse) and response.background is not None:
                 await response.background()
-
-
-def _openai_error(status: int, message: str) -> dict[str, Any]:
-    kind = "server_error" if status >= 500 else "invalid_request_error"
-    return {"error": {"message": message, "type": kind, "code": None}}
 
 
 async def _errors_in_one_piece(answer: Awaitable[Response]) -> Response:

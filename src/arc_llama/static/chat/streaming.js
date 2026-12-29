@@ -19,7 +19,9 @@ window.ArcChat.createCompletionStream = function (onChunk) {
     catch (_) { throw new Error("The server sent malformed streaming JSON. Your partial answer was kept."); }
     if (!isObject(chunk)) invalid();
     if (chunk.error) {
-      throw new Error(typeof chunk.error.message === "string" ? chunk.error.message : "Generation was interrupted.");
+      const error = new Error(typeof chunk.error.message === "string" ? chunk.error.message : "Generation was interrupted.");
+      if (chunk.error.category) error.structured = chunk.error; // a failed load or request, with a Retry button
+      throw error;
     }
     if (chunk.usage != null) {
       if (!isObject(chunk.usage)) invalid();

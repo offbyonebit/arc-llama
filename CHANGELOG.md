@@ -24,6 +24,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- Apps now show the real reason when a request fails, such as "Unknown model" or "too big", instead of a blank or
+  "undefined": `/v1` errors have OpenAI's `error.message`, `type` and `code` (`detail` stays where it was),
+  `/v1/messages` errors have Anthropic's shape, and Ollama's `/api` errors are plain text.
 - Coding tools and other apps with streaming on no longer sit in silence while a model loads, a request waits its turn
   or a long prompt is read: after 15 quiet seconds Arc Llama starts the answer and sends a small "still working" line
   every 15 seconds (Anthropic's `ping` for Claude Code, also during a long tool call). An error after that point comes

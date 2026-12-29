@@ -1086,6 +1086,8 @@ def test_admin_load_returns_structured_startup_failure(monkeypatch):
     assert body["error"] == {
         "category": "model_missing",
         "message": "Model file not found: /models/missing.gguf.",
+        "type": "invalid_request_error",
+        "code": "model_missing",
         "action": "Update the model path or remove this registration.",
         "diagnostics_id": "model_missing-test",
         # The UI renders the redacted, bounded diagnostics behind an

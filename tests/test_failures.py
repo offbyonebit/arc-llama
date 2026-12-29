@@ -18,6 +18,8 @@ def test_startup_failure_has_stable_safe_public_shape():
         "error": {
             "category": "model_missing",
             "message": "Model file not found.",
+            "type": "invalid_request_error",
+            "code": "model_missing",
             "action": "Update the model path.",
             "diagnostics_id": failure.diagnostics_id,
         }
