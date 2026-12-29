@@ -104,10 +104,10 @@ _CONFIDENCE_FLAGS = {"--spec-draft-p-min", "--draft-p-min"}
 
 def confidence_value(value: object) -> float:
     """Validate config/API confidence without accepting booleans or nonfinite floats."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1:
         raise ValueError("spec_draft_p_min must be a finite number in [0, 1]")
     result = float(value)
-    if not math.isfinite(result) or not 0 <= result <= 1:
+    if not math.isfinite(result):
         raise ValueError("spec_draft_p_min must be a finite number in [0, 1]")
     return result
 

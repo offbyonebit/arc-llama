@@ -5,6 +5,8 @@ as JSON, bounded in size, one file per session, and lists them newest first."""
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import re
 import tempfile
@@ -13,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+log = logging.getLogger(__name__)
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 MAX_SESSION_BYTES = 4 * 1024 * 1024
 MAX_SESSIONS = 200
@@ -107,27 +110,42 @@ class SessionStore:
         out = []
         for path in self.directory.glob("*.json") if self.directory.is_dir() else []:
             try:
-                summary = self._summary(json.loads(path.read_text(encoding="utf-8")))
-                summary["harness_sessions"] = self._links(summary["id"])
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("session file must contain a JSON object")
+                summary = self._summary(raw)
+                sid = summary["id"]
+                if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+                    raise ValueError("invalid session id")
+                updated = summary["updated"]
+                if isinstance(updated, bool) or not isinstance(updated, (int, float)) or not math.isfinite(updated):
+                    raise ValueError("session updated timestamp must be a finite number")
+                summary["harness_sessions"] = self._links(sid)
                 out.append(summary)
-            except (OSError, ValueError):
+            except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+                log.warning("Skipping unreadable session file %s: %s", path.name, exc)
                 continue
         return sorted(out, key=lambda item: item["updated"], reverse=True)
 
     @staticmethod
     def _summary(record: dict[str, Any]) -> dict[str, Any]:
+        runs = record.get("runs")
         return {
             "id": record["id"],
             "title": record.get("title", "Untitled"),
             "folder": record.get("folder", ""),
             "updated": record.get("updated", 0),
-            "tasks": len(record.get("runs") or []),
+            "tasks": len(runs) if isinstance(runs, list) else 0,
             "harness": record.get("harness", ""),
             "origin": record.get("origin", ""),
         }
 
     def _prune(self) -> None:
-        files = sorted(self.directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        files = sorted(
+            (p for p in self.directory.glob("*.json") if SESSION_ID.fullmatch(p.stem)),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         for old in files[MAX_SESSIONS:]:
             old.unlink(missing_ok=True)
             self._links_path(old.stem).unlink(missing_ok=True)

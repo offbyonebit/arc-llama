@@ -267,6 +267,20 @@ def _host_is_loopback(request: Request) -> bool:
     return hostname is not None and hostname.lower() in _LOOPBACK_HOSTS
 
 
+def _token_matches(provided: str, expected: str) -> bool:
+    """Compare a header token against a configured secret as bytes.
+
+    HTTP headers arrive decoded as latin-1. Curl sends accented characters as
+    UTF-8 bytes while browsers send latin-1 (with unencodable characters
+    replaced). Comparing bytes also avoids hmac.compare_digest's TypeError on
+    non-ASCII str inputs.
+    """
+    raw = provided.encode("latin-1", errors="replace")
+    utf8_match = secrets.compare_digest(raw, expected.encode("utf-8"))
+    latin1_match = secrets.compare_digest(raw, expected.encode("latin-1", errors="replace"))
+    return utf8_match or latin1_match
+
+
 async def _require_admin(request: Request) -> None:
     """Require the configured admin token in the Authorization header.
 
@@ -283,7 +297,7 @@ async def _require_admin(request: Request) -> None:
     scheme, _, provided = auth.partition(" ")
     if scheme.lower() != "bearer" or not provided:
         raise HTTPException(status_code=401, detail="Admin token required")
-    if not secrets.compare_digest(provided, token):
+    if not _token_matches(provided, token):
         raise HTTPException(status_code=403, detail="Invalid admin token")
 
 
@@ -314,7 +328,7 @@ def client_allowed(request: Request) -> bool:
     if not provided:
         return False
     token = request.app.state.cfg.server.admin_token
-    if token and secrets.compare_digest(provided, token):
+    if token and _token_matches(provided, token):
         return True
     return store.verify(provided) is not None
 
@@ -328,7 +342,7 @@ def _chats_allowed(request: Request) -> bool:
     makes its requests look local, but Host still names the page's own site.
     """
     token = request.app.state.cfg.server.admin_token
-    if not token or secrets.compare_digest(_bearer(request).encode(), token.encode()):
+    if not token or _token_matches(_bearer(request), token):
         return True
     peer = request.client.host if request.client else ""
     return peer in _LOOPBACK_HOSTS and _host_is_loopback(request) and not _is_cross_origin(request)
@@ -2590,7 +2604,7 @@ def create_app(
         if "ctx" in body:
             try:
                 ctx = int(body["ctx"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(status_code=400, detail="ctx must be an integer") from None
             if not (256 <= ctx <= 1_048_576):
                 raise HTTPException(status_code=400, detail="ctx must be 256..1048576")
@@ -2609,7 +2623,7 @@ def create_app(
         if "parallel" in body:
             try:
                 par = int(body["parallel"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(status_code=400, detail="parallel must be an integer") from None
             if not (1 <= par <= 32):
                 raise HTTPException(status_code=400, detail="parallel must be 1..32")
@@ -2671,7 +2685,7 @@ def create_app(
             else:
                 try:
                     draft_n = int(v)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     raise HTTPException(
                         status_code=400, detail="spec_draft_n_max must be an integer or null"
                     ) from None
@@ -2728,7 +2742,7 @@ def create_app(
         if "ubatch_size" in body:
             try:
                 ub = int(body["ubatch_size"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(
                     status_code=400, detail="ubatch_size must be an integer"
                 ) from None
@@ -2739,7 +2753,7 @@ def create_app(
         if "batch_size" in body:
             try:
                 b = int(body["batch_size"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(
                     status_code=400, detail="batch_size must be an integer"
                 ) from None
@@ -2766,7 +2780,7 @@ def create_app(
             else:
                 try:
                     n = int(v)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     raise HTTPException(
                         status_code=400, detail="n_cpu_moe must be an integer or null"
                     ) from None
@@ -2832,14 +2846,14 @@ def create_app(
                     not isinstance(v, list)
                     or not 2 <= len(v) <= 8
                     or not all(
-                        isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0
+                        isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 1e9
                         for x in v
                     )
                     or not any(x > 0 for x in v)
                 ):
                     raise HTTPException(
                         status_code=400,
-                        detail="tensor_split must be 2..8 non-negative numbers, or null",
+                        detail="tensor_split must be 2..8 finite non-negative numbers below 1e9, or null",
                     )
                 recipe["tensor_split"] = [float(x) for x in v]
             changed.append("tensor_split")
@@ -3052,7 +3066,7 @@ def create_app(
 async def _read_json_body(request: Request) -> dict[str, Any]:
     try:
         body = json.loads(await request.body())
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object")
