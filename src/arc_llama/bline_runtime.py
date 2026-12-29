@@ -721,6 +721,71 @@ def install_bline(
     _write_checked(record, _read_checked(record) | checked)
 
 
+def _our_files(cfg: Config) -> list[Path]:
+    """What we put on this PC for B-Line, apart from its image: downloads, finished or not, and its cache and keys."""
+    models_dir = Path(cfg.paths.models_dir).expanduser()
+    real = models_dir.resolve()
+    found = [
+        folder / f"{item.name}{ending}"
+        for entry in BLINE_MODELS
+        for part, folder in _managed_folders(cfg, entry).items()
+        if folder.resolve() == real / folder.relative_to(models_dir)  # a link to another folder isn't ours to empty
+        for item in entry.parts[part].files
+        for ending in ("", ".part")
+    ]
+    state = _state_dir(cfg)
+    found += [path for name in ("bline-cache", "bline-keys") if not (state / name).is_symlink() for path in (state / name).rglob("*")]
+    return [path for path in [*found, state / CHECKED_FILES] if path.is_file() or path.is_symlink()]
+
+
+def removable_bytes(cfg: Config) -> int:
+    """How much ``remove_bline`` would free. 0 while a model still needs B-Line, or when there is nothing."""
+    if any(model.engine == "bline" for model in cfg.models):
+        return 0
+    size = 0
+    for path in _our_files(cfg):
+        with suppress(OSError):
+            size += path.lstat().st_size
+    image = next((release.size for release in BLINE_RELEASES if release.image == cfg.bline.image), 0)
+    return size + (image or (BLINE_RELEASES[0].size if cfg.bline.image else 0))
+
+
+def remove_image(image: str) -> bool:
+    """Remove a B-Line image by its exact name, never by force. True once it's gone."""
+    if not image.startswith("ghcr.io/nxtlvlyt/b-line@sha256:"):
+        return True  # not one we ever installed
+    try:
+        _check_docker()  # a Docker that is off says "no such image" too
+        return not _has_image(image) or _docker("image", "rm", image, timeout=60).returncode == 0
+    except BLineError:
+        return False
+
+
+def remove_bline(cfg: Config) -> list[str]:
+    """Take B-Line off this PC again, and say what stayed. Docker, and folders of the person's own, are never touched."""
+    if any(model.engine == "bline" for model in cfg.models):
+        raise BLineError("A model still runs on B-Line. Delete it first.")
+    images = {cfg.bline.image, *(release.image for release in _all_releases(cfg))} - {""}
+    kept = [f"the image {image}, which Docker kept" for image in sorted(images) if not remove_image(image)]
+    if not kept:
+        cfg.bline.image = ""
+    files = _our_files(cfg)
+    for path in files:
+        try:
+            path.unlink()
+        except OSError:
+            kept.append(str(path))
+    # rmdir only takes empty folders, so anything we don't know stays.
+    roots = [Path(cfg.paths.models_dir).expanduser() / "bline", *(_state_dir(cfg) / name for name in ("bline-cache", "bline-keys"))]
+    for root in (root for root in roots if not root.is_symlink()):
+        for folder in sorted((p for p in root.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
+            with suppress(OSError):
+                folder.rmdir()
+        with suppress(OSError):
+            root.rmdir()
+    return kept + [str(root) for root in roots if root.is_dir()]
+
+
 def register_bline_model(
     cfg: Config, entry: BLineModel, *, name: str = "", folders: dict[str, Path] | None = None,
     gpu: GPUConfig, port: int | None = None,
@@ -753,6 +818,7 @@ class BLineInstaller:
         self._finish = finish
         self._install = install
         self._cancel = threading.Event()
+        self.removing = False
         self._task: asyncio.Task[None] | None = None
         self.state: dict[str, Any] = {"status": "idle"}
 
@@ -761,8 +827,8 @@ class BLineInstaller:
         return self._task is not None and not self._task.done()
 
     def start(self, entry: BLineModel, image: str) -> None:
-        if self.running:
-            raise BLineError("B-Line is already being installed.")
+        if self.running or self.removing:
+            raise BLineError("B-Line is being removed." if self.removing else "B-Line is already being installed.")
         self._cancel.clear()
         self.state = {"status": "running", "model": entry.id, "step": "Starting", "done": None, "total": None}
         self._task = asyncio.create_task(self._work(entry, image))

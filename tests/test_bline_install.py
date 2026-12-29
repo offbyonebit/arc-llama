@@ -53,6 +53,8 @@ class Hub:
         self.docker: list[tuple[str, ...]] = []
         self.have_image = False
         self.told = 0
+        self.off = False
+        self.busy = False  # a container still runs on the image
         self.replies: list[httpx.Response | Exception] = []
         self.hold: threading.Event | None = None
 
@@ -84,7 +86,9 @@ def hub(monkeypatch: pytest.MonkeyPatch) -> Hub:
 
     def docker(*args: str, **_timeout: float) -> subprocess.CompletedProcess[str]:
         hub.docker.append(args)
-        ok = hub.have_image if args[:2] == ("image", "inspect") else True
+        if hub.off:
+            return subprocess.CompletedProcess(args, 1, "", "Cannot connect to the Docker daemon")
+        ok = hub.have_image if args[:2] == ("image", "inspect") else not (hub.busy and args[:2] == ("image", "rm"))
         return subprocess.CompletedProcess(args, 0 if ok else 1, "", "")
 
     def pull(_ctx: object, args: list[str], **_kwargs: object) -> None:
@@ -396,6 +400,7 @@ def test_a_newer_version_is_offered_and_every_model_moves_to_it(
         assert load_config(tmp_path / "config.toml").bline.image == NEWER.image
         if sys.platform == "linux":
             assert versions() == {NEWER.image}
+        assert [call[-1] for call in hub.docker if call[:2] == ("image", "rm")] == [NEWEST.image]
         assert client.get("/api/bline/catalog").json()["update"] == ""
 
 
@@ -506,6 +511,85 @@ def test_the_list_is_fetched_by_itself_only_for_those_who_asked_for_update_check
         cfg.server.check_updates = True
         client.get("/admin/update-notice", headers=HEADERS)
         assert fetched == [86400]
+
+
+# -- taking it off again ------------------------------------------------------
+
+
+def test_remove_leaves_nothing_of_ours_and_everything_else(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    model, _record = _ready(hub, cfg)
+    state, root = Path(cfg.paths.state_dir), tmp_path / "models" / "bline"
+    for path in (state / "bline-cache" / "experts" / "rank", state / "bline-keys" / "a.key", state / "chats" / "mine.json",
+                 root / GLIMMER.id / GLIMMER.folder / "config.json.part", tmp_path / "models" / "other.gguf"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 10)
+    cfg.bline.image = NEWEST.image
+    with _client(cfg, tmp_path) as client:
+        def catalog() -> dict:
+            return client.get("/api/bline/catalog").json()
+
+        assert catalog()["removable_bytes"] == 0
+        assert client.post("/admin/bline/remove", json={}).status_code in (401, 403)
+        still = client.post("/admin/bline/remove", json={}, headers=HEADERS)
+        assert still.status_code == 409 and "Delete it first" in still.json()["detail"]
+        assert client.request("DELETE", f"/admin/library/models/{model.name}?delete_files=true", headers=HEADERS).status_code == 200
+        assert catalog()["removable_bytes"] > NEWEST.size + 30
+
+        (root / "mine.txt").write_text("not theirs")
+        hub.busy = True
+        kept = client.post("/admin/bline/remove", json={}, headers=HEADERS).json()["kept"]
+        assert len(kept) == 2 and NEWEST.image in kept[0] and kept[1] == str(root)
+        assert cfg.bline.image == NEWEST.image
+        hub.busy = False
+        path = tmp_path / "config.toml"
+        without = path.read_text()
+        fresh = load_config(path)
+        fresh.models = [model]
+        fresh.save(path)
+        assert client.post("/admin/bline/remove", json={}, headers=HEADERS).status_code == 409  # added from a terminal
+        path.write_text(without)
+        hub.off = True
+        assert NEWEST.image in client.post("/admin/bline/remove", json={}, headers=HEADERS).json()["kept"][0]
+        hub.off = False
+        client.app.state.bline_installer.removing = True
+        body = {"model": ENTRY.id, "image": NEWEST.image}
+        for path in ("install", "remove"):
+            assert client.post(f"/admin/bline/{path}", json=body, headers=HEADERS).status_code == 409
+        client.app.state.bline_installer.removing = False
+        (root / "mine.txt").unlink()
+        assert client.post("/admin/bline/remove", json={}, headers=HEADERS).json() == {"kept": []}
+        assert catalog()["removable_bytes"] == 0
+    assert load_config(tmp_path / "config.toml").bline.image == ""
+    assert not root.exists() and not [path for path in state.glob("bline*") if path.name != bline.RELEASE_LIST]
+    assert (state / "chats" / "mine.json").exists() and (tmp_path / "models" / "other.gguf").exists()
+
+
+@pytest.mark.parametrize("where", ["mine", "models/mine"])
+def test_remove_never_follows_a_link(hub: Hub, cfg: Config, tmp_path: Path, where: str) -> None:
+    mine = tmp_path / where
+    mine.mkdir(parents=True)
+    (mine / "config.json").write_text("{}")
+    (mine / "rank").write_text("mine too")
+    folder = tmp_path / "models" / "bline" / ENTRY.id / ENTRY.folder
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.symlink_to(mine, target_is_directory=True)
+        (tmp_path / "state").mkdir(exist_ok=True)
+        (tmp_path / "state" / "bline-cache").symlink_to(mine, target_is_directory=True)
+    except OSError:
+        pytest.skip("this PC can't make links")
+    assert bline.remove_bline(cfg) == [str(tmp_path / "models" / "bline"), str(tmp_path / "state" / "bline-cache")]
+    assert (mine / "config.json").exists() and (mine / "rank").exists()
+
+
+def test_remove_from_a_terminal(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    hub.have_image, cfg.bline.image = True, NEWEST.image
+    cfg.save(tmp_path / "config.toml")
+    assert _cli(tmp_path, "runtime", "remove", "bline", answer="n").exit_code == 1
+    assert load_config(tmp_path / "config.toml").bline.image == NEWEST.image
+    done = _cli(tmp_path, "runtime", "remove", "bline", answer="y")
+    assert done.exit_code == 0 and "Removed B-Line" in done.output, done.output
+    assert load_config(tmp_path / "config.toml").bline.image == ""
 
 
 def test_a_running_server_hears_of_a_terminal_update(hub: Hub, cfg: Config, tmp_path: Path) -> None:

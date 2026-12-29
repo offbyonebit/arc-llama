@@ -230,9 +230,10 @@ def register_runtime_commands(
         default=None,
         help="Backend of the installed runtime to remove.",
     )
+    @click.option("--yes", is_flag=True, help="With bline: don't ask first.")
     @click.pass_context
-    def runtime_remove_cmd(ctx: click.Context, tag: str, backend: str | None) -> None:
-        """Remove an unused Arc Llama-managed runtime by release tag."""
+    def runtime_remove_cmd(ctx: click.Context, tag: str, backend: str | None, yes: bool) -> None:
+        """Remove an unused Arc Llama-managed runtime by release tag, or B-Line with "bline"."""
         from arc_llama.runtime_update import (
             RuntimeRemoveError,
             format_size,
@@ -241,6 +242,25 @@ def register_runtime_commands(
         )
 
         cfg = load_config(ctx.obj["config_path"])
+        if tag == "bline":
+            from arc_llama.bline_runtime import BLineError, removable_bytes, remove_bline
+            from arc_llama.cli_models import tell_running_server
+
+            size = removable_bytes(cfg)
+            if size and not yes:
+                click.confirm(f"Remove B-Line, its cache and its downloaded model files ({format_size(size)})?", abort=True)
+            try:
+                kept = remove_bline(cfg)
+            except BLineError as exc:
+                raise click.ClickException(str(exc)) from exc
+            save_or_die(cfg, ctx.obj["config_path"])
+            tell_running_server(cfg)
+            for item in kept:
+                console.print(f"Still there: {item}", markup=False)
+            if kept:
+                sys.exit(1)
+            console.print(f"[green]Removed[/green] B-Line ({format_size(size)})")
+            return
         candidates = [item for item in _managed_runtimes(cfg) if item[0] == tag]
         if backend is not None:
             candidates = [item for item in candidates if item[1] == backend]

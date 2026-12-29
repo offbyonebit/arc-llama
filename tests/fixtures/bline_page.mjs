@@ -34,6 +34,7 @@ function page(server) {
     document: { getElementById: el, createElement: element },
     authHeaders: (h = {}) => ({ ...h, Authorization: "Bearer t" }),
     fetchStatus: async () => { sent.push("refresh"); },
+    sure: () => sure,
     wait: () => new Promise(resolve => setTimeout(resolve, 1)),
     request: async (path, init) => {
       if (init.method === "POST") sent.push([path, JSON.parse(init.body)]);
@@ -44,6 +45,7 @@ function page(server) {
   controller.bind();
   return { el, box, sent, start: controller.start, sync: controller.sync };
 }
+let sure = true;
 const until = async check => {
   for (let i = 0; i < 500; i += 1) {
     if (check()) return;
@@ -127,6 +129,27 @@ assert.ok(view.el("bline-update").hidden);
 view = page(() => [200, { ...structuredClone(catalog), update: "v2" }]);
 await view.start();
 assert.ok(view.el("bline-update").hidden);
+
+// Taking it off again: only without a model, only after a yes, and what stayed is named.
+let kept = ["/x"];
+view = page(path => (path === "/admin/bline/remove" ? [200, { kept }] : path === "/admin/bline/job" ? [200, { status: "idle" }]
+  : [200, { ...structuredClone(catalog), removable_bytes: 1.1e9 }]));
+await view.start();
+assert.equal(view.el("bline-remove").textContent, "Remove B-Line (1.1 GB)");
+view.sync([{ name: "q" }]);
+assert.ok(view.el("bline-remove").hidden);
+view.sync([]);
+assert.equal(view.el("bline-remove").hidden, false);
+sure = false;
+view.el("bline-remove").click();
+assert.deepEqual(view.sent, []);
+sure = true;
+view.el("bline-remove").click();
+await until(() => view.el("bline-status").textContent === "Still there: /x.");
+kept = [];
+view.el("bline-remove").click();
+await until(() => view.el("bline-status").textContent === "B-Line is removed.");
+assert.ok(view.el("bline-remove").hidden);
 
 // A refusal is said as it is, and trying again stays possible.
 view = page(path => (path === "/admin/bline/plan" ? [200, { ...plan, problem: "Not enough disk space." }]

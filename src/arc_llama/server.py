@@ -467,6 +467,9 @@ def create_app(
                 except StartupFailureError as exc:
                     # Still running on the old version. Its next start takes the new one.
                     log.warning("B-Line model %s couldn't be stopped for the update: %s", model.name, exc)
+        if previous and previous != image:
+            # It only takes up space now. Docker keeps it while something still runs on it.
+            await asyncio.to_thread(bline_runtime.remove_image, previous)
 
     @asynccontextmanager
     async def services(app: FastAPI):
@@ -1096,6 +1099,7 @@ def create_app(
             "attribution": bline_runtime.BLINE_ATTRIBUTION,
             "upstream_repo": bline_runtime.BLINE_UPSTREAM_REPO,
             "update": bline_runtime.update_offered(cfg) if offered else "",
+            "removable_bytes": bline_runtime.removable_bytes(cfg) if offered else 0,
             "models": [
                 {"id": m.id, "display_name": m.display_name, "needs": m.needs, "notes": m.notes,
                  "added": any(have.name == m.id and have.engine == "bline" for have in cfg.models)}
@@ -1145,6 +1149,25 @@ def create_app(
     @app.post("/admin/bline/cancel")
     async def bline_cancel(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, bool]:
         return {"cancelling": request.app.state.bline_installer.cancel()}
+
+    @app.post("/admin/bline/remove")
+    async def bline_remove(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
+        """Take B-Line itself off this PC, once no model needs it."""
+        installer: bline_runtime.BLineInstaller = request.app.state.bline_installer
+        if installer.running or installer.removing:
+            raise HTTPException(status_code=409, detail="B-Line is being installed or removed right now.")
+        installer.removing = True
+        try:
+            fresh = await asyncio.to_thread(load_config, config_path or default_config_path())
+            if any(model.engine == "bline" for model in fresh.models):  # added from a terminal, maybe
+                raise BLineError("A model still runs on B-Line. Delete it first, or restart Arc Llama if you don't see one.")
+            kept = await asyncio.to_thread(bline_runtime.remove_bline, cfg)
+            cfg.save(config_path or default_config_path())
+        except (BLineError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            installer.removing = False
+        return {"kept": kept}
 
     @app.post("/v1/agent")
     async def agent_endpoint(request: Request, _auth: None = Depends(_require_admin)):

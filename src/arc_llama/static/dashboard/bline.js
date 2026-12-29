@@ -5,6 +5,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
   request = (...args) => fetch(...args),
   authHeaders = (extra = {}) => extra,
   fetchStatus = async () => {},
+  sure = question => window.confirm(question),
   wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
 } = {}) {
   const el = id => doc.getElementById(id);
@@ -12,6 +13,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
   let models = [];
   let plan = null;
   let update = "";
+  let removable = 0;
   let watching = false;
 
   async function call(path, body) {
@@ -34,6 +36,8 @@ window.ArcDashboard.createBLineController = function createBLineController({
     el("bline-confirm").hidden = !confirm;
     el("bline-job").hidden = !job;
     el("bline-update").hidden = confirm || job || !update || !models.some(model => model.added);
+    el("bline-remove").hidden = confirm || job || !removable || models.some(model => model.added);
+    el("bline-remove").textContent = `Remove B-Line (${gb(removable)})`;
     el("bline-update").textContent = `Update B-Line to ${update}`;
     for (const model of models) {
       model.button.hidden = confirm || job || model.added;
@@ -58,7 +62,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
   }
 
   async function ask(model) {
-    const buttons = [el("bline-update"), ...models.map(({ button }) => button)];
+    const buttons = [el("bline-update"), el("bline-remove"), ...models.map(({ button }) => button)];
     for (const button of buttons) button.disabled = true; // one question at a time
     show({ status: "Checking this PC…" });
     try {
@@ -78,6 +82,21 @@ window.ArcDashboard.createBLineController = function createBLineController({
       show({ status: error.message });
     } finally {
       for (const button of buttons) button.disabled = false;
+    }
+  }
+
+  async function remove() {
+    if (!sure("Remove B-Line from this computer? Its program, its cache and its downloaded model files go. Docker stays.")) return;
+    show({ status: "Removing…" });
+    el("bline-remove").disabled = true;
+    try {
+      const { kept } = await call("/admin/bline/remove", {});
+      removable = kept.length ? removable : 0;
+      show({ status: kept.length ? `Still there: ${kept.join("; ")}.` : "B-Line is removed." });
+    } catch (error) {
+      show({ status: error.message });
+    } finally {
+      el("bline-remove").disabled = false;
     }
   }
 
@@ -148,6 +167,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
       const catalog = await call("/api/bline/catalog");
       models = catalog.models;
       update = catalog.update || "";
+      removable = catalog.removable_bytes || 0;
       if (!models.length) return;
       models.forEach(add);
       show({});
@@ -161,6 +181,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
   function bind() {
     el("bline-yes").addEventListener("click", () => void install());
     el("bline-update").addEventListener("click", () => void ask(models.find(model => model.added)));
+    el("bline-remove").addEventListener("click", () => void remove());
     el("bline-no").addEventListener("click", () => show({}));
     el("bline-cancel").addEventListener("click", () => {
       call("/admin/bline/cancel", {}).catch(error => { el("bline-status").textContent = error.message; });
