@@ -292,7 +292,10 @@ def test_discover_locked_symlink_resolves_target_for_group_hint(tmp_path, monkey
     target.mkdir()
     resolved_target = target.resolve()
     link = tmp_path / "link-ollama"
-    link.symlink_to(target)
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this Windows account may not make links")
     real_is_dir = Path.is_dir
     real_scandir = os.scandir
     real_stat = Path.stat

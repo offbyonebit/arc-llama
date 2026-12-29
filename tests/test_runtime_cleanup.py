@@ -140,7 +140,10 @@ def test_runtime_remove_refuses_unmanaged_or_outside_folder(tmp_path: Path) -> N
 
     # Symlink inside runtime/ pointing outside
     link = root / "llama-b003-vulkan"
-    link.symlink_to(outside.parent)
+    try:
+        link.symlink_to(outside.parent)
+    except OSError:
+        pytest.skip("this Windows account may not make links")
     with pytest.raises(RuntimeRemoveError):
         remove_runtime(cfg, link / "llama-server")
     assert outside.exists()
