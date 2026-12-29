@@ -398,7 +398,8 @@ def register_model_commands(
             console.print(f"Dry run: {len(candidates)} candidate(s); no config or file changes.")
             return
         if not candidates:
-            console.print("No importable GGUF models found.")
+            hint = " If your models are in another folder, pass --root PATH." if root is None else ""
+            console.print(f"No importable GGUF models found.{hint}")
             return
         path = ctx.obj["config_path"]
         cfg = load_config(path)

@@ -172,19 +172,172 @@ def test_windows_cross_volume_or_denied_link_falls_back_to_reference(tmp_path, m
     assert original.is_file()
 
 
-@pytest.mark.parametrize("windows", [False, True])
-def test_platform_default_roots_and_ollama_override(tmp_path, monkeypatch, windows):
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+def test_platform_default_roots_and_ollama_override(tmp_path, monkeypatch, platform):
     import arc_llama.model_import as importer
 
+    windows = platform == "windows"
     monkeypatch.setattr(importer, "_is_windows", lambda: windows)
+    monkeypatch.setattr(importer, "_is_linux", lambda: platform == "linux")
     monkeypatch.setattr(importer.Path, "home", lambda: tmp_path / "linux-home")
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "windows-profile"))
     monkeypatch.delenv("OLLAMA_MODELS", raising=False)
     home = tmp_path / ("windows-profile" if windows else "linux-home")
-    assert default_roots("ollama") == [home / ".ollama" / "models"]
+    expected_ollama = [home / ".ollama" / "models"]
+    if platform == "linux":
+        expected_ollama.extend([
+            Path("/usr/share/ollama/.ollama/models"),
+            Path("/var/lib/ollama/.ollama/models"),
+            Path("/var/lib/ollama/models"),
+            Path("/var/lib/ollama"),
+            Path("/var/snap/ollama/common/models"),
+        ])
+    assert default_roots("ollama") == expected_ollama
     assert default_roots("lmstudio") == [home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models"]
     monkeypatch.setenv("OLLAMA_MODELS", str(tmp_path / "other-drive"))
     assert default_roots("ollama") == [tmp_path / "other-drive"]
+
+
+def test_discover_finds_ollama_models_in_linux_system_root_and_stays_quiet(tmp_path, monkeypatch):
+    import arc_llama.model_import as importer
+
+    home = tmp_path / "home"
+    missing_sys = tmp_path / "sys-missing"
+    empty_sys = tmp_path / "sys-empty"
+    empty_sys.mkdir()
+    good_sys = tmp_path / "sys-good"
+    blob = model_file(good_sys / "blobs" / ("sha256-" + "a" * 64))
+    manifest(good_sys, "tiny", "sha256:" + "a" * 64)
+
+    monkeypatch.setattr(importer, "_is_windows", lambda: False)
+    monkeypatch.setattr(importer, "_is_linux", lambda: True)
+    monkeypatch.setattr(importer.Path, "home", lambda: home)
+    monkeypatch.setattr(importer, "_OLLAMA_LINUX_SYSTEM_ROOTS", (missing_sys, empty_sys, good_sys))
+    monkeypatch.delenv("OLLAMA_MODELS", raising=False)
+
+    found, skipped = discover("ollama")
+    assert [(item.name, item.path) for item in found] == [("tiny:latest", blob.resolve())]
+    assert not any(str(missing_sys) in reason for reason in skipped)
+    assert not any(str(empty_sys) in reason for reason in skipped)
+
+
+@pytest.mark.parametrize("where", ["root_is_dir", "manifests_open"])
+@pytest.mark.parametrize("group,mode", [("ollama", 0o750), ("ollama", 0o700), ("root", 0o700)])
+def test_discover_locked_ollama_folder_reports_group_appropriate_hint(tmp_path, monkeypatch, where, group, mode):
+    import os
+    import types
+
+    import arc_llama.model_import as importer
+
+    root = tmp_path / "ollama"
+    manifests = root / "manifests"
+    manifests.mkdir(parents=True)
+    locked = root if where == "root_is_dir" else manifests
+    real_is_dir = Path.is_dir
+    real_scandir = os.scandir
+    real_stat = Path.stat
+
+    def fake_is_dir(self):
+        if where == "root_is_dir" and self == root:
+            raise PermissionError(errno.EACCES, "Permission denied", str(root))
+        return real_is_dir(self)
+
+    def fake_scandir(path):
+        if Path(path) == locked:
+            raise PermissionError(errno.EACCES, "Permission denied", str(locked))
+        return real_scandir(path)
+
+    def fake_stat(self, *args, **kwargs):
+        if self == locked:
+            import stat
+
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_gid=4242)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(importer, "_is_windows", lambda: False)
+    monkeypatch.setattr(importer, "_group_name", lambda gid: group if gid == 4242 else "other")
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(importer.os, "scandir", fake_scandir)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+
+    found, skipped = discover("ollama", [root])
+    assert found == []
+    assert len(skipped) == 1
+    hint = skipped[0]
+    assert str(locked.resolve()) in hint
+    assert "sudo arc-llama import" not in hint
+    if group == "ollama":
+        assert "sudo usermod -aG ollama $USER" in hint
+        assert "log out" in hint.lower()
+        if mode == 0o700:
+            chmod_cmd = f"sudo chmod g+rx {locked.resolve()}"
+            assert chmod_cmd in hint
+            assert hint.index(chmod_cmd) < hint.index("sudo usermod -aG ollama $USER")
+        else:
+            assert "chmod g+rx" not in hint
+    else:
+        assert "usermod" not in hint
+        assert "chmod" not in hint
+
+
+def test_discover_locked_symlink_resolves_target_for_group_hint(tmp_path, monkeypatch):
+    import os
+    import stat
+    import types
+
+    import arc_llama.model_import as importer
+
+    target = tmp_path / "real-ollama"
+    target.mkdir()
+    resolved_target = target.resolve()
+    link = tmp_path / "link-ollama"
+    link.symlink_to(target)
+    real_is_dir = Path.is_dir
+    real_scandir = os.scandir
+    real_stat = Path.stat
+
+    def fake_is_dir(self):
+        if self == resolved_target:
+            raise PermissionError(errno.EACCES, "Permission denied", str(target))
+        return real_is_dir(self)
+
+    def fake_scandir(path):
+        if Path(path) == resolved_target:
+            raise PermissionError(errno.EACCES, "Permission denied", str(target))
+        return real_scandir(path)
+
+    def fake_stat(self, *args, **kwargs):
+        if self == resolved_target:
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_gid=4242)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(importer, "_is_windows", lambda: False)
+    monkeypatch.setattr(importer, "_group_name", lambda gid: "ollama" if gid == 4242 else "other")
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(importer.os, "scandir", fake_scandir)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+
+    found, skipped = discover("ollama", [link])
+    assert found == []
+    assert len(skipped) == 1
+    assert str(target.resolve()) in skipped[0]
+    assert str(link) not in skipped[0]
+    assert "sudo usermod -aG ollama $USER" in skipped[0]
+
+
+def test_cli_ollama_nothing_found_mentions_root_flag(tmp_path, monkeypatch):
+    import arc_llama.model_import as importer
+    from arc_llama.cli import cli
+
+    monkeypatch.setattr(importer, "_is_windows", lambda: False)
+    monkeypatch.setattr(importer, "_is_linux", lambda: True)
+    monkeypatch.setattr(importer.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(importer, "_OLLAMA_LINUX_SYSTEM_ROOTS", (tmp_path / "missing-sys",))
+    monkeypatch.delenv("OLLAMA_MODELS", raising=False)
+
+    result = CliRunner().invoke(cli, ["-c", str(tmp_path / "absent.toml"), "import", "--from", "ollama"])
+    assert result.exit_code == 0, result.output
+    assert "--root" in result.output
 
 
 def test_cli_dry_run_and_real_import_do_not_copy_source(tmp_path, monkeypatch):
