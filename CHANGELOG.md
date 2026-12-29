@@ -24,6 +24,12 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- When an app hangs up or gives up on an answer, the model stops writing at once, also without streaming and before
+  the first word, so the next request doesn't wait behind an answer nobody reads. A model that was loading for it
+  keeps loading.
+- An answer without streaming that takes too long, or an engine that stops halfway, now gives a clear 504 or 502
+  instead of a bare 500. The limit is now `inference_first_response_seconds` (600 by default, 0 means no limit), so if
+  you lowered that setting, raise it again when long answers without streaming get cut off.
 - Importing from Ollama on Linux now checks standard system model folders (`/usr/share/ollama/.ollama/models`,
   `/var/lib/ollama/.ollama/models`, `/var/lib/ollama/models`, `/var/lib/ollama`, `/var/snap/ollama/common/models`),
   handles locked folders without crashing, and gives group-appropriate permission hints or `--root` guidance.

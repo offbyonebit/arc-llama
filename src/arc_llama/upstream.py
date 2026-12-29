@@ -159,7 +159,7 @@ class UpstreamManager:
                 return client, await client.send(req, stream=True)
             else:
                 return client, await client.send(req, stream=False)
-        except Exception:
+        except BaseException:  # also when our own client left
             await client.aclose()
             raise
 

@@ -287,11 +287,11 @@ Stopped and interrupted answers retain their partial text and reasoning, with a
 status label that survives reopening and exporting the chat. A disconnected or
 unfinished stream is marked interrupted; it is not presented as a completed answer.
 
-Local streaming requests have separate deadlines after model loading completes:
+Local requests have deadlines after model loading completes:
 
 ```toml
 [server]
-inference_first_response_seconds = 600.0  # headers and first streamed bytes
+inference_first_response_seconds = 600.0  # first streamed bytes, or a whole answer without streaming
 inference_stream_idle_seconds = 120.0     # gap between subsequent chunks
 ```
 
@@ -299,7 +299,10 @@ Set either value to `0` for an intentional unlimited deadline. Long prefills use
 the first-response allowance; active streams can run longer than either deadline.
 A timeout closes the backend request and releases its request/resource counters,
 so a later request can proceed. Connection establishment has a separate 10-second
-limit. Non-streaming requests retain their existing 600-second network timeout.
+limit. A request without streaming has to finish within the first-response allowance.
+
+When an app hangs up, its request is dropped and the model stops writing. A model that
+was loading for it keeps loading, so the next try is quick.
 
 Loading a model has its own budget: reading the weights and, on the first load
 after a runtime install or update, compiling GPU kernels. It's 300 seconds by

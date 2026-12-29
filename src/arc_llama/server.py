@@ -3484,9 +3484,47 @@ def _check_local_capabilities(
         )
 
 
-async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = True):
-    rt: Router = request.app.state.router
-    mgr: UpstreamManager = request.app.state.upstream_mgr
+async def _client_left(request: Request) -> None:
+    # The body has been read, so the only news left is that the client hung up.
+    while (await request.receive())["type"] != "http.disconnect":
+        await asyncio.sleep(0)
+
+
+async def _load_model(rt: Router, model_query: str) -> tuple[Any, Any]:
+    """Load a model for one request. Cancelling the request doesn't stop a load that has begun.
+
+    An app that gives up on a slow load and tries again then finds the model
+    further along instead of starting over. The request keeps its place until the
+    load is over, so nothing else takes the card halfway. A load that is still
+    waiting its turn is dropped: it would push out the running model for nobody.
+    """
+    load = asyncio.create_task(rt.ensure_active(model_query, acquire=True))
+    try:
+        await asyncio.wait({load})  # unlike a plain await, this never cancels the load
+    except asyncio.CancelledError:
+        model = rt.cfg.find_model(model_query)
+        if model is None or model.name not in rt._loading_futures:
+            load.cancel()
+        await asyncio.wait({load})
+        if not load.cancelled() and load.exception() is None:
+            rt.release_model(load.result()[0].name)
+        raise
+    return load.result()
+
+
+async def _drop(work: asyncio.Task[Response]) -> None:
+    """Cancel a request. That closes its connection to the engine, which stops writing."""
+    work.cancel()
+    await asyncio.wait({work})
+    if not work.cancelled() and work.exception() is None:
+        # It got its answer just before the cancel.
+        response = work.result()
+        if isinstance(response, StreamingResponse) and response.background is not None:
+            await response.background()
+
+
+async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = True) -> Response:
+    """Answer an inference request, and drop it as soon as its client leaves."""
     body_bytes = await request.body()
     try:
         body = json.loads(body_bytes) if body_bytes else {}
@@ -3498,6 +3536,26 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
         raise HTTPException(status_code=400, detail="model must be a string")
     if "stream" in body and not isinstance(body["stream"], bool):
         raise HTTPException(status_code=400, detail="stream must be a boolean")
+    work = asyncio.create_task(_forward(request, body, body_bytes, target_path, streaming_ok))
+    left = asyncio.create_task(_client_left(request))
+    response: Response | None = None
+    try:
+        await asyncio.wait({work, left}, return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            raise HTTPException(status_code=499, detail="The client disconnected.")
+        response = work.result()
+        return response
+    finally:
+        left.cancel()
+        if response is None:
+            await _drop(work)
+
+
+async def _forward(
+    request: Request, body: dict[str, Any], body_bytes: bytes, target_path: str, streaming_ok: bool
+) -> Response:
+    rt: Router = request.app.state.router
+    mgr: UpstreamManager = request.app.state.upstream_mgr
     model_query = body.get("model", "")
 
     # Check upstreams first — they are passive proxies, no llama-server to start.
@@ -3610,7 +3668,7 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
     acquired_model: str | None = None
     try:
         try:
-            model, srv = await rt.ensure_active(model_query, acquire=True)
+            model, srv = await _load_model(rt, model_query)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_query!r}") from None
         except StartupFailureError as e:
@@ -3644,18 +3702,9 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
         if auth_token:
             fwd_headers["Authorization"] = f"Bearer {auth_token}"
 
-        async def _complete() -> None:
-            """Mark the completion of request handling as router activity.
-
-            This is called after the response body has been fully sent, so a
-            long generation against an already-warm model still counts as
-            activity and prevents the auto-tuner from starting.
-            """
-            rt.last_activity = time.time()
-
+        policy = request.app.state.cfg.server
+        first_timeout = policy.inference_first_response_seconds
         if want_stream:
-            policy = request.app.state.cfg.server
-            first_timeout = policy.inference_first_response_seconds
             idle_timeout = policy.inference_stream_idle_seconds
             first_deadline = time.monotonic() + first_timeout if first_timeout else None
             from arc_llama.http_client import async_http_client
@@ -3802,8 +3851,23 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             )
         from arc_llama.http_client import async_http_client
 
-        async with async_http_client(timeout=600.0, httpx_module=httpx) as client:
-            r = await client.post(target_url, content=body_bytes, headers=fwd_headers)
+        try:
+            async with async_http_client(
+                timeout=httpx.Timeout(None, connect=10.0), httpx_module=httpx
+            ) as client:
+                r = await asyncio.wait_for(
+                    client.post(target_url, content=body_bytes, headers=fwd_headers), first_timeout or None
+                )
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(
+                status_code=504,
+                detail=f"The answer wasn't finished after {first_timeout:g} seconds. Ask for a shorter one, turn on "
+                "streaming, or raise server.inference_first_response_seconds (0 means no limit).",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502, detail="The model backend disconnected before answering. Retry the request."
+            ) from exc
         timings = getattr(rt, "timings", None)
         if timings is not None and r.status_code < 400:
             try:
@@ -3812,7 +3876,6 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
                     timings.record_generation_tok_s(model.name, rate)
             except (ValueError, TypeError, OverflowError):
                 pass
-        await _complete()
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -3820,8 +3883,8 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             media_type=r.headers.get("content-type", "application/json"),
         )
     finally:
-        # Every non-streaming exit — success, failed load, forward error —
-        # decrements here. The streaming path hands the decrement to
+        # Every non-streaming exit — success, failed load, forward error, client
+        # gone — decrements here. The streaming path hands the decrement to
         # _release above, which runs after the body is consumed.
         if not streaming_response_started:
             rt.inflight -= 1
