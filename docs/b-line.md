@@ -58,7 +58,8 @@ the speed comes from.
 
 - Two models for now, text only, 128K context. No pictures, embeddings or reranking.
 - Tuning, recipes and `model-runtime` are for llama.cpp models. B-Line sets itself up.
-- A tool or answer format that only refers back to itself is refused.
+- A tool or answer format that only refers back to itself is refused, and so is a parent and child that include each
+  other without a property in between (`oneOf` one way, `allOf` back).
 - With several cards, B-Line uses the one the model is assigned to. That hasn't been tried on a PC with two Intel cards.
 
 ## Remove

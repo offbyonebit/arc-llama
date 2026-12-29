@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
 
 import httpx
 
@@ -175,6 +174,28 @@ def bline_available() -> bool:
     return sys.platform == "linux" and Path("/dev/dri").is_dir()
 
 
+def _schemas(body: dict[str, Any]) -> list[Any]:
+    """Every schema B-Line takes from a chat. Its ``$ref``s start at that schema, so nothing around it may count."""
+
+    def inside(value: Any, *keys: str) -> Any:
+        for key in keys:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value
+
+    tools = [t for key in ("tools", "functions") if isinstance(body.get(key), list) for t in body[key]]
+    found = [inside(t, *where) for t in tools for where in (("function", "parameters"), ("parameters",), ("input_schema",))]
+    # When a call is required, B-Line puts all tools it knows into one schema. Of two definitions a later one wins.
+    shared: dict[str, Any] = {}
+    together: list[Any] = []
+    for tool in body["tools"] if isinstance(body.get("tools"), list) else []:
+        schema = inside(tool, "function", "parameters")
+        if isinstance(schema, dict) and isinstance(inside(tool, "function", "name"), str):
+            shared.update(schema["$defs"] if isinstance(schema.get("$defs"), dict) else {})
+            together.append({key: value for key, value in schema.items() if key != "$defs"})
+    found += [{"$defs": shared, "tools": together} if shared else None, inside(body, "response_format", "json_schema", "schema")]
+    return found + [body.get("guided_json"), inside(body, "structured_outputs", "json")]
+
+
 def endless_schema(body: dict[str, Any]) -> bool:
     """Whether a tool or answer format in a chat never gets anywhere.
 
@@ -182,54 +203,66 @@ def endless_schema(body: dict[str, Any]) -> bool:
     in between. One whose ``$ref`` or ``anyOf`` only leads back to itself isn't, and
     neither is one with more branches than anybody writes.
     """
-    asked = [body.get(key) for key in ("tools", "functions", "response_format", "guided_json", "structured_outputs")]
     steps = 0
-    todo: list[tuple[Any, Any]] = [(item, None) for item in asked if item]
-    while todo:
-        node, root = todo.pop()
-        steps += 1
-        if steps > _SCHEMA_STEPS:
-            return True
-        if isinstance(node, str) and root is None:
+    for root in _schemas(body):
+        if isinstance(root, str):
             try:
-                node = json.loads(node)  # guided_json may come as text
+                root = json.loads(root)  # guided_json may come as text
+                json.dumps(root, ensure_ascii=False).encode()  # fails on half a character, which B-Line would replace
             except (ValueError, RecursionError):
-                continue
-        if isinstance(node, list):
-            todo += [(item, root) for item in node]
-        if not isinstance(node, dict):
-            continue
-        if root is None and not {"$ref", "$defs", "definitions", "properties", "items", "anyOf", "oneOf", "allOf"}.isdisjoint(node):
-            root = node
-        if root is not None:
-            # Follow only what leads on without an object or array in between.
-            trail: list[tuple[dict[str, Any], tuple[int, ...]]] = [(node, ())]
-            while trail:
-                at, seen = trail.pop()
-                steps += 1
-                if id(at) in seen or len(seen) > 200 or steps > _SCHEMA_STEPS:
-                    return True
-                branches = [_schema_ref(root, at.get("$ref"))]
-                for key in ("anyOf", "oneOf", "allOf"):
-                    if isinstance(at.get(key), list):
-                        branches += at[key]
-                trail += [(b, (*seen, id(at))) for b in branches if isinstance(b, dict)]
-        todo += [(value, root) for value in node.values() if isinstance(value, (dict, list))]
+                return True  # nothing we can read, so nothing we can vouch for
+        todo: list[Any] = [root]
+        while todo:
+            node = todo.pop()
+            steps += 1
+            if steps > _SCHEMA_STEPS:
+                return True
+            if isinstance(node, dict):
+                types = node.get("type")
+                if isinstance(types, list):
+                    steps += len(types)
+                    names = [item for item in types if isinstance(item, str)]
+                    if len(set(names)) < len(names):
+                        return True  # B-Line builds the whole schema below once for each entry
+                # Follow only what leads on without an object or array in between.
+                trail: list[tuple[dict[str, Any], tuple[int, ...]]] = [(node, ())]
+                while trail:
+                    at, seen = trail.pop()
+                    steps += 1
+                    if id(at) in seen or len(seen) > 200 or steps > _SCHEMA_STEPS:
+                        return True
+                    ref = at.get("$ref")
+                    if isinstance(ref, str):
+                        steps += ref.count("/")
+                        if len(ref) > 1000:
+                            return True
+                    branches = _schema_refs(root, ref)
+                    for key in ("anyOf", "oneOf", "allOf"):
+                        if isinstance(at.get(key), list):
+                            steps += len(at[key])
+                            branches += at[key]
+                    trail += [(b, (*seen, id(at))) for b in branches if isinstance(b, dict)]
+                node = list(node.values())
+            if isinstance(node, list):
+                todo += [value for value in node if isinstance(value, (dict, list))]
     return False
 
 
-def _schema_ref(root: Any, ref: Any) -> Any:
-    if not isinstance(ref, str) or not ref.startswith("#"):
-        return None
-    for part in unquote(ref[1:]).split("/")[1:]:
-        part = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(root, dict):
-            root = root.get(part)
-        elif isinstance(root, list) and part.isdecimal() and int(part) < len(root):
-            root = root[int(part)]
-        else:
-            return None
-    return root
+def _schema_refs(root: Any, ref: Any) -> list[Any]:
+    """Where a ``$ref`` leads. B-Line reads it in two ways: as a path, and as one name after ``#/$defs/``."""
+    if not isinstance(ref, str) or not isinstance(root, dict):
+        return []
+    if ref == "#":
+        return [root]
+    _, where, name = (ref.split("/", 2) + ["", ""])[:3]
+    whole = root.get(where)
+    found = [whole.get(name)] if isinstance(whole, dict) else []
+    path: Any = root
+    for part in ref.split("/")[1:]:
+        path = path.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(path, dict) else None
+    if not ref.startswith("#/"):
+        return []
+    return found if found and found[0] is path else [*found, path]
 
 
 def unfit_reason(entry: BLineModel, gpu: GPUConfig | None) -> str:

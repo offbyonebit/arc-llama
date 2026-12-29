@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -370,6 +371,63 @@ def test_trees_and_a_hundred_large_tools_are_fine() -> None:
     assert not any(bline.endless_schema(body) for body in _asks(TREE))
     assert not bline.endless_schema({"tools": tools})
     assert not bline.endless_schema({"messages": [{"role": "user", "content": "hi"}], "tools": None})
+
+
+def _nested_types(depth: int) -> dict:
+    schema: dict = {}
+    for _ in range(depth):
+        schema = {"type": [schema, {}]}
+    return schema
+
+
+def _loop(name: str) -> dict:
+    return {"$defs": {name: {"$ref": f"#/$defs/{name}"}}, "type": "object", "properties": {"x": {"$ref": f"#/$defs/{name}"}}}
+
+
+def _tool(schema: dict, **around: object) -> dict:
+    return {"type": "function", "function": {"name": "t", "parameters": schema}, **around}
+
+
+FINE = {"$defs": {"a": {"type": "string"}, "b": {"type": "string"}}}
+
+
+@pytest.mark.parametrize("body", [
+    {"tools": [_tool(_loop("a/b"))]},
+    {"tools": [_tool(_loop("a~1b"))]},
+    {"tools": [_tool(_loop("a"), items=1)]},
+    {"tools": [_tool({"$defs": {"a": {"$ref": "#/$defs/b"}}}), _tool({"$defs": {"b": {"$ref": "#/$defs/a"}}})], "tool_choice": "required"},
+    {"guided_json": '{"$defs": {"a": {}, "a": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"}'},
+    {"guided_json": "[" * 100_000},
+    {"tools": [_tool({"$defs": {"a": {"$ref": "#/$defs/b"}}}), _tool({"$defs": {"b": {"$ref": "#/$defs/a"}}}, input_schema=FINE),
+               {"function": {"parameters": FINE}}], "functions": [{"parameters": FINE}], "tool_choice": "required"},
+    {"guided_json": r'{"$ref": "#/$defs/\ud801", "$defs": {"\ud800": {"$ref": "#/$defs/\ud801"}}}'},
+    {"guided_json": {"type": ["object"] * 8, "properties": {"a": {"type": "string"}}}},
+    {"tools": [_tool({"$defs": {"x": {}}, "anyOf": [{"$ref": "#/$defs/x"}] * 800}),
+               _tool({"$defs": {"x": {"anyOf": [{"type": "string"}] * 600}}})], "tool_choice": "required"},
+], ids=["slash in a name", "tilde in a name", "junk around it", "split over two tools", "a key twice", "too deep to read",
+        "split, with a decoy", "half a character", "a type many times", "wide once merged"])
+def test_a_loop_cant_hide_behind_how_bline_reads_a_schema(body: dict) -> None:
+    assert bline.endless_schema(body)
+
+
+@pytest.mark.parametrize("schema", [
+    {"$defs": {"wide": {"anyOf": [1] * 200_000}}, "prefixItems": [{"$ref": "#/$defs/wide"}] * 1000},
+    {"$defs": {"x": {}}, "prefixItems": [{"$ref": "#" + "/a" * 200_000}] * 1000},
+    _nested_types(3000),
+], ids=["wide", "long ref", "nested types"])
+def test_the_check_itself_stays_quick(schema: dict) -> None:
+    began = time.monotonic()
+    bline.endless_schema({"guided_json": schema})
+    assert time.monotonic() - began < 2
+
+
+def test_a_chain_of_names_is_fine() -> None:
+    chain = {"$defs": {f"d{i}": {"$ref": f"#/$defs/d{i + 1}"} for i in range(50)} | {"d50": {"type": "string"}}, "$ref": "#/$defs/d0"}
+    assert not any(bline.endless_schema(body) for body in _asks(chain))
+
+
+def test_an_object_in_between_is_enough() -> None:
+    assert not any(bline.endless_schema(body) for body in _asks({"type": "object", "additionalProperties": {"$ref": "#"}}))
 
 
 def test_only_bline_turns_an_endless_schema_down(cfg: Config) -> None:
