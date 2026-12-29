@@ -408,24 +408,32 @@ def register_runtime_commands(
         cfg = load_config(ctx.obj["config_path"])
         if engine == "bline":
             from arc_llama import bline_runtime
+            from arc_llama.cli_models import tell_running_server
 
             if not bline_runtime.bline_available():
                 raise click.ClickException("B-Line only runs on Linux with an Intel card.")
-            console.print(f"Getting B-Line {bline_runtime.BLINE_VERSION}")
+            console.print(f"Getting B-Line {bline_runtime.newest_release(cfg).version}")
             try:
                 bline_runtime.install_bline(cfg)
-                for model in (m for m in cfg.models if m.engine == "bline"):
-                    entry = next((e for e in bline_runtime.BLINE_MODELS if e.preset == model.bline_preset), None)
-                    if entry is not None:
-                        console.print(f"Checking the files of {model.name}", markup=False)
-                        own = {"model": Path(model.path).expanduser(), "drafter": Path(model.drafter_path).expanduser()}
-                        bline_runtime.install_bline(cfg, entry, folders=own)
             except bline_runtime.BLineError as exc:
                 raise click.ClickException(str(exc)) from exc
             cfg = load_config(ctx.obj["config_path"])  # the page may have changed it meanwhile
-            cfg.bline.image = bline_runtime.BLINE_IMAGE
+            cfg.bline.image = bline_runtime.newest_release(cfg).image
             save_or_die(cfg, ctx.obj["config_path"])
+            tell_running_server(cfg)
             console.print(f"[green]Installed[/green] {bline_runtime.BLINE_ATTRIBUTION}")
+            wrong = []
+            for model in (m for m in cfg.models if m.engine == "bline"):
+                entry = next((e for e in bline_runtime.BLINE_MODELS if e.preset == model.bline_preset), None)
+                if entry is not None:
+                    console.print(f"Checking the files of {model.name}", markup=False)
+                    own = {"model": Path(model.path).expanduser(), "drafter": Path(model.drafter_path).expanduser()}
+                    try:
+                        bline_runtime.install_bline(cfg, entry, folders=own)
+                    except bline_runtime.BLineError as exc:
+                        wrong.append(f"{model.name}: {exc}")
+            if wrong:
+                raise click.ClickException(" ".join(wrong))
             return
         if archive is not None and not optimized:
             console.print("[red]install-runtime failed:[/red] --archive needs --optimized.")

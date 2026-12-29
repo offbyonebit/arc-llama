@@ -106,6 +106,28 @@ await until(() => view.sent.includes("refresh") && reloaded.sent.includes("refre
 assert.ok(view.box(0).button.hidden && !view.box(0).mark.hidden);
 assert.ok(!view.box(1).button.hidden && !view.box(1).button.disabled && view.box(1).mark.hidden);
 
+// A newer version: one button for all models, which says what happens and offers nothing else afterwards.
+const older = { update: "v2", models: catalog.models.map(model => ({ ...model, added: model.id === "q" })) };
+jobs = [{ status: "idle" }];
+view = page(path => (path === "/api/bline/catalog" ? [200, structuredClone(older)]
+  : path === "/admin/bline/plan" ? [200, { ...plan, updates: true }] : server(path)));
+await view.start();
+assert.equal(view.el("bline-update").textContent, "Update B-Line to v2");
+assert.equal(view.el("bline-update").hidden, false);
+view.el("bline-update").click();
+await until(() => !view.el("bline-confirm").hidden);
+assert.ok(view.el("bline-question").textContent.startsWith("This updates B-Line, and stops a B-Line model that is loaded."));
+assert.equal(view.el("bline-yes").textContent, "Update");
+assert.ok(view.el("bline-update").hidden);
+jobs = [{ status: "done", model: "q" }];
+view.el("bline-yes").click();
+await until(() => view.el("bline-status").textContent === "B-Line is up to date.");
+assert.ok(view.el("bline-update").hidden);
+// Nobody who has no B-Line model is asked to update it.
+view = page(() => [200, { ...structuredClone(catalog), update: "v2" }]);
+await view.start();
+assert.ok(view.el("bline-update").hidden);
+
 // A refusal is said as it is, and trying again stays possible.
 view = page(path => (path === "/admin/bline/plan" ? [200, { ...plan, problem: "Not enough disk space." }]
   : path === "/admin/bline/job" ? [200, { status: "error", error: "SHA-256 mismatch" }] : [200, structuredClone(catalog)]));

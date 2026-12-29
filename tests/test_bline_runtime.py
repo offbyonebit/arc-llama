@@ -29,10 +29,8 @@ from arc_llama.server import create_app
 from arc_llama.tune import tune_model
 
 SLOT = "0000:03:00.0"
+NEWEST = bline.BLINE_RELEASES[0]
 LINUX = pytest.mark.skipif(sys.platform != "linux", reason="B-Line only runs on Linux")
-
-
-NO_FILES = bline.BLineFiles("maker/repo", "abc", ())
 
 
 def make_cfg(tmp_path: Path) -> Config:
@@ -43,7 +41,7 @@ def make_cfg(tmp_path: Path) -> Config:
     cfg.paths.state_dir = str(tmp_path / "state")
     cfg.paths.models_dir = str(tmp_path / "models")
     cfg.server.admin_token = "secret"
-    cfg.bline.image = bline.BLINE_IMAGE
+    cfg.bline.image = NEWEST.image
     cfg.models = [
         ModelConfig(name="qwen4", path=str(tmp_path / "pack"), drafter_path=str(tmp_path / "drafter"), port=18990,
                     gpu_pci_slot=SLOT, engine="bline", bline_preset="qwen4-35b-a3b-24gb", aliases=["q"]),
@@ -95,7 +93,7 @@ def test_the_container_is_pinned_closed_in_and_text_only(cfg: Config) -> None:
     model.env = {"HF_TOKEN": "hush", "XEN_VISION": "1", "XEN_SLOTS": "2"}
     plan = build_plan(cfg, model, cfg.gpus[0])
     line = " ".join(plan.argv)
-    assert plan.argv[plan.argv.index("scripts/start-server.sh") - 1] == bline.BLINE_IMAGE
+    assert plan.argv[plan.argv.index("scripts/start-server.sh") - 1] == NEWEST.image
     for part in ("--pull=never", "--init", "--rm", "--cap-drop ALL", "no-new-privileges:true",
                  "-p 127.0.0.1:18990:18990", "--api-key-file /run/xen/api-key", ":/run/xen/api-key:ro"):
         assert part in line
@@ -149,7 +147,8 @@ def test_two_arc_llamas_never_share_a_container_name(cfg: Config, tmp_path: Path
 
 @LINUX
 @pytest.mark.parametrize(("change", "says"), [
-    (lambda c: setattr(c.bline, "image", "ghcr.io/nxtlvlyt/b-line:latest"), "isn't installed yet"),
+    (lambda c: setattr(c.bline, "image", "ghcr.io/nxtlvlyt/b-line:latest"), "isn't one Arc Llama has tried"),
+    (lambda c: setattr(c.bline, "image", NEWEST.image[:-4] + "0000"), "isn't one Arc Llama has tried"),
     (lambda c: setattr(c.bline, "image", ""), "isn't installed yet"),
     (lambda c: setattr(c.models[0], "bline_preset", "../../etc/x"), "no settings named"),
 ])
@@ -191,7 +190,7 @@ def test_the_key_file_is_private_and_replaces_the_folder_docker_leaves(tmp_path:
 @LINUX
 @pytest.mark.parametrize(
     "scenario", ["reload", "switch", "two-models", "crash", "stop-while-loading", "died-while-loading", "two-copies",
-                 "docker-down", "docker-hangs", "delete", "website", "changed-file"]
+                 "docker-down", "docker-hangs", "delete", "website", "changed-file", "withdrawn", "watchdog"]
 )
 def test_real_starts_and_stops(tmp_path: Path, scenario: str) -> None:
     if scenario == "died-while-loading" and shutil.which("pgrep") is None:
@@ -232,7 +231,6 @@ def test_preflight_wants_the_model_folder(cfg: Config, monkeypatch: pytest.Monke
     monkeypatch.setattr("arc_llama.preflight._check_runtime", lambda *_a: None)
     monkeypatch.setattr("arc_llama.preflight._check_port", lambda *_a: None)
     model, gpu = cfg.models[0], cfg.gpus[0]
-    monkeypatch.setattr(bline, "_load_file_list", lambda _name: {"model": NO_FILES, "drafter": NO_FILES})
     plan = build_plan(cfg, model, gpu)
     preflight_launch(model, gpu, plan)
     Path(model.drafter_path).rmdir()

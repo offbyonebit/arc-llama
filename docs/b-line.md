@@ -48,8 +48,11 @@ the speed comes from.
 
 ## What it does on your PC
 
-- It runs one B-Line version, the one this Arc Llama was made for, and only the model files on a list that comes with
-  Arc Llama. Every file is checked after the download. A newer B-Line comes with a newer Arc Llama.
+- It runs only B-Line versions that were tried with Arc Llama, by their exact contents, and only the model files on a
+  list that comes with Arc Llama. Every file is checked after the download, and again before a start if it changed.
+- When a newer version was tried, the Discover page shows **Update B-Line**. Nothing updates by itself. An update that is
+  cut off leaves the old version in place. `arc-llama install-runtime --engine bline` does the same from a terminal, and
+  fetches damaged model files again.
 - It runs in a Docker container as your own user, without extra rights. It sees the model (read only), its own cache
   folder and the graphics card.
 - It listens on this PC only, behind a key that Arc Llama makes for every start.

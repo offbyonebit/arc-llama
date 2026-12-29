@@ -18,7 +18,7 @@ from unittest import mock
 
 import httpx
 
-from arc_llama.bline_runtime import BLINE_IMAGE, BLINE_MODELS, BLineFiles
+from arc_llama.bline_runtime import BLINE_MODELS, BLINE_RELEASES, BLineFiles
 from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.failures import StartupFailureError
 from arc_llama.gpu_ownership import container_engine_pids
@@ -74,7 +74,7 @@ def make_config(root: Path) -> Config:
     cfg.paths.state_dir = str(root / "state")
     cfg.paths.llama_server = str(root / "llama-server")
     cfg.server.admin_token = "secret"
-    cfg.bline.image = BLINE_IMAGE
+    cfg.bline.image = BLINE_RELEASES[0].image
     cfg.models = [
         ModelConfig(name="qwen4", path=str(root / "model"), drafter_path=str(root / "drafter"), port=bline,
                     gpu_pci_slot=SLOT, engine="bline", bline_preset="qwen4-35b-a3b-24gb"),
@@ -123,6 +123,47 @@ async def changed_file(cfg: Config) -> None:
     assert gone(cfg, router)
     path.write_bytes(FILES["model"])
     await router.ensure_active("qwen4")
+    assert answers(router)
+    await router.shutdown()
+
+
+async def withdrawn(cfg: Config) -> None:
+    """A version that was withdrawn while Arc Llama runs isn't started again."""
+    router = Router(cfg)
+    await router.ensure_active("qwen4")
+    await router.stop_one("qwen4")
+    with mock.patch("arc_llama.bline_runtime.tried_releases", lambda _cfg: ()):
+        try:
+            await router.ensure_active("qwen4")
+        except StartupFailureError as exc:
+            assert "withdrawn" in exc.message, exc.message
+        else:
+            raise AssertionError("started a withdrawn version")
+        assert gone(cfg, router)
+    await router.ensure_active("qwen4")
+    os.kill(router._servers["qwen4"].process.pid, signal.SIGKILL)  # the container stays, as when Arc Llama dies
+    router._servers["qwen4"].process.wait()
+    router._servers["qwen4"]._release_resident_lock()
+    assert engines(cfg)
+    with mock.patch("arc_llama.bline_runtime.tried_releases", lambda _cfg: ()):
+        await Router(cfg).clear_leftovers()  # refused, but still ours to stop
+    assert not engines(cfg)
+
+
+async def watchdog(cfg: Config) -> None:
+    """The restart after a crash checks what a normal load checks."""
+    router, path = Router(cfg), Path(cfg.models[0].path) / "a.bin"
+    await router.ensure_active("qwen4")
+    await router.watchdog.tick()
+    path.write_bytes(b"m0del")
+    pid = int(next(Path(cfg.paths.state_dir).parent.glob("*.pid")).read_text())
+    os.kill(pid, signal.SIGKILL)
+    router._servers["qwen4"].process.wait()
+    await router.watchdog.tick()
+    assert not engines(cfg) and "changed since" in (router.watchdog.error("qwen4") or "")
+    path.write_bytes(FILES["model"])
+    router.watchdog.states["qwen4"].next_attempt = 0
+    await router.watchdog.tick()
     assert answers(router)
     await router.shutdown()
 
@@ -313,7 +354,7 @@ async def main() -> None:
             "reload": reload_model, "switch": switch, "two-models": two_models, "crash": crash, "stop-while-loading": stop_while_loading,
             "died-while-loading": died_while_loading, "two-copies": two_copies, "load-forever": load_forever,
             "docker-down": docker_down, "docker-hangs": docker_hangs, "delete": delete,
-            "website": website, "changed-file": changed_file,
+            "website": website, "changed-file": changed_file, "withdrawn": withdrawn, "watchdog": watchdog,
         }[sys.argv[2]](cfg)
 
 

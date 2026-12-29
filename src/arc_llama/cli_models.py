@@ -36,6 +36,20 @@ from arc_llama.router import estimate_model_vram_quick_mb
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
 
 
+def tell_running_server(cfg: Config) -> None:
+    """Best effort: a running server takes a new model, or another B-Line version, without a restart."""
+    from arc_llama.http_client import sync_http_client
+    from arc_llama.integration import client_host
+
+    headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+    url = f"http://{client_host(cfg.server.host)}:{cfg.server.port}/admin/models/reload"
+    try:
+        with sync_http_client(url, timeout=2.0) as client:
+            client.post(url, headers=headers).raise_for_status()
+    except Exception:
+        pass  # not running (it reads config.toml at start) or started with other host/port/token
+
+
 def register_model_commands(
     cli: click.Group,
     *,
@@ -430,10 +444,12 @@ def register_model_commands(
             if any(m.name == name for m in cfg.models):
                 raise bline.BLineError(f"You already have a model named {name}.")
             plan = bline.install_plan(cfg, entry, own=own, name=name, gpu=gpu)
-            console.print(f"[bold]{entry.display_name}[/bold], {bline.BLINE_VERSION}")
+            console.print(f"[bold]{entry.display_name}[/bold], {plan['version']}")
             console.print(f"  Made by {plan['maker']}, not by Arc Llama ({plan['license']})")
             console.print(f"  From {', '.join(plan['sources'])}")
             console.print(f"  Download {plan['download_bytes'] / 1e9:.1f} GB, {plan['free_bytes'] / 1e9:.0f} GB free")
+            if plan["updates"]:
+                console.print("  This updates B-Line for your other B-Line models too")
             if plan["problem"]:
                 raise bline.BLineError(plan["problem"])
             if dry_run:
@@ -451,8 +467,9 @@ def register_model_commands(
             model = bline.register_bline_model(cfg, entry, name=name, folders=own, gpu=gpu, port=port)
         except bline.BLineError as exc:
             raise click.ClickException(str(exc)) from exc
-        cfg.bline.image = bline.BLINE_IMAGE
+        cfg.bline.image = plan["image"]
         save_or_die(cfg, cfg_path)
+        tell_running_server(cfg)
         console.print(f"[green]Registered[/green] [bold]{model.name}[/bold] on port {model.port}")
         console.print(f"  [dim]{bline.BLINE_ATTRIBUTION}[/dim]")
 
@@ -694,7 +711,7 @@ def register_model_commands(
                         f"but {bin_path} appears to be a '{bin_backend.value}' binary.[/yellow]"
                     )
         save_or_die(cfg, cfg_path)
-        _tell_running_server(cfg)
+        tell_running_server(cfg)
         recipe = mc.launch_recipe()
         ctx_info = f"ctx={recipe.ctx}"
         batch_info = ""
@@ -706,20 +723,6 @@ def register_model_commands(
             f"[green]Registered {mc.name}[/green] on {gpu_pci_slot}, port {mc.port} "
             f"({ctx_info}{batch_info})"
         )
-
-    def _tell_running_server(cfg: Config) -> None:
-        """Best effort: a running server loads the new entry without a restart."""
-        from arc_llama.integration import client_host
-
-        headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
-        url = f"http://{client_host(cfg.server.host)}:{cfg.server.port}/admin/models/reload"
-        from arc_llama.http_client import sync_http_client
-
-        try:
-            with sync_http_client(url, timeout=2.0, httpx_module=httpx_module) as client:
-                client.post(url, headers=headers).raise_for_status()
-        except Exception:
-            pass  # not running (it reads config.toml at start) or started with other host/port/token
 
     def _slugify_for_name(parent: str, file: str) -> str:
         import re

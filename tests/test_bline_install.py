@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -26,6 +27,7 @@ from arc_llama.runtime import RuntimeAsset
 from arc_llama.server import create_app
 
 SLOT = "0000:03:00.0"
+NEWEST = bline.BLINE_RELEASES[0]
 ENTRY, GLIMMER = bline.BLINE_MODELS
 HEADERS = {"Authorization": "Bearer secret"}
 CONTENT = {"model": {"config.json": b"{}", "runtime/a.safetensors": b"a" * 5000}, "drafter": {"d.safetensors": b"d" * 900}}
@@ -47,6 +49,7 @@ class Hub:
         self.headers: list[httpx.Headers] = []
         self.docker: list[tuple[str, ...]] = []
         self.have_image = False
+        self.told = 0
         self.replies: list[httpx.Response | Exception] = []
         self.hold: threading.Event | None = None
 
@@ -58,6 +61,9 @@ class Hub:
     def answer(self, request: httpx.Request) -> httpx.Response:
         if self.hold is not None:
             self.hold.wait(20)
+        if request.url.path == "/admin/models/reload":
+            self.told += 1  # a running Arc Llama, by a command
+            return httpx.Response(200)
         part, name = request.url.path.removeprefix("/maker/").split("/", 1)
         self.asked.append(name)
         self.headers.append(request.headers)
@@ -73,7 +79,7 @@ class Hub:
 def hub(monkeypatch: pytest.MonkeyPatch) -> Hub:
     hub = Hub()
 
-    def docker(*args: str) -> subprocess.CompletedProcess[str]:
+    def docker(*args: str, **_timeout: float) -> subprocess.CompletedProcess[str]:
         hub.docker.append(args)
         ok = hub.have_image if args[:2] == ("image", "inspect") else True
         return subprocess.CompletedProcess(args, 0 if ok else 1, "", "")
@@ -120,8 +126,8 @@ def _wait(client: TestClient, status: str) -> dict:
 
 
 def test_what_we_offer_exists_in_the_bline_version_we_run() -> None:
-    theirs = json.loads((Path(__file__).parent / "fixtures" / f"bline-{bline.BLINE_VERSION}.json").read_text())
-    assert re.fullmatch(r"ghcr\.io/nxtlvlyt/b-line@sha256:[0-9a-f]{64}", bline.BLINE_IMAGE)
+    theirs = json.loads((Path(__file__).parent / "fixtures" / f"bline-{NEWEST.version}.json").read_text())
+    assert re.fullmatch(r"ghcr\.io/nxtlvlyt/b-line@sha256:[0-9a-f]{64}", NEWEST.image)
     for entry in bline.BLINE_MODELS:
         [listed] = [m for m in theirs["models"] if m["repo"] == entry.parts["model"].repo]
         assert 1 in listed["cards_supported"]
@@ -165,8 +171,8 @@ def test_the_plan_names_the_maker_the_size_and_a_full_disk(
     hub: Hub, cfg: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plan = bline.install_plan(cfg, ENTRY)
-    assert (plan["maker"], plan["version"], plan["image"]) == ("nxtlvltech", bline.BLINE_VERSION, bline.BLINE_IMAGE)
-    assert plan["download_bytes"] == 5902 + bline.BLINE_IMAGE_BYTES
+    assert (plan["maker"], plan["version"], plan["image"]) == ("nxtlvltech", NEWEST.version, NEWEST.image)
+    assert plan["download_bytes"] == 5902 + NEWEST.size
     assert plan["problem"] == ""
     monkeypatch.setattr(bline.shutil, "disk_usage", lambda _p: shutil._ntuple_diskusage(9, 9, 10**9))
     assert "Not enough disk space" in bline.install_plan(cfg, ENTRY)["problem"]
@@ -195,7 +201,7 @@ def test_an_install_pulls_the_pinned_image_and_sends_no_token(
     for name in ("HF_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.setenv(name, "hush")
     bline.install_bline(cfg, ENTRY)
-    assert ("pull", bline.BLINE_IMAGE) in hub.docker
+    assert ("pull", NEWEST.image) in hub.docker
     root = tmp_path / "models" / "bline" / ENTRY.id
     assert (root / ENTRY.folder / "runtime" / "a.safetensors").read_bytes() == b"a" * 5000
     assert (root / "drafter" / "d.safetensors").exists()
@@ -290,14 +296,14 @@ def test_install_asks_first_shows_progress_and_adds_the_model(hub: Hub, cfg: Con
         assert client.get("/api/bline/catalog").json()["models"][0]["added"]
         assert client.get("/admin/bline/plan", params={"model": ENTRY.id}, headers=HEADERS).json()["installed"]
     saved = load_config(tmp_path / "config.toml")
-    assert saved.bline.image == bline.BLINE_IMAGE
+    assert saved.bline.image == NEWEST.image
     assert [(m.name, m.engine, m.bline_preset) for m in saved.models] == [(ENTRY.id, "bline", ENTRY.preset)]
 
 
 def test_the_second_model_installs_next_to_the_first(hub: Hub, cfg: Config, tmp_path: Path) -> None:
     with _client(cfg, tmp_path) as client:
         for entry in (ENTRY, GLIMMER):
-            body = {"model": entry.id, "image": bline.BLINE_IMAGE}
+            body = {"model": entry.id, "image": NEWEST.image}
             assert client.post("/admin/bline/install", json=body, headers=HEADERS).status_code == 200
             assert _wait(client, "done")["model"] == entry.id
         assert [m["added"] for m in client.get("/api/bline/catalog").json()["models"]] == [True, True]
@@ -307,7 +313,7 @@ def test_the_second_model_installs_next_to_the_first(hub: Hub, cfg: Config, tmp_
         gone = client.request("DELETE", f"/admin/library/models/{ENTRY.id}?delete_files=true", headers=HEADERS)
         assert gone.status_code == 200, gone.text
         assert [m["added"] for m in client.get("/api/bline/catalog").json()["models"]] == [False, True]
-    assert [call for call in hub.docker if call[0] == "pull"] == [("pull", bline.BLINE_IMAGE)]
+    assert [call for call in hub.docker if call[0] == "pull"] == [("pull", NEWEST.image)]
     root = tmp_path / "models" / "bline"
     assert not (root / ENTRY.id).exists()
     assert (root / GLIMMER.id / GLIMMER.folder / "config.json").exists()
@@ -317,7 +323,7 @@ def test_the_second_model_installs_next_to_the_first(hub: Hub, cfg: Config, tmp_
 def test_cancel_keeps_finished_files_and_adds_nothing(hub: Hub, cfg: Config, tmp_path: Path) -> None:
     hub.hold = threading.Event()
     with _client(cfg, tmp_path) as client:
-        body = {"model": ENTRY.id, "image": bline.BLINE_IMAGE}
+        body = {"model": ENTRY.id, "image": NEWEST.image}
         client.post("/admin/bline/install", json=body, headers=HEADERS)
         assert client.post("/admin/bline/cancel", headers=HEADERS).json() == {"cancelling": True}
         hub.hold.set()
@@ -338,9 +344,66 @@ def test_a_failed_save_leaves_the_config_as_it_was(
             raise OSError("disk full")
 
         monkeypatch.setattr(Config, "save", full)
-        client.post("/admin/bline/install", json={"model": ENTRY.id, "image": bline.BLINE_IMAGE}, headers=HEADERS)
+        client.post("/admin/bline/install", json={"model": ENTRY.id, "image": NEWEST.image}, headers=HEADERS)
         assert "disk full" in _wait(client, "error")["error"]
     assert cfg.models == [] and cfg.bline.image == ""
+
+
+# -- a newer version -----------------------------------------------------------
+
+NEWER = bline.BLineRelease("v9.9.9", f"ghcr.io/nxtlvlyt/b-line@sha256:{'9' * 64}", 1_000_000, "2027-01-02")
+
+
+@pytest.mark.parametrize("image", ["ghcr.io/nxtlvlyt/b-line:v1.5.12", f"ghcr.io/someone/b-line@sha256:{'9' * 64}"])
+def test_the_list_takes_exact_versions_only(image: str) -> None:
+    with pytest.raises(ValueError, match="exact"):
+        bline.BLineRelease("v1", image, 1, "2027-01-02")
+
+
+def test_a_newer_version_is_offered_and_every_model_moves_to_it(
+    hub: Hub, cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for entry in (ENTRY, GLIMMER):
+        bline.register_bline_model(cfg, entry, gpu=cfg.gpus[0])
+    cfg.bline.image = NEWEST.image
+    with _client(cfg, tmp_path) as client:
+        def versions() -> set[str]:
+            return {arg for srv in client.app.state.router._servers.values() for arg in srv.plan.argv if "b-line@" in arg}
+
+        assert client.get("/api/bline/catalog").json()["update"] == ""
+        monkeypatch.setattr(bline, "BLINE_RELEASES", (NEWER, NEWEST))
+        assert client.get("/api/bline/catalog").json()["update"] == "v9.9.9"
+        body = {"model": ENTRY.id, "image": NEWEST.image}  # what an old page would still send
+        assert client.post("/admin/bline/install", json=body, headers=HEADERS).status_code == 409
+
+        real = bline._run
+        monkeypatch.setattr(bline, "_run", MagicMock(side_effect=bline.HarnessInstallError("cut off")))
+        client.post("/admin/bline/install", json={**body, "image": NEWER.image}, headers=HEADERS)
+        assert "cut off" in _wait(client, "error")["error"]
+        assert cfg.bline.image == NEWEST.image and load_config(tmp_path / "config.toml").bline.image != NEWER.image
+        if sys.platform == "linux":
+            assert versions() == {NEWEST.image}  # still whole, and still allowed to start
+            assert bline.build_bline_launch_plan(cfg, cfg.models[0], cfg.gpus[0])
+
+        monkeypatch.setattr(bline, "_run", real)
+        assert client.get("/admin/bline/plan", params={"model": ENTRY.id}, headers=HEADERS).json()["updates"]
+        client.post("/admin/bline/install", json={**body, "image": NEWER.image}, headers=HEADERS)
+        _wait(client, "done")
+        assert load_config(tmp_path / "config.toml").bline.image == NEWER.image
+        if sys.platform == "linux":
+            assert versions() == {NEWER.image}
+        assert client.get("/api/bline/catalog").json()["update"] == ""
+
+
+def test_a_running_server_hears_of_a_terminal_update(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    with _client(cfg, tmp_path) as client:
+        fresh = load_config(tmp_path / "config.toml")
+        fresh.bline.image = NEWEST.image
+        fresh.save(tmp_path / "config.toml")
+        client.post("/admin/models/reload", headers=HEADERS)
+        assert cfg.bline.image == NEWEST.image
+        cfg.save(tmp_path / "config.toml")
+    assert load_config(tmp_path / "config.toml").bline.image == NEWEST.image
 
 
 # -- the command line ---------------------------------------------------------
@@ -445,10 +508,22 @@ def test_install_runtime_puts_a_changed_file_right(hub: Hub, cfg: Config, tmp_pa
     bline.check_files(model, record)
 
 
+def test_a_broken_folder_of_ones_own_doesnt_hold_up_an_update(hub: Hub, cfg: Config, tmp_path: Path) -> None:
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    cfg.models = [ModelConfig(name="x", path=str(mine), drafter_path=str(mine), port=1, gpu_pci_slot=SLOT, engine="bline",
+                              bline_preset=ENTRY.preset)]
+    cfg.save(tmp_path / "config.toml")
+    done = _cli(tmp_path, "install-runtime", "--engine", "bline")
+    assert done.exit_code == 1 and "x: " in done.output
+    assert load_config(tmp_path / "config.toml").bline.image == NEWEST.image and list(mine.iterdir()) == []
+
+
 def test_install_runtime_has_no_way_around_the_pin(hub: Hub, cfg: Config, tmp_path: Path) -> None:
     done = _cli(tmp_path, "install-runtime", "--engine", "bline")
     assert done.exit_code == 0, done.output
-    assert [call for call in hub.docker if call[0] == "pull"] == [("pull", bline.BLINE_IMAGE)]
+    assert [call for call in hub.docker if call[0] == "pull"] == [("pull", NEWEST.image)]
+    assert hub.told == 1
     assert _cli(tmp_path, "install-runtime", "--engine", "bline", "--native").exit_code == 2
 
 

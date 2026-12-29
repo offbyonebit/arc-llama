@@ -26,7 +26,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from arc_llama.bline_runtime import BLineError, docker_answers
+from arc_llama.bline_runtime import BLineError, build_bline_launch_plan, docker_answers
 from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import (
@@ -52,7 +52,7 @@ from arc_llama.launcher import (
     resolve_split_gpus,
 )
 from arc_llama.platform_checks import sycl_runtime_error_hint
-from arc_llama.preflight import preflight_launch
+from arc_llama.preflight import check_bline_files, preflight_launch
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
 from arc_llama.runtime_correctness import RuntimeCorrectness
 
@@ -704,8 +704,26 @@ class Router:
                 log.warning("B-Line model %s is unavailable: %s", m.name, exc)
 
     def _add_server(self, model: ModelConfig, gpu: GPUConfig) -> None:
-        plan = build_plan(self.cfg, model, gpu, host=BACKEND_HOST)
+        if model.engine == "bline":
+            plan = build_bline_launch_plan(self.cfg, model, gpu, host=BACKEND_HOST, to_start=False)
+        else:
+            plan = build_plan(self.cfg, model, gpu, host=BACKEND_HOST)
         self._servers[model.name] = LlamaServer(plan, name=model.name)
+
+    async def recheck_bline(self, srv: LlamaServer) -> None:
+        """Ahead of every start: the version may have been updated or withdrawn, and files changed, since the last one."""
+        model = self.cfg.find_model(srv.name) if srv.name else None
+        gpu = self.cfg.find_gpu(model.gpu_pci_slot) if model is not None else None
+        if model is None or gpu is None or model.engine != "bline":
+            return
+        try:
+            plan = build_bline_launch_plan(self.cfg, model, gpu, host=BACKEND_HOST)
+        except BLineError as exc:
+            raise StartupFailureError(
+                "runtime_missing", str(exc), "Fix that, then load the model again.", details={"model": model.name},
+            ) from exc
+        await asyncio.to_thread(check_bline_files, model, plan)
+        srv.plan = plan
 
     async def _clear_dead_containers(self, target: ModelConfig) -> None:
         """A container can outlive its `docker run`, holding the card and its port. Take those down first."""
@@ -902,6 +920,7 @@ class Router:
             if target_srv.is_running:
                 await target_srv.astop()
             await self._clear_dead_containers(target_model)
+            await self.recheck_bline(target_srv)
 
             # Reject predictable failures before evicting a healthy resident.
             # File and runtime checks are blocking filesystem operations, and

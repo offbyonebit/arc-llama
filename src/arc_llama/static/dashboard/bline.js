@@ -11,6 +11,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
   const gb = bytes => `${(bytes / 1e9).toFixed(1)} GB`;
   let models = [];
   let plan = null;
+  let update = "";
   let watching = false;
 
   async function call(path, body) {
@@ -32,6 +33,8 @@ window.ArcDashboard.createBLineController = function createBLineController({
     el("bline-status").textContent = status;
     el("bline-confirm").hidden = !confirm;
     el("bline-job").hidden = !job;
+    el("bline-update").hidden = confirm || job || !update || !models.some(model => model.added);
+    el("bline-update").textContent = `Update B-Line to ${update}`;
     for (const model of models) {
       model.button.hidden = confirm || job || model.added;
       model.mark.hidden = !model.added;
@@ -55,7 +58,8 @@ window.ArcDashboard.createBLineController = function createBLineController({
   }
 
   async function ask(model) {
-    for (const { button } of models) button.disabled = true; // one question at a time
+    const buttons = [el("bline-update"), ...models.map(({ button }) => button)];
+    for (const button of buttons) button.disabled = true; // one question at a time
     show({ status: "Checking this PC…" });
     try {
       plan = await call(`/admin/bline/plan?model=${encodeURIComponent(model.id)}`);
@@ -64,14 +68,16 @@ window.ArcDashboard.createBLineController = function createBLineController({
         return;
       }
       el("bline-question").textContent =
-        `Download ${gb(plan.download_bytes)} for ${model.display_name}? You have ${gb(plan.free_bytes)} free. `
+        (plan.updates ? `This updates B-Line, and stops a B-Line model that is loaded. ` : "")
+        + `Download ${gb(plan.download_bytes)} for ${model.display_name}? You have ${gb(plan.free_bytes)} free. `
         + `B-Line ${plan.version} and this version of the model are made by ${plan.maker}, not by Arc Llama.`;
+      el("bline-yes").textContent = model.added ? "Update" : "Download and add it";
       show({ confirm: true });
       el("bline-yes").focus();
     } catch (error) {
       show({ status: error.message });
     } finally {
-      for (const { button } of models) button.disabled = false;
+      for (const button of buttons) button.disabled = false;
     }
   }
 
@@ -108,8 +114,10 @@ window.ArcDashboard.createBLineController = function createBLineController({
       }
       if (job.status === "done" && !seen) return; // an old one; the list of models knows better
       if (job.status === "done") {
+        const updated = models.some(model => model.added && model.id === job.model);
         for (const model of models) model.added ||= model.id === job.model;
-        show({ status: `Added ${nameOf(job)} to Your models.` });
+        update = "";
+        show({ status: updated ? "B-Line is up to date." : `Added ${nameOf(job)} to Your models.` });
         await fetchStatus(true);
       } else if (job.status === "cancelled") {
         show({ status: "Cancelled. Finished files are kept, so installing again goes on from here." });
@@ -139,6 +147,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
     try {
       const catalog = await call("/api/bline/catalog");
       models = catalog.models;
+      update = catalog.update || "";
       if (!models.length) return;
       models.forEach(add);
       show({});
@@ -151,6 +160,7 @@ window.ArcDashboard.createBLineController = function createBLineController({
 
   function bind() {
     el("bline-yes").addEventListener("click", () => void install());
+    el("bline-update").addEventListener("click", () => void ask(models.find(model => model.added)));
     el("bline-no").addEventListener("click", () => show({}));
     el("bline-cancel").addEventListener("click", () => {
       call("/admin/bline/cancel", {}).catch(error => { el("bline-status").textContent = error.message; });

@@ -46,10 +46,6 @@ BLINE_LICENSE = "Apache-2.0"
 BLINE_ATTRIBUTION = (
     f"B-Line by {BLINE_AUTHOR} ({BLINE_UPSTREAM_REPO}, {BLINE_LICENSE}), built on Niluthon's Xenithium."
 )
-BLINE_VERSION = "v1.5.12"
-BLINE_IMAGE = "ghcr.io/nxtlvlyt/b-line@sha256:7dad4326f031e68b0ba0e4618669cf7fe6f32f78c396d42dfda411b5f73382ca"
-"""The image of BLINE_VERSION. A digest can't be moved to other contents, a tag can."""
-BLINE_IMAGE_BYTES = 1_069_546_346
 NO_TUNING = "B-Line sets itself up, so there's nothing to tune."
 
 _LOW_RAM_BELOW_GIB = 56.0  # B-Line says 40; launcher.py also wants 12 GiB kept free while a model loads
@@ -60,6 +56,37 @@ _SCHEMA_STEPS = 100_000  # a hundred large tools need about a third of this
 
 class BLineError(RuntimeError):
     """B-Line can't be installed or started; the message says why."""
+
+
+@dataclass(frozen=True)
+class BLineRelease:
+    """A B-Line version that was installed and chatted with before it got on the list. Nobody read all of its code."""
+
+    version: str
+    image: str
+    """Names the exact contents. A digest can't be moved to others, a tag can."""
+    size: int
+    tried: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"ghcr\.io/nxtlvlyt/b-line@sha256:[0-9a-f]{64}", self.image):
+            raise ValueError(f"not an exact B-Line image: {self.image}")
+
+
+def _parse_releases(text: str) -> tuple[BLineRelease, ...]:
+    return tuple(BLineRelease(**item) for item in json.loads(text)["releases"])
+
+
+BLINE_RELEASES = _parse_releases((Path(__file__).parent / "data" / "bline-releases.json").read_text(encoding="utf-8"))
+"""Newest first. An older one stays while people may still run it; one that turns out bad is taken off."""
+
+
+def tried_releases(cfg: Config) -> tuple[BLineRelease, ...]:
+    return BLINE_RELEASES
+
+
+def newest_release(cfg: Config) -> BLineRelease:
+    return tried_releases(cfg)[0]
 
 
 @dataclass(frozen=True)
@@ -168,6 +195,12 @@ def bline_model(model_id: str) -> BLineModel:
 def model_in(folder: Path) -> BLineModel:
     """The model whose files ``folder`` holds most of. The install still checks every one."""
     return max(BLINE_MODELS, key=lambda m: sum(_right_size(folder / f.name, f.size) for f in m.parts["model"].files))
+
+
+def update_offered(cfg: Config) -> str:
+    """The version to offer someone whose B-Line is older, or not on our list any more."""
+    newest = newest_release(cfg)
+    return newest.version if cfg.bline.image not in ("", newest.image) else ""
 
 
 def bline_available() -> bool:
@@ -335,8 +368,8 @@ def docker_answers() -> bool:
         return False
 
 
-def _has_image() -> bool:
-    return _docker("image", "inspect", "--format", "{{.Id}}", BLINE_IMAGE).returncode == 0
+def _has_image(image: str) -> bool:
+    return _docker("image", "inspect", "--format", "{{.Id}}", image).returncode == 0
 
 
 def stop_container(name: str, port: int, grace_seconds: float) -> bool:
@@ -378,7 +411,7 @@ def install_plan(
     cfg: Config, entry: BLineModel, *, own: dict[str, Path] | None = None, name: str = "", gpu: GPUConfig | None = None
 ) -> dict[str, Any]:
     """What an install would do, for the person to agree to. Asks Docker, so keep it off the event loop."""
-    folders = _folders(cfg, entry, own)
+    folders, release = _folders(cfg, entry, own), newest_release(cfg)
     name = name or entry.id
     existing = next((m for m in cfg.models if m.name == name), None)
     problem = "" if bline_available() else "B-Line only runs on Linux with an Intel card."
@@ -391,7 +424,7 @@ def install_plan(
     if not problem:
         try:
             _check_docker()
-            have_image = _has_image()
+            have_image = _has_image(release.image)
         except BLineError as exc:
             problem = str(exc)
     missing = sum(
@@ -399,7 +432,7 @@ def install_plan(
         for part, files in entry.parts.items()
         for item in files.files
         if not _right_size(folders[part] / item.name, item.size)
-    ) + (0 if have_image else BLINE_IMAGE_BYTES)
+    ) + (0 if have_image else release.size)
     probe = Path(cfg.paths.models_dir).expanduser()
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
@@ -413,14 +446,16 @@ def install_plan(
         "model": entry.id,
         "display_name": entry.display_name,
         "maker": BLINE_AUTHOR,
-        "version": BLINE_VERSION,
-        "image": BLINE_IMAGE,
+        "version": release.version,
+        "tried": release.tried,
+        "image": release.image,
+        "updates": cfg.bline.image not in ("", release.image),
         "license": BLINE_LICENSE,
         "sources": [BLINE_UPSTREAM_REPO, *(f"https://huggingface.co/{f.repo}" for f in entry.parts.values())],
         "folders": {part: str(path) for part, path in folders.items()},
         "download_bytes": missing,
         "free_bytes": free,
-        "installed": existing is not None and not missing and cfg.bline.image == BLINE_IMAGE,
+        "installed": existing is not None and not missing and cfg.bline.image == release.image,
         "problem": problem,
     }
 
@@ -586,10 +621,11 @@ def install_bline(
         cancel=cancel or threading.Event(), runner=subprocess.Popen,
     )
     _check_docker()
+    image = newest_release(cfg).image
     try:
-        if not _has_image():
+        if not _has_image(image):
             progress("Downloading B-Line", None, None)
-            _run(ctx, [shutil.which("docker") or "docker", "pull", BLINE_IMAGE], step="Downloading B-Line")
+            _run(ctx, [shutil.which("docker") or "docker", "pull", image], step="Downloading B-Line")
     except InstallCancelledError:
         raise
     except HarnessInstallError as exc:
@@ -715,8 +751,13 @@ def _host_ram_gib() -> float | None:
         return None
 
 
-def build_bline_launch_plan(cfg: Config, model: ModelConfig, gpu: GPUConfig, *, host: str = "127.0.0.1") -> LaunchPlan:
-    """The docker command for one B-Line model. Raises BLineError when it can't run here."""
+def build_bline_launch_plan(
+    cfg: Config, model: ModelConfig, gpu: GPUConfig, *, host: str = "127.0.0.1", to_start: bool = True
+) -> LaunchPlan:
+    """The docker command for one B-Line model. Raises BLineError when it can't run here.
+
+    Without ``to_start`` it may name a version that is refused, so that one left running can still be stopped.
+    """
     from arc_llama.launcher import LaunchPlan
 
     if sys.platform != "linux":
@@ -724,8 +765,13 @@ def build_bline_launch_plan(cfg: Config, model: ModelConfig, gpu: GPUConfig, *, 
     docker = shutil.which("docker")
     if docker is None:
         raise BLineError("B-Line needs Docker. Install Docker, then try again.")
-    if "@sha256:" not in cfg.bline.image:
+    if not cfg.bline.image:
         raise BLineError("B-Line isn't installed yet. Install it from the Discover page.")
+    if to_start and cfg.bline.image not in {release.image for release in tried_releases(cfg)}:
+        raise BLineError(
+            "This B-Line version isn't one Arc Llama has tried, or it was withdrawn. Press Update B-Line on the "
+            "Discover page, or run `arc-llama install-runtime --engine bline`."
+        )
     entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
     if entry is None:
         raise BLineError(f"B-Line has no settings named {model.bline_preset!r} here. Remove this model and add it again.")

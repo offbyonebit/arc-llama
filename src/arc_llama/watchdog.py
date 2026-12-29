@@ -170,6 +170,7 @@ class ServerWatchdog:
                     try:
                         await srv.astop()
                         rt.metrics["stops"] += 1
+                        await rt.recheck_bline(srv)
                         srv.start(log_dir=rt.log_dir)
                         if not await srv.wait_ready(rt.cfg.server.model_load_seconds):
                             raise RuntimeError("llama-server did not become healthy")

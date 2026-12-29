@@ -447,7 +447,7 @@ def create_app(
     async def _add_bline_model(entry: bline_runtime.BLineModel) -> None:
         """Put a finished install into the config and the router."""
         previous, models = cfg.bline.image, list(cfg.models)
-        cfg.bline.image = bline_runtime.BLINE_IMAGE
+        cfg.bline.image = bline_runtime.newest_release(cfg).image
         try:
             if not any(m.name == entry.id and m.engine == "bline" for m in cfg.models):
                 gpu = bline_runtime.pick_gpu(cfg, entry)
@@ -459,7 +459,14 @@ def create_app(
         except Exception:
             cfg.bline.image, cfg.models[:] = previous, models
             raise
-        await app.state.router.rebuild_model(entry.id)
+        # A new version is for every B-Line model, or two of them would run different ones.
+        for model in list(cfg.models):
+            if model.name == entry.id or (model.engine == "bline" and previous != cfg.bline.image):
+                try:
+                    await app.state.router.rebuild_model(model.name)
+                except StartupFailureError as exc:
+                    # Still running on the old version. Its next start takes the new one.
+                    log.warning("B-Line model %s couldn't be stopped for the update: %s", model.name, exc)
 
     @asynccontextmanager
     async def services(app: FastAPI):
@@ -1088,6 +1095,7 @@ def create_app(
             "available": offered,
             "attribution": bline_runtime.BLINE_ATTRIBUTION,
             "upstream_repo": bline_runtime.BLINE_UPSTREAM_REPO,
+            "update": bline_runtime.update_offered(cfg) if offered else "",
             "models": [
                 {"id": m.id, "display_name": m.display_name, "needs": m.needs, "notes": m.notes,
                  "added": any(have.name == m.id and have.engine == "bline" for have in cfg.models)}
@@ -3049,6 +3057,10 @@ def create_app(
                     e for e in fresh.disk_base["models"] if e["name"] in names
                 )
             request.app.state.router._build_servers()  # type: ignore[attr-defined]
+        if fresh.bline != c.bline:  # updated or removed from a terminal; the next start takes it
+            c.bline = fresh.bline
+            if c.disk_base is not None and fresh.disk_base is not None:
+                c.disk_base["bline"] = fresh.disk_base.get("bline", {})
         return {"added": [m.name for m in added]}
 
     @app.post("/admin/scan")
