@@ -276,8 +276,7 @@ function isClientApiPath(input) {
   const url = typeof input === "string" ? input : (input && input.url) || "";
   return url.startsWith("/v1/") || url.startsWith("/api/");
 }
-function withClientAuth(init = {}) {
-  const credential = adminToken || storedApiKey();
+function withClientAuth(init = {}, credential = adminToken || storedApiKey()) {
   const headers = new Headers(init.headers || {});
   if (credential && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${credential}`);
   return { ...init, headers };
@@ -322,19 +321,43 @@ function askForApiKey() {
 // credentials without being rewritten.
 function installClientAuth() {
   const nativeFetch = window.fetch.bind(window);
-  let apiKeyPrompted = false;
+  let pendingKey = null;
+  let canceled = false;
+  let promptGen = 0;
+  let lastPromptKey = null;
   window.fetch = async (input, init = {}) => {
     if (!isClientApiPath(input)) return nativeFetch(input, init);
+    const startGen = promptGen;
+    const usedKey = storedApiKey();
     const response = await nativeFetch(input, withClientAuth(init));
-    if (response.status !== 401 || adminToken || apiKeyPrompted) return response;
-    apiKeyPrompted = true;
-    const key = await askForApiKey();
-    if (!key) return response;
-    rememberApiKey(key.trim());
-    const retry = await nativeFetch(input, withClientAuth(init));
+    if (response.status !== 401 || adminToken) return response;
+    let key;
+    if (promptGen !== startGen) {
+      key = lastPromptKey;
+      if (!key) return response;
+    } else {
+      key = storedApiKey();
+      if (!key || key === usedKey) {
+        if (!pendingKey) {
+          if (canceled) return response;
+          pendingKey = askForApiKey()
+            .then((value) => {
+              const trimmed = value ? value.trim() : null;
+              lastPromptKey = trimmed;
+              promptGen += 1;
+              if (trimmed) rememberApiKey(trimmed);
+              else canceled = true;
+              return trimmed;
+            })
+            .finally(() => { pendingKey = null; });
+        }
+        key = await pendingKey;
+        if (!key) return response;
+      }
+    }
+    const retry = await nativeFetch(input, withClientAuth(init, key));
     if (retry.status === 401) {
-      rememberApiKey(null);
-      apiKeyPrompted = false;
+      if (storedApiKey() === key) rememberApiKey(null);
     } else {
       historyComponent.askServerAgain(); // it may be the admin token, which opens saved chats
     }
@@ -691,7 +714,10 @@ function updateCtxMeter(tokens, ctx) {
 async function fetchModels() {
   try {
     const r = await fetch("/v1/models");
-    if (!r.ok) throw new Error(`status ${r.status}`);
+    if (!r.ok) {
+      showError("Could not fetch models: status " + r.status);
+      return r.status !== 401;
+    }
     const data = await r.json();
     const local = (data.data || []).filter(m => m.object === "model" && m.owned_by !== "arc-llama-alias" && m.metadata?.missing !== true);
     for (const m of local) {
@@ -701,8 +727,10 @@ async function fetchModels() {
     }
     models = local;
     renderModelPicker();
+    return true;
   } catch (e) {
     showError("Could not fetch models: " + e.message);
+    return true;
   }
 }
 
@@ -2039,7 +2067,10 @@ function restoreDraft() {
   window.addEventListener("arc-paper-work-mode", syncPaperModels);
   $("#work-model").addEventListener("change", syncPaperModels);
   await loadPluginActions();
-  await fetchModels();
+  if (!(await fetchModels())) {
+    refreshCompactionControls();
+    return;
+  }
   await fetchStatus();
   refreshCompactionControls();
   await loadFolders();

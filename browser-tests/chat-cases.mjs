@@ -861,3 +861,102 @@ export async function testPhoneChatWithoutAdmin({ page, origin }) {
   await page.waitForFunction(() => document.querySelector(".message.error .content")?.textContent.includes("gemma is not loaded"), null, { timeout: 5000 });
   if (loads.length) throw new Error(`phone called the admin load route: ${loads.join(", ")}`);
 }
+
+// Concurrent startup 401s share a single API key dialog, retry once each, and
+// handle wrong keys and Cancel without dropping the model list or looping.
+export async function testFirstKeyLoadsModelsAfterConcurrent401({ page, origin }) {
+  const VALID = "arc_test_valid_key";
+  const WRONG = "arc_wrong_key";
+  const modelCalls = [];
+  const infoCalls = [];
+  const adminOnly = route => route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ detail: "Admin token required" }) });
+
+  await page.route("**/admin/session-token", route => route.fulfill({ status: 403, contentType: "application/json", body: "{}" }));
+  await page.route("**/admin/status", adminOnly);
+  await page.route("**/v1/models", route => {
+    const auth = route.request().headers().authorization || "";
+    modelCalls.push(auth);
+    if (auth === `Bearer ${VALID}`) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          object: "list",
+          data: [{ id: "qwen", object: "model", owned_by: "arc-llama", metadata: { loaded: true, ctx: 8192 } }],
+        }),
+      });
+    }
+    return route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ error: { code: "invalid_api_key" } }) });
+  });
+  await page.route("**/v1/agent/info", route => {
+    const auth = route.request().headers().authorization || "";
+    infoCalls.push(auth);
+    if (auth === `Bearer ${VALID}`) {
+      return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ detail: "Admin token required" }) });
+    }
+    return route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ error: { code: "invalid_api_key" } }) });
+  });
+
+  // 1) Valid key after concurrent startup 401s (including a 403 retry on /v1/agent/info).
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  const dialog = page.locator(".api-key-dialog");
+  await dialog.first().waitFor({ state: "visible" });
+  await page.waitForTimeout(200);
+  if ((await dialog.count()) !== 1) throw new Error(`expected 1 dialog, got ${await dialog.count()}`);
+  await dialog.locator("input").fill(VALID);
+  await dialog.locator('button[value="save"]').click();
+  await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "qwen"), null, { timeout: 5000 });
+  if (await page.locator(".message.error").count()) throw new Error("unexpected error card after entering valid key");
+  const modelValidCalls = modelCalls.filter(a => a === `Bearer ${VALID}`).length;
+  const infoValidCalls = infoCalls.filter(a => a === `Bearer ${VALID}`).length;
+  if (modelValidCalls < 1 || infoValidCalls < 1) throw new Error(`missing retry: models=${JSON.stringify(modelCalls)} info=${JSON.stringify(infoCalls)}`);
+  if (modelCalls.filter(a => a === "").length !== 1 || infoCalls.filter(a => a === "").length !== 1) {
+    throw new Error(`expected 1 unauthenticated call each: models=${JSON.stringify(modelCalls)} info=${JSON.stringify(infoCalls)}`);
+  }
+  if ((await page.evaluate(() => localStorage.getItem("arc-llama-api-key"))) !== VALID) {
+    throw new Error("valid key was cleared (e.g. by 403 retry on /v1/agent/info)");
+  }
+
+  // 2) Wrong key: retries once each, clears key, no loop; next prompt accepts valid key.
+  modelCalls.length = 0; infoCalls.length = 0;
+  await page.evaluate(() => localStorage.removeItem("arc-llama-api-key"));
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  await dialog.first().waitFor({ state: "visible" });
+  await page.waitForTimeout(200);
+  if ((await dialog.count()) !== 1) throw new Error(`expected 1 dialog on wrong-key flow, got ${await dialog.count()}`);
+  await dialog.locator("input").fill(WRONG);
+  await dialog.locator('button[value="save"]').click();
+  await page.waitForTimeout(400);
+  if ((await dialog.count()) !== 0) throw new Error("dialog looped after wrong key");
+  if ((await page.evaluate(() => localStorage.getItem("arc-llama-api-key"))) !== null) {
+    throw new Error("wrong key was not cleared from localStorage");
+  }
+  if (modelCalls.filter(a => a === `Bearer ${WRONG}`).length !== 1 || infoCalls.filter(a => a === `Bearer ${WRONG}`).length !== 1) {
+    throw new Error(`wrong key did not retry once each: models=${JSON.stringify(modelCalls)} info=${JSON.stringify(infoCalls)}`);
+  }
+  // A subsequent request prompts once again and succeeds with the right key.
+  const retryPromise = page.evaluate(() => fetch("/v1/models").then(r => r.status));
+  await dialog.first().waitFor({ state: "visible" });
+  await dialog.locator("input").fill(VALID);
+  await dialog.locator('button[value="save"]').click();
+  const retryStatus = await retryPromise;
+  if (retryStatus !== 200) throw new Error(`expected 200 after fixing key, got ${retryStatus}`);
+
+  // 3) Cancel: zero retries and no repeat dialog on a subsequent 401.
+  modelCalls.length = 0; infoCalls.length = 0;
+  await page.evaluate(() => localStorage.removeItem("arc-llama-api-key"));
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  await dialog.first().waitFor({ state: "visible" });
+  await page.waitForTimeout(200);
+  if ((await dialog.count()) !== 1) throw new Error(`expected 1 dialog on cancel flow, got ${await dialog.count()}`);
+  await dialog.locator('button[value="cancel"]').click();
+  await page.waitForTimeout(300);
+  if (modelCalls.some(a => a !== "") || infoCalls.some(a => a !== "")) {
+    throw new Error(`unexpected retry after cancel: models=${JSON.stringify(modelCalls)} info=${JSON.stringify(infoCalls)}`);
+  }
+  const afterCancelStatus = await page.evaluate(() => fetch("/v1/models").then(r => r.status));
+  if (afterCancelStatus !== 401 || (await dialog.count()) !== 0) {
+    throw new Error(`expected silent 401 after cancel, got status=${afterCancelStatus} dialogs=${await dialog.count()}`);
+  }
+}
+

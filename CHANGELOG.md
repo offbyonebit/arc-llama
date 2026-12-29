@@ -80,6 +80,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   runner and saves the change summary on stop or disconnect, exposes `GET /v1/agent/{run_id}/changes`,
   refreshes Undo availability when reopening a session, and warns before closing the page while a
   task is running.
+- On a remote browser's first visit without a saved API key, concurrent requests that receive `401`
+  now wait for the same key prompt and retry once each, so the model list loads without needing a
+  page reload.
 
 ## [1.3.2] - 2026-12-28
 
