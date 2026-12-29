@@ -214,6 +214,14 @@ def test_tracked_run_reports_changes_then_can_be_reviewed_and_undone(tmp_path, m
         assert not (project / "hello.txt").exists()
         assert (project / "keep.txt").read_text() == "original\n"
         assert client.post(f"/v1/agent/{run_id}/undo").status_code == 404      # already undone
+        status = client.get(f"/v1/agent/{run_id}/changes")
+        assert status.status_code == 200
+        info = status.json()
+        assert info["run_id"] == run_id
+        assert info["undoable"] is False
+        assert info["undone"] is True
+        assert {r["path"] for r in info["restored"]} == {"hello.txt", "keep.txt"}
+        assert info["skipped"] == []
 
 
 def test_untracked_run_emits_no_changes_event(tmp_path, monkeypatch):
@@ -346,7 +354,13 @@ async def test_stopped_run_keeps_changes_and_undo_after_closing_runner(tmp_path,
             assert {r["path"] for r in undo_resp.json()["restored"]} == {"hello.txt", "keep.txt"}
             assert not (project / "hello.txt").exists()
             assert (project / "keep.txt").read_text() == "original\n"
-            assert (await inner.get(f"/v1/agent/{run_id}/changes")).status_code == 404
+            assert (await inner.post(f"/v1/agent/{run_id}/undo")).status_code == 404
+            after = await inner.get(f"/v1/agent/{run_id}/changes")
+            assert after.status_code == 200
+            after_data = after.json()
+            assert after_data["undoable"] is False and after_data["undone"] is True
+            assert {r["path"] for r in after_data["restored"]} == {"hello.txt", "keep.txt"}
+            assert after_data["skipped"] == []
 
 
 async def test_dropped_connection_keeps_changes_and_undo(tmp_path, monkeypatch):

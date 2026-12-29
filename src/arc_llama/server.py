@@ -463,6 +463,7 @@ def create_app(
         app.state.pending_questions = {}
         app.state.work_runs = {}
         app.state.work_finishing = {}
+        app.state.work_undone = collections.OrderedDict()
         app.state.active_harness_runs = collections.Counter()
         app.state.idle_holds = {}
         app.state.harness_installs = HarnessInstallManager(cfg, config_path or default_config_path())
@@ -1747,6 +1748,9 @@ def create_app(
                     await asyncio.wait_for(finishing.wait(), timeout=15.0)
                 tracker = request.app.state.work_runs.get(run_id)
         if tracker is None:
+            undone = request.app.state.work_undone.get(run_id)
+            if undone is not None:
+                return {"run_id": run_id, "undoable": False, "undone": True, **undone}
             raise HTTPException(status_code=404, detail="Run has no recorded changes")
         return {"run_id": run_id, **tracker.summary()}
 
@@ -1775,6 +1779,15 @@ def create_app(
         if result["restored"] or not tracker.undoable:
             runs.pop(run_id, None)
             tracker.discard()
+            if result["restored"] or result["skipped"]:
+                undone_log = request.app.state.work_undone
+                undone_log[run_id] = {
+                    "restored": result["restored"],
+                    "skipped": result["skipped"],
+                }
+                undone_log.move_to_end(run_id)
+                while len(undone_log) > 256:
+                    undone_log.popitem(last=False)
         return result
 
     @app.post("/v1/agent/{run_id}/confirm")
