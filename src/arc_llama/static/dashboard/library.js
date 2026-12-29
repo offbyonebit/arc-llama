@@ -149,7 +149,9 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(namespace) ? `https://huggingface.co/api/avatars/${encodeURIComponent(namespace)}` : null;
   }
 
-  function repoCard(item) {
+  let repoOptionsSeq = 0;
+
+  function repoCard(item, { onClose = null } = {}) {
     const card = doc.createElement("article");
     card.className = "plugin-card library-repo";
     const main = doc.createElement("div");
@@ -160,6 +162,8 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     meta.textContent = `${(item.downloads ?? 0).toLocaleString()} downloads · ${(item.likes ?? 0).toLocaleString()} likes`;
     const options = doc.createElement("div");
     options.className = "library-options";
+    options.id = `library-options-${++repoOptionsSeq}`;
+    options.hidden = true;
     const identity = doc.createElement("div");
     identity.className = "library-repo-identity";
     const publisher = String(item.repo || "").split("/")[0];
@@ -187,9 +191,34 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     identity.append(avatar, heading);
     main.append(identity, meta, options);
     const side = doc.createElement("div");
-    side.appendChild(makeButton("Compare versions", "secondary", () => libraryShowRepo(item.repo, options)));
+    side.className = "library-repo-actions";
+    let expanded = false;
+    let loaded = false;
+    let loadSeq = 0;
+    const toggle = makeButton("Compare versions", "secondary", () => setExpanded(!expanded));
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-controls", options.id);
+    function setExpanded(next) {
+      expanded = next;
+      options.hidden = !expanded;
+      toggle.textContent = expanded ? "Hide versions" : "Compare versions";
+      toggle.setAttribute("aria-expanded", String(expanded));
+      if (expanded && !loaded) {
+        loaded = true;
+        const seq = ++loadSeq;
+        Promise.resolve(libraryShowRepo(item.repo, options)).then((ok) => {
+          if (!ok && seq === loadSeq) loaded = false;
+        });
+      }
+    }
+    side.appendChild(toggle);
+    if (onClose) {
+      const close = makeButton("Close", "ghost", () => onClose());
+      close.setAttribute("aria-label", "Close other versions");
+      side.appendChild(close);
+    }
     card.append(main, side);
-    return { card, options };
+    return { card, options, open: () => setExpanded(true) };
   }
 
   // ---------------------------------------------------------------------------
@@ -259,12 +288,17 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     return line;
   }
 
-  function showOtherVersions(repo) {
+  function showOtherVersions(repo, trigger = null) {
     const host = doc.querySelector("#library-results");
     if (!host) return;
-    const { card, options } = repoCard({ repo });
+    const { card, open } = repoCard({ repo }, {
+      onClose: () => {
+        host.replaceChildren();
+        if (trigger && trigger.isConnected) trigger.focus();
+      },
+    });
     host.replaceChildren(card);
-    libraryShowRepo(repo, options);
+    open();
     card.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -350,7 +384,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     });
     get.setAttribute("aria-label", `Download ${entry.name}, ${gb(pick.size_mb)}`);
     featuredButtons.set(JSON.stringify([entry.repo, pick.file]), { button: get, label: `Get · ${gb(pick.size_mb)}` });
-    const other = makeButton("Other versions", "ghost", () => showOtherVersions(entry.repo));
+    const other = makeButton("Other versions", "ghost", () => showOtherVersions(entry.repo, other));
     other.setAttribute("aria-label", `Other versions of ${entry.name}`);
     const status = node("p", "discover-status");
     status.setAttribute("role", "status");
@@ -604,7 +638,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         v.textContent = "Extra vision file: this repository includes an image adapter (projector). A matching adapter downloads automatically; its extra size is not included below. Review the pairing after download.";
         host.appendChild(v);
       }
-      if (!data.options.length) { writeMessage(host, "No downloadable GGUF files."); return; }
+      if (!data.options.length) { writeMessage(host, "No downloadable GGUF files."); return true; }
       const folder = downloadFolderControl();
       host.appendChild(folder.node);
       for (const option of data.options) {
@@ -704,8 +738,10 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         }
         host.appendChild(draftsSection);
       }
+      return true;
     } catch (e) {
       writeMessage(host, `Could not read ${repo}: ${e.message}`, "library-note error");
+      return false;
     }
   }
 
