@@ -294,7 +294,7 @@ def test_linux_enable_config_with_spaces_and_linger_hint(linux_systemctl):
     text = s.unit_file.read_text(encoding="utf-8")
     lines = text.splitlines()
     assert lines[0] == auto.SYSTEMD_MARKER
-    assert f'ExecStart="{s.exe}" --config "{s.config.resolve()}" serve' in lines
+    assert f"ExecStart={auto.systemd_quote(s.exe)} --config {auto.systemd_quote(str(s.config.resolve()))} serve" in lines
     assert "loginctl enable-linger" in result.output
     assert s.calls == [
         ["/usr/bin/systemctl", "--user", "daemon-reload"],
@@ -311,7 +311,7 @@ def test_linux_enable_twice_succeeds_and_updates_unit(linux_systemctl, tmp_path)
     result = s.invoke("enable", second_cfg)
     assert result.exit_code == 0, result.output
     text = s.unit_file.read_text(encoding="utf-8")
-    assert f'ExecStart="{s.exe}" --config "{second_cfg.resolve()}" serve' in text.splitlines()
+    assert f"ExecStart={auto.systemd_quote(s.exe)} --config {auto.systemd_quote(str(second_cfg.resolve()))} serve" in text.splitlines()
     assert s.calls == [
         ["/usr/bin/systemctl", "--user", "daemon-reload"],
         ["/usr/bin/systemctl", "--user", "enable", "--now", auto.SYSTEMD_SERVICE_NAME],
@@ -326,7 +326,7 @@ def test_linux_status_not_installed_and_installed(linux_systemctl):
     status = s.invoke("status")
     assert status.exit_code == 0, status.output
     assert "exists, enabled, active (managed)" in status.output
-    assert f'"{s.config.resolve()}"' in status.output
+    assert auto.systemd_quote(str(s.config.resolve())) in status.output
 
 
 def test_linux_legacy_unit_is_recognized_for_status_enable_and_disable(linux_systemctl):
