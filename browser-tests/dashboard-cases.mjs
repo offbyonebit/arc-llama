@@ -561,3 +561,27 @@ export async function testModelCardBackendDetails({ page, origin }) {
   if (syclPairs["SYCL device"] !== "level_zero:0") throw new Error(`expected SYCL device=level_zero:0, got: ${JSON.stringify(syclPairs)}`);
   if (syclPairs["Backend"] !== undefined) throw new Error(`SYCL card should not show Backend row: ${JSON.stringify(syclPairs)}`);
 }
+
+export async function testSystemReadinessSkipsDisabledGpu({ page, origin }) {
+  let models = [];
+  const gpus = [
+    { pci_slot: "0000:01:00.0", sycl_index: 0, arch: "alchemist", vram_mb: 6144, name: "Intel Arc A380", backend: "vulkan", enabled: false },
+    { pci_slot: "0000:03:00.0", sycl_index: 1, arch: "battlemage", vram_mb: 24576, name: "Intel Arc Pro B60", backend: "vulkan", enabled: true },
+  ];
+  await page.route("**/admin/status", route => route.fulfill({ json: { server: { host: "127.0.0.1", port: 11437 }, gpus, models } }));
+
+  for (const [state, expectText] of [
+    [[], "None found"],
+    [[{ name: "qwen", display_name: "Qwen 3", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 8192 }], "0 loaded"],
+    [[{ name: "qwen", display_name: "Qwen 3", loaded: true, state: "running", gpu_pci_slot: "0000:03:00.0", ctx: 8192 }], "1 loaded"],
+  ]) {
+    models = state;
+    await page.goto("about:blank");
+    await page.goto(`${origin}/#system`);
+    await page.waitForFunction((needle) => document.querySelector("#system-readiness")?.textContent.includes(needle), expectText);
+    const text = await page.locator("#system-readiness").innerText();
+    if (!text.includes("Intel Arc Pro B60 configured") || text.includes("A380")) {
+      throw new Error(`expected enabled B60 in System Readiness (models=${state.length}), got: ${text}`);
+    }
+  }
+}

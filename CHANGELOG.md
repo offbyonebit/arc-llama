@@ -93,6 +93,11 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - On a remote browser's first visit without a saved API key, concurrent requests that receive `401`
   now wait for the same key prompt and retry once each, so the model list loads without needing a
   page reload.
+- In Work, a failed Undo request no longer hides the Undo button permanently; it shows the error
+  alongside Undo so you can retry (including after a reload). Reloading right after a successful Undo
+  now reports that files were restored instead of claiming the backup is gone.
+- System readiness now displays the enabled GPU instead of always showing the first detected card
+  when that card is turned off.
 
 ## [1.3.2] - 2026-12-28
 

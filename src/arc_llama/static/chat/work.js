@@ -168,7 +168,7 @@
     const c = r.changes;
     return JSON.stringify([current, r.status, r.task, r.error, (r.warnings || []).length, r.suggest, !!r.showSteps, !!r.showEarlier, r.endedAt, r.generationTokS,
       r.steps.map((x) => x.state + (x.open ? "+" : "")).join(","), r.answer.length, r.answer.length ? r.answer[r.answer.length - 1].length : 0,
-      open(r.pending), open(r.question), c ? [c.files?.length, !!c.undoable, !!c.reopened, !!c.truncated, !!c.reviewing, !!c.undoing, c.undone?.text, Object.keys(c.reviews || {}).length] : null]);
+      open(r.pending), open(r.question), c ? [c.files?.length, !!c.undoable, !!c.reopened, !!c.truncated, !!c.reviewing, !!c.undoing, c.undone?.text, c.undoError, Object.keys(c.reviews || {}).length] : null]);
   }
 
   // A short title from the first sentence; whatever is left becomes the subtitle.
@@ -577,6 +577,7 @@
         actions.append(el("button", { class: "work-btn", type: "button", onclick: () => review(changes) }, changes.reviewing ? "Hide review" : "Review"));
         if (changes.undoable) actions.append(el("button", { class: "work-btn", type: "button", disabled: changes.undoing, onclick: () => undo(changes) }, changes.undoing ? "Undoing…" : "Undo"));
         else actions.append(el("span", { class: "work-note" }, changes.reopened ? "Undo is no longer available for this run (its backup is no longer on the server)." : "Undo is unavailable for this run (project too large or a file was too big to keep)."));
+        if (changes.undoError) actions.append(el("span", { class: "work-note work-undo-error", role: "alert" }, changes.undoError));
       } else {
         actions.append(el("span", { class: "work-note" }, undone.text));
       }
@@ -1094,16 +1095,17 @@
     let sessionId = null, sessionOrigin = "", saving = Promise.resolve();
     const newSessionId = () => "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
     function sessionPayload() {
-      const plain = JSON.parse(JSON.stringify(runs, (key, value) => (key === "pending" || key === "question" || key === "undoing" ? undefined : value)));
+      const plain = JSON.parse(JSON.stringify(runs, (key, value) => (key === "pending" || key === "question" || key === "undoing" || key === "undoError" ? undefined : value)));
       for (const r of plain) if (r.status === "running") { r.status = "stopped"; r.error = r.error || "This task was interrupted when the page closed."; }
       const first = runs[0] ? splitTask(runs[0].task).title : "Untitled";
       const last = runs[runs.length - 1] || {};
       return { title: first, folder: last.folder || "", model: last.model || "", harness: last.harness || "", origin: sessionOrigin, compacted, profileId, runs: plain };
     }
     function persist() {
-      if (!sessionId || !runs.length) return;
+      if (!sessionId || !runs.length) return Promise.resolve();
       const id = sessionId, body = JSON.stringify(sessionPayload());
       saving = saving.then(() => ctx.request(`/v1/agent/sessions/${encodeURIComponent(id)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body })).catch(() => {});
+      return saving;
     }
     const ago = (seconds) => {
       const d = Math.max(0, Date.now() / 1000 - seconds);
@@ -1328,21 +1330,26 @@
       if (changes.reviewing) window.ArcPaper?.openReview($("#work-run .work-turn:last-child .work-result"));
     }
 
+    function undoneText(data) {
+      const n = (data.restored || []).length, k = (data.skipped || []).length;
+      return `Undone: ${n} file${n === 1 ? "" : "s"} restored.` + (k ? ` ${k} left alone because you changed ${k === 1 ? "it" : "them"} since.` : "");
+    }
+
     async function undo(changes) {
       changes.undoing = true;
+      delete changes.undoError;
       render();
       try {
         const r = await ctx.request(`/v1/agent/${encodeURIComponent(changes.run_id)}/undo`, { method: "POST" });
         const data = await r.json();
         if (!r.ok) throw new Error(data.detail || "Undo failed");
-        const n = data.restored.length, k = data.skipped.length;
-        changes.undone = { text: `Undone: ${n} file${n === 1 ? "" : "s"} restored.` + (k ? ` ${k} left alone because you changed ${k === 1 ? "it" : "them"} since.` : "") };
+        changes.undone = { text: undoneText(data) };
       } catch (e) {
-        changes.undone = { text: "Couldn’t undo: " + (e.message || e) };
+        changes.undoError = "Couldn’t undo: " + (e.message || e);
       }
       changes.undoing = false;
-      persist();
       render();
+      await persist();
     }
 
     async function fetchRunChanges(target) {
@@ -1352,6 +1359,17 @@
         const r = await ctx.request(`/v1/agent/${encodeURIComponent(runId)}/changes`);
         if (!r.ok) return false;
         const data = await r.json();
+        if (data.undone === true) {
+          target.changes = {
+            ...(target.changes || { type: "changes", files: [] }),
+            run_id: data.run_id || runId,
+            undoable: false,
+            reopened: false,
+            undone: { text: undoneText(data) },
+          };
+          delete target.changes.undoError;
+          return true;
+        }
         if (!data.files || !data.files.length) return false;
         const prev = target.changes;
         target.changes = {

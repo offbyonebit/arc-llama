@@ -608,6 +608,13 @@ function renderSystemReadiness() {
   container.replaceChildren();
   const models = snapshot?.models || [];
   const gpus = snapshot?.gpus || [];
+  const activeGpu = gpus.find((gpu) => gpu.enabled !== false);
+  const gpuLabel = activeGpu?.name
+    ? `${activeGpu.name} configured`
+    : gpus.length
+      ? "No GPU enabled"
+      : "GPU configuration unavailable";
+  const gpuTone = activeGpu?.name ? "ok" : "warn";
   const loaded = models.filter((model) => model.loaded);
   const metrics = document.createElement("div");
   metrics.className = "readiness-metrics";
@@ -633,7 +640,7 @@ function renderSystemReadiness() {
     container.className = "system-readiness degraded";
     metrics.append(
       metricRow("Server", "Running", "ok"),
-      metricRow("GPU", gpus[0]?.name ? `${gpus[0].name} configured` : "GPU configuration unavailable", gpus[0]?.name ? "ok" : "warn"),
+      metricRow("GPU", gpuLabel, gpuTone),
       metricRow("Models", "None found", "warn"),
     );
     container.appendChild(metrics);
@@ -650,7 +657,7 @@ function renderSystemReadiness() {
     container.className = "system-readiness degraded";
     metrics.append(
       metricRow("Server", "Running", "ok"),
-      metricRow("GPU", gpus[0]?.name ? `${gpus[0].name} configured` : "GPU configuration unavailable", gpus[0]?.name ? "ok" : "warn"),
+      metricRow("GPU", gpuLabel, gpuTone),
       metricRow("Models", modelRegistrySummary(models, 0), null),
     );
     container.appendChild(metrics);
@@ -671,7 +678,7 @@ function renderSystemReadiness() {
   container.className = "system-readiness ok";
   metrics.append(
     metricRow("Server", "Running", "ok"),
-    metricRow("GPU", gpus[0]?.name ? `${gpus[0].name} configured` : "GPU configuration unavailable", gpus[0]?.name ? "ok" : "warn"),
+    metricRow("GPU", gpuLabel, gpuTone),
     metricRow("Models", modelRegistrySummary(models, loaded.length), "ok"),
   );
   container.appendChild(metrics);

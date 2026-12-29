@@ -1164,3 +1164,124 @@ export async function testWorkLongSessionDrawsOnlyWhatChanged({ page, origin }) 
   if (!(await page.locator(".work-turn:last-child .work-say").innerText()).includes("w0 w1")) throw new Error("the streamed answer lost text");
   if (await page.locator(".work-turn").count() !== 13) throw new Error("turns were duplicated or lost after the run ended");
 }
+
+export async function testWorkUndoRetryAfterFailure({ page, origin }) {
+  let savedSession = null;
+  let undoCalls = 0;
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+  await page.route("**/v1/agent/sessions", route => {
+    const list = savedSession ? [{ id: savedSession.id, title: savedSession.title, updated: Date.now() / 1000, folder: savedSession.folder, model: savedSession.model, harness: savedSession.harness, runs: savedSession.runs.length }] : [];
+    return route.fulfill(json({ sessions: list }));
+  });
+  await page.route("**/v1/agent/sessions/*", route => {
+    if (route.request().method() === "PUT") {
+      const id = route.request().url().split("/").pop();
+      savedSession = { id, ...route.request().postDataJSON() };
+      return route.fulfill(json({ id }));
+    }
+    return route.fulfill(savedSession ? json(savedSession) : { status: 404, contentType: "application/json", body: "{}" });
+  });
+  await page.route("**/v1/agent/run-u1/changes", route => route.fulfill(json({
+    run_id: "run-u1", undoable: true, truncated: false,
+    files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }],
+  })));
+  await page.route("**/v1/agent/run-u1/undo", route => {
+    undoCalls += 1;
+    if (undoCalls === 1) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Transient disk error" }) });
+    return route.fulfill(json({ restored: [{ path: "hello.txt", status: "modified" }], skipped: [] }));
+  });
+
+  await openChat(page, origin);
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.fill("#work-root", "/work/demo");
+  await page.fill("#work-task", "Edit hello.txt");
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  await page.evaluate(() => {
+    window.__push({ type: "run", run_id: "run-u1" });
+    window.__push({ type: "assistant", content: "Done." });
+    window.__push({ type: "changes", run_id: "run-u1", undoable: true, truncated: false,
+      files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }] });
+    window.__push({ type: "done" });
+    window.__end();
+  });
+  await page.waitForSelector(".work-result");
+  await page.getByRole("button", { name: "Review work", exact: true }).click();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Transient disk error"));
+  if (!(await page.getByRole("button", { name: "Undo", exact: true }).isVisible())) {
+    throw new Error("Undo button disappeared after a failed undo attempt");
+  }
+  await page.waitForTimeout(150);
+  if (JSON.stringify(savedSession || {}).includes("undoError")) {
+    throw new Error("transient undoError should not be persisted in savedSession");
+  }
+  await page.reload();
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.locator(".work-recent-item").first().click();
+  await page.waitForSelector(".work-result");
+  await page.getByRole("button", { name: "Undo", exact: true }).waitFor({ state: "visible", timeout: 3000 });
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Undone: 1 file restored."));
+  if (undoCalls !== 2) throw new Error(`expected 2 undo calls, got ${undoCalls}`);
+}
+
+export async function testWorkUndoReloadBeforePersistShowsRestored({ page, origin }) {
+  let savedSession = null;
+  let undoDone = false;
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+  await page.route("**/v1/agent/sessions", route => {
+    const list = savedSession ? [{ id: savedSession.id, title: savedSession.title, updated: Date.now() / 1000, folder: savedSession.folder, model: savedSession.model, harness: savedSession.harness, runs: savedSession.runs.length }] : [];
+    return route.fulfill(json({ sessions: list }));
+  });
+  await page.route("**/v1/agent/sessions/*", route => {
+    if (route.request().method() === "PUT") {
+      if (undoDone) return route.abort("failed");
+      const id = route.request().url().split("/").pop();
+      savedSession = { id, ...route.request().postDataJSON() };
+      return route.fulfill(json({ id }));
+    }
+    return route.fulfill(savedSession ? json(savedSession) : { status: 404, contentType: "application/json", body: "{}" });
+  });
+  await page.route("**/v1/agent/run-u2/changes", route => route.fulfill(json(
+    undoDone
+      ? { run_id: "run-u2", undoable: false, undone: true, restored: [{ path: "hello.txt", status: "modified" }], skipped: [] }
+      : { run_id: "run-u2", undoable: true, truncated: false, files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }] }
+  )));
+  await page.route("**/v1/agent/run-u2/undo", route => {
+    undoDone = true;
+    return route.fulfill(json({ restored: [{ path: "hello.txt", status: "modified" }], skipped: [] }));
+  });
+
+  await openChat(page, origin);
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.fill("#work-root", "/work/demo");
+  await page.fill("#work-task", "Edit hello.txt");
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  await page.evaluate(() => {
+    window.__push({ type: "run", run_id: "run-u2" });
+    window.__push({ type: "assistant", content: "Done." });
+    window.__push({ type: "changes", run_id: "run-u2", undoable: true, truncated: false,
+      files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }] });
+    window.__push({ type: "done" });
+    window.__end();
+  });
+  await page.waitForSelector(".work-result");
+  await page.getByRole("button", { name: "Review work", exact: true }).click();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Undone: 1 file restored."));
+  await page.reload();
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.locator(".work-recent-item").first().click();
+  await page.waitForSelector(".work-result");
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Undone: 1 file restored."));
+  const text = await page.locator(".work-result").innerText();
+  if (text.includes("backup is no longer on the server")) throw new Error("reopened session showed wrong backup-gone message: " + text);
+}

@@ -73,6 +73,8 @@ import {
   testWorkSlashCommandRunsInTheHarness,
   testWorkSessionsAreSavedAndReopened,
   testWorkLongSessionDrawsOnlyWhatChanged,
+  testWorkUndoRetryAfterFailure,
+  testWorkUndoReloadBeforePersistShowsRestored,
   testWorkToolProfilesLimitWhatARunCanUse,
   testWorkProfilesRecoverFromDiscoveryFailure,
   testWorkProfilesIgnoreClosedDiscovery,
@@ -92,6 +94,7 @@ import {
   testQueuedStatusRefresh,
   testHiddenTabPolling,
   testModelCardBackendDetails,
+  testSystemReadinessSkipsDisabledGpu,
 } from "./dashboard-cases.mjs";
 import {
   testCompatibilityAbandonedChecks,
@@ -245,6 +248,9 @@ const TESTS = [
   ["dashboard-fit-and-empty-measurements", testDashboardFitAndEmptyMeasurements],
   ["dashboard-navigation-and-blocked-model", testDashboardNavigationAndBlockedModel],
   ["dashboard-generation-trend", testDashboardGenerationTrend],
+  ["work-undo-retry-after-failure", testWorkUndoRetryAfterFailure],
+  ["work-undo-reload-before-persist", testWorkUndoReloadBeforePersistShowsRestored],
+  ["system-readiness-skips-disabled-gpu", testSystemReadinessSkipsDisabledGpu],
   ["model-card-backend-details", testModelCardBackendDetails],
   ["compatibility-abandoned-checks", testCompatibilityAbandonedChecks],
   ["runtime-compatibility-guidance", testRuntimeCompatibilityGuidance],
