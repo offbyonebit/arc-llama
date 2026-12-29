@@ -101,6 +101,7 @@ import {
   testDiscoverShelvesOffline,
   testDiscoverWaitsForAdminToken,
   testBLineAsksBeforeDownloading,
+  testLibraryDiskDeleteMessages,
 } from "./library-cases.mjs";
 
 import {
@@ -245,6 +246,7 @@ const TESTS = [
   ["discover-shelves-offline", testDiscoverShelvesOffline],
   ["discover-waits-for-admin-token", testDiscoverWaitsForAdminToken],
   ["bline-asks-before-downloading", testBLineAsksBeforeDownloading],
+  ["library-disk-delete-messages", testLibraryDiskDeleteMessages],
   ["dashboard-plugin-layout-controller", testDashboardPluginLayoutController],
   ["frontend-integration-controller", testFrontendIntegrationController],
   ["frontend-recipes", testFrontendRecipes],

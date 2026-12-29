@@ -773,7 +773,18 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     renderedJobsSignature = signature;
   }
 
-  async function loadLibraryDisk() {
+  function showDiskNotice(host, text, error = false) {
+    let note = host.querySelector(":scope > .library-note");
+    if (!note) {
+      note = doc.createElement("p");
+      note.setAttribute("role", "status");
+      host.prepend(note);
+    }
+    note.className = error ? "library-note error" : "library-note";
+    note.textContent = text;
+  }
+
+  async function loadLibraryDisk(notice = null) {
     const host = doc.querySelector("#library-disk");
     if (!host) return;
     try {
@@ -781,6 +792,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
       host.replaceChildren();
+      if (notice) showDiskNotice(host, notice.text, notice.error);
       const summary = doc.createElement("p");
       summary.className = "plugin-meta";
       const used = data.models.reduce((n, m) => n + m.size_mb, 0);
@@ -796,11 +808,20 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
           const verb = m.managed ? `Delete ${m.name} and its files` : `Unregister ${m.name} (files stay where they are)`;
           if (!confirm(`${verb}?`)) return;
           remove.disabled = true;
-          const resp = await request(`/admin/library/models/${encodeURIComponent(m.name)}?delete_files=${m.managed}`, {
-            method: "DELETE", headers: authHeaders(),
-          });
-          if (resp.ok) { await loadLibraryDisk(); fetchStatus(true); }
-          else remove.disabled = false;
+          try {
+            const resp = await request(`/admin/library/models/${encodeURIComponent(m.name)}?delete_files=${m.managed}`, {
+              method: "DELETE", headers: authHeaders(),
+            });
+            const result = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(result.error?.message || result.detail || `Delete failed (${resp.status})`);
+            const failed = result.failed?.length ? ` ${result.failed.length} file(s) could not be deleted.` : "";
+            const message = m.managed ? `Deleted ${m.name}; freed ${formatMb(result.freed_mb)}.${failed}` : `Unregistered ${m.name}.`;
+            await loadLibraryDisk({ text: message, error: !!failed });
+            fetchStatus(true);
+          } catch (e) {
+            remove.disabled = false;
+            showDiskNotice(host, e.message, true);
+          }
         });
         remove.title = m.managed ? "Files inside the models folder are deleted" : "Outside the models folder: only the registration is removed";
         const model = getSnapshot()?.models?.find(model => model.name === m.name);

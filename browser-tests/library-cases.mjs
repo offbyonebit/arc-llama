@@ -466,3 +466,43 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
   await page.waitForFunction(() => document.querySelector("#bline-status").textContent.startsWith("Cancelled."));
   if (!await button.isVisible()) throw new Error("no way to try again after a cancel");
 }
+
+export async function testLibraryDiskDeleteMessages({ page, origin }) {
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  let deleteMode = "fail";
+  const models = [
+    { name: "qwen", size_mb: 2048, files: 1, missing: false, managed: true },
+    { name: "gemma", size_mb: 100, files: 1, missing: false, managed: false },
+  ];
+  await page.route("**/admin/status", route => route.fulfill(json({
+    server: { host: "127.0.0.1", port: 11437 },
+    gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, vram_mb: 24576, name: "Arc Pro B60", backend: "vulkan", enabled: true }],
+    models: [
+      { name: "qwen", display_name: "Qwen 3", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 8192 },
+      { name: "gemma", display_name: "Gemma", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 4096 },
+    ],
+  })));
+  await page.route("**/admin/library/disk", route => route.fulfill(json({
+    models_dir: "/models", free_mb: 4096, total_mb: 8192, models,
+  })));
+  await page.route("**/admin/library/models/**", route => {
+    if (deleteMode === "fail") {
+      return route.fulfill(json({ error: { message: "Permission denied" } }, 500));
+    }
+    return route.fulfill(json({ freed_mb: 1024, failed: ["/models/qwen.gguf"] }, 200));
+  });
+  page.on("dialog", dialog => dialog.accept());
+
+  await page.goto(origin);
+  await page.locator("#library-disk-details summary").click();
+  const disk = page.locator("#library-disk");
+  await disk.getByRole("button", { name: "Delete" }).click();
+  await disk.locator(".library-note.error").waitFor({ timeout: 2000 });
+  const errText = await disk.locator(".library-note.error").textContent();
+  if (!errText.includes("Permission denied")) throw new Error(`expected Permission denied message, got: ${errText}`);
+  if (await disk.getByRole("button", { name: "Delete" }).isDisabled()) throw new Error("delete button stayed disabled after failure");
+
+  deleteMode = "partial";
+  await disk.getByRole("button", { name: "Delete" }).click();
+  await page.waitForFunction(() => document.querySelector("#library-disk .library-note.error")?.textContent.includes("1 file(s) could not be deleted"), { timeout: 2000 });
+}
