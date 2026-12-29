@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import json
+import shlex
 from pathlib import Path
 
 import gguf
@@ -270,7 +271,7 @@ def test_discover_locked_ollama_folder_reports_group_appropriate_hint(tmp_path, 
         assert "sudo usermod -aG ollama $USER" in hint
         assert "log out" in hint.lower()
         if mode == 0o700:
-            chmod_cmd = f"sudo chmod g+rx {locked.resolve()}"
+            chmod_cmd = f"sudo chmod g+rx {shlex.quote(str(locked.resolve()))}"
             assert chmod_cmd in hint
             assert hint.index(chmod_cmd) < hint.index("sudo usermod -aG ollama $USER")
         else:

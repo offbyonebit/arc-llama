@@ -192,6 +192,8 @@ def _patch_doctor_env(monkeypatch, tmp_path: Path, release: str, gpus: list[Dete
     monkeypatch.setattr(diagnostics, "level_zero_loader_present", lambda: (False, ""))
     monkeypatch.setattr(diagnostics, "oneapi_setvars_path", lambda: None)
     monkeypatch.setattr(plugins, "plugin_health", lambda: [])
+    # Asking the real kernel crashes when these tests run on Windows.
+    monkeypatch.setattr("arc_llama.agent.landlock.abi_version", lambda: 4)
 
 
 def test_doctor_wsl_no_gpu_shows_windows_hint_in_text_and_json(tmp_path, monkeypatch):
