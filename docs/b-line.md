@@ -50,6 +50,8 @@ the speed comes from.
 
 - It runs only B-Line versions that were tried with Arc Llama, by their exact contents, and only the model files on a
   list that comes with Arc Llama. Every file is checked after the download, and again before a start if it changed.
+- The list of tried versions is signed. It is fetched when you install or update B-Line, and once a day if you turned
+  on update checks. That way a version that turned out bad can be withdrawn: Arc Llama then won't start it any more.
 - When a newer version was tried, the Discover page shows **Update B-Line**. Nothing updates by itself. An update that is
   cut off leaves the old version in place. `arc-llama install-runtime --engine bline` does the same from a terminal, and
   fetches damaged model files again.

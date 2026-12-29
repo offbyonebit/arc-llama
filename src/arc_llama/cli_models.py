@@ -443,6 +443,7 @@ def register_model_commands(
             name = name or entry.id
             if any(m.name == name for m in cfg.models):
                 raise bline.BLineError(f"You already have a model named {name}.")
+            bline.refresh_releases(cfg)
             plan = bline.install_plan(cfg, entry, own=own, name=name, gpu=gpu)
             console.print(f"[bold]{entry.display_name}[/bold], {plan['version']}")
             console.print(f"  Made by {plan['maker']}, not by Arc Llama ({plan['license']})")
@@ -461,7 +462,7 @@ def register_model_commands(
                 def progress(step: str, done: int | None, total: int | None) -> None:
                     status.update(f"{step} {100 * (done or 0) // total}%" if total else step)
 
-                bline.install_bline(cfg, entry, folders=own, progress=progress)
+                bline.install_bline(cfg, entry, image=plan["image"], folders=own, progress=progress)
             assert gpu is not None  # the plan refuses without one
             cfg = load_config(cfg_path)  # a lot can change during a 45 GB download
             model = bline.register_bline_model(cfg, entry, name=name, folders=own, gpu=gpu, port=port)

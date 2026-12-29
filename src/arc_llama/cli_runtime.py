@@ -412,13 +412,15 @@ def register_runtime_commands(
 
             if not bline_runtime.bline_available():
                 raise click.ClickException("B-Line only runs on Linux with an Intel card.")
-            console.print(f"Getting B-Line {bline_runtime.newest_release(cfg).version}")
+            bline_runtime.refresh_releases(cfg)
             try:
-                bline_runtime.install_bline(cfg)
+                release = bline_runtime.newest_release(cfg)
+                console.print(f"Getting B-Line {release.version}")
+                bline_runtime.install_bline(cfg, image=release.image)
             except bline_runtime.BLineError as exc:
                 raise click.ClickException(str(exc)) from exc
             cfg = load_config(ctx.obj["config_path"])  # the page may have changed it meanwhile
-            cfg.bline.image = bline_runtime.newest_release(cfg).image
+            cfg.bline.image = release.image
             save_or_die(cfg, ctx.obj["config_path"])
             tell_running_server(cfg)
             console.print(f"[green]Installed[/green] {bline_runtime.BLINE_ATTRIBUTION}")
@@ -429,7 +431,7 @@ def register_runtime_commands(
                     console.print(f"Checking the files of {model.name}", markup=False)
                     own = {"model": Path(model.path).expanduser(), "drafter": Path(model.drafter_path).expanduser()}
                     try:
-                        bline_runtime.install_bline(cfg, entry, folders=own)
+                        bline_runtime.install_bline(cfg, entry, image=release.image, folders=own)
                     except bline_runtime.BLineError as exc:
                         wrong.append(f"{model.name}: {exc}")
             if wrong:

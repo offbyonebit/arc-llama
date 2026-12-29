@@ -10,9 +10,11 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -20,6 +22,7 @@ from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 from arc_llama import bline_runtime as bline
+from arc_llama import optimized_runtime
 from arc_llama.cli import cli
 from arc_llama.config import Config, GPUConfig, ModelConfig, load_config
 from arc_llama.harness_install import InstallCancelledError
@@ -90,6 +93,7 @@ def hub(monkeypatch: pytest.MonkeyPatch) -> Hub:
 
     monkeypatch.setattr(bline, "_docker", docker)
     monkeypatch.setattr(bline, "_run", pull)
+    monkeypatch.setattr(bline, "refresh_releases", lambda _cfg, **_kw: None)
     monkeypatch.setattr(bline, "bline_available", lambda: True)
     monkeypatch.setattr(bline, "_host_ram_gib", lambda: 62.0)
     monkeypatch.setattr(bline.shutil, "which", lambda name, **_k: f"/usr/bin/{name}")
@@ -357,7 +361,7 @@ NEWER = bline.BLineRelease("v9.9.9", f"ghcr.io/nxtlvlyt/b-line@sha256:{'9' * 64}
 @pytest.mark.parametrize("image", ["ghcr.io/nxtlvlyt/b-line:v1.5.12", f"ghcr.io/someone/b-line@sha256:{'9' * 64}"])
 def test_the_list_takes_exact_versions_only(image: str) -> None:
     with pytest.raises(ValueError, match="exact"):
-        bline.BLineRelease("v1", image, 1, "2027-01-02")
+        bline.BLineRelease("v1.0", image, 1, "2027-01-02")
 
 
 def test_a_newer_version_is_offered_and_every_model_moves_to_it(
@@ -371,7 +375,7 @@ def test_a_newer_version_is_offered_and_every_model_moves_to_it(
             return {arg for srv in client.app.state.router._servers.values() for arg in srv.plan.argv if "b-line@" in arg}
 
         assert client.get("/api/bline/catalog").json()["update"] == ""
-        monkeypatch.setattr(bline, "BLINE_RELEASES", (NEWER, NEWEST))
+        monkeypatch.setattr(bline, "BLINE_RELEASES", (NEWEST, NEWER))
         assert client.get("/api/bline/catalog").json()["update"] == "v9.9.9"
         body = {"model": ENTRY.id, "image": NEWEST.image}  # what an old page would still send
         assert client.post("/admin/bline/install", json=body, headers=HEADERS).status_code == 409
@@ -393,6 +397,115 @@ def test_a_newer_version_is_offered_and_every_model_moves_to_it(
         if sys.platform == "linux":
             assert versions() == {NEWER.image}
         assert client.get("/api/bline/catalog").json()["update"] == ""
+
+
+@pytest.fixture
+def published(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Puts a list online, signed with a key made here in place of ours."""
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("needs ssh-keygen")
+    key, online = tmp_path / "key", {}
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    signers = tmp_path / "signers"
+    signers.write_text(f"{optimized_runtime.SIGNER_ID} {key.with_suffix('.pub').read_text()}")
+    monkeypatch.setattr(optimized_runtime, "verify_signature", partial(optimized_runtime.verify_signature, allowed_signers=signers))
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        data = online.get(str(request.url).removeprefix(bline.RELEASE_LIST_URL))
+        return httpx.Response(404) if data is None else httpx.Response(200, content=data)
+
+    real = httpx.Client
+    monkeypatch.setattr(bline.httpx, "Client", lambda **_kw: real(transport=httpx.MockTransport(answer)))
+
+    def publish(
+        *releases: bline.BLineRelease, namespace: str = bline.RELEASE_LIST_NAMESPACE, serial: int = 5, **more: object
+    ) -> dict[str, bytes]:
+        path = tmp_path / "list"
+        path.write_text(json.dumps({"serial": serial, "releases": [{**asdict(release), **more} for release in releases]}))
+        path.with_suffix(".sig").unlink(missing_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", namespace, str(path)], check=True, capture_output=True)
+        online.update({"": path.read_bytes(), ".sig": path.with_suffix(".sig").read_bytes()})
+        return online
+
+    return publish
+
+
+def test_a_signed_list_adds_and_withdraws_versions(cfg: Config, published) -> None:
+    published(NEWER)
+    bline.refresh_releases(cfg)
+    assert [release.version for release in bline.tried_releases(cfg)] == ["v9.9.9", NEWEST.version]
+    published(replace(NEWER, withdrawn=True))
+    bline.refresh_releases(cfg)
+    assert bline.newest_release(cfg) == NEWEST
+    cfg.bline.image = NEWER.image  # someone who has the bad one is offered the way back
+    assert bline.update_offered(cfg) == NEWEST.version
+    published(replace(NEWEST, withdrawn=True))
+    bline.refresh_releases(cfg)
+    assert bline.tried_releases(cfg) == () and bline.update_offered(cfg) == ""
+    with pytest.raises(bline.BLineError, match="problem was found"):
+        bline.install_plan(cfg, ENTRY)
+
+
+@pytest.mark.parametrize("harm", [
+    lambda online: online.update({"": online[""].replace(b"v9.9.9", b"v9.9.8")}),
+    lambda online: online.pop(".sig"),
+    lambda online: online.clear(),
+], ids=["changed", "unsigned", "offline"])
+def test_any_other_list_changes_nothing(cfg: Config, published, harm) -> None:
+    harm(published(NEWER))
+    bline.refresh_releases(cfg)
+    assert bline.tried_releases(cfg) == bline.BLINE_RELEASES
+    published(NEWER, namespace=optimized_runtime.SIGNING_NAMESPACE)  # signed by us, for something else
+    bline.refresh_releases(cfg)
+    assert bline.tried_releases(cfg) == bline.BLINE_RELEASES
+
+
+def test_an_older_or_broken_list_doesnt_undo_a_withdrawal(cfg: Config, published) -> None:
+    published(replace(NEWEST, withdrawn=True), a_later_field=1)
+    bline.refresh_releases(cfg)
+    assert bline.tried_releases(cfg) == ()
+    published(NEWER, serial=4)
+    bline.refresh_releases(cfg)
+    for wrong in ({"size": "12"}, {"size": -1}, {"withdrawn": "false"}, {"image": "x"}):
+        published(NEWER, serial=6, **wrong)
+        bline.refresh_releases(cfg)
+        assert bline.tried_releases(cfg) == (), wrong
+
+
+@pytest.mark.parametrize("text", ['{"serial": 1e999}', "[" * 100_000, "[]", '{"releases": [1]}', ""])
+def test_a_damaged_list_on_disk_is_skipped(cfg: Config, published, text: str) -> None:
+    published(NEWER)
+    path = Path(cfg.paths.state_dir) / bline.RELEASE_LIST
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+    assert bline.tried_releases(cfg) == bline.BLINE_RELEASES
+    bline.refresh_releases(cfg)
+    assert bline.newest_release(cfg) == NEWER
+
+
+def test_a_failed_look_counts_for_the_day(cfg: Config, published) -> None:
+    published(NEWER).clear()
+    bline.refresh_releases(cfg)
+    published(NEWER)
+    bline.refresh_releases(cfg, max_age=3600)
+    assert bline.tried_releases(cfg) == bline.BLINE_RELEASES
+    bline.refresh_releases(cfg)
+    assert bline.newest_release(cfg) == NEWER
+
+
+def test_the_list_is_fetched_by_itself_only_for_those_who_asked_for_update_checks(
+    hub: Hub, cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fetched: list[float] = []
+    monkeypatch.setattr("arc_llama.api.updates.refresh_releases", lambda _cfg, max_age: fetched.append(max_age))
+    monkeypatch.setattr("arc_llama.api.updates.check_for_update", AsyncMock(return_value=None))
+    cfg.bline.image = NEWEST.image
+    with _client(cfg, tmp_path) as client:
+        client.get("/admin/update-notice", headers=HEADERS)
+        assert fetched == []
+        cfg.server.check_updates = True
+        client.get("/admin/update-notice", headers=HEADERS)
+        assert fetched == [86400]
 
 
 def test_a_running_server_hears_of_a_terminal_update(hub: Hub, cfg: Config, tmp_path: Path) -> None:

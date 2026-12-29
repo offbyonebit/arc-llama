@@ -444,10 +444,10 @@ def create_app(
         discovery = PluginDiscovery()
         app_plugins = list(plugins)
 
-    async def _add_bline_model(entry: bline_runtime.BLineModel) -> None:
+    async def _add_bline_model(entry: bline_runtime.BLineModel, image: str) -> None:
         """Put a finished install into the config and the router."""
         previous, models = cfg.bline.image, list(cfg.models)
-        cfg.bline.image = bline_runtime.newest_release(cfg).image
+        cfg.bline.image = image
         try:
             if not any(m.name == entry.id and m.engine == "bline" for m in cfg.models):
                 gpu = bline_runtime.pick_gpu(cfg, entry)
@@ -1107,7 +1107,9 @@ def create_app(
     async def bline_plan(model: str, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
         """Everything a person should know before saying yes to the download."""
         try:
-            return await asyncio.to_thread(bline_runtime.install_plan, cfg, bline_runtime.bline_model(model))
+            entry = bline_runtime.bline_model(model)
+            await asyncio.to_thread(bline_runtime.refresh_releases, cfg)
+            return await asyncio.to_thread(bline_runtime.install_plan, cfg, entry)
         except BLineError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1126,16 +1128,16 @@ def create_app(
             raise HTTPException(status_code=400, detail="Send exactly 'model' and 'image', as shown by the plan.")
         try:
             entry = bline_runtime.bline_model(str(body["model"]))
+            plan = await asyncio.to_thread(bline_runtime.install_plan, cfg, entry)
         except BLineError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        plan = await asyncio.to_thread(bline_runtime.install_plan, cfg, entry)
         if body["image"] != plan["image"]:
             raise HTTPException(status_code=409, detail="The offered version changed. Reload the page and look again.")
         if plan["problem"]:
             raise HTTPException(status_code=409, detail=plan["problem"])
         installer: bline_runtime.BLineInstaller = request.app.state.bline_installer
         try:
-            installer.start(entry)
+            installer.start(entry, plan["image"])
         except BLineError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return installer.state

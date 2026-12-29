@@ -18,10 +18,12 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, fields
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -67,26 +69,100 @@ class BLineRelease:
     """Names the exact contents. A digest can't be moved to others, a tag can."""
     size: int
     tried: str
+    withdrawn: bool = False
+    """Turned out bad: never offered or started again."""
 
     def __post_init__(self) -> None:
+        if not re.fullmatch(r"v\d+(\.\d+)+", self.version):
+            raise ValueError(f"not a B-Line version: {self.version}")
         if not re.fullmatch(r"ghcr\.io/nxtlvlyt/b-line@sha256:[0-9a-f]{64}", self.image):
             raise ValueError(f"not an exact B-Line image: {self.image}")
+        if type(self.size) is not int or self.size <= 0 or type(self.withdrawn) is not bool or not isinstance(self.tried, str):
+            raise ValueError(f"the entry for {self.version} is wrong")
 
 
 def _parse_releases(text: str) -> tuple[BLineRelease, ...]:
-    return tuple(BLineRelease(**item) for item in json.loads(text)["releases"])
+    # What a later Arc Llama adds is skipped, or this one would miss that a version was withdrawn.
+    known = {item.name for item in fields(BLineRelease)}
+    return tuple(
+        BLineRelease(**{key: value for key, value in item.items() if key in known}) for item in json.loads(text)["releases"]
+    )
 
 
-BLINE_RELEASES = _parse_releases((Path(__file__).parent / "data" / "bline-releases.json").read_text(encoding="utf-8"))
-"""Newest first. An older one stays while people may still run it; one that turns out bad is taken off."""
+def _serial(path: Path) -> int:
+    """Goes up with every list we sign, so an old one can't bring back what a later one withdrew."""
+    try:
+        return int(json.loads(path.read_text(encoding="utf-8"))["serial"])
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return 0
+
+
+RELEASE_LIST = "bline-releases.json"
+RELEASE_LIST_URL = f"https://raw.githubusercontent.com/offbyonebit/arc-llama/main/src/arc_llama/data/{RELEASE_LIST}"
+RELEASE_LIST_NAMESPACE = "arc-llama-bline"
+BLINE_RELEASES = _parse_releases((Path(__file__).parent / "data" / RELEASE_LIST).read_text(encoding="utf-8"))
+"""The list this Arc Llama came with. Older versions stay on it while people may still run them."""
+
+
+def refresh_releases(cfg: Config, *, max_age: float = 0) -> None:
+    """Fetch the signed list, so a version we tried doesn't wait for a new Arc Llama. Any trouble keeps the old one."""
+    from arc_llama.optimized_runtime import OptimizedRuntimeError, verify_signature
+
+    target = _state_dir(cfg) / RELEASE_LIST
+    try:
+        if max_age and target.exists() and time.time() - target.stat().st_mtime < max_age:
+            return
+        with tempfile.TemporaryDirectory() as folder, httpx.Client(timeout=5.0) as http:
+            fetched = Path(folder) / RELEASE_LIST
+            for suffix in ("", ".sig"):
+                reply = http.get(RELEASE_LIST_URL + suffix)
+                reply.raise_for_status()
+                fetched.with_name(fetched.name + suffix).write_bytes(reply.content)
+            verify_signature(fetched, fetched.with_name(f"{fetched.name}.sig"), namespace=RELEASE_LIST_NAMESPACE)
+            text = fetched.read_text(encoding="utf-8")
+            if _serial(fetched) < _serial(target):
+                raise ValueError("it is older than the one we have")
+        _parse_releases(text)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(f"{target.name}.part")
+        part.write_text(text, encoding="utf-8")
+        os.replace(part, target)
+    except (
+        OptimizedRuntimeError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+        subprocess.TimeoutExpired,
+    ) as exc:
+        log.info("Kept the list of tried B-Line versions we have: %s", exc)
+        with suppress(OSError):  # so max_age counts from this try
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+
+
+def _all_releases(cfg: Config) -> list[BLineRelease]:
+    """The list we came with, and what the last fetched one added or withdrew."""
+    known = {release.image: release for release in BLINE_RELEASES}
+    try:
+        fetched = _parse_releases((_state_dir(cfg) / RELEASE_LIST).read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        fetched = ()
+    for release in fetched:
+        if release.image not in known or release.withdrawn:
+            known[release.image] = release
+    return list(known.values())
 
 
 def tried_releases(cfg: Config) -> tuple[BLineRelease, ...]:
-    return BLINE_RELEASES
+    """The versions that may run, newest first."""
+    return tuple(sorted(
+        (release for release in _all_releases(cfg) if not release.withdrawn),
+        key=lambda release: [int(part) for part in release.version[1:].split(".")], reverse=True,
+    ))
 
 
 def newest_release(cfg: Config) -> BLineRelease:
-    return tried_releases(cfg)[0]
+    releases = tried_releases(cfg)
+    if not releases:
+        raise BLineError("B-Line can't be installed right now: a problem was found in every version we tried.")
+    return releases[0]
 
 
 @dataclass(frozen=True)
@@ -199,8 +275,8 @@ def model_in(folder: Path) -> BLineModel:
 
 def update_offered(cfg: Config) -> str:
     """The version to offer someone whose B-Line is older, or not on our list any more."""
-    newest = newest_release(cfg)
-    return newest.version if cfg.bline.image not in ("", newest.image) else ""
+    releases = tried_releases(cfg)
+    return releases[0].version if releases and cfg.bline.image not in ("", releases[0].image) else ""
 
 
 def bline_available() -> bool:
@@ -607,6 +683,7 @@ def install_bline(
     cfg: Config,
     entry: BLineModel | None = None,
     *,
+    image: str = "",
     folders: dict[str, Path] | None = None,
     progress: Callable[[str, int | None, int | None], None] = lambda *_: None,
     cancel: threading.Event | None = None,
@@ -621,7 +698,7 @@ def install_bline(
         cancel=cancel or threading.Event(), runner=subprocess.Popen,
     )
     _check_docker()
-    image = newest_release(cfg).image
+    image = image or newest_release(cfg).image
     try:
         if not _has_image(image):
             progress("Downloading B-Line", None, None)
@@ -670,7 +747,7 @@ def register_bline_model(
 class BLineInstaller:
     """The one install job a server runs. It outlives the page that started it."""
 
-    def __init__(self, cfg: Config, finish: Callable[[BLineModel], Any],
+    def __init__(self, cfg: Config, finish: Callable[[BLineModel, str], Any],
                  install: Callable[..., None] = install_bline) -> None:
         self.cfg = cfg
         self._finish = finish
@@ -683,12 +760,12 @@ class BLineInstaller:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    def start(self, entry: BLineModel) -> None:
+    def start(self, entry: BLineModel, image: str) -> None:
         if self.running:
             raise BLineError("B-Line is already being installed.")
         self._cancel.clear()
         self.state = {"status": "running", "model": entry.id, "step": "Starting", "done": None, "total": None}
-        self._task = asyncio.create_task(self._work(entry))
+        self._task = asyncio.create_task(self._work(entry, image))
 
     def cancel(self) -> bool:
         if not self.running:
@@ -696,13 +773,13 @@ class BLineInstaller:
         self._cancel.set()
         return True
 
-    async def _work(self, entry: BLineModel) -> None:
+    async def _work(self, entry: BLineModel, image: str) -> None:
         def progress(step: str, done: int | None, total: int | None) -> None:
             self.state.update(step=step, done=done, total=total)
 
         try:
-            await asyncio.to_thread(self._install, self.cfg, entry, progress=progress, cancel=self._cancel)
-            await self._finish(entry)
+            await asyncio.to_thread(self._install, self.cfg, entry, image=image, progress=progress, cancel=self._cancel)
+            await self._finish(entry, image)
         except InstallCancelledError:
             self.state = {"status": "cancelled", "model": entry.id}
         except Exception as exc:  # noqa: BLE001 - every failure is shown on the job
