@@ -543,7 +543,77 @@ async def test_deferred_restore_waits_for_inflight_to_drop(cfg: Config) -> None:
     # Restore has run to completion after inflight dropped.
     await asyncio.wait_for(restore_done.wait(), timeout=2.0)
     await tick_task
-    assert bodies == [{"cache_type_k": "q8_0", "ubatch_size": 512}]
+    # And the model is loaded again, so the next message doesn't have to wait for it.
+    assert bodies == [{"cache_type_k": "q8_0", "ubatch_size": 512, "reload": True}]
+
+
+@pytest.mark.parametrize("why", ["a request that won't end", "another model", "nothing to restore"])
+async def test_the_restore_loads_nothing_when_it_would_be_in_the_way(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    import arc_llama.autotune as autotune_mod
+
+    router = FakeRouter(cfg)
+    tuner = _make_tuner(cfg, router)
+    bodies: list[dict[str, Any]] = []
+    state = {} if why == "nothing to restore" else {"ubatch_size": 512}
+    if why == "another model":
+        monkeypatch.setattr(router, "running_models", lambda: ["m", "other"])
+    if why == "a request that won't end":
+        router.inflight = 1
+        ticks = iter(range(0, 10_000, 20))
+        monkeypatch.setattr(autotune_mod, "_now", lambda: float(next(ticks)))
+
+    async def fake_apply_edits(client, name, edits):
+        bodies.append(dict(edits))
+        return None
+
+    async def fake_tune_model(*args, **kwargs):
+        await kwargs["on_deferred_restore"](state)
+        return TuneReport(model="m", target="balanced", aborted=True)
+
+    monkeypatch.setattr("arc_llama.tune._apply_edits", fake_apply_edits)
+    monkeypatch.setattr("arc_llama.tune.tune_model", fake_tune_model)
+    await tuner._run_sweep(cfg.models[0])
+    assert bodies == [state]
+
+
+async def test_an_interrupted_model_is_left_alone_longer_each_time(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    import arc_llama.autotune as autotune_mod
+
+    clock, aborted = [0.0], [True]
+    monkeypatch.setattr(autotune_mod, "_now", lambda: clock[0])
+
+    async def fake_tune_model(*args, **kwargs):
+        return TuneReport(model="m", target="balanced", aborted=aborted[0])
+
+    monkeypatch.setattr("arc_llama.tune.tune_model", fake_tune_model)
+    tuner = _make_tuner(cfg, FakeRouter(cfg))
+    tuner.bump_use("m")
+    model = cfg.models[0]
+    for minutes in (30, 120, 720, 720):
+        await tuner._run_sweep(model)
+        clock[0] += minutes * 60 - 1
+        assert tuner._pick_candidate() is None, minutes
+        clock[0] += 1
+        assert tuner._pick_candidate() is model, minutes
+
+    await tuner._run_sweep(model)
+    assert tuner._pick_candidate() is None
+    assert tuner.queue_now("m")  # "Tune now" doesn't wait
+    assert tuner._pick_candidate() is model
+
+    await tuner._run_sweep(model)
+    clock[0] += 30 * 60
+    aborted[0] = False
+    await tuner._run_sweep(model)  # one that finishes clears the count
+    assert model.tune_state == "tuned"
+    model.tune_state, model.tuned_at = "untuned", None
+    model.tune_fingerprint = ""
+    aborted[0] = True
+    await tuner._run_sweep(model)
+    clock[0] += 30 * 60
+    assert tuner._pick_candidate() is model
 
 
 async def test_run_sweep_stage_callback_advances_running_stage(

@@ -9,6 +9,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ### Changed
 - License switched from MIT to Apache-2.0 starting in 1.4. Releases 1.3.2 and older stay under MIT.
+- When a chat interrupts auto-tune, the model is loaded again with its old settings right away, so
+  the next message doesn't wait for it. Auto-tune then leaves that model alone for 30 minutes, then
+  2 hours, then 12 hours. "Tune now" doesn't wait.
 
 ### Added
 - Arc Pro B65 and B70 detection with the `bmg-g31` build target and 32 GB VRAM size.

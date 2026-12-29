@@ -237,6 +237,10 @@ def reset_tuned_state_if_stale(
         model.tune_error = ""
 
 
+# How long a model is left alone after its first, second and later interrupted sweeps.
+_INTERRUPTED_WAITS = (30 * 60.0, 2 * 3600.0, 12 * 3600.0)
+
+
 def _now() -> float:
     return time.time()
 
@@ -266,6 +270,8 @@ class Autotuner:
         self._lock = asyncio.Lock()
         self._use_counts: dict[str, int] = {}
         self._last_used: dict[str, float] = {}
+        # Interrupted sweeps in a row, and when the next one may start.
+        self._interrupted: dict[str, tuple[int, float]] = {}
         self.last_results: dict[str, dict[str, Any]] = {}
 
     def bump_use(self, model_name: str) -> None:
@@ -346,6 +352,7 @@ class Autotuner:
             self._use_counts.get(model_name, 0),
             self.cfg.tune.min_uses,
         )
+        self._interrupted.pop(m.name, None)
         return True
 
     def abort_sweep(self) -> bool:
@@ -449,6 +456,8 @@ class Autotuner:
             if m.tune_state == "failed" or m.engine != "llama_cpp":
                 continue
             if self._use_count(m.name) < self.cfg.tune.min_uses:
+                continue
+            if _now() < self._interrupted.get(m.name, (0, 0.0))[1]:
                 continue
             if not self._fingerprint_outdated(m):
                 continue
@@ -571,7 +580,10 @@ class Autotuner:
             ) as client:
                 from arc_llama.tune import _apply_edits
 
-                err = await _apply_edits(client, model.name, final_state)
+                # The restore stops the model. Load it again for the person who came
+                # back, unless that would push out what they are using now.
+                reload = bool(final_state) and self.router.inflight == 0 and not self._other_model_running(model.name)
+                err = await _apply_edits(client, model.name, {**final_state, "reload": True} if reload else final_state)
                 restore_bodies.append(dict(final_state))
                 if err:
                     log.warning("autotune: deferred restore failed: %s", err)
@@ -596,6 +608,9 @@ class Autotuner:
                 model.tune_state = "untuned"
                 model.tuned_at = None
                 model.tune_error = ""
+                count = self._interrupted.get(model.name, (0, 0.0))[0]
+                wait = _INTERRUPTED_WAITS[min(count, len(_INTERRUPTED_WAITS) - 1)]
+                self._interrupted[model.name] = (count + 1, _now() + wait)
             elif report.error:
                 error = report.error
                 log.warning("autotune: sweep of %s failed: %s", model.name, error)
@@ -610,6 +625,7 @@ class Autotuner:
                     workload.fingerprint_key(self.cfg.workload),
                 )
                 set_tuned_state(self.cfg, model, fp)
+                self._interrupted.pop(model.name, None)
                 settings = ", ".join(f"{k}={v}" for k, v in report.best_edits.items())
                 log.info(
                     "autotune: finished tuning %s: %s",

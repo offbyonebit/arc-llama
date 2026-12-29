@@ -36,6 +36,10 @@ background autotuner runs the same `tune_model` path over loopback HTTP. Set
 to start (e.g. compute-buffer OOM from a bigger ubatch) simply lose the round
 — the tuner always leaves the model in a working config.
 
+A chat that arrives during a background sweep ends it. The model goes back to its old settings and is loaded again,
+and auto-tune waits 30 minutes before it tries that model again, then 2 hours, then 12 hours. "Tune now" on the page
+doesn't wait.
+
 arc-llama also probes your `llama-server --help` once per binary to emit the
 right flag dialect (`-fa on|off|auto` on current builds vs boolean `-fa` on
 pre-b6300 ones), so hand-built and prebuilt binaries both work. For runtimes
