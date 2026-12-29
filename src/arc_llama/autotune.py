@@ -28,6 +28,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from arc_llama.network_info import own_url
+
 if TYPE_CHECKING:
     from arc_llama.config import Config, GPUConfig, ModelConfig
     from arc_llama.router import Router
@@ -573,7 +575,7 @@ class Autotuner:
             from arc_llama.http_client import async_http_client
 
             async with async_http_client(
-                base_url=f"http://{self.cfg.server.host}:{self.cfg.server.port}",
+                base_url=own_url(self.cfg.server),
                 timeout=600.0,
                 headers=headers,
                 trust_env=False,
@@ -592,7 +594,7 @@ class Autotuner:
         error: str | None = None
         try:
             report = await _tune_model(
-                f"http://{self.cfg.server.host}:{self.cfg.server.port}",
+                own_url(self.cfg.server),
                 model.name,
                 target=workload.tune_target(self.cfg),
                 prompt_tokens=self.cfg.tune.prompt_tokens,

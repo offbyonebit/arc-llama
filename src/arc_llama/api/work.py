@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
+from arc_llama.network_info import own_url
 from arc_llama.workbench import files, sandbox
 from arc_llama.workbench.runner import WorkManager
 from arc_llama.workbench.store import WorkOwnerError
@@ -17,12 +18,9 @@ async def ensure_work(app: FastAPI) -> WorkManager:
     manager = getattr(app.state, "work", None)
     if manager is None:
         cfg = app.state.cfg
-        host = cfg.server.host
-        host = "127.0.0.1" if host in ("0.0.0.0", "localhost") else "::1" if host == "::" else host
-        host = f"[{host}]" if ":" in host and not host.startswith("[") else host
         manager = WorkManager(
             Path(cfg.paths.state_dir).expanduser() / "work",
-            f"http://{host}:{cfg.server.port}",
+            own_url(cfg.server),
             cfg.server.admin_token,
         )
         try:

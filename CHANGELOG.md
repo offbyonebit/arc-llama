@@ -46,6 +46,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
   by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
   Options given to `serve` or `start` for one run are no longer saved either.
+- An upstream that is switched off no longer adds 5 seconds to every message. Only the first try after
+  start is waited for. A model that is new on an upstream is found right away.
+- Two upstreams without a name keep their own addresses and models when the config is saved.
+- In LAN mode on Windows, auto-tune, the built-in agent and `arc-llama agent` reach Arc Llama again.
 - A model you add gets a context that passes Arc Llama's own memory check, counting its vision file,
   a draft model and the SYCL buffer. If the vision file leaves no room on the card, it stays in
   normal RAM (images are slower). A refused load now names the largest context that would fit.
