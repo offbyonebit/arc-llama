@@ -19,6 +19,11 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Muse Glimmer 1.5 30B as a second model for [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, next to
   Qwen4 35B on the Discover page, or with `arc-llama add muse-glimmer-1.5-30b-24gb --engine bline`. It needs a 24 GB
   Battlemage card, 16 GB of memory and about 43 GB of disk space on Linux with Docker. See `docs/b-line.md`.
+- **Update B-Line** and **Remove B-Line** on the Discover page, also as `arc-llama install-runtime --engine bline` and
+  `arc-llama runtime remove bline`. Only versions that were tried with Arc Llama are offered or started, from a signed
+  list that can grow without a new Arc Llama.
+- Hardening for B-Line: model files that changed are checked again before a start, tool and answer formats are read more
+  strictly, and the question before an install says more.
 - `arc-llama runtime remove TAG`, `arc-llama runtime clean`, runtime sizes, and a System page Remove
   button with confirmation. Keeps the current, rollback, model-pinned, and running-server runtimes,
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
