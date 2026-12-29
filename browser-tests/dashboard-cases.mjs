@@ -513,3 +513,51 @@ export async function testFrontendRecipes({ page, origin }) {
   await page.setViewportSize({width:390,height:844});
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Recipes overflowed on phone');
 }
+
+export async function testModelCardBackendDetails({ page, origin }) {
+  let backend = "vulkan";
+  const status = () => ({
+    server: { host: "127.0.0.1", port: 11437 },
+    gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, arch: "battlemage", vram_mb: 24576, name: "Arc Pro B60", backend, enabled: true }],
+    models: [
+      { name: "qwen", display_name: "Qwen 3", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 8192 },
+      { name: "custom", display_name: "Custom", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 4096, llama_server: "/opt/custom/llama-server" },
+    ],
+  });
+  await page.route("**/admin/status", route => route.fulfill({ json: status() }));
+  await page.goto(origin);
+
+  const qwen = page.locator('.model-card[data-model-name="qwen"]');
+  const custom = page.locator('.model-card[data-model-name="custom"]');
+  await qwen.waitFor();
+  await qwen.locator("details summary").click();
+  await custom.locator("details summary").click();
+
+  const readTerms = (card) => card.locator("details dl dt").allTextContents();
+  const readPairs = (card) => card.locator("details dl").evaluate(dl => {
+    const out = {};
+    const dts = dl.querySelectorAll("dt");
+    const dds = dl.querySelectorAll("dd");
+    for (let i = 0; i < dts.length; i++) out[dts[i].textContent] = dds[i]?.textContent;
+    return out;
+  });
+
+  const vulkanPairs = await readPairs(qwen);
+  if (vulkanPairs["SYCL device"] !== undefined) throw new Error(`Vulkan card showed SYCL device: ${JSON.stringify(vulkanPairs)}`);
+  if (vulkanPairs["Backend"] !== "Vulkan") throw new Error(`expected Backend=Vulkan, got: ${JSON.stringify(vulkanPairs)}`);
+
+  const customTerms = await readTerms(custom);
+  if (customTerms.includes("SYCL device") || customTerms.includes("Backend")) {
+    throw new Error(`custom llama_server card should omit backend row, got: ${customTerms}`);
+  }
+
+  backend = "sycl";
+  await page.evaluate(() => fetchStatus(true));
+  await page.waitForFunction(() => {
+    const dts = [...document.querySelectorAll('.model-card[data-model-name="qwen"] details dt')];
+    return dts.some(dt => dt.textContent === "SYCL device");
+  });
+  const syclPairs = await readPairs(qwen);
+  if (syclPairs["SYCL device"] !== "level_zero:0") throw new Error(`expected SYCL device=level_zero:0, got: ${JSON.stringify(syclPairs)}`);
+  if (syclPairs["Backend"] !== undefined) throw new Error(`SYCL card should not show Backend row: ${JSON.stringify(syclPairs)}`);
+}

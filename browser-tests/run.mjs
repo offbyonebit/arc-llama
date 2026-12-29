@@ -2,7 +2,7 @@ import { testChatQueueAutoSend, testChatQueueStopRestores, testChatQueueSwitchRe
 import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload } from "./settings-preview-cases.mjs";
 import { testOfficeTextAttachment } from "./office-attachment-cases.mjs";
 import { testKnownBadRuntimeRefusal } from "./onboarding-cases.mjs";
-import { testRuntimeCorrectnessWarning } from "./correctness-cases.mjs";
+import { testRuntimeCorrectnessWarning, testRuntimeCorrectnessWarningUpdatesOnPoll } from "./correctness-cases.mjs";
 import { testSpeechLocalOnlyAndToggle, testSpeechNoLocalVoice, testSpeechVoicePickerAndReplacement, testSpeechVoicesChangingNeverFallback, testSpeechBlockedPreferenceStorage } from "./speech-cases.mjs";
 import { testGuidedDynamicCatalogStates, testGuidedFirstAnswer, testGuidedPauseRetryAndErrors, testGuidedHardwareAndSmallScreen, testWelcomePreservesDraftAndDoesNotClaimFailureAsSuccess, testWelcomeNeedsCompleteNonemptyReply, testGuidedHidesEmptyLibraryUntilSetupAnswers, testGuidedLibraryReturnsWhenSetupStatusFails, testChatWithoutModelsPointsToSetup, testWorkNavHiddenWhenWorkIsOff, testWorkNavShownWhenWorkIsOn } from "./onboarding-cases.mjs";
 import { testChatSseFraming, testChatSseErrorsKeepPartial } from "./streaming-cases.mjs";
@@ -88,6 +88,7 @@ import {
   testPollingEfficiency,
   testQueuedStatusRefresh,
   testHiddenTabPolling,
+  testModelCardBackendDetails,
 } from "./dashboard-cases.mjs";
 import {
   testCompatibilityAbandonedChecks,
@@ -101,6 +102,7 @@ import {
   testDiscoverShelvesOffline,
   testDiscoverWaitsForAdminToken,
   testBLineAsksBeforeDownloading,
+  testLibraryDiskDeleteMessages,
 } from "./library-cases.mjs";
 
 import {
@@ -138,6 +140,7 @@ const TESTS = [
   ["office-text-attachment", testOfficeTextAttachment],
   ["known-bad-runtime-refusal", testKnownBadRuntimeRefusal],
   ["runtime-correctness-warning", testRuntimeCorrectnessWarning],
+  ["runtime-correctness-warning-redraw", testRuntimeCorrectnessWarningUpdatesOnPoll],
   ["speech-local-only-toggle", testSpeechLocalOnlyAndToggle],
   ["speech-no-local-voice", testSpeechNoLocalVoice],
   ["speech-picker-replacement", testSpeechVoicePickerAndReplacement],
@@ -236,6 +239,7 @@ const TESTS = [
   ["dashboard-fit-and-empty-measurements", testDashboardFitAndEmptyMeasurements],
   ["dashboard-navigation-and-blocked-model", testDashboardNavigationAndBlockedModel],
   ["dashboard-generation-trend", testDashboardGenerationTrend],
+  ["model-card-backend-details", testModelCardBackendDetails],
   ["compatibility-abandoned-checks", testCompatibilityAbandonedChecks],
   ["runtime-compatibility-guidance", testRuntimeCompatibilityGuidance],
   ["library-publisher-avatars", testLibraryPublisherAvatars],
@@ -244,6 +248,7 @@ const TESTS = [
   ["discover-shelves-offline", testDiscoverShelvesOffline],
   ["discover-waits-for-admin-token", testDiscoverWaitsForAdminToken],
   ["bline-asks-before-downloading", testBLineAsksBeforeDownloading],
+  ["library-disk-delete-messages", testLibraryDiskDeleteMessages],
   ["dashboard-plugin-layout-controller", testDashboardPluginLayoutController],
   ["frontend-integration-controller", testFrontendIntegrationController],
   ["frontend-recipes", testFrontendRecipes],

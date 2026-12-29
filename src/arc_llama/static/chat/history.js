@@ -692,7 +692,9 @@
           body: JSON.stringify({ chats, overwrite: false }),
         });
         await syncChatsFromServer();
-        ctx.showError(`Imported ${data.imported || 0}, skipped ${data.skipped || 0}, errors ${data.errors || 0}.`);
+        const summary = `Imported ${data.imported || 0}, skipped ${data.skipped || 0}, errors ${data.errors || 0}.`;
+        if (data.errors > 0) ctx.showError(summary);
+        else ctx.createMessage("system", summary);
       } catch (e) {
         ctx.showError("Import failed: " + e.message);
       }

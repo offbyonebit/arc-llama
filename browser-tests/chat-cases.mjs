@@ -46,9 +46,10 @@ export async function testChatHistoryComponents({ page, origin }) {
   await page.route("**/v1/chats/export", route => route.fulfill({
     status: 200, contentType: "application/json", body: JSON.stringify({ chats }),
   }));
+  let importResponse = { imported: 1, skipped: 0, errors: 0 };
   await page.route("**/v1/chats/import", async route => {
     imported = route.request().postDataJSON();
-    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ imported: 1, skipped: 0, errors: 0 }) });
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(importResponse) });
   });
   await openChat(page, origin);
   await page.click("#history-toggle");
@@ -71,8 +72,16 @@ export async function testChatHistoryComponents({ page, origin }) {
     name: "fixture.json", mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify({ chats: [{ title: "Imported fixture", messages: [] }] })),
   });
-  await page.waitForFunction(() => document.querySelector(".message.error .content")?.textContent.includes("Imported 1, skipped 0, errors 0"));
+  await page.waitForFunction(() => document.querySelector(".message.system .content")?.textContent.includes("Imported 1, skipped 0, errors 0"), { timeout: 2000 });
+  if (await page.locator(".message.error").count()) throw new Error("clean import showed as an Error message");
   if (!imported || imported.overwrite !== false || imported.chats[0].title !== "Imported fixture") throw new Error("history import did not preserve its safe import payload");
+
+  importResponse = { imported: 0, skipped: 0, errors: 1 };
+  await page.setInputFiles("#h-import-input", {
+    name: "bad-fixture.json", mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ chats: [{ title: "Bad fixture", messages: [] }] })),
+  });
+  await page.waitForFunction(() => document.querySelector(".message.error .content")?.textContent.includes("Imported 0, skipped 0, errors 1"), { timeout: 2000 });
 }
 
 export async function testChatSend({ page, origin }) {
