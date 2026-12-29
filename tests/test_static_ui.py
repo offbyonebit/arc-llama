@@ -1067,7 +1067,7 @@ def test_work_budget_waits_for_the_agent_list():
 
 
 def test_work_view_uses_current_script_version():
-    assert "/chat/work.js?v=paper-25" in (STATIC / "chat.html").read_text(encoding="utf-8")
+    assert "/chat/work.js?v=paper-26" in (STATIC / "chat.html").read_text(encoding="utf-8")
 
 
 def test_work_view_checks_the_remembered_folder_still_exists():
