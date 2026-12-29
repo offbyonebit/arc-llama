@@ -209,6 +209,9 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
 
   let featured = null;
   let featuredLoad = null;
+  let featuredSeq = 0;
+  let featuredRefreshing = false;
+  let discoverScope = "verified";
   let publisherFilter = null;
   const featuredButtons = new Map();
 
@@ -264,28 +267,32 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
 
   function featuredCard(entry, vram) {
     const pick = entry.pick;
+    const authorName = entry.author_name || entry.author || "Unknown";
     const card = node("article", "discover-card");
-    card.setAttribute("aria-label", `${entry.name} by ${entry.author_name}`);
+    card.setAttribute("aria-label", `${entry.name} by ${authorName}`);
     const cover = node("div", "discover-cover");
     cover.setAttribute("aria-hidden", "true");
     const wash = avatarImage(entry.author, "discover-wash");
     const sleeve = avatarImage(entry.author, "discover-sleeve");
-    const initial = node("span", "discover-sleeve discover-sleeve-initial", entry.author_name.slice(0, 1));
+    const initial = node("span", "discover-sleeve discover-sleeve-initial", authorName.slice(0, 1));
     if (sleeve) sleeve.addEventListener("error", () => cover.append(initial), { once: true });
     cover.append(...[wash, sleeve || initial].filter(Boolean));
-    const params = node("span", "discover-params", entry.params);
-    params.append(node("small", null, " parameters"));
-    cover.append(params);
+    if (entry.params) {
+      const params = node("span", "discover-params", entry.params);
+      params.append(node("small", null, " parameters"));
+      cover.append(params);
+    }
 
     const body = node("div", "discover-body");
     const by = node("p", "discover-by");
-    by.append(node("b", null, entry.author_name));
+    by.append(node("b", null, authorName));
     if (entry.converter) by.append(node("span", null, ` · file by ${entry.converter}`));
     const name = node("h4", "discover-name", entry.name);
-    const description = node("p", "discover-desc", entry.description);
+    const description = entry.description ? node("p", "discover-desc", entry.description) : null;
     const facts = node("div", "discover-facts");
     if (entry.license) facts.append(node("span", null, LICENSES[entry.license] || entry.license));
     if (Number.isFinite(entry.downloads)) facts.append(node("span", null, `${compact(entry.downloads)} downloads`));
+    if (Number.isFinite(entry.likes) && entry.likes > 0) facts.append(node("span", null, `${compact(entry.likes)} likes`));
     if (entry.vision) facts.append(node("span", null, "Reads images"));
     const foot = node("div", "discover-foot");
     const get = makeButton(`Get · ${gb(pick.size_mb)}`, "primary", async () => {
@@ -314,7 +321,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     const status = node("p", "discover-status");
     status.setAttribute("role", "status");
     foot.append(other, get);
-    body.append(by, name, description, memoryLine(pick, vram), facts, foot, status);
+    body.append(...[by, name, description, memoryLine(pick, vram), facts, foot, status].filter(Boolean));
     card.append(cover, body);
     return card;
   }
@@ -350,9 +357,36 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     } else {
       hardware.textContent = "Graphics memory is unknown, so sizes aren't checked against your card.";
     }
-    head.append(hardware);
+    if (featured.live_offline && !featured.offline) {
+      hardware.append(" · Hugging Face trending unavailable, showing small starter models");
+    }
+    const controls = node("div", "discover-controls");
+    const scopeGroup = node("div", "discover-scope");
+    scopeGroup.setAttribute("role", "group");
+    scopeGroup.setAttribute("aria-label", "Model source");
+    for (const [value, label] of [["verified", "Verified makers"], ["all", "All Hugging Face"]]) {
+      const btn = node("button", "discover-scope-btn", label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(discoverScope === value));
+      btn.addEventListener("click", () => {
+        if (discoverScope === value) return;
+        discoverScope = value;
+        publisherFilter = null;
+        loadFeatured({ force: true, scope: value });
+      });
+      scopeGroup.append(btn);
+    }
+    const refreshBtn = makeButton(featuredRefreshing ? "Refreshing…" : "Refresh", "ghost discover-refresh", () => {
+      loadFeatured({ force: true, refresh: true, scope: discoverScope });
+    });
+    refreshBtn.disabled = featuredRefreshing;
+    controls.append(scopeGroup, refreshBtn);
+    head.append(hardware, controls);
 
     const usable = featured.entries.filter((entry) => !entry.error && entry.pick && entry.pick.fit !== "too_big");
+    if (publisherFilter && (!featured.publishers.some((p) => p.id === publisherFilter) || !usable.some((e) => e.author === publisherFilter))) {
+      publisherFilter = null;
+    }
     const byId = new Map(usable.map((entry) => [entry.id, entry]));
     const publishers = node("div", "discover-publishers");
     publishers.setAttribute("role", "group");
@@ -388,14 +422,16 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     if (publisherFilter) {
       const publisher = featured.publishers.find((item) => item.id === publisherFilter);
       const entries = usable.filter((entry) => entry.author === publisherFilter);
-      const section = shelf(`From ${publisher.name}`, `${publisher.families} models that run on this card`, entries);
-      const more = makeButton(`Search Hugging Face for more ${publisher.families.split(",")[0]} models`, "ghost", () => {
-        const input = doc.querySelector("#library-query");
-        input.value = publisher.families.split(",")[0];
-        doc.querySelector("#library-search")?.requestSubmit();
-      });
-      section.append(more);
-      shelves.append(section);
+      if (publisher && entries.length) {
+        const section = shelf(`From ${publisher.name}`, `${publisher.families} models that run on this card`, entries);
+        const more = makeButton(`Search Hugging Face for more ${publisher.families.split(",")[0]} models`, "ghost", () => {
+          const input = doc.querySelector("#library-query");
+          input.value = publisher.families.split(",")[0];
+          doc.querySelector("#library-search")?.requestSubmit();
+        });
+        section.append(more);
+        shelves.append(section);
+      }
     } else {
       for (const item of featured.shelves) {
         const entries = item.entries.map((id) => byId.get(id)).filter(Boolean);
@@ -413,28 +449,55 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     updateFeaturedButtons();
   }
 
-  function loadFeatured({ force = false } = {}) {
+  function loadFeatured({ force = false, refresh = false, scope = discoverScope } = {}) {
     const host = doc.querySelector("#discover-featured");
     if (!host) return Promise.resolve();
-    if (featuredLoad) return featuredLoad;
-    if (featured && !featured.offline && !force) return Promise.resolve();
-    if (!featured) writeMessage(host, "Finding models for your graphics card…");
-    featuredLoad = (async () => {
+    const sameScope = scope === discoverScope;
+    if (featuredLoad && !force && !refresh && sameScope) return featuredLoad;
+    if (featured && !featured.offline && !force && !refresh && sameScope) return Promise.resolve();
+    discoverScope = scope;
+    const mySeq = ++featuredSeq;
+    const params = new URLSearchParams();
+    if (scope !== "verified") params.set("scope", scope);
+    if (refresh) params.set("refresh", "true");
+    const url = params.toString() ? `/admin/library/featured?${params.toString()}` : "/admin/library/featured";
+    host.setAttribute("aria-busy", "true");
+    if (!featured) {
+      writeMessage(host, "Finding models for your graphics card…");
+    } else {
+      featuredRefreshing = true;
+      renderFeatured();
+    }
+    const run = (async () => {
       try {
-        const response = await request("/admin/library/featured", { headers: authHeaders() });
+        const response = await request(url, { headers: authHeaders() });
         const data = await response.json().catch(() => ({}));
+        if (mySeq !== featuredSeq) return;
         if (!response.ok || !Array.isArray(data.entries)) throw new Error(data.detail || `HTTP ${response.status}`);
         featured = data;
+        featuredRefreshing = false;
+        host.setAttribute("aria-busy", "false");
         renderFeatured();
       } catch (e) {
+        if (mySeq !== featuredSeq) return;
+        featuredRefreshing = false;
         featured = null;
+        host.setAttribute("aria-busy", "false");
         writeMessage(host, `Recommendations are unavailable: ${e.message}. Search still works.`, "library-note error");
-        host.appendChild(makeButton("Try again", "secondary", () => loadFeatured({ force: true })));
+        host.appendChild(makeButton("Try again", "secondary", () => loadFeatured({ force: true, scope: discoverScope })));
+        if (discoverScope !== "verified") {
+          host.appendChild(makeButton("Back to Verified makers", "ghost", () => {
+            discoverScope = "verified";
+            publisherFilter = null;
+            loadFeatured({ force: true, scope: "verified" });
+          }));
+        }
       } finally {
-        featuredLoad = null;
+        if (mySeq === featuredSeq) featuredLoad = null;
       }
     })();
-    return featuredLoad;
+    featuredLoad = run;
+    return run;
   }
 
   // Folder the next download goes to. Remembered per browser; blank means the

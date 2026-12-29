@@ -3,8 +3,23 @@
    crisp copy sits tilted in the corner like a record sleeve. Uses paper-tokens.css. */
 
 .discover-featured { display:grid; gap:22px; margin-top:6px; }
+.discover-head { display:flex; justify-content:space-between; align-items:center; gap:10px 14px; flex-wrap:wrap; }
 .discover-hardware { margin:0; font-size:12.5px; color:var(--t3); font-variant-numeric:tabular-nums; }
 .discover-hardware b { color:var(--t2); font-weight:500; }
+.discover-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.discover-scope {
+  display:inline-flex; align-items:center; padding:2px; gap:2px;
+  border:1px solid var(--ln); border-radius:999px; background:var(--cc, var(--pn));
+}
+.paper button.discover-scope-btn, .discover-scope-btn {
+  border:0; border-radius:999px; padding:4px 10px; background:transparent; color:var(--t2);
+  font:inherit; font-size:12px; font-weight:500; line-height:1.2; cursor:pointer; white-space:nowrap;
+}
+.paper button.discover-scope-btn[aria-pressed="true"], .discover-scope-btn[aria-pressed="true"] {
+  background:var(--pn); color:var(--tx); box-shadow:0 1px 2px rgba(10,20,40,.08);
+}
+.discover-scope-btn:hover:not([aria-pressed="true"]) { color:var(--tx); }
+.paper button.discover-refresh, .discover-refresh { font-size:12px; padding:5px 10px; white-space:nowrap; }
 
 /* Publisher row */
 .discover-publishers { display:flex; gap:10px; overflow-x:auto; padding:2px 2px 4px; scrollbar-width:thin; }
@@ -92,4 +107,6 @@
 }
 @media (max-width: 520px) {
   .discover-cards { grid-template-columns:minmax(0, 1fr); }
+  .discover-controls { width:100%; justify-content:space-between; }
+  .discover-scope { max-width:100%; overflow-x:auto; }
 }

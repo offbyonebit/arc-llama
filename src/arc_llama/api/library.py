@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
@@ -110,7 +110,10 @@ def register_library_routes(
 
     @app.get("/admin/library/featured")
     async def library_featured(
-        request: Request, _auth: None = Depends(require_admin)
+        request: Request,
+        scope: Literal["verified", "all"] = Query(default="verified"),
+        refresh: bool = Query(default=False),
+        _auth: None = Depends(require_admin),
     ) -> dict[str, Any]:
         c: Config = request.app.state.cfg
         catalog = getattr(request.app.state, "featured", None)
@@ -119,7 +122,11 @@ def register_library_routes(
             request.app.state.featured = catalog
         gpu = next((g for g in c.gpus if g.enabled), None)
         return await catalog.get(  # type: ignore[no-any-return]
-            _library_vram(c), gpu.name if gpu is not None else None, _library_kv(c)
+            _library_vram(c),
+            gpu.name if gpu is not None else None,
+            _library_kv(c),
+            scope=scope,
+            refresh=refresh,
         )
 
     @app.get("/admin/library/repo")
