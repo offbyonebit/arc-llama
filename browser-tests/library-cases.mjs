@@ -579,3 +579,77 @@ export async function testDiscoverScopeAndRefresh({ page, origin }) {
   await page.setViewportSize({ width: 390, height: 844 });
   if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("Discover controls overflow on mobile");
 }
+
+export async function testDiscoverDraftOptionOnMainCard({ page, origin }) {
+  const downloads = [];
+  await page.route("**/admin/library/featured", route => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      vram_mb: 24576,
+      gpu_name: "Arc Pro B60",
+      offline: false,
+      live: true,
+      live_offline: false,
+      scope: "verified",
+      publishers: [{ id: "LiquidAI", name: "Liquid AI", families: "LFM" }],
+      shelves: [{ id: "trending", title: "Trending for your GPU capacity", subtitle: "Popular GGUFs", entries: ["LiquidAI/LFM3-1.7B-GGUF"] }],
+      entries: [{
+        id: "LiquidAI/LFM3-1.7B-GGUF",
+        repo: "LiquidAI/LFM3-1.7B-GGUF",
+        name: "LFM3 1.7B",
+        author: "LiquidAI",
+        author_name: "Liquid AI",
+        converter: null,
+        params: "1.7B",
+        description: "4-bit GGUF (Q4_K_M) from Hugging Face",
+        downloads: 5000,
+        likes: 90,
+        license: "other",
+        vision: false,
+        pick: { file: "LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 1048, shards: 1, fit: "fits", need_mb: 2500 },
+        draft: { file: "LFM3-1.7B-DFlash2-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 229, kind: "dflash", repo: "LiquidAI/LFM3-1.7B-DFlash2-GGUF" },
+      }],
+    }),
+  }));
+  await page.route("**/admin/library/repo**", route => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      repo: "LiquidAI/LFM3-1.7B-GGUF",
+      vision: false,
+      vram_mb: 24576,
+      options: [{ file: "LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 1048, shards: 1, fit: "fits", need_mb: 2500 }],
+      drafts: [{ file: "MTP/dflash-LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 229, kind: "dflash", repo: "LiquidAI/LFM3-1.7B-GGUF" }],
+    }),
+  }));
+  await page.route("**/admin/library/download", route => {
+    downloads.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ id: `j${downloads.length}`, status: "queued" }) });
+  });
+
+  await page.goto(`${origin}/#discover`);
+  await page.waitForSelector(".discover-draft");
+  const draftLabel = await page.locator(".discover-draft").innerText();
+  if (!draftLabel.includes("Include draft model · 229 MB (DFlash)")) throw new Error(`unexpected draft label: ${draftLabel}`);
+  const checkbox = page.locator(".discover-draft input[type=checkbox]");
+  if (await checkbox.isChecked()) throw new Error("draft checkbox should be unchecked by default");
+  await checkbox.check();
+  await page.locator(".discover-card").getByRole("button", { name: /Download LFM3 1\.7B/ }).click();
+  await page.waitForFunction(() => document.querySelectorAll(".discover-draft").length === 1);
+  const start = Date.now();
+  while (downloads.length < 2 && Date.now() - start < 2000) await page.waitForTimeout(25);
+  if (downloads.length !== 2) throw new Error(`expected 2 downloads (main + draft), got ${downloads.length}`);
+  if (downloads[0].repo !== "LiquidAI/LFM3-1.7B-GGUF" || downloads[0].file !== "LFM3-1.7B-Q4_K_M.gguf") throw new Error("wrong main download payload");
+  if (downloads[1].repo !== "LiquidAI/LFM3-1.7B-DFlash2-GGUF" || downloads[1].file !== "LFM3-1.7B-DFlash2-Q4_K_M.gguf") throw new Error("wrong draft download payload");
+
+  await page.locator(".discover-card").getByRole("button", { name: /Other versions/ }).click();
+  await page.waitForSelector(".library-drafts");
+  if (!(await page.locator(".library-drafts").innerText()).includes("Optional draft models")) throw new Error("draft section missing in Other versions");
+  await page.locator(".library-draft-row").getByRole("button", { name: "Download draft" }).click();
+  await page.waitForFunction(() => document.querySelector(".library-draft-row button")?.textContent === "Queued");
+  if (downloads.length !== 3 || downloads[2].file !== "MTP/dflash-LFM3-1.7B-Q4_K_M.gguf") throw new Error("draft button in Other versions sent wrong payload");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("Discover draft option overflows mobile layout");
+}
