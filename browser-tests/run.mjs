@@ -111,6 +111,7 @@ import {
   testDiscoverShelvesOffline,
   testDiscoverWaitsForAdminToken,
   testDiscoverScopeAndRefresh,
+  testDiscoverDraftOptionOnMainCard,
   testBLineAsksBeforeDownloading,
   testLibraryDiskDeleteMessages,
 } from "./library-cases.mjs";
@@ -267,6 +268,7 @@ const TESTS = [
   ["discover-shelves-offline", testDiscoverShelvesOffline],
   ["discover-waits-for-admin-token", testDiscoverWaitsForAdminToken],
   ["discover-scope-and-refresh", testDiscoverScopeAndRefresh],
+  ["discover-draft-option", testDiscoverDraftOptionOnMainCard],
   ["bline-asks-before-downloading", testBLineAsksBeforeDownloading],
   ["library-disk-delete-messages", testLibraryDiskDeleteMessages],
   ["dashboard-plugin-layout-controller", testDashboardPluginLayoutController],

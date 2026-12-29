@@ -198,7 +198,10 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
   // ---------------------------------------------------------------------------
 
   const LICENSES = { "apache-2.0": "Apache 2.0", mit: "MIT", gemma: "Gemma license", other: "Custom license" };
+  const DRAFT_LABELS = { dflash: "DFlash", mtp: "MTP", eagle: "EAGLE", medusa: "Medusa", draft: "Draft" };
   const gb = (mb) => mb >= 10240 ? `${Math.round(mb / 1024)} GB` : `${(mb / 1024).toFixed(1)} GB`;
+  const draftSize = (mb) => (mb > 0 ? (mb >= 1024 ? gb(mb) : `${mb} MB`) : "size unknown");
+  const draftKindLabel = (kind) => DRAFT_LABELS[String(kind || "").toLowerCase()] || "Draft";
   const compact = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n);
   function node(tag, className, text) {
     const element = doc.createElement(tag);
@@ -294,10 +297,24 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     if (Number.isFinite(entry.downloads)) facts.append(node("span", null, `${compact(entry.downloads)} downloads`));
     if (Number.isFinite(entry.likes) && entry.likes > 0) facts.append(node("span", null, `${compact(entry.likes)} likes`));
     if (entry.vision) facts.append(node("span", null, "Reads images"));
+    let draftCheck = null;
+    let draftControl = null;
+    if (entry.draft && entry.draft.file) {
+      draftControl = node("label", "discover-draft");
+      draftCheck = doc.createElement("input");
+      draftCheck.type = "checkbox";
+      const label = node(
+        "span",
+        null,
+        `Include draft model · ${draftSize(entry.draft.size_mb)} (${draftKindLabel(entry.draft.kind)})`
+      );
+      draftControl.append(draftCheck, label);
+    }
     const foot = node("div", "discover-foot");
     const get = makeButton(`Get · ${gb(pick.size_mb)}`, "primary", async () => {
       get.disabled = true;
       get.textContent = "Starting…";
+      status.textContent = "";
       try {
         const response = await request("/admin/library/download", {
           method: "POST",
@@ -306,6 +323,23 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         });
         const job = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(job.detail || `HTTP ${response.status}`);
+        if (draftCheck && draftCheck.checked && entry.draft && entry.draft.file) {
+          try {
+            const dResp = await request("/admin/library/download", {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({
+                repo: entry.draft.repo || entry.repo,
+                file: entry.draft.file,
+                size_mb: entry.draft.size_mb,
+              }),
+            });
+            const dJob = await dResp.json().catch(() => ({}));
+            if (!dResp.ok) throw new Error(dJob.detail || `HTTP ${dResp.status}`);
+          } catch (draftErr) {
+            status.textContent = `Main download started; draft model did not start: ${draftErr.message}`;
+          }
+        }
         poll({ force: true });
       } catch (e) {
         get.disabled = false;
@@ -321,7 +355,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     const status = node("p", "discover-status");
     status.setAttribute("role", "status");
     foot.append(other, get);
-    body.append(...[by, name, description, memoryLine(pick, vram), facts, foot, status].filter(Boolean));
+    body.append(...[by, name, description, memoryLine(pick, vram), facts, draftControl, foot, status].filter(Boolean));
     card.append(cover, body);
     return card;
   }
@@ -626,6 +660,49 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         if (option.fit === "too_big") download.title = "Estimated to exceed GPU memory. Review memory and offloading settings before loading.";
         row.append(main, download);
         host.appendChild(row);
+      }
+      if (Array.isArray(data.drafts) && data.drafts.length) {
+        const draftsSection = node("section", "library-drafts");
+        const heading = node("h4", "library-drafts-title", "Optional draft models (speculative decoding)");
+        draftsSection.append(heading);
+        for (const draft of data.drafts) {
+          const dRow = node("div", "library-draft-row");
+          const dMain = node("div", "library-option-main");
+          const dTitle = node("strong", "library-file", `${draftKindLabel(draft.kind)} · ${draft.quant || "unknown"} · ${draftSize(draft.size_mb)}`);
+          const dFile = node("p", "plugin-meta", draft.file);
+          const dStatus = node("p", "discover-status");
+          dStatus.setAttribute("role", "status");
+          dMain.append(dTitle, dFile, dStatus);
+          const dButton = makeButton("Download draft", "secondary", async () => {
+            dButton.disabled = true;
+            dButton.textContent = "Starting…";
+            dStatus.textContent = "";
+            try {
+              const resp = await request("/admin/library/download", {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({
+                  repo: draft.repo || repo,
+                  file: draft.file,
+                  size_mb: draft.size_mb,
+                  dest_dir: folder.value() || undefined,
+                }),
+              });
+              const job = await resp.json().catch(() => ({}));
+              if (!resp.ok) throw new Error(job.detail || `HTTP ${resp.status}`);
+              dButton.textContent = "Queued";
+              dStatus.textContent = "Draft download queued.";
+              poll({ force: true });
+            } catch (e) {
+              dButton.disabled = false;
+              dButton.textContent = "Download draft";
+              dStatus.textContent = `Draft download failed: ${e.message}`;
+            }
+          });
+          dRow.append(dMain, dButton);
+          draftsSection.append(dRow);
+        }
+        host.appendChild(draftsSection);
       }
     } catch (e) {
       writeMessage(host, `Could not read ${repo}: ${e.message}`, "library-note error");

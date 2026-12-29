@@ -148,6 +148,10 @@ def test_is_chat_candidate_filters_utility_and_scope() -> None:
     assert not _is_chat_candidate(_meta("google/sdxl-diffusion-GGUF"), scope="all")
     assert not _is_chat_candidate(_meta("google/tiny-ocr-GGUF"), scope="all")
     assert _is_chat_candidate(_meta("google/tiny-ocr-vl-GGUF", tags=["gguf", "vision"]), scope="all")
+    assert not _is_chat_candidate(_meta("LiquidAI/LFM3-1.7B-DFlash2-GGUF"), scope="all")
+    assert not _is_chat_candidate(_meta("unsloth/Llama-3-8B-Draft-GGUF"), scope="all")
+    assert not _is_chat_candidate(_meta("org/model-eagle-GGUF"), scope="all")
+    assert not _is_chat_candidate(_meta("org/model-medusa-GGUF"), scope="all")
 
 
 def test_infer_publisher_and_unknown_fallback() -> None:
@@ -226,6 +230,109 @@ def test_discover_live_candidates_and_dynamic_entry_with_fake_api() -> None:
 
     legacy_trending, _ = discover_live_candidates(scope="verified", api=LegacyHubApi())
     assert [m.id for m in legacy_trending] == ["google/gemma-4-12B-it-GGUF"]
+
+
+def test_dynamic_entry_attaches_in_repo_and_companion_drafts() -> None:
+    class InRepoDraftApi:
+        def model_info(self, repo: str, files_metadata: bool = False):
+            return SimpleNamespace(
+                siblings=[
+                    SimpleNamespace(rfilename="MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf", size=1505 * 1024 * 1024),
+                    SimpleNamespace(rfilename="MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", size=229 * 1024 * 1024),
+                    SimpleNamespace(rfilename="UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf", size=18 * GB),
+                ],
+                downloads=500,
+                likes=20,
+                last_modified=None,
+                card_data={"license": "apache-2.0"},
+                tags=["gguf"],
+                base_models=None,
+            )
+
+    entry = dynamic_entry(_meta("unsloth/Qwen4-35B-A3B-GGUF", trending=90.0), 24576, api=InRepoDraftApi())
+    assert entry is not None
+    assert entry["pick"]["file"] == "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    assert entry["draft"]["file"] == "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
+    assert entry["draft"]["kind"] == "dflash" and entry["draft"]["size_mb"] == 229
+
+    class CompanionDraftApi:
+        def list_models(self, **kwargs):
+            if kwargs.get("sort") == "trending_score" and kwargs.get("pipeline_tag") == "text-generation":
+                return [
+                    _meta("LiquidAI/LFM3-1.7B-GGUF", trending=80.0, likes=50),
+                    _meta("LiquidAI/LFM3-1.7B-DFlash2-GGUF", trending=75.0, likes=40),
+                ]
+            return []
+
+        def model_info(self, repo: str, files_metadata: bool = False):
+            if repo == "LiquidAI/LFM3-1.7B-DFlash2-GGUF":
+                return SimpleNamespace(
+                    siblings=[SimpleNamespace(rfilename="LFM3-1.7B-DFlash2-Q4_K_M.gguf", size=196 * 1024 * 1024)],
+                    downloads=100,
+                    likes=10,
+                    last_modified=None,
+                    card_data=None,
+                    tags=["gguf"],
+                    base_models=None,
+                )
+            return SimpleNamespace(
+                siblings=[SimpleNamespace(rfilename="LFM3-1.7B-Q4_K_M.gguf", size=1048 * 1024 * 1024)],
+                downloads=1000,
+                likes=50,
+                last_modified=None,
+                card_data={"license": "other"},
+                tags=["gguf"],
+                base_models=None,
+            )
+
+    hub = CompanionDraftApi()
+    trending, _ = discover_live_candidates(scope="verified", api=hub)
+    assert [m.id for m in trending] == ["LiquidAI/LFM3-1.7B-GGUF"]
+    assert getattr(trending[0], "_companion_draft_repo", None) == "LiquidAI/LFM3-1.7B-DFlash2-GGUF"
+    main_entry = dynamic_entry(trending[0], 24576, api=hub)
+    assert main_entry is not None
+    assert main_entry["draft"] == {
+        "file": "LFM3-1.7B-DFlash2-Q4_K_M.gguf",
+        "quant": "Q4_K_M",
+        "size_mb": 196,
+        "kind": "dflash",
+        "repo": "LiquidAI/LFM3-1.7B-DFlash2-GGUF",
+    }
+
+    # Owner namespace tokens must not trigger draft-repo detection or misclassify kind.
+    from arc_llama.discover import _draft_repo_kind, _is_draft_repo
+
+    assert not _is_draft_repo(_meta("eagle-ml/LFM3-1.7B-GGUF"))
+    assert _is_draft_repo(_meta("eagle-ml/LFM3-1.7B-DFlash2-GGUF"))
+    assert _draft_repo_kind("eagle-ml/LFM3-1.7B-DFlash2-GGUF") == "dflash"
+
+    # Companion draft larger than the main model is rejected.
+    class OversizedDraftApi:
+        def model_info(self, repo: str, files_metadata: bool = False):
+            if repo == "LiquidAI/LFM3-1.7B-DFlash2-GGUF":
+                return SimpleNamespace(
+                    siblings=[SimpleNamespace(rfilename="LFM3-1.7B-DFlash2-Q4_K_M.gguf", size=2 * GB)],
+                    downloads=10,
+                    likes=1,
+                    last_modified=None,
+                    card_data=None,
+                    tags=["gguf"],
+                    base_models=None,
+                )
+            return SimpleNamespace(
+                siblings=[SimpleNamespace(rfilename="LFM3-1.7B-Q4_K_M.gguf", size=1 * GB)],
+                downloads=100,
+                likes=5,
+                last_modified=None,
+                card_data={"license": "other"},
+                tags=["gguf"],
+                base_models=None,
+            )
+
+    oversized_meta = _meta("LiquidAI/LFM3-1.7B-GGUF", trending=10.0)
+    oversized_meta._companion_draft_repo = "LiquidAI/LFM3-1.7B-DFlash2-GGUF"
+    oversized_entry = dynamic_entry(oversized_meta, 24576, api=OversizedDraftApi())
+    assert oversized_entry is not None and oversized_entry["draft"] is None
 
 
 def test_extract_params() -> None:

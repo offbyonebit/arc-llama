@@ -25,7 +25,7 @@ from typing import Any
 from arc_llama import bline_runtime
 from arc_llama.config import Config, ModelConfig
 from arc_llama.gguf_meta import gguf_shards, split_info
-from arc_llama.models import is_auxiliary_gguf, is_mmproj_gguf
+from arc_llama.models import is_auxiliary_gguf, is_draft_gguf, is_mmproj_gguf
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
 
 log = logging.getLogger("arc_llama.model_library")
@@ -87,6 +87,100 @@ class QuantOption:
     """Estimated GPU memory in use: the file plus the conversation its badge promises."""
 
 
+@dataclass
+class DraftOption:
+    file: str
+    quant: str
+    size_mb: int
+    kind: str
+    """One of ``dflash``, ``mtp``, ``eagle``, ``medusa``, or ``draft``."""
+    repo: str | None = None
+
+
+_DRAFT_BITS_RE = re.compile(r"^(?:UD-)?I?Q([1-8])(?:_|$)")
+_DRAFT_KIND_RANK = {"dflash": 0, "mtp": 1, "eagle": 2, "medusa": 3, "draft": 4}
+
+
+def _draft_kind(filename: str) -> str:
+    lowered = Path(filename).name.lower()
+    prefix_match = re.match(r"^(mtp|dflash\d*|draft|eagle|medusa)[-_.]", lowered)
+    if prefix_match:
+        token = prefix_match.group(1)
+        return "dflash" if token.startswith("dflash") else token
+    if re.search(r"[-_.]mtp\.gguf$", lowered):
+        return "mtp"
+    for token, kind in (
+        ("dflash", "dflash"),
+        ("mtp", "mtp"),
+        ("eagle", "eagle"),
+        ("medusa", "medusa"),
+    ):
+        if token in lowered:
+            return kind
+    return "draft"
+
+
+def _draft_bits(quant: str) -> int | None:
+    code = quant.upper()
+    match = _DRAFT_BITS_RE.match(code)
+    if match:
+        return int(match.group(1))
+    return 4 if code.startswith("MXFP4") else None
+
+
+def group_draft_files(
+    files: list[tuple[str, int | None]],
+    *,
+    repo: str | None = None,
+) -> list[DraftOption]:
+    """Extract speculative-decoding draft GGUF options from a repo's ``(path, size)`` list."""
+    sizes = {name: size or 0 for name, size in files if name.lower().endswith(".gguf")}
+    drafts: list[DraftOption] = []
+    for name in sorted(sizes):
+        if not is_draft_gguf(name):
+            continue
+        shards = [name]
+        info = split_info(name)
+        if info is not None:
+            folder = str(Path(name).parent).replace("\\", "/")
+            prefix = "" if folder == "." else folder + "/"
+            shards = [prefix + p.name for p in gguf_shards(name)]
+        size_mb = sum(sizes.get(s, 0) for s in shards) // 1_048_576
+        drafts.append(
+            DraftOption(
+                file=name,
+                quant=quant_label(name),
+                size_mb=size_mb,
+                kind=_draft_kind(name),
+                repo=repo,
+            )
+        )
+    drafts.sort(key=lambda d: (d.size_mb, d.file))
+    return drafts
+
+
+def pick_draft_option(drafts: list[DraftOption]) -> DraftOption | None:
+    """Pick the best companion draft file: prefer dflash > mtp > others, 4-bit K-quant first."""
+    usable = [d for d in drafts if d.size_mb > 0]
+    if not usable:
+        return None
+
+    def rank(d: DraftOption) -> tuple[int, int, int, int, str]:
+        kind_rank = _DRAFT_KIND_RANK.get(d.kind, 4)
+        bits = _draft_bits(d.quant)
+        if bits == 4 and "_K" in d.quant.upper():
+            quant_rank = 0
+        elif bits == 4:
+            quant_rank = 1
+        elif bits is not None:
+            quant_rank = 2
+        else:
+            quant_rank = 3
+        return (kind_rank, quant_rank, d.size_mb, 0 if d.quant != "unknown" else 1, d.file)
+
+    return min(usable, key=rank)
+
+
 def group_repo_files(
     files: list[tuple[str, int | None]],
     vram_mb: int | None,
@@ -95,14 +189,14 @@ def group_repo_files(
     """Turn a repo's ``(path, size)`` list into downloadable options.
 
     Split shards fold into their first shard with the summed size; projectors
-    and other auxiliary GGUFs are not options but mark the repo as vision.
+    and other auxiliary/draft GGUFs are not main options.
     Returns ``(options sorted by size, has_vision)``.
     """
     sizes = {name: size or 0 for name, size in files if name.lower().endswith(".gguf")}
     vision = any(is_mmproj_gguf(name) for name in sizes)
     options: list[QuantOption] = []
     for name in sorted(sizes):
-        if is_auxiliary_gguf(Path(name).name):
+        if is_auxiliary_gguf(Path(name).name) or is_draft_gguf(name):
             continue
         shards = [name]
         info = split_info(name)
@@ -157,11 +251,13 @@ def repo_options(
     info = _api(api).model_info(repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (info.siblings or [])]
     options, vision = group_repo_files(files, vram_mb, kv_type)
+    drafts = group_draft_files(files, repo=repo)
     return {
         "repo": repo,
         "vision": vision,
         "vram_mb": vram_mb,
         "options": [asdict(o) for o in options],
+        "drafts": [asdict(d) for d in drafts],
     }
 
 

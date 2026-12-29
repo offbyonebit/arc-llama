@@ -15,6 +15,7 @@ from arc_llama.models import (
     discover_ggufs,
     download_from_hf,
     find_draft_model,
+    is_draft_gguf,
     looks_like_draft,
     parse_hf_spec,
     register_discovered,
@@ -959,6 +960,25 @@ def test_looks_like_draft(tmp_path):
     _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", 4000)
     draft = _write_gguf(tmp_path / "mtp-gemma-4-26B-A4B-it.gguf", 200)
     assert looks_like_draft(draft) is True
+
+
+def test_is_draft_gguf_and_dflash_pairing(tmp_path):
+    assert is_draft_gguf("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf")
+    assert is_draft_gguf("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf")
+    assert is_draft_gguf("dflash2-LFM3-1.7B-Q4_K_M.gguf")
+    assert is_draft_gguf("draft-model.gguf")
+    assert is_draft_gguf("eagle-model.gguf")
+    assert is_draft_gguf("medusa-model.gguf")
+    assert is_draft_gguf("model.mtp.gguf")
+    assert not is_draft_gguf("Qwen4-35B-A3B-Q4_K_M.gguf")
+    assert not is_draft_gguf("mtp-mmproj-model.gguf")
+    assert not is_draft_gguf("mtp-Qwen4-35B-00002-of-00002.gguf")
+    assert not is_draft_gguf("dflash-notes.txt")
+
+    main = _write_gguf(tmp_path / "Qwen4-35B-A3B-UD-Q4_K_M.gguf", 4000)
+    dflash = _write_gguf(tmp_path / "dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 250)
+    assert find_draft_model(main) == dflash
+    assert looks_like_draft(dflash) is True
 
 
 def test_add_local_model_wires_sidecar_draft(tmp_path):

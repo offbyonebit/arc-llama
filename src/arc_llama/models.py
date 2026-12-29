@@ -317,7 +317,7 @@ _QUANT_TIER_RE = re.compile(
 # A draft carries the marker as a *prefix*. This deliberately does NOT match a
 # mid-name 'MTP' (e.g. `Qwen3.6-27B-MTP-...`), which is a full model with
 # *embedded* heads, not a sidecar draft.
-_DRAFT_PREFIX_RE = re.compile(r"^(mtp|draft|eagle|medusa)[-_.]", re.IGNORECASE)
+_DRAFT_PREFIX_RE = re.compile(r"^(mtp|dflash\d*|draft|eagle|medusa)[-_.]", re.IGNORECASE)
 
 DEFAULT_SPEC_DRAFT_N_MAX = 3  # B60-measured good band is 1–4; 5–6 regress.
 # Dense qwen35 (Qwen3.6/3.8 27B) with an embedded MTP head on SYCL, b12243,
@@ -542,6 +542,18 @@ _SKIP_DIRS = {
     ".huggingface_download_cache",
     ".lock",
 }
+
+
+def is_draft_gguf(filename: str) -> bool:
+    """True if ``filename`` names a speculative-decoding draft GGUF sidecar."""
+    name = Path(filename).name.lower()
+    if not name.endswith(".gguf") or is_secondary_shard(name):
+        return False
+    stem = name[:-5]
+    stripped = _DRAFT_PREFIX_RE.sub("", stem)
+    if _AUX_GGUF_RE.search(stem) or _AUX_GGUF_RE.search(stripped):
+        return False
+    return bool(_DRAFT_PREFIX_RE.match(name) or _MTP_SUFFIX_RE.search(name))
 
 
 def is_auxiliary_gguf(filename: str) -> bool:

@@ -16,7 +16,14 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from arc_llama.model_library import QuantOption, _api, group_repo_files
+from arc_llama.model_library import (
+    DraftOption,
+    QuantOption,
+    _api,
+    group_draft_files,
+    group_repo_files,
+    pick_draft_option,
+)
 from arc_llama.recipes import KVCacheType
 
 
@@ -110,8 +117,13 @@ _VERIFIED_OWNERS: frozenset[str] = frozenset(PUBLISHERS) | frozenset(CONVERTERS)
 _BITS = re.compile(r"^(?:UD-)?I?Q([1-8])(?:_|$)")
 _NON_CHAT_TOKENS = re.compile(
     r"(?:^|[-_.\s/])(?:embed|embedding|embeddings|rerank|reranker|reward|classifier|"
-    r"guard|shield|whisper|tts|stt|diffusion|flux|sdxl|lora|adapter|imatrix-only)"
+    r"guard|shield|whisper|tts|stt|diffusion|flux|sdxl|lora|adapter|imatrix-only|"
+    r"dflash\d*|draft|eagle|medusa)"
     r"(?:$|[-_.\s/])",
+    re.IGNORECASE,
+)
+_DRAFT_REPO_TOKEN = re.compile(
+    r"(?:^|[-_.\s/])(dflash\d*|draft|eagle|medusa)(?:$|[-_.\s/])",
     re.IGNORECASE,
 )
 _OCR_TOKEN = re.compile(r"(?:^|[-_.\s/])ocr(?:$|[-_.\s/])", re.IGNORECASE)
@@ -232,6 +244,68 @@ def _iso_date(value: Any) -> str | None:
         result = iso()
         return result if isinstance(result, str) else None
     return None
+
+
+def _is_draft_repo(info: Any) -> bool:
+    repo = _repo_id(info)
+    if "/" not in repo:
+        return False
+    if getattr(info, "gated", False) or getattr(info, "private", False) or getattr(info, "disabled", False):
+        return False
+    name = repo.split("/", 1)[-1]
+    return bool(_DRAFT_REPO_TOKEN.search(name))
+
+
+def _draft_repo_kind(repo: str) -> str:
+    name = repo.split("/", 1)[-1]
+    match = _DRAFT_REPO_TOKEN.search(name)
+    if not match:
+        return "draft"
+    token = match.group(1).lower()
+    if token.startswith("dflash"):
+        return "dflash"
+    return token
+
+
+def _draft_base_key(repo: str) -> str:
+    name = repo.split("/", 1)[-1]
+    name = _DRAFT_REPO_TOKEN.sub("-", name)
+    return _normalize_base_name(name)
+
+
+def _draft_repo_rank(repo: str, info: Any) -> tuple[bool, float, int]:
+    kind = _draft_repo_kind(repo)
+    trending = float(getattr(info, "trending_score", None) or getattr(info, "trendingScore", None) or 0.0)
+    likes = int(getattr(info, "likes", None) or 0)
+    return (kind == "dflash", trending, likes)
+
+
+def _attach_companion_drafts(candidates: list[Any], all_raw: list[Any]) -> None:
+    draft_map: dict[tuple[str, str], tuple[str, Any]] = {}
+    for item in all_raw:
+        if not _is_draft_repo(item):
+            continue
+        repo = _repo_id(item)
+        owner = repo.split("/", 1)[0].lower()
+        key = (owner, _draft_base_key(repo))
+        if not key[1]:
+            continue
+        current = draft_map.get(key)
+        if current is None or _draft_repo_rank(repo, item) > _draft_repo_rank(*current):
+            draft_map[key] = (repo, item)
+    if not draft_map:
+        return
+    for item in candidates:
+        repo = _repo_id(item)
+        if "/" not in repo:
+            continue
+        owner = repo.split("/", 1)[0].lower()
+        found = draft_map.get((owner, _normalize_base_name(repo)))
+        if found is not None and found[0] != repo:
+            try:
+                item._companion_draft_repo = found[0]
+            except (AttributeError, TypeError):
+                pass
 
 
 def _is_chat_candidate(info: Any, *, scope: str = "verified") -> bool:
@@ -438,6 +512,7 @@ def discover_live_candidates(scope: str = "verified", *, api: Any = None) -> tup
         if repo and _is_chat_candidate(item, scope="verified"):
             verified_seen[repo] = item
 
+    supplemental_raw: list[Any] = []
     if len(verified_seen) < 8:
         for author in _VERIFIED_QUERY_AUTHORS:
             try:
@@ -452,6 +527,7 @@ def discover_live_candidates(scope: str = "verified", *, api: Any = None) -> tup
                 )
             except Exception:  # noqa: BLE001 - best-effort supplemental author query
                 continue
+            supplemental_raw.extend(rows)
             for item in rows:
                 repo = _repo_id(item)
                 if repo and _is_chat_candidate(item, scope="verified"):
@@ -467,6 +543,8 @@ def discover_live_candidates(scope: str = "verified", *, api: Any = None) -> tup
 
     latest_verified = _dedupe_candidates(list(verified_seen.values()))
     latest_verified.sort(key=lambda m: _iso_date(getattr(m, "last_modified", None)) or "", reverse=True)
+    all_raw = [*trending_raw, *latest_raw, *supplemental_raw]
+    _attach_companion_drafts([*trending, *latest_verified], all_raw)
     return trending, latest_verified
 
 
@@ -481,12 +559,40 @@ def dynamic_entry(
     repo = _repo_id(meta)
     if not repo or "/" not in repo:
         return None
-    info = _api(api).model_info(repo, files_metadata=True)
+    hub = _api(api)
+    info = hub.model_info(repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (getattr(info, "siblings", None) or [])]
     options, vision = group_repo_files(files, vram_mb, kv_type)
     pick = pick_option(options)
     if pick is None or (vram_mb and pick.fit == "too_big"):
         return None
+    draft = pick_draft_option(group_draft_files(files, repo=repo))
+    companion_repo = getattr(meta, "_companion_draft_repo", None)
+    if (
+        draft is None
+        and isinstance(companion_repo, str)
+        and "/" in companion_repo
+        and companion_repo.split("/", 1)[0].lower() == repo.split("/", 1)[0].lower()
+    ):
+        try:
+            c_info = hub.model_info(companion_repo, files_metadata=True)
+            c_files = [(s.rfilename, getattr(s, "size", None)) for s in (getattr(c_info, "siblings", None) or [])]
+            draft = pick_draft_option(group_draft_files(c_files, repo=companion_repo))
+            if draft is None:
+                c_options, _ = group_repo_files(c_files, vram_mb, kv_type)
+                c_pick = pick_option(c_options)
+                if c_pick is not None:
+                    draft = DraftOption(
+                        file=c_pick.file,
+                        quant=c_pick.quant,
+                        size_mb=c_pick.size_mb,
+                        kind=_draft_repo_kind(companion_repo),
+                        repo=companion_repo,
+                    )
+        except Exception:  # noqa: BLE001 - companion draft lookup is best-effort
+            draft = None
+    if draft is not None and pick.size_mb > 0 and draft.size_mb >= pick.size_mb:
+        draft = None
     base_models = getattr(info, "base_models", None) or getattr(meta, "base_models", None) or getattr(meta, "baseModels", None)
     author, converter = _infer_publisher(repo, base_models)
     params = _extract_params(repo)
@@ -516,6 +622,7 @@ def dynamic_entry(
         "license": _license(getattr(info, "card_data", None)) or _license(getattr(meta, "card_data", None)),
         "vision": vision,
         "pick": asdict(pick),
+        "draft": asdict(draft) if draft else None,
         "_trending_score": float(trending or 0.0),
         "_param_billions": _parse_param_billions(params),
         "_verified_owner": repo.split("/", 1)[0] in _VERIFIED_OWNERS,

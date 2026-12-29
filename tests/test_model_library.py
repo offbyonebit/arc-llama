@@ -19,7 +19,9 @@ from arc_llama.model_library import (
     file_readiness,
     fit_badge,
     folder_report,
+    group_draft_files,
     group_repo_files,
+    pick_draft_option,
     quant_label,
     repo_options,
     resolve_download_dir,
@@ -114,6 +116,34 @@ def test_group_repo_files_folds_shards_and_flags_vision() -> None:
     assert by_file["m-Q4_K_M.gguf"].fit == "fits"
     assert by_file["m-F32.gguf"].fit == "unknown"
     assert [o.file for o in options][0] == "m-F32.gguf"  # sorted by size, unknown first
+
+
+def test_group_repo_files_separates_draft_files_and_picks_best() -> None:
+    files = [
+        ("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 10 * GB),
+        ("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", 8 * GB),
+        ("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf", 1505 * 1024 * 1024),
+        ("MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", 411 * 1024 * 1024),
+        ("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 229 * 1024 * 1024),
+        ("MTP/mtp-Qwen4-35B-A3B-BF16.gguf", 3589 * 1024 * 1024),
+    ]
+    options, vision = group_repo_files(files, 24576)
+    assert not vision
+    assert [o.file for o in options] == ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"]
+    drafts = group_draft_files(files, repo="unsloth/Qwen4-35B-A3B-GGUF")
+    assert len(drafts) == 4
+    best = pick_draft_option(drafts)
+    assert best is not None
+    assert best.file == "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
+    assert best.kind == "dflash" and best.size_mb == 229 and best.repo == "unsloth/Qwen4-35B-A3B-GGUF"
+
+    class DraftHubApi:
+        def model_info(self, repo, files_metadata=False):
+            return SimpleNamespace(siblings=[SimpleNamespace(rfilename=f, size=s) for f, s in files])
+
+    payload = repo_options("unsloth/Qwen4-35B-A3B-GGUF", 24576, api=DraftHubApi())
+    assert [o["file"] for o in payload["options"]] == ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"]
+    assert len(payload["drafts"]) == 4
 
 
 class FakeApi:
