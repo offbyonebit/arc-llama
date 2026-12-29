@@ -35,6 +35,30 @@ def generation_rate(payload: Any) -> float | None:
     return None
 
 
+MIN_ESTIMATE_ELAPSED_S = 0.05
+
+
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return int(value)
+
+
+def usage_counts(payload: Any) -> tuple[int | None, int | None]:
+    """Extract standard OpenAI (prompt_tokens, completion_tokens) when present."""
+    if not isinstance(payload, dict):
+        return None, None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None, None
+    return (
+        _non_negative_int(usage.get("prompt_tokens")),
+        _non_negative_int(usage.get("completion_tokens")),
+    )
+
+
 def has_generated_content(payload: Any) -> bool:
     if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
         return False
@@ -73,7 +97,11 @@ class StreamMetricsObserver:
         self._pending = bytearray()
         self._discarding = False
         self.first_token_at: float | None = None
+        self.last_token_at: float | None = None
+        self.prompt_tokens: int | None = None
+        self.completion_tokens: int | None = None
         self.generation_tok_s: float | None = None
+        self.generation_tok_s_estimated: bool = False
 
     def feed(self, chunk: bytes, now: float) -> None:
         offset = 0
@@ -101,8 +129,34 @@ class StreamMetricsObserver:
             payload = json.loads(line[5:].strip())
         except (ValueError, UnicodeError, RecursionError):
             return
-        if self.first_token_at is None and has_generated_content(payload):
-            self.first_token_at = now
+        if has_generated_content(payload):
+            if self.first_token_at is None:
+                self.first_token_at = now
+            self.last_token_at = now
+        prompt_tokens, completion_tokens = usage_counts(payload)
+        if prompt_tokens is not None:
+            self.prompt_tokens = prompt_tokens
+        if completion_tokens is not None:
+            self.completion_tokens = completion_tokens
         rate = generation_rate(payload)
         if rate is not None:
             self.generation_tok_s = rate
+            self.generation_tok_s_estimated = False
+
+    def estimated_generation_rate(self) -> float | None:
+        """Fallback wall-clock decode rate from usage.completion_tokens when timings are omitted.
+
+        Never counts raw SSE chunks as tokens (engines may emit multi-token chunks).
+        Returns None when exact timings exist or usage.completion_tokens is absent.
+        """
+        if self.generation_tok_s is not None:
+            return None
+        if self.first_token_at is None or self.last_token_at is None:
+            return None
+        if self.completion_tokens is None or self.completion_tokens <= 0:
+            return None
+        elapsed = self.last_token_at - self.first_token_at
+        if not math.isfinite(elapsed) or elapsed < MIN_ESTIMATE_ELAPSED_S:
+            return None
+        rate = self.completion_tokens / elapsed
+        return rate if math.isfinite(rate) and rate > 0 else None

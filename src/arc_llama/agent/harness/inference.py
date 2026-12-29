@@ -135,8 +135,13 @@ class InferenceObserver:
                                 json_body.clear()
                                 json_overflow = True
                         yield chunk
-                    if can_measure and is_sse and metrics.generation_tok_s is not None and metrics.generation_tok_s != reported_rate:
-                        self.emit({"type": "performance", "generation_tok_s": metrics.generation_tok_s})
+                    if can_measure and is_sse:
+                        if metrics.generation_tok_s is not None and metrics.generation_tok_s != reported_rate:
+                            self.emit({"type": "performance", "generation_tok_s": metrics.generation_tok_s})
+                        elif metrics.generation_tok_s is None:
+                            est_rate = metrics.estimated_generation_rate()
+                            if est_rate is not None:
+                                self.emit({"type": "performance", "generation_tok_s": est_rate, "estimated": True})
                     if can_measure and not is_sse and not json_overflow:
                         with contextlib.suppress(ValueError, UnicodeError, RecursionError):
                             rate = generation_rate(json.loads(json_body))

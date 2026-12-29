@@ -631,11 +631,14 @@
       const speed = $("#work-speed");
       if (speed) {
         const measured = measuredSpeed(run?.generationTokS);
-        const label = measured || "N/A tok/s";
+        const isEst = !!(measured && run?.generationTokSEstimated);
+        const label = measured ? (isEst ? `~${measured}` : measured) : "N/A tok/s";
         if (speed.textContent !== label) speed.textContent = label;
         speed.title = measured
-          ? `Latest measured model call${run?.model ? ` (${run.model})` : ""}; excludes loading, prompt processing, tools, and approvals. Updates when the backend reports generation timing.`
-          : "Waiting for backend generation timing. No speed is estimated from response text or total task duration.";
+          ? isEst
+            ? `Estimated speed${run?.model ? ` (${run.model})` : ""} from usage.completion_tokens over wall-clock time from first token; backend omitted timings.`
+            : `Latest measured model call${run?.model ? ` (${run.model})` : ""}; excludes loading, prompt processing, tools, and approvals. Updates when the backend reports generation timing.`
+          : "Waiting for backend generation timing or streaming usage. No speed is guessed from SSE chunk counts.";
       }
       updateActivity(busy);
       currentEyebrow = null;
@@ -1407,7 +1410,10 @@
           break;
         }
         case "performance": {
-          if (Number.isFinite(event.generation_tok_s) && event.generation_tok_s > 0) run.generationTokS = event.generation_tok_s;
+          if (Number.isFinite(event.generation_tok_s) && event.generation_tok_s > 0) {
+            run.generationTokS = event.generation_tok_s;
+            run.generationTokSEstimated = event.estimated === true;
+          }
           break;
         }
         case "usage": {

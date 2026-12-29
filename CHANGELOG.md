@@ -103,6 +103,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   Stop, or Ctrl+C, and lets in-flight file edits finish on Stop so Undo captures them.
 - The runtime update canary now adds extra load time based on total model size (all split GGUF
   shards at 50 MiB/s) on top of `server.model_load_seconds` when no explicit timeout is given.
+- Non-llama.cpp engines that send token counts now show an estimated `~` decode speed (timed from
+  first token, kept separate from exact `timings` measurements, and omitted when a reply arrives
+  all at once). Engines without token counts show no speed, and estimated context counts show `~`.
 
 ## [1.3.2] - 2026-12-28
 

@@ -109,10 +109,11 @@ class ModelTimings:
     * ``cold_starts``: start-of-load to health-ready for loads that actually
       started a new subprocess (waited warm-ups are not cold starts).
     * ``ttft``: request entry to first generated content, including model wait.
-    * ``generation_tok_s``: generation speed derived from the completion usage
-      object llama-server reports for a finished request, when it reports
-      completion_tokens and a measurable steady window. Absent usage means
-      absent samples; the recorder never substitutes an estimate.
+    * ``generation_tok_s``: generation speed reported by llama-server's exact
+      ``timings`` block. Absent timings never mix estimates into this bucket.
+    * ``generation_tok_s_estimated``: separate wall-clock fallback
+      (``usage.completion_tokens / (last_token - first_token)``) for backends
+      that omit ``timings``; never written to long-term ``perf_history``.
     * ``model_wait``: router admission, eviction drain and cold-start wait combined.
       This is not a measurement of the backend inference queue.
     """
@@ -125,6 +126,7 @@ class ModelTimings:
         self.cold_starts: dict[str, list[float]] = {}
         self.ttft: dict[str, list[float]] = {}
         self.generation_tok_s: dict[str, list[float]] = {}
+        self.generation_tok_s_estimated: dict[str, list[float]] = {}
         self.queue: list[float] = []
         self.model_wait: dict[str, list[float]] = {}
         self._cap = cap
@@ -155,6 +157,9 @@ class ModelTimings:
         if self.history is not None:
             self.history.add(name, "generation_tok_s", tok_per_s)
 
+    def record_generation_tok_s_estimated(self, name: str, tok_per_s: float) -> None:
+        self._append(self.generation_tok_s_estimated, name, tok_per_s)
+
     def record_queue_wait(self, seconds: float, name: str | None = None) -> None:
         if name is not None:
             self._append(self.model_wait, name, seconds)
@@ -176,6 +181,7 @@ class ModelTimings:
             set(self.cold_starts)
             | set(self.ttft)
             | set(self.generation_tok_s)
+            | set(self.generation_tok_s_estimated)
             | set(self.model_wait)
         )
         for name in sorted(names):
@@ -183,6 +189,7 @@ class ModelTimings:
             cold = summarise_seconds(self.cold_starts.get(name, []))
             ttft = summarise_seconds(self.ttft.get(name, []))
             gen = self.generation_tok_s.get(name, [])
+            gen_est = self.generation_tok_s_estimated.get(name, [])
             if cold:
                 entry["cold_start"] = cold
             if ttft:
@@ -192,6 +199,12 @@ class ModelTimings:
                 assert summary is not None
                 entry["generation_tok_s"] = {
                     key.replace("_s", "_tok_s"): value for key, value in summary.items()
+                }
+            if gen_est:
+                est_summary = summarise_seconds(gen_est)
+                assert est_summary is not None
+                entry["generation_tok_s_estimated"] = {
+                    key.replace("_s", "_tok_s"): value for key, value in est_summary.items()
                 }
             wait = summarise_seconds(self.model_wait.get(name, []))
             if wait:

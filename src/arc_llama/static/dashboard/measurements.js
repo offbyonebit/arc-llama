@@ -105,6 +105,7 @@ window.ArcDashboard.createMeasurementsController = function createMeasurementsCo
       if (entry.ttft) rows.appendChild(timingRow("Time to first token", entry.ttft));
       if (entry.model_wait) rows.appendChild(timingRow("Model wait (load/switch included)", entry.model_wait));
       if (entry.generation_tok_s) rows.appendChild(timingRow("Generation speed", entry.generation_tok_s, " tok/s"));
+      if (entry.generation_tok_s_estimated) rows.appendChild(timingRow("Generation speed (estimated)", entry.generation_tok_s_estimated, " tok/s"));
       const trend = historyRow(name);
       if (trend) rows.appendChild(trend);
       block.appendChild(rows);

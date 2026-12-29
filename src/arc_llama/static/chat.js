@@ -365,8 +365,9 @@ function installClientAuth() {
   };
 }
 let lastUsage = null;
-let streamStartTime = null;
-let streamTokenCount = 0;
+let lastExactTps = null;
+let streamFirstTokenAt = null;
+let streamLastTokenAt = null;
 const conversation = [];
 let compactionState = null;
 let compacting = false;
@@ -701,12 +702,12 @@ function estimateTokens() {
   return Math.round(chars / 4);
 }
 
-function updateCtxMeter(tokens, ctx) {
+function updateCtxMeter(tokens, ctx, estimated = false) {
   if (!ctx) return;
   const pct = Math.min(100, tokens / ctx * 100);
   ctxBarFill.style.width = pct.toFixed(1) + "%";
   ctxBarFill.className = "ctx-bar-fill" + (pct >= 90 ? " critical" : pct >= 70 ? " warn" : "");
-  ctxLabelL.textContent = `${tokens.toLocaleString()} / ${ctx.toLocaleString()} tokens`;
+  ctxLabelL.textContent = `${estimated ? "~" : ""}${tokens.toLocaleString()} / ${ctx.toLocaleString()} tokens`;
   ctxLabelR.textContent = pct.toFixed(1) + "%";
   ctxMeter.classList.add("visible");
 }
@@ -1491,14 +1492,19 @@ async function runSend() {
     const stream = window.ArcChat.createCompletionStream(event => {
       if (event.choices?.[0]?.finish_reason != null) replyFinished = event.choices[0].finish_reason === "stop";
       if (event.usage) lastUsage = event.usage;
+      const predicted = event.timings?.predicted_per_second;
+      if (typeof predicted === "number" && Number.isFinite(predicted) && predicted > 0) {
+        lastExactTps = predicted;
+      }
       const delta = event.choices?.[0]?.delta;
       if (!delta) return;
       const thinking = delta.reasoning_content ?? delta.reasoning;
       const reasoning = !!thinking;
       const chunkText = (thinking ? "<think>" + thinking + "</think>" : "") + (delta.content || "");
       if (chunkText) {
-        if (streamStartTime === null) streamStartTime = Date.now();
-        streamTokenCount += Math.max(1, Math.round(chunkText.length / 4));
+        const now = Date.now();
+        if (streamFirstTokenAt === null) streamFirstTokenAt = now;
+        streamLastTokenAt = now;
         streamRaw += chunkText;
         const parsed = parseThinking(streamRaw);
         if (!parsed.hasPartialTag) {
@@ -1545,14 +1551,21 @@ async function runSend() {
     conversation[convoIndex].thinking = finalParsed.thinking;
     renderMarkdown(assistantMsg.content, finalParsed.content);
     const m = models.find(m => m.id === selectedModel);
-    const completionToks = lastUsage ? lastUsage.completion_tokens : streamTokenCount;
-    const totalToks      = lastUsage ? lastUsage.total_tokens      : estimateTokens();
-    const elapsed        = streamStartTime ? (Date.now() - streamStartTime) / 1000 : null;
-    const tps            = (elapsed && elapsed > 0 && completionToks > 0)
-                           ? (completionToks / elapsed).toFixed(1)
+    const totalToks      = lastUsage ? lastUsage.total_tokens : estimateTokens();
+    const completionToks = (lastUsage && Number.isFinite(lastUsage.completion_tokens) && lastUsage.completion_tokens > 0)
+                           ? lastUsage.completion_tokens
                            : null;
-    if (tps) ctxLabelTps.textContent = tps + " tok/s";
-    updateCtxMeter(totalToks, m?.usableCtx || m?.ctx || 131072);
+    const elapsed        = (streamFirstTokenAt !== null && streamLastTokenAt !== null)
+                           ? (streamLastTokenAt - streamFirstTokenAt) / 1000
+                           : null;
+    if (lastExactTps !== null) {
+      ctxLabelTps.textContent = lastExactTps.toFixed(1) + " tok/s";
+    } else if (completionToks !== null && elapsed !== null && elapsed >= 0.05) {
+      ctxLabelTps.textContent = "~" + (completionToks / elapsed).toFixed(1) + " tok/s";
+    } else {
+      ctxLabelTps.textContent = "";
+    }
+    updateCtxMeter(totalToks, m?.usableCtx || m?.ctx || 131072, !lastUsage);
     budgetBase = lastUsage ? { tokens: lastUsage.total_tokens, length: conversation.length } : null;
     await serverAppendMessages(currentChatId, [{ role: "assistant", content: conversation[convoIndex].content }]);
     await saveCurrentChat();
@@ -1591,8 +1604,9 @@ async function runSend() {
     controller.abort();
     if (activeAbort === controller) activeAbort = null;
     lastUsage = null;
-    streamStartTime = null;
-    streamTokenCount = 0;
+    lastExactTps = null;
+    streamFirstTokenAt = null;
+    streamLastTokenAt = null;
     finishGeneration(succeeded);
   }
 }
