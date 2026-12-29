@@ -61,6 +61,15 @@ function authHeaders(headers = {}) {
 let adminTokenReady = null;
 let runtimeHistory = null;
 let runtimeBusy = false;
+let pendingRuntimeRemove = null;
+
+function fmtBytes(bytes) {
+  if (bytes == null) return "size unknown";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(0)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
 
 async function loadRuntimeHistory() {
   if (runtimeBusy) return;
@@ -73,9 +82,28 @@ async function loadRuntimeHistory() {
     $("#runtime-builds").replaceChildren();
     for (const build of runtimeHistory.builds) {
       const item = document.createElement("li");
+      item.className = "runtime-build-row";
       const date = build.installed_at == null ? "Install date not recorded" :
         `${new Date(build.installed_at * 1000).toLocaleString()} (${build.date_source})`;
-      item.textContent = `${build.build} · ${date} · ${build.path}`;
+      const label = document.createElement("span");
+      const sizeText = fmtBytes(build.size_bytes);
+      const kept = !build.removable && build.keep_reason ? ` · kept: ${build.keep_reason}` : "";
+      label.textContent = `${build.build} · ${sizeText} · ${date} · ${build.path}${kept}`;
+      item.appendChild(label);
+      if (build.removable) {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "ghost runtime-remove-btn";
+        removeBtn.textContent = "Remove";
+        removeBtn.addEventListener("click", () => {
+          if (runtimeBusy) return;
+          pendingRuntimeRemove = build;
+          $("#runtime-remove-question").textContent = `Remove ${build.build} (${fmtBytes(build.size_bytes)}) from disk?`;
+          $("#runtime-remove-confirm").hidden = false;
+          $("#runtime-remove-confirm-cancel").focus();
+        });
+        item.appendChild(removeBtn);
+      }
       $("#runtime-builds").appendChild(item);
     }
     const previous = runtimeHistory.previous;
@@ -89,6 +117,10 @@ async function loadRuntimeHistory() {
 }
 
 function bindRuntimeControls() {
+  const controlIds = [
+    "runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel",
+    "runtime-remove-confirm-yes", "runtime-remove-confirm-cancel",
+  ];
   $("#runtime-refresh").addEventListener("click", loadRuntimeHistory);
   $("#runtime-rollback").addEventListener("click", () => {
     if (runtimeBusy || !runtimeHistory?.previous) return;
@@ -100,14 +132,51 @@ function bindRuntimeControls() {
     $("#runtime-confirm").hidden = true;
     $("#runtime-rollback").focus();
   }
+  function cancelRuntimeRemove() {
+    if (runtimeBusy) return;
+    pendingRuntimeRemove = null;
+    $("#runtime-remove-confirm").hidden = true;
+    $("#runtime-refresh").focus();
+  }
   $("#runtime-confirm-cancel").addEventListener("click", cancelRuntimeRollback);
   $("#runtime-confirm").addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); cancelRuntimeRollback(); }
   });
+  $("#runtime-remove-confirm-cancel").addEventListener("click", cancelRuntimeRemove);
+  $("#runtime-remove-confirm").addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.preventDefault(); cancelRuntimeRemove(); }
+  });
+  $("#runtime-remove-confirm-yes").addEventListener("click", async () => {
+    if (runtimeBusy || !pendingRuntimeRemove) return;
+    const target = pendingRuntimeRemove;
+    runtimeBusy = true;
+    for (const id of controlIds) $("#" + id).disabled = true;
+    $("#runtime-action-status").textContent = `Removing ${target.build}…`;
+    try {
+      const response = await fetch("/admin/runtime/remove", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path: target.path }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not remove runtime.");
+      $("#runtime-action-status").textContent = `Removed ${data.tag} (${fmtBytes(data.size_bytes)}).`;
+    } catch (error) {
+      $("#runtime-action-status").textContent = error.message;
+    } finally {
+      runtimeBusy = false;
+      pendingRuntimeRemove = null;
+      $("#runtime-remove-confirm").hidden = true;
+      for (const id of controlIds) $("#" + id).disabled = false;
+      await loadRuntimeHistory();
+      $("#runtime-action-status").tabIndex = -1;
+      $("#runtime-action-status").focus();
+    }
+  });
   $("#runtime-confirm-yes").addEventListener("click", async () => {
     if (runtimeBusy || !runtimeHistory?.previous) return;
     runtimeBusy = true;
-    for (const id of ["runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel"]) $("#" + id).disabled = true;
+    for (const id of controlIds) $("#" + id).disabled = true;
     $("#runtime-action-status").textContent = "Stopping loaded models and restoring the previous runtime…";
     try {
       const response = await fetch("/admin/runtime/rollback", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
@@ -124,7 +193,7 @@ function bindRuntimeControls() {
     } finally {
       runtimeBusy = false;
       $("#runtime-confirm").hidden = true;
-      for (const id of ["runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel"]) $("#" + id).disabled = false;
+      for (const id of controlIds) $("#" + id).disabled = false;
       await loadRuntimeHistory();
       $("#runtime-action-status").tabIndex = -1;
       $("#runtime-action-status").focus();
