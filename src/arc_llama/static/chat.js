@@ -820,6 +820,30 @@ async function refreshLoadedFromModels() {
   } catch (_) {}
 }
 
+const shownDeviceWarnings = new Set();
+
+function syncDeviceWarningNotice() {
+  const m = models.find(item => item.id === selectedModel);
+  const warning = m?.loaded && m?.startup_device_warning ? m.startup_device_warning : null;
+  if (!warning) return;
+  const key = `${m.id}\n${warning}`;
+  if (shownDeviceWarnings.has(key) || !chatLog) return;
+  shownDeviceWarnings.add(key);
+  const div = document.createElement("div");
+  div.className = "message system device-warning-banner";
+  div.setAttribute("role", "status");
+  div.append(`${m.id}: ${warning}. Check `);
+  const link = document.createElement("a");
+  link.href = "/#system";
+  link.textContent = "System";
+  div.append(link, " or run ");
+  const cmd = document.createElement("code");
+  cmd.textContent = "arc-llama doctor";
+  div.append(cmd, ".");
+  chatLog.appendChild(div);
+  if (shouldAutoScroll(chatLog)) autoScroll(chatLog);
+}
+
 async function fetchStatus() {
   refreshPaperJobs();
   try {
@@ -856,6 +880,12 @@ async function fetchStatus() {
         m.llama_server = s.llama_server || "";
         m.effective_llama_server = s.effective_llama_server || "";
         m.env = s.env || {};
+        m.startup_device_warning = s.startup_device_warning || null;
+        if (!m.startup_device_warning) {
+          for (const key of shownDeviceWarnings) {
+            if (key.startsWith(`${m.id}\n`)) shownDeviceWarnings.delete(key);
+          }
+        }
         const device = (data.gpus || []).find(g => g.pci_slot === s.gpu_pci_slot);
         m.configuredDevice = device?.name || null;
         m.configuredBackend = device?.backend || null;
@@ -872,6 +902,7 @@ async function fetchStatus() {
 
 function updatePickerStatus() {
   refreshBudget();
+  syncDeviceWarningNotice();
   const m = models.find(m => m.id === selectedModel);
   if (!m) {
     updateStatus("unavailable");

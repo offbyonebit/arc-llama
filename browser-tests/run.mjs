@@ -25,6 +25,7 @@ import {
   testPhoneChatWithoutAdmin,
   testFirstKeyLoadsModelsAfterConcurrent401,
   testChatEngineSpeedAndCtxEstimates,
+  testChatShowsStartupDeviceWarningOnce,
   testThinkToggle,
   testKeyboardHistoryAndDeleteConfirmation,
   testMobileComposerFont,
@@ -96,6 +97,7 @@ import {
   testHiddenTabPolling,
   testModelCardBackendDetails,
   testSystemReadinessSkipsDisabledGpu,
+  testStartupDeviceWarningOnModelsPage,
 } from "./dashboard-cases.mjs";
 import {
   testCompatibilityAbandonedChecks,
@@ -229,6 +231,7 @@ const TESTS = [
   ["phone-chat-without-admin", testPhoneChatWithoutAdmin],
   ["first-key-loads-models", testFirstKeyLoadsModelsAfterConcurrent401],
   ["chat-engine-speed-and-ctx-estimates", testChatEngineSpeedAndCtxEstimates],
+  ["chat-startup-device-warning-once", testChatShowsStartupDeviceWarningOnce],
   ["think-toggle", testThinkToggle],
   ["keyboard-history-delete-confirmation", testKeyboardHistoryAndDeleteConfirmation],
   ["mobile-composer-font", testMobileComposerFont],
@@ -253,6 +256,7 @@ const TESTS = [
   ["work-undo-retry-after-failure", testWorkUndoRetryAfterFailure],
   ["work-undo-reload-before-persist", testWorkUndoReloadBeforePersistShowsRestored],
   ["system-readiness-skips-disabled-gpu", testSystemReadinessSkipsDisabledGpu],
+  ["startup-device-warning-models", testStartupDeviceWarningOnModelsPage],
   ["model-card-backend-details", testModelCardBackendDetails],
   ["compatibility-abandoned-checks", testCompatibilityAbandonedChecks],
   ["runtime-compatibility-guidance", testRuntimeCompatibilityGuidance],

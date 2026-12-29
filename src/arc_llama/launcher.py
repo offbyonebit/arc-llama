@@ -128,6 +128,22 @@ def _used_devices(log_text: str) -> dict[str, str]:
     }
 
 
+def _requests_cpu_only(argv: list[str] | tuple[str, ...]) -> bool:
+    """Return True when launch arguments explicitly request zero GPU layers."""
+    last: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-ngl", "--n-gpu-layers", "--gpu-layers") and i + 1 < len(argv):
+            last = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith(("--n-gpu-layers=", "--gpu-layers=", "-ngl=")):
+            last = arg.split("=", 1)[1]
+        i += 1
+    return last == "0"
+
+
 def startup_device_warning(log_text: str, gpu_name: str = "") -> str | None:
     """Why llama-server's startup log looks like a CPU or wrong-GPU load, or None.
 
@@ -883,6 +899,7 @@ class LlamaServer:
         # leaves the port unbound for tens of seconds, so callers that forward
         # traffic must check this, not is_running. Cleared on start and stop.
         self.ready: bool = False
+        self.startup_device_warning: str | None = None
         self._log_file: Any = None  # file handle opened in start(), closed in stop()
         self._log_path: Path | None = None
         self._log_offset = 0  # where this run's output starts in the appended log
@@ -902,6 +919,7 @@ class LlamaServer:
             # and the child subsequently exited.
             self._finish_stop()
         self.ready = False
+        self.startup_device_warning = None
         stdout = subprocess.DEVNULL
         stderr = subprocess.DEVNULL
         self._log_path = None
@@ -1113,6 +1131,7 @@ class LlamaServer:
 
     def _check_startup_device(self) -> None:
         """Log the device this run loaded on; warn on a CPU or wrong-GPU load. Never fails a load."""
+        self.startup_device_warning = None
         if self._log_path is None:
             return
         try:
@@ -1120,13 +1139,18 @@ class LlamaServer:
                 fh.seek(self._log_offset)
                 text = fh.read().decode("utf-8", errors="replace")
             summary = startup_device_summary(text)
-            warning = startup_device_warning(text, self.plan.gpu_name or "")
+            warning = (
+                None
+                if _requests_cpu_only(self.plan.argv)
+                else startup_device_warning(text, self.plan.gpu_name or "")
+            )
         except Exception:
             log.debug("[%s] could not read the startup log", self.name, exc_info=True)
             return
         if summary:
             log.info("Loaded %s%s", self.name, summary)
         if warning:
+            self.startup_device_warning = warning
             log.warning("[%s] %s. It will be slow; see %s", self.name, warning, self._log_path)
 
     def run_log(self) -> str:
@@ -1260,6 +1284,7 @@ class LlamaServer:
     def _finish_stop(self) -> None:
         self.process = None
         self.started_at = None
+        self.startup_device_warning = None
         if self._log_file is not None:
             try:
                 self._log_file.close()
