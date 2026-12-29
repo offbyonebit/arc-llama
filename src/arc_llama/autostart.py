@@ -8,6 +8,7 @@ import hashlib
 import locale
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,25 @@ from arc_llama.config import default_state_dir
 
 NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 OWNER = "Arc Llama login startup v1: "
+SYSTEMD_SERVICE_NAME = "arc-llama.service"
+SYSTEMD_DESCRIPTION = "arc-llama OpenAI-compatible router"
+SYSTEMD_MARKER = "# Managed by arc-llama autostart v1"
+LINGER_HINT = "To keep running after logout (or start without logging in): loginctl enable-linger"
+
+_LEGACY_SYSTEMD_UNIT_RE = re.compile(
+    r"\A\[Unit\]\n"
+    r"Description=[^\n]*\n"
+    r"After=network\.target\n"
+    r"\n"
+    r"\[Service\]\n"
+    r"Type=simple\n"
+    r'ExecStart="(?:\\.|[^"\\\n])*" serve\n'
+    r"Restart=on-failure\n"
+    r"RestartSec=5\n"
+    r"\n"
+    r"\[Install\]\n"
+    r"WantedBy=default\.target\n\Z"
+)
 
 
 def _system32(name: str) -> Path:
@@ -94,14 +114,172 @@ def _xml(config: Path, sid: str, marker: str, command: str, arguments: str) -> b
     return ET.tostring(root, encoding="utf-16", xml_declaration=True)
 
 
-def register_autostart_commands(cli: click.Group, *, is_windows: Callable[[], bool]) -> None:
+def systemd_quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def build_systemd_unit(executable: str, config: Path, description: str = SYSTEMD_DESCRIPTION) -> str:
+    return (
+        f"{SYSTEMD_MARKER}\n"
+        "[Unit]\n"
+        f"Description={description}\n"
+        "After=network.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={systemd_quote(executable)} --config {systemd_quote(str(config))} serve\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def is_managed_systemd_unit(text: str) -> bool:
+    if text.splitlines()[:1] == [SYSTEMD_MARKER]:
+        return True
+    return _LEGACY_SYSTEMD_UNIT_RE.fullmatch(text) is not None
+
+
+def _run_systemctl(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        raise ValueError("systemctl is not available")
+    return subprocess.run(
+        [systemctl, "--user", *args],
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _check_systemctl(result: subprocess.CompletedProcess[str]) -> None:
+    if result.returncode:
+        raise ValueError((result.stderr or result.stdout).strip() or "systemctl command failed")
+
+
+def systemd_unit_dir() -> Path:
+    default = Path.home() / ".config" / "systemd" / "user"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if not xdg:
+        return default
+    candidate = Path(xdg) / "systemd" / "user"
+    if candidate == default:
+        return default
+    try:
+        result = _run_systemctl("show", "-p", "UnitPath", timeout=15)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return default
+    if result.returncode != 0:
+        return default
+    for line in result.stdout.splitlines():
+        if line.startswith("UnitPath="):
+            raw = line.split("=", 1)[1].strip()
+            candidate_str = str(candidate)
+            candidate_resolved = candidate.resolve()
+            for entry in raw.split():
+                if entry == candidate_str or Path(entry).resolve() == candidate_resolved:
+                    return candidate
+            break
+    return default
+
+
+def _default_executable() -> str:
+    arc = shutil.which("arc-llama")
+    return arc if arc else str(Path(sys.argv[0]).resolve())
+
+
+def _read_unit_state(unit_path: Path) -> tuple[bool, bool, str]:
+    if not unit_path.exists() and not unit_path.is_symlink():
+        return False, False, ""
+    try:
+        text = unit_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True, False, ""
+    return True, is_managed_systemd_unit(text), text
+
+
+def _exec_start_from_unit(text: str) -> str:
+    for line in text.splitlines():
+        if line.startswith("ExecStart="):
+            return line.split("=", 1)[1]
+    return ""
+
+
+def _linux_autostart(action: str, config: Path, *, executable: Callable[[], str]) -> None:
+    unit_dir = systemd_unit_dir()
+    unit_path = unit_dir / SYSTEMD_SERVICE_NAME
+    exists, owned, text = _read_unit_state(unit_path)
+    if action == "status":
+        if not exists:
+            click.echo(f"{SYSTEMD_SERVICE_NAME}: not installed ({unit_path}).")
+            return
+        states = []
+        for query in ("is-enabled", "is-active"):
+            try:
+                res = _run_systemctl(query, SYSTEMD_SERVICE_NAME, timeout=15)
+                state = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "unknown"
+            except (OSError, subprocess.SubprocessError, ValueError):
+                state = "unknown"
+            states.append(state)
+        click.echo(
+            f"{SYSTEMD_SERVICE_NAME}: exists, {states[0]}, {states[1]} ({'managed' if owned else 'unmanaged'})."
+        )
+        click.echo(f"Unit: {unit_path}")
+        exec_start = _exec_start_from_unit(text)
+        if exec_start:
+            click.echo(f"ExecStart: {exec_start}")
+        return
+    if exists and not owned:
+        raise ValueError(f"Refusing to change unmanaged unit file: {unit_path}")
+    if action == "disable":
+        if not exists:
+            click.echo(f"Nothing removed; {unit_path} does not exist.")
+            return
+        _check_systemctl(_run_systemctl("disable", "--now", SYSTEMD_SERVICE_NAME))
+        unit_path.unlink()
+        _check_systemctl(_run_systemctl("daemon-reload"))
+        click.echo(f"Disabled and removed {SYSTEMD_SERVICE_NAME} ({unit_path}).")
+        return
+    unit = build_systemd_unit(executable(), config)
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(unit, encoding="utf-8")
+    _check_systemctl(_run_systemctl("daemon-reload"))
+    _check_systemctl(_run_systemctl("enable", "--now", SYSTEMD_SERVICE_NAME))
+    click.echo(f"Enabled {SYSTEMD_SERVICE_NAME} ({unit_path}).")
+    exec_start = _exec_start_from_unit(unit)
+    if exec_start:
+        click.echo(f"ExecStart: {exec_start}")
+    click.echo(LINGER_HINT)
+
+
+def register_autostart_commands(
+    cli: click.Group,
+    *,
+    is_windows: Callable[[], bool],
+    is_linux: Callable[[], bool] | None = None,
+    executable: Callable[[], str] | None = None,
+) -> None:
+    linux_check = is_linux if is_linux is not None else (lambda: sys.platform.startswith("linux"))
+    resolve_exec = executable if executable is not None else _default_executable
+
     @cli.command("autostart")
     @click.argument("action", type=click.Choice(["enable", "disable", "status"]))
     @click.pass_context
     def autostart(ctx: click.Context, action: str) -> None:
-        """Start at Windows login for the current user; no elevated task or password."""
+        """Start automatically for the current user (Windows login task or Linux systemd --user)."""
         if not is_windows():
-            click.echo("Windows login startup is unavailable here. Use arc-llama systemd.")
+            if not linux_check():
+                click.echo("Automatic login startup is unavailable here. Use arc-llama systemd.")
+                return
+            try:
+                config = Path(ctx.obj["config_path"]).expanduser().resolve()
+                _linux_autostart(action, config, executable=resolve_exec)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise click.ClickException(str(exc)) from exc
             return
         try:
             config = Path(ctx.obj["config_path"]).expanduser().resolve()
