@@ -152,6 +152,27 @@ def test_budget_fallback_is_explicit_and_never_loads_models(budget_app, mode, mo
             assert not calls
 
 
+def test_budget_empty_image_url_placeholder_stays_estimated(budget_app):
+    app, calls, _ = budget_app
+    with TestClient(app) as client:
+        body = _body(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe this"},
+                        {"type": "image_url", "image_url": {"url": ""}},
+                    ],
+                }
+            ]
+        )
+        result = client.post("/v1/chat/budget", json=body).json()
+        assert result["exact"] is False
+        assert "estimated" in result["reason"].lower()
+        assert result["prompt_tokens"] >= 1500
+        assert not calls
+
+
 def test_budget_timeout_releases_admission_and_allows_retry(budget_app):
     app, _, replies = budget_app
     replies["/tokenize"] = "stall"

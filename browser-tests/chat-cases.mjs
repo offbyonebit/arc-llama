@@ -639,6 +639,165 @@ export async function testImagesNeedVisionModel({ page, origin }) {
   }
 }
 
+export async function testLargePhotoResizedAndBudgetDropsImageData({ page, origin }) {
+  const requests = [];
+  const budgetRequests = [];
+  await page.route("**/v1/models", route => {
+    const models = JSON.parse(JSON.stringify(MODELS));
+    models.data[0].metadata.capabilities = ["chat", "completion", "vision"];
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(models) });
+  });
+  await page.route("**/v1/chat/budget", route => {
+    const body = route.request().postDataJSON();
+    budgetRequests.push(body);
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        prompt_tokens: 1520,
+        reserved_tokens: 1024,
+        total_tokens: 2544,
+        context_tokens: 8192,
+        exact: false,
+        reason: "Image/audio tokens are estimated; the runtime tokenizer counts text only.",
+        over_budget: false,
+      }),
+    });
+  });
+  await page.route("**/v1/chat/completions", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: ASSISTANT_REPLY });
+  });
+  await openChat(page, origin);
+
+  await page.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 4000;
+    canvas.height = 3000;
+    const ctx = canvas.getContext("2d");
+    const grad = ctx.createLinearGradient(0, 0, 4000, 3000);
+    grad.addColorStop(0, "#24588a");
+    grad.addColorStop(0.5, "#6aa86b");
+    grad.addColorStop(1, "#e2a24f");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 4000, 3000);
+    for (let i = 0; i < 60; i++) {
+      ctx.fillStyle = `rgba(${(i * 37) % 255}, ${(i * 91) % 255}, ${(i * 53) % 255}, 0.5)`;
+      ctx.fillRect((i * 193) % 3600, (i * 127) % 2600, 320, 240);
+    }
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+    const input = document.querySelector("#pdf-input");
+    const dt = new DataTransfer();
+    dt.items.add(new File([blob], "photo-12mp.png", { type: "image/png" }));
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForFunction(() => {
+    const chip = document.querySelector(".attachment-chip");
+    return chip && !chip.classList.contains("processing") && !chip.classList.contains("error");
+  });
+  await page.waitForFunction(() => {
+    const label = document.getElementById("ctx-label-left")?.textContent || "";
+    return label.startsWith("~") && label.includes("2,544");
+  });
+  if (!budgetRequests.length) throw new Error("expected a budget request for the attached image");
+  for (const body of budgetRequests) {
+    const raw = JSON.stringify(body);
+    if (raw.includes("data:image/")) throw new Error("budget request leaked image data");
+    const imgParts = (body.messages || []).flatMap(m => Array.isArray(m.content) ? m.content.filter(p => p.type === "image_url") : []);
+    if (imgParts.some(p => p.image_url?.url !== "")) throw new Error("budget image_url placeholder was not empty");
+  }
+  const hasPlaceholder = budgetRequests.some(body =>
+    (body.messages || []).some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url" && p.image_url?.url === "")),
+  );
+  if (!hasPlaceholder) throw new Error("budget request omitted empty image_url placeholder");
+
+  await page.fill("#message-input", "Describe this photo");
+  await page.press("#message-input", "Enter");
+  await page.waitForSelector(".message.user .message-images img");
+  await page.waitForSelector(".message.assistant .turn-action");
+
+  const sentUrl = requests[0]?.messages[0]?.content?.find(p => p.type === "image_url")?.image_url?.url || "";
+  if (!sentUrl.startsWith("data:image/jpeg;base64,")) {
+    throw new Error(`expected opaque 12 MP photo to be sent as JPEG, got ${sentUrl.slice(0, 40)}`);
+  }
+  const sentBytes = Buffer.from(sentUrl.split(",")[1], "base64").length;
+  if (sentBytes >= 1024 * 1024) {
+    throw new Error(`expected resized 12 MP photo under 1 MB, got ${sentBytes} bytes`);
+  }
+  const dims = await page.evaluate(async (url) => {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return { width: img.naturalWidth, height: img.naturalHeight };
+  }, sentUrl);
+  if (Math.max(dims.width, dims.height) > 2048 || dims.width !== 2048 || dims.height !== 1536) {
+    throw new Error(`expected resized dimensions 2048x1536, got ${dims.width}x${dims.height}`);
+  }
+}
+
+export async function testWebpConvertedToJpegOrPng({ page, origin }) {
+  const requests = [];
+  await page.route("**/v1/models", route => {
+    const models = JSON.parse(JSON.stringify(MODELS));
+    models.data[0].metadata.capabilities = ["chat", "completion", "vision"];
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(models) });
+  });
+  await page.route("**/v1/chat/completions", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: ASSISTANT_REPLY });
+  });
+  await openChat(page, origin);
+
+  const webps = await page.evaluate(() => {
+    const make = (alpha) => {
+      const c = document.createElement("canvas");
+      c.width = 64;
+      c.height = 64;
+      const ctx = c.getContext("2d");
+      if (!alpha) {
+        ctx.fillStyle = "#336699";
+        ctx.fillRect(0, 0, 64, 64);
+      } else {
+        ctx.clearRect(0, 0, 64, 64);
+        ctx.fillStyle = "rgba(220, 80, 40, 0.8)";
+        ctx.fillRect(16, 16, 32, 32);
+      }
+      return c.toDataURL("image/webp").split(",")[1];
+    };
+    return { opaque: make(false), transparent: make(true) };
+  });
+
+  await page.setInputFiles("#pdf-input", { name: "opaque.webp", mimeType: "image/webp", buffer: Buffer.from(webps.opaque, "base64") });
+  await page.waitForFunction(() => {
+    const chip = document.querySelector(".attachment-chip");
+    return chip && !chip.classList.contains("processing") && !chip.classList.contains("error");
+  });
+  await page.fill("#message-input", "opaque webp");
+  await page.press("#message-input", "Enter");
+  await page.waitForSelector(".message.assistant .turn-action");
+  const opaqueUrl = requests[0]?.messages.at(-1)?.content?.find(p => p.type === "image_url")?.image_url?.url || "";
+  if (!opaqueUrl.startsWith("data:image/jpeg;base64,")) {
+    throw new Error(`expected opaque WebP to be converted to JPEG, got ${opaqueUrl.slice(0, 40)}`);
+  }
+
+  await page.setInputFiles("#pdf-input", { name: "clear.webp", mimeType: "image/webp", buffer: Buffer.from(webps.transparent, "base64") });
+  await page.waitForFunction(() => {
+    const chip = document.querySelector(".attachment-chip");
+    return chip && !chip.classList.contains("processing") && !chip.classList.contains("error");
+  });
+  await page.fill("#message-input", "transparent webp");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => {
+    const replies = document.querySelectorAll(".message.assistant");
+    return replies.length >= 2 && !!replies[replies.length - 1].querySelector(".turn-action");
+  });
+  const clearUrl = requests[1]?.messages.at(-1)?.content?.find(p => p.type === "image_url")?.image_url?.url || "";
+  if (!clearUrl.startsWith("data:image/png;base64,")) {
+    throw new Error(`expected transparent WebP to be converted to PNG, got ${clearUrl.slice(0, 40)}`);
+  }
+}
+
 export async function testChatSingleReplyLifecycle({page,origin}) {
   let releaseLoad, releaseReply;
   const loadGate=new Promise(resolve=>{releaseLoad=resolve;});
