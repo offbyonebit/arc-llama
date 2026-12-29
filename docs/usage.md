@@ -301,6 +301,12 @@ A timeout closes the backend request and releases its request/resource counters,
 so a later request can proceed. Connection establishment has a separate 10-second
 limit. A request without streaming has to finish within the first-response allowance.
 
+With streaming on, a request that's quiet for 15 seconds (a model load, a long prompt, a
+turn in the queue) gets a comment line every 15 seconds, so coding tools don't take the
+silence for a lost connection. An error after that arrives inside the stream as
+`data: {"error": ...}`, and Claude apps get Anthropic's `ping` and `error` events instead.
+Ollama's `/api` paths have no such line and stay quiet.
+
 When an app hangs up, its request is dropped and the model stops writing. A model that
 was loading for it keeps loading, so the next try is quick.
 

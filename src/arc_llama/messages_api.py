@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import math
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, NoReturn
 
 from fastapi import HTTPException
 from starlette.responses import JSONResponse, Response, StreamingResponse
+
+from arc_llama.keep_alive import with_keep_alive
 
 
 def _bad(message: str) -> NoReturn:
@@ -228,18 +230,8 @@ async def _close_response(response: StreamingResponse) -> None:
 
 
 async def from_openai(response: Response, model: str) -> Response:
-    if isinstance(response, StreamingResponse) and response.status_code < 400:
-        return _stream_response(response, model)
     if isinstance(response, StreamingResponse):
-        raw = b""
-        try:
-            async for chunk in response.body_iterator:
-                raw += chunk.encode() if isinstance(chunk, str) else bytes(chunk)
-                if len(raw) > 1_048_576:
-                    return error_response("Chat proxy error body exceeded one MiB", response.status_code)
-        finally:
-            await _close_response(response)
-        response = Response(raw, status_code=response.status_code)
+        return _stream_response(response, model)
     try:
         obj = json.loads(bytes(response.body))
         if response.status_code >= 400:
@@ -272,6 +264,7 @@ async def _chunks(response: StreamingResponse) -> AsyncIterator[dict[str, Any] |
             raw, buffer = buffer.split(b"\n\n", 1)
             data = b"\n".join(line[5:].lstrip() for line in raw.splitlines() if line.startswith(b"data:"))
             if not data:
+                yield {}  # a comment: the engine or Arc Llama says it's still working
                 continue
             if data.strip() == b"[DONE]":
                 yield None
@@ -296,7 +289,7 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
         closed = True
         await _close_response(response)
 
-    async def stream() -> AsyncIterator[bytes]:
+    async def stream() -> AsyncGenerator[bytes, None]:
         started = False
         text_open = False
         index = 0
@@ -309,8 +302,12 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
                 if obj is None:
                     done = True
                     break
+                if not obj:
+                    yield _event("ping")
+                    continue
                 if "error" in obj:
-                    raise ValueError(str(obj["error"]))
+                    error = obj["error"]
+                    raise ValueError(str(error.get("message", error) if isinstance(error, dict) else error))
                 if obj.get("usage"):
                     usage = _usage(obj)
                 if not started:
@@ -358,11 +355,15 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
         finally:
             await close()
 
+    # On top of the engine's comments, for a long tool call: that's held back until it's complete.
+    pinged = with_keep_alive(stream(), _event("ping"))
+
     class MessagesStream(StreamingResponse):
         async def __call__(self, scope, receive, send):
             try:
                 await super().__call__(scope, receive, send)
             finally:
+                await pinged.aclose()  # first, because it may still be waiting for the next piece
                 await close()
 
-    return MessagesStream(stream(), media_type="text/event-stream")
+    return MessagesStream(pinged, media_type="text/event-stream")

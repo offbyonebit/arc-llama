@@ -25,14 +25,18 @@ class Engine:
 
     def __init__(self):
         self.asked, self.gone = asyncio.Event(), asyncio.Event()
-        self.answer = b""  # raw HTTP; empty: never answer
+        self.answer = b""  # raw HTTP, or a list of that and pauses in seconds; empty: never answer
 
     async def __call__(self, reader, writer):
         head = await reader.readuntil(b"\r\n\r\n")
         length = next(line for line in head.lower().split(b"\r\n") if line.startswith(b"content-length"))
         await reader.readexactly(int(length.split(b":")[1]))
         self.asked.set()
-        writer.write(self.answer)
+        for piece in self.answer if isinstance(self.answer, list) else [self.answer]:
+            if isinstance(piece, bytes):
+                writer.write(piece)
+            else:
+                await asyncio.sleep(piece)
         if not self.answer:
             await reader.read()
             self.gone.set()

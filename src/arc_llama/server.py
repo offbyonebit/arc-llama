@@ -35,7 +35,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -49,7 +49,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from starlette.types import Receive, Scope, Send
 
-from arc_llama import __version__, bline_runtime
+from arc_llama import __version__, bline_runtime, keep_alive
 from arc_llama.agent import run_agent
 from arc_llama.agent.changes import ChangeTracker, sweep_orphans
 from arc_llama.agent.checkpoints import CheckpointStore
@@ -3514,17 +3514,90 @@ async def _load_model(rt: Router, model_query: str) -> tuple[Any, Any]:
 
 async def _drop(work: asyncio.Task[Response]) -> None:
     """Cancel a request. That closes its connection to the engine, which stops writing."""
-    work.cancel()
-    await asyncio.wait({work})
-    if not work.cancelled() and work.exception() is None:
-        # It got its answer just before the cancel.
-        response = work.result()
-        if isinstance(response, StreamingResponse) and response.background is not None:
-            await response.background()
+    with anyio.CancelScope(shield=True):
+        work.cancel()
+        await asyncio.wait({work})
+        if not work.cancelled() and work.exception() is None:
+            # It got its answer just before the cancel.
+            response = work.result()
+            if isinstance(response, StreamingResponse) and response.background is not None:
+                await response.background()
+
+
+def _openai_error(status: int, message: str) -> dict[str, Any]:
+    kind = "server_error" if status >= 500 else "invalid_request_error"
+    return {"error": {"message": message, "type": kind, "code": None}}
+
+
+async def _errors_in_one_piece(answer: Awaitable[Response]) -> Response:
+    """Turn an engine's error into one JSON object with a message, however the engine sent it."""
+    response = await answer
+    if response.status_code < 400:
+        return response
+    if isinstance(response, StreamingResponse):
+        from arc_llama.messages_api import _close_response
+
+        raw = b""
+        try:
+            async for chunk in response.body_iterator:
+                raw += chunk.encode() if isinstance(chunk, str) else bytes(chunk)
+                if len(raw) > 1_048_576:
+                    break
+        finally:
+            await _close_response(response)
+    else:
+        raw = bytes(response.body)
+    text = raw.decode("utf-8", "replace").strip()
+    if text.startswith("data:"):
+        text = text[5:].split("\n\n")[0].strip()
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    reason = (body.get("error") or body.get("detail")) if isinstance(body, dict) else text
+    if not isinstance(reason, dict):
+        if not isinstance(reason, str) or not reason or "\ufffd" in reason:
+            reason = f"The model's engine answered with error {response.status_code} and no reason."
+        body = _openai_error(response.status_code, reason[:2000])
+    headers = _strip_response_headers(dict(response.headers))
+    headers.pop("content-type", None)
+    return JSONResponse(body, status_code=response.status_code, headers=headers)
+
+
+def _started_early(work: asyncio.Task[Response]) -> StreamingResponse:
+    """Start answering before there is an answer. The status is out by then, so errors go inside."""
+
+    async def answer() -> AsyncGenerator[bytes, None]:
+        yield keep_alive.COMMENT
+        await asyncio.wait({work})
+        try:
+            response = work.result()
+        except HTTPException as exc:
+            error = _openai_error(exc.status_code, str(exc.detail))
+        except Exception:
+            log.exception("a request failed after its answer had started")
+            error = _openai_error(500, "Something went wrong inside Arc Llama. The reason is in its log.")
+        else:
+            if isinstance(response, StreamingResponse):
+                async for chunk in response.body_iterator:
+                    yield chunk  # type: ignore[misc]
+                return
+            error = json.loads(bytes(response.body))
+        yield b"data: " + json.dumps(error).encode() + b"\n\n"
+
+    return _LocalStreamingResponse(
+        answer(),
+        headers={"cache-control": "no-cache"},
+        media_type="text/event-stream",
+        background=BackgroundTask(_drop, work),
+    )
 
 
 async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = True) -> Response:
-    """Answer an inference request, and drop it as soon as its client leaves."""
+    """Answer an inference request, and drop it as soon as its client leaves.
+
+    A stream that stays quiet gets a comment line now and then, because some apps hang up on silence.
+    """
     body_bytes = await request.body()
     try:
         body = json.loads(body_bytes) if body_bytes else {}
@@ -3536,14 +3609,27 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
         raise HTTPException(status_code=400, detail="model must be a string")
     if "stream" in body and not isinstance(body["stream"], bool):
         raise HTTPException(status_code=400, detail="stream must be a boolean")
-    work = asyncio.create_task(_forward(request, body, body_bytes, target_path, streaming_ok))
+    work = asyncio.create_task(
+        _errors_in_one_piece(_forward(request, body, body_bytes, target_path, streaming_ok))
+    )
     left = asyncio.create_task(_client_left(request))
+    path = request.scope["path"]
+    # Ollama apps read every line as JSON, so there is nothing to send while they wait.
+    comments_ok = streaming_ok and body.get("stream") and not path.startswith("/api/")
+    patience = keep_alive.KEEP_ALIVE_SECONDS if comments_ok else None
     response: Response | None = None
     try:
-        await asyncio.wait({work, left}, return_when=asyncio.FIRST_COMPLETED)
-        if not work.done():
+        await asyncio.wait({work, left}, timeout=patience, return_when=asyncio.FIRST_COMPLETED)
+        if left.done() and not work.done():
             raise HTTPException(status_code=499, detail="The client disconnected.")
-        response = work.result()
+        response = work.result() if work.done() else _started_early(work)
+        if (
+            comments_ok
+            and path != "/v1/messages"  # sends Anthropic's pings instead, see messages_api
+            and isinstance(response, StreamingResponse)
+            and response.headers.get("content-type", "").startswith("text/event-stream")
+        ):
+            response.body_iterator = keep_alive.with_keep_alive(response.body_iterator)  # type: ignore[arg-type]
         return response
     finally:
         left.cancel()

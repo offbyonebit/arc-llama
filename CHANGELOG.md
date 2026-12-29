@@ -24,6 +24,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- Coding tools and other apps with streaming on no longer sit in silence while a model loads, a request waits its turn
+  or a long prompt is read: after 15 quiet seconds Arc Llama starts the answer and sends a small "still working" line
+  every 15 seconds (Anthropic's `ping` for Claude Code, also during a long tool call). An error after that point comes
+  inside the stream, because the 200 is already out. Ollama's stream has no such line, so nothing changes there.
 - When an app hangs up or gives up on an answer, the model stops writing at once, also without streaming and before
   the first word, so the next request doesn't wait behind an answer nobody reads. A model that was loading for it
   keeps loading.
