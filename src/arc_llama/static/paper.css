@@ -115,9 +115,10 @@ body.paper-chat { height:100dvh; min-height:0; display:flex; flex-direction:colu
 .paper-chat .ctx-meter { flex:none; align-self:center; width:min(700px,calc(100% - 48px)); max-width:700px; margin:0; padding:0; background:none; border:0; }
 .paper-chat .ctx-meter .ctx-bar-track { display:none; }
 .paper-chat .ctx-label { font-size:11px; padding:0 2px; color:var(--t3); }
-.paper-chat .paper-context-toggle { position:absolute; right:60px; bottom:14px; width:30px; height:30px; display:grid; place-items:center; border:0; border-radius:50%; background:conic-gradient(var(--ac) var(--context-used,0%),var(--ln) 0); padding:3px; }
-.paper-chat .paper-context-toggle::after { content:''; width:20px; height:20px; border-radius:50%; background:var(--pn); }
-.paper-chat .paper-context-toggle.over-budget { background:var(--bd); }
+.paper-chat .paper-context-toggle { position:absolute; right:58px; bottom:18px; width:34px; height:22px; display:grid; place-items:center; border:0; border-radius:6px; background:transparent; padding:0; cursor:pointer; transition:background-color 140ms var(--ease); }
+.paper-chat .paper-context-toggle:hover { background:var(--cc); }
+.paper-chat .paper-context-toggle::after { content:''; width:26px; height:4px; border-radius:999px; background:linear-gradient(to right, var(--ac) var(--context-used,0%), var(--ln) var(--context-used,0%)); }
+.paper-chat .paper-context-toggle.over-budget::after { background:var(--bd); }
 .paper-chat .compact-controls { display:none; }
 .paper-chat .paper-context-pop { position:absolute; bottom:calc(100% + 10px); right:0; width:320px; max-width:calc(100vw - 40px); padding:16px; border:1px solid var(--ln); border-radius:12px; background:var(--pn); color:var(--t2); box-shadow:var(--shadow-lg); z-index:40; }
 .paper-chat .paper-context-pop h3 { margin:0 0 8px; color:var(--tx); font-size:13px; }
