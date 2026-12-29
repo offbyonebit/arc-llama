@@ -17,8 +17,10 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -189,9 +191,10 @@ class ToolRegistry:
             return ToolResult(f"Unknown tool: {name}", error=True)
 
         try:
-            result = tool.handler(arguments, ctx)
             if tool.is_async:
-                result = await result
+                result = await tool.handler(arguments, ctx)
+            else:
+                result = await asyncio.to_thread(tool.handler, arguments, ctx)
         except ToolError as e:
             return ToolResult(str(e.message), error=True)
         except Exception as e:
@@ -590,6 +593,22 @@ def write_file(path: str, content: str, root: Path) -> ToolResult:
     return ToolResult(f"Wrote {path}")
 
 
+async def _run_edit_in_thread(fn: Any, *args: Any) -> Any:
+    """Run a file edit off the event loop; if cancelled, wait for completion first."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        if not task.cancelled():
+            task.exception()
+        raise asyncio.CancelledError
+    return task.result()
+
+
 @tool(
     name="write_file",
     description="Write text to a file. Creates parent directories if needed.",
@@ -605,7 +624,8 @@ def write_file(path: str, content: str, root: Path) -> ToolResult:
 )
 async def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
-    result = write_file(
+    result = await _run_edit_in_thread(
+        write_file,
         arguments.get("path", ""),
         arguments.get("content", ""),
         ctx.root,
@@ -644,7 +664,8 @@ async def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolR
 )
 async def _apply_patch_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
-    result = apply_patch(
+    result = await _run_edit_in_thread(
+        apply_patch,
         arguments.get("path", ""),
         arguments.get("old_string", ""),
         arguments.get("new_string", ""),
@@ -690,14 +711,88 @@ def _list_directory_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolRes
     return list_directory(arguments.get("path", "."), ctx.root)
 
 
-def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
-    """Run a shell command with *root* as the working directory."""
-    bad_prefix = _git_mutation_prefix(command)
-    if bad_prefix:
-        return ToolResult(
-            f"Error: git history-mutating command '{bad_prefix}' is not allowed.",
-            error=True,
-        )
+def _process_group_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def _kill_process_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
+    """Terminate a command's entire process group (POSIX) or tree (Windows)."""
+    if pid <= 0:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True,
+                check=False,
+                timeout=5.0,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(0.02)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _force_kill_process_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
+    if pid <= 0:
+        return
+    if sys.platform == "win32":
+        _kill_process_tree(pid, proc=proc)
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _format_command_result(
+    stdout: str,
+    stderr: str,
+    returncode: int | None,
+    *,
+    sandboxed: bool,
+) -> ToolResult:
+    output = ""
+    if stdout:
+        output += stdout
+    if stderr:
+        if output:
+            output += "\n"
+        output += f"[stderr]\n{stderr}"
+    if returncode != 0:
+        output += f"\n[exit code {returncode}]"
+        lowered = output.lower()
+        if sandboxed and ("permission denied" in lowered or "read-only file system" in lowered):
+            output += "\n[sandbox: commands can only write inside the project folder, temp folders and the user cache folder]"
+    if not sandboxed and landlock.status() == "unavailable":
+        output += "\n" + landlock.UNAVAILABLE_NOTE
+    return ToolResult(output.strip(), error=returncode != 0)
+
+
+def _prepare_command_invocation(
+    command: str, root: Path
+) -> tuple[str | list[str], bool, bool, dict[str, str]]:
     env = os.environ.copy()
     if sys.platform != "win32":
         env.update({"PS1": "", "TERM": "dumb"})
@@ -706,39 +801,172 @@ def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
     sandboxed = sys.platform != "win32" and landlock.enabled()
     if sandboxed:
         shell_command, use_shell = landlock.wrap(["/bin/sh", "-c", command], root), False
+    return shell_command, use_shell, sandboxed, env
+
+
+def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
+    """Run a shell command with *root* as the working directory."""
+    bad_prefix = _git_mutation_prefix(command)
+    if bad_prefix:
+        return ToolResult(
+            f"Error: git history-mutating command '{bad_prefix}' is not allowed.",
+            error=True,
+        )
+    shell_command, use_shell, sandboxed, env = _prepare_command_invocation(command, root)
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             shell_command,
             shell=use_shell,
             cwd=root,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
             env=env,
-        )
-    except subprocess.TimeoutExpired:
-        return ToolResult(
-            f"Error: command timed out after {timeout}s: {command}",
-            error=True,
+            **_process_group_kwargs(),
         )
     except OSError as e:
         return ToolResult(f"Error running command: {e}", error=True)
 
-    output = ""
-    if result.stdout:
-        output += result.stdout
-    if result.stderr:
-        if output:
-            output += "\n"
-        output += f"[stderr]\n{result.stderr}"
-    if result.returncode != 0:
-        output += f"\n[exit code {result.returncode}]"
-        lowered = output.lower()
-        if sandboxed and ("permission denied" in lowered or "read-only file system" in lowered):
-            output += "\n[sandbox: commands can only write inside the project folder, temp folders and the user cache folder]"
-    if not sandboxed and landlock.status() == "unavailable":
-        output += "\n" + landlock.UNAVAILABLE_NOTE
-    return ToolResult(output.strip(), error=result.returncode != 0)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc.pid, proc=proc)
+        try:
+            proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            _force_kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        return ToolResult(
+            f"Error: command timed out after {timeout}s: {command}",
+            error=True,
+        )
+    except KeyboardInterrupt:
+        try:
+            _kill_process_tree(proc.pid, proc=proc)
+            proc.communicate(timeout=1.0)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            _force_kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.communicate(timeout=1.0)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        raise
+
+    return _format_command_result(stdout, stderr, proc.returncode, sandboxed=sandboxed)
+
+
+async def _kill_and_reap_async(proc: asyncio.subprocess.Process) -> None:
+    if sys.platform == "win32":
+        await asyncio.to_thread(_kill_process_tree, proc.pid)
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=0.3)
+        except (asyncio.TimeoutError, TimeoutError):
+            _force_kill_process_tree(proc.pid)
+    try:
+        await asyncio.wait_for(proc.communicate(), timeout=2.0)
+    except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
+        if proc.returncode is None:
+            if sys.platform == "win32":
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            else:
+                _force_kill_process_tree(proc.pid)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
+            pass
+    finally:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.feed_eof()
+
+
+async def run_command_async(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
+    """Run a shell command asynchronously without blocking the event loop."""
+    bad_prefix = _git_mutation_prefix(command)
+    if bad_prefix:
+        return ToolResult(
+            f"Error: git history-mutating command '{bad_prefix}' is not allowed.",
+            error=True,
+        )
+    shell_command, use_shell, sandboxed, env = _prepare_command_invocation(command, root)
+    try:
+        if use_shell:
+            assert isinstance(shell_command, str)
+            proc = await asyncio.create_subprocess_shell(
+                shell_command,
+                cwd=root,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                **_process_group_kwargs(),
+            )
+        else:
+            assert isinstance(shell_command, list)
+            proc = await asyncio.create_subprocess_exec(
+                *shell_command,
+                cwd=root,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                **_process_group_kwargs(),
+            )
+    except OSError as e:
+        return ToolResult(f"Error running command: {e}", error=True)
+
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        await _kill_and_reap_async(proc)
+        return ToolResult(
+            f"Error: command timed out after {timeout}s: {command}",
+            error=True,
+        )
+    except asyncio.CancelledError:
+        task = asyncio.create_task(_kill_and_reap_async(proc))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if proc.returncode is None and sys.platform != "win32":
+                    _force_kill_process_tree(proc.pid)
+        if not task.cancelled():
+            task.exception()
+        raise
+
+    return _format_command_result(
+        stdout_b.decode("utf-8", errors="replace"),
+        stderr_b.decode("utf-8", errors="replace"),
+        proc.returncode,
+        sandboxed=sandboxed,
+    )
 
 
 @tool(
@@ -753,8 +981,8 @@ def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
     },
     requires_confirmation=True,
 )
-def _run_command_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    return run_command(arguments.get("command", ""), ctx.root)
+async def _run_command_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    return await run_command_async(arguments.get("command", ""), ctx.root)
 
 
 def search_files(pattern: str, root: Path, path_glob: str = "*") -> ToolResult:

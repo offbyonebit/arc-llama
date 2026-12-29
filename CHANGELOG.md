@@ -98,6 +98,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   now reports that files were restored instead of claiming the backup is gone.
 - System readiness now displays the enabled GPU instead of always showing the first detected card
   when that card is turned off.
+- The built-in agent now runs synchronous tools and shell commands off the event loop, decodes
+  command output as UTF-8 with replacement, kills the entire command process group on timeout,
+  Stop, or Ctrl+C, and lets in-flight file edits finish on Stop so Undo captures them.
 
 ## [1.3.2] - 2026-12-28
 
