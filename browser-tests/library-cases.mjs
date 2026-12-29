@@ -582,6 +582,7 @@ export async function testDiscoverScopeAndRefresh({ page, origin }) {
 
 export async function testDiscoverDraftOptionOnMainCard({ page, origin }) {
   const downloads = [];
+  let repoCalls = 0;
   await page.route("**/admin/library/featured", route => route.fulfill({
     status: 200,
     contentType: "application/json",
@@ -612,17 +613,20 @@ export async function testDiscoverDraftOptionOnMainCard({ page, origin }) {
       }],
     }),
   }));
-  await page.route("**/admin/library/repo**", route => route.fulfill({
-    status: 200,
-    contentType: "application/json",
-    body: JSON.stringify({
-      repo: "LiquidAI/LFM3-1.7B-GGUF",
-      vision: false,
-      vram_mb: 24576,
-      options: [{ file: "LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 1048, shards: 1, fit: "fits", need_mb: 2500 }],
-      drafts: [{ file: "MTP/dflash-LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 229, kind: "dflash", repo: "LiquidAI/LFM3-1.7B-GGUF" }],
-    }),
-  }));
+  await page.route("**/admin/library/repo**", route => {
+    repoCalls++;
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        repo: "LiquidAI/LFM3-1.7B-GGUF",
+        vision: false,
+        vram_mb: 24576,
+        options: [{ file: "LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 1048, shards: 1, fit: "fits", need_mb: 2500 }],
+        drafts: [{ file: "MTP/dflash-LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 229, kind: "dflash", repo: "LiquidAI/LFM3-1.7B-GGUF" }],
+      }),
+    });
+  });
   await page.route("**/admin/library/download", route => {
     downloads.push(route.request().postDataJSON());
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ id: `j${downloads.length}`, status: "queued" }) });
@@ -646,10 +650,27 @@ export async function testDiscoverDraftOptionOnMainCard({ page, origin }) {
   await page.locator(".discover-card").getByRole("button", { name: /Other versions/ }).click();
   await page.waitForSelector(".library-drafts");
   if (!(await page.locator(".library-drafts").innerText()).includes("Optional draft models")) throw new Error("draft section missing in Other versions");
+  const toggleBtn = page.locator(".library-repo-actions").getByRole("button", { name: "Hide versions" });
+  if ((await toggleBtn.getAttribute("aria-expanded")) !== "true") throw new Error("Hide versions button missing aria-expanded=true");
   await page.locator(".library-draft-row").getByRole("button", { name: "Download draft" }).click();
   await page.waitForFunction(() => document.querySelector(".library-draft-row button")?.textContent === "Queued");
   if (downloads.length !== 3 || downloads[2].file !== "MTP/dflash-LFM3-1.7B-Q4_K_M.gguf") throw new Error("draft button in Other versions sent wrong payload");
 
   await page.setViewportSize({ width: 390, height: 844 });
   if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("Discover draft option overflows mobile layout");
+
+  // Collapse and re-expand the versions panel (without refetching), then close it and restore focus.
+  await toggleBtn.click();
+  if (await page.locator(".library-options").isVisible()) throw new Error("versions panel stayed visible after Hide versions");
+  const expandBtn = page.locator(".library-repo-actions").getByRole("button", { name: "Compare versions" });
+  if ((await expandBtn.getAttribute("aria-expanded")) !== "false") throw new Error("Compare versions button missing aria-expanded=false");
+  const controlsId = await expandBtn.getAttribute("aria-controls");
+  if (!controlsId || (await page.locator(".library-options").getAttribute("id")) !== controlsId) throw new Error("toggle missing matching aria-controls");
+  await expandBtn.click();
+  if (!(await page.locator(".library-options").isVisible())) throw new Error("versions panel did not reopen on Compare versions");
+  if (repoCalls !== 1) throw new Error(`re-expanding refetched repo (${repoCalls} calls)`);
+  await page.locator(".library-repo-actions").getByRole("button", { name: "Close other versions" }).click();
+  if (await page.locator("#library-results .library-repo").count() !== 0) throw new Error("Close button did not dismiss other versions card");
+  const focusedLabel = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") || "");
+  if (!focusedLabel.includes("Other versions of LFM3")) throw new Error(`focus not restored on close (got: ${focusedLabel})`);
 }

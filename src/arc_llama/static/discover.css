@@ -106,7 +106,11 @@
 .library-drafts-title { margin:0; font-size:13px; font-weight:600; color:var(--t2); }
 .library-draft-row { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; gap:8px 12px; padding:10px 12px; border:1px solid var(--ln); border-radius:8px; font-size:12px; }
 .library-draft-row .plugin-meta { margin:4px 0 0; overflow-wrap:anywhere; }
+.library-repo-actions { display:flex; align-items:center; align-self:start; gap:6px; flex-wrap:wrap; }
+.library-options[hidden] { display:none; }
 @media (max-width: 520px) {
+  .library-repo { grid-template-columns:1fr; }
+  .library-repo-actions { justify-self:start; }
   .library-draft-row { grid-template-columns:1fr; }
   .library-draft-row > button { justify-self:start; }
 }
