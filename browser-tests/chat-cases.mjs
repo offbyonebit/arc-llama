@@ -1024,3 +1024,27 @@ export async function testChatEngineSpeedAndCtxEstimates({ page, origin }) {
   if (!noUsage.ctx.startsWith("~")) throw new Error(`expected estimated ctx starting '~', got ${JSON.stringify(noUsage)}`);
 }
 
+export async function testChatShowsStartupDeviceWarningOnce({ page, origin }) {
+  let warning = "0/33 layers were offloaded to the GPU, so the model runs on the CPU";
+  await page.route("**/admin/status", route => route.fulfill({
+    json: {
+      server: { host: "127.0.0.1", port: 11437 },
+      gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, arch: "battlemage", vram_mb: 24576, name: "Intel Arc Pro B60", backend: "vulkan", enabled: true }],
+      models: [{ name: "qwen", display_name: "Qwen 3", loaded: true, state: "ready", gpu_pci_slot: "0000:03:00.0", ctx: 8192, startup_device_warning: warning }],
+    },
+  }));
+  await page.route("**/v1/models", route => route.fulfill({
+    json: { data: [{ id: "qwen", object: "model", owned_by: "arc-llama", metadata: { loaded: true, ctx: 8192 } }] },
+  }));
+  await openChat(page, origin);
+  await page.waitForSelector(".device-warning-banner");
+  const text = await page.locator(".device-warning-banner").innerText();
+  if (!text.includes("0/33 layers") || (!text.includes("System") && !text.includes("arc-llama doctor"))) {
+    throw new Error("chat warning missing details or next step: " + text);
+  }
+  await page.evaluate(() => fetchStatus());
+  await page.waitForTimeout(150);
+  const count = await page.locator(".device-warning-banner").count();
+  if (count !== 1) throw new Error(`expected warning shown once in Chat, got ${count}`);
+}
+

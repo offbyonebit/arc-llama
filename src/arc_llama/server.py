@@ -2223,6 +2223,9 @@ def create_app(
                     "watchdog_error": (
                         rt.watchdog.error(m.name) if hasattr(rt, "watchdog") else None
                     ),
+                    "startup_device_warning": (
+                        getattr(srv, "startup_device_warning", None) if loaded else None
+                    ),
                     "tune_fingerprint": m.tune_fingerprint,
                     "vram_estimate": fit_info,
                     "correctness_check": rt.correctness.warning(m.name) if hasattr(rt, "correctness") else None,

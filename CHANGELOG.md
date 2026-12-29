@@ -106,6 +106,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Non-llama.cpp engines that send token counts now show an estimated `~` decode speed (timed from
   first token, kept separate from exact `timings` measurements, and omitted when a reply arrives
   all at once). Engines without token counts show no speed, and estimated context counts show `~`.
+- When a model loads on the CPU or the wrong GPU, `/admin/status`, the model card, model details,
+  and Chat (once per load) now show the warning with a next step (`System` or `arc-llama doctor`).
+  Models explicitly configured with `n_gpu_layers = 0` are not warned, and the warning clears on
+  the next clean load.
 
 ## [1.3.2] - 2026-12-28
 

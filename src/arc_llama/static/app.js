@@ -312,6 +312,21 @@ function libraryMessage(host, text, cls = "library-note") {
   host.replaceChildren(p);
 }
 
+function deviceWarningElement(text) {
+  const warning = document.createElement("p");
+  warning.className = "model-card-file-warning";
+  warning.setAttribute("role", "status");
+  warning.append(`${text}. Check `);
+  const link = document.createElement("a");
+  link.href = "/#system";
+  link.textContent = "System";
+  warning.append(link, " or run ");
+  const cmd = document.createElement("code");
+  cmd.textContent = "arc-llama doctor";
+  warning.append(cmd, ".");
+  return warning;
+}
+
 function createDetails(model, gpu) {
   const details = document.createElement("details");
   details.className = "advanced-details";
@@ -390,6 +405,9 @@ function createModelCard(model) {
     gpu?.name || "GPU assignment unavailable",
   ].join(" · ");
   body.append(title, meta);
+  if (model.startup_device_warning) {
+    body.append(deviceWarningElement(model.startup_device_warning));
+  }
   if (model.correctness_check?.status === "warning") {
     const warning = document.createElement("p");
     warning.className = "model-card-file-warning";
@@ -444,7 +462,7 @@ function createModelCard(model) {
 function renderModels() {
   const list = $("#model-list");
   const models = snapshot?.models || [];
-  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "llama_server"];
+  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "startup_device_warning", "llama_server"];
   const signature = JSON.stringify([selectedModel, models.map(model => fields.map(key => model[key])), (snapshot?.gpus || []).map(gpu => [gpu.pci_slot, gpu.name, gpu.sycl_index, gpu.vram_mb, gpu.backend])]);
   if (signature === renderedModelsSignature) return;
   list.replaceChildren();
@@ -544,6 +562,9 @@ function renderReadiness() {
     : fileState.available === true ? "The first message loads this model. File contents and inference have not been checked."
     : "File availability has not been reported. The first message attempts to load this model.";
   container.append(heading, metrics, note);
+  if (model.startup_device_warning) {
+    container.appendChild(deviceWarningElement(model.startup_device_warning));
+  }
   if (model.watchdog_error) {
     const warning = document.createElement("p");
     warning.className = "model-card-file-warning";

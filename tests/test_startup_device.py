@@ -81,10 +81,11 @@ def test_draft_model_on_cpu_does_not_warn():
     assert startup_device_warning(text, B60) is None
 
 
-def _server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LlamaServer:
+def _server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, n_gpu_layers: int | None = None) -> LlamaServer:
+    recipe = {"n_gpu_layers": n_gpu_layers} if n_gpu_layers is not None else {}
     plan = build_plan(
         Config(paths=type("P", (), {"llama_server": "/bin/llama-server"})()),
-        ModelConfig(name="m", path="/m.gguf", port=18080, gpu_pci_slot="00:00.0"),
+        ModelConfig(name="m", path="/m.gguf", port=18080, gpu_pci_slot="00:00.0", recipe=recipe),
         GPUConfig(pci_slot="00:00.0", sycl_index=0, arch="battlemage", name=B60),
     )
     srv = LlamaServer(plan, name="m")
@@ -173,3 +174,87 @@ async def test_wait_ready_logs_the_device_at_info(tmp_path, monkeypatch, caplog)
     finally:
         srv.process = None
         srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_startup_device_warning_stored_suppressed_and_cleared(tmp_path, monkeypatch):
+    import httpx
+
+    srv = _server(tmp_path, monkeypatch)
+    try:
+        srv._log_file.write(b"load_tensors: offloaded 0/33 layers to GPU\n")
+        srv._log_file.flush()
+        monkeypatch.setattr(httpx.AsyncClient, "get", _healthy)
+        assert await srv.wait_ready(timeout=2.0) is True
+        assert srv.startup_device_warning is not None
+        assert "0/33 layers" in srv.startup_device_warning
+
+        # A subsequent good load clears the stored warning.
+        srv.process = None
+        srv.stop()
+        srv.start(log_dir=tmp_path / "logs")
+        assert srv.startup_device_warning is None
+        srv._log_file.write(_log("vulkan-b60-offloaded.txt").encode())
+        srv._log_file.flush()
+        assert await srv.wait_ready(timeout=2.0) is True
+        assert srv.startup_device_warning is None
+    finally:
+        srv.process = None
+        srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_startup_device_warning_suppressed_for_explicit_cpu_model(tmp_path, monkeypatch, caplog):
+    import httpx
+
+    srv = _server(tmp_path, monkeypatch, n_gpu_layers=0)
+    try:
+        srv._log_file.write(b"load_tensors: offloaded 0/33 layers to GPU\n")
+        srv._log_file.flush()
+        monkeypatch.setattr(httpx.AsyncClient, "get", _healthy)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="arc_llama.launcher"):
+            assert await srv.wait_ready(timeout=2.0) is True
+        assert srv.startup_device_warning is None
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING and "0/33" in r.getMessage()]
+    finally:
+        srv.process = None
+        srv.stop()
+
+
+def test_admin_status_exposes_startup_device_warning(tmp_path):
+    from fastapi.testclient import TestClient
+
+    import arc_llama.server as server_mod
+    from arc_llama.config import Config, GPUConfig, ModelConfig
+
+    cfg = Config(
+        gpus=[GPUConfig(pci_slot="00:00.0", sycl_index=0, arch="battlemage", name=B60)],
+        models=[ModelConfig(name="m", path=str(tmp_path / "m.gguf"), port=18080, gpu_pci_slot="00:00.0")],
+    )
+    app = server_mod.create_app(cfg, plugins=[])
+    with TestClient(app) as client:
+        async def _noop_astop(self, *args, **kwargs):
+            pass
+
+        fake_srv = type(
+            "S",
+            (),
+            {
+                "is_running": True,
+                "ready": True,
+                "process": None,
+                "startup_device_warning": "0/33 layers were offloaded to the GPU, so the model runs on the CPU",
+                "astop": _noop_astop,
+            },
+        )()
+        app.state.router._servers["m"] = fake_srv
+        resp = client.get("/admin/status")
+        assert resp.status_code == 200
+        model_info = next(m for m in resp.json()["models"] if m["name"] == "m")
+        assert "0/33 layers" in model_info["startup_device_warning"]
+
+        fake_srv.startup_device_warning = None
+        resp2 = client.get("/admin/status")
+        model_info2 = next(m for m in resp2.json()["models"] if m["name"] == "m")
+        assert model_info2["startup_device_warning"] is None

@@ -585,3 +585,27 @@ export async function testSystemReadinessSkipsDisabledGpu({ page, origin }) {
     }
   }
 }
+
+export async function testStartupDeviceWarningOnModelsPage({ page, origin }) {
+  let warning = "0/33 layers were offloaded to the GPU, so the model runs on the CPU";
+  await page.route("**/admin/status", route => route.fulfill({
+    json: {
+      server: { host: "127.0.0.1", port: 11437 },
+      gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, arch: "battlemage", vram_mb: 24576, name: "Intel Arc Pro B60", backend: "vulkan", enabled: true }],
+      models: [{ name: "qwen", display_name: "Qwen 3", loaded: true, state: "ready", gpu_pci_slot: "0000:03:00.0", ctx: 8192, startup_device_warning: warning }],
+    },
+  }));
+  await page.goto(origin);
+  await page.waitForSelector('.model-card[data-model-name="qwen"]');
+  const cardText = await page.locator('.model-card[data-model-name="qwen"]').innerText();
+  if (!cardText.includes("0/33 layers") || (!cardText.includes("System") && !cardText.includes("arc-llama doctor"))) {
+    throw new Error("model card missing CPU fallback warning or next step: " + cardText);
+  }
+  const detailText = await page.locator("#readiness-card").innerText();
+  if (!detailText.includes("0/33 layers")) {
+    throw new Error("selected model details missing CPU fallback warning: " + detailText);
+  }
+  warning = null;
+  await page.evaluate(() => fetchStatus(true));
+  await page.waitForFunction(() => !document.querySelector('.model-card[data-model-name="qwen"]')?.textContent.includes("0/33 layers"));
+}
