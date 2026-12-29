@@ -13,7 +13,10 @@ Documents is a second kind of Work next to Code. It is for Word, Excel, PowerPoi
 
 - **A vision model.** The Documents type is offered only for models with a vision projector (`mmproj`), and the server rejects any other model with a clear message. Pairing a projector is described in the model recipe docs.
 - **The built-in agent.** OpenCode and Hermes are not used for Documents.
-- `pip install 'arc-llama[documents]'` for python-docx, openpyxl and python-pptx.
+- Install the `documents` extra for python-docx, openpyxl and python-pptx:
+  `pipx install --force "arc-llama[documents]"`, `uv tool install --force "arc-llama[documents]"`,
+  or (inside a venv) `pip install "arc-llama[documents]"` (with `pipx` or `uv`, include any other
+  extras you already use, e.g. `arc-llama[tui,documents]`).
 - To look at pages: `pdftoppm` (poppler-utils) for PDFs, WordCraft (`wordcraft-cli`) for Word files, and LibreOffice (`soffice`) for Excel and PowerPoint. Without them the model can still read and create files, and `view_page` says what is missing.
 
 ## API

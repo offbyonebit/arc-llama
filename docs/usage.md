@@ -5,9 +5,21 @@
 The guided launcher has been available since 1.1. Open the guided browser setup:
 
 ```bash
-pip install arc-llama
+# Linux — pipx (Ubuntu/Mint/Debian: sudo apt install pipx; Fedora: sudo dnf install pipx; Arch: sudo pacman -S python-pipx)
+pipx install arc-llama
+
+# Or uv (curl -LsSf https://astral.sh/uv/install.sh | sh && source "$HOME/.local/bin/env")
+uv tool install arc-llama
+
+# Or pip inside a virtual environment (Windows or Linux)
+python3 -m venv .venv && .venv/bin/pip install arc-llama
+
 arc-llama start
 ```
+
+If your shell says `arc-llama: command not found`, run `pipx ensurepath` (or
+`uv tool update-shell`) and open a new terminal. `python -m arc_llama` only
+works inside the virtual environment from the third option.
 
 Keep the terminal open while you use it. The browser shows your detected GPU,
 searches the current public Hugging Face catalog for a chat model with known
@@ -43,7 +55,7 @@ If you already know which model you want, `run` still accepts a registered
 model name, local GGUF, or explicit Hugging Face GGUF/quant specification:
 
 ```bash
-pip install arc-llama
+pipx install arc-llama   # or: uv tool install arc-llama (or pip inside a venv)
 arc-llama run /path/to/Qwen3-8B-Q4_K_M.gguf
 
 # Also valid after registration, or for a Hugging Face download:
@@ -86,8 +98,10 @@ referenced model; a hardlinked model keeps its own directory entry until deleted
 The individual steps remain available when you want explicit control:
 
 ```bash
-# 1. Install
-pip install arc-llama
+# 1. Install (Linux: pipx or uv; or pip inside a virtual environment)
+pipx install arc-llama
+# Or: uv tool install arc-llama
+# Or: python3 -m venv .venv && .venv/bin/pip install arc-llama
 
 # Or install in editable mode for development:
 # git clone https://github.com/offbyonebit/arc-llama
@@ -198,8 +212,9 @@ It still has to pass the flag check and the canary before it switches, and
 a pass doesn't prove MoE models load. `install-runtime` has no override.
 
 The list ships inside Arc Llama and is never fetched online. Once llama.cpp
-fixes the crash, a later Arc Llama release lifts the block: run
-`pip install -U arc-llama`, then `arc-llama runtime update`.
+fixes the crash, a later Arc Llama release lifts the block: upgrade with
+`pipx upgrade arc-llama`, `uv tool upgrade arc-llama`, or (inside a venv)
+`pip install -U arc-llama`, then run `arc-llama runtime update`.
 
 ## Thinking models
 
