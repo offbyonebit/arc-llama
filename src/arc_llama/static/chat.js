@@ -1075,7 +1075,12 @@ let budgetSequence = 0;
 let countedBudget = null;
 
 function budgetPayload(entries) {
-  return { model: selectedModel, messages: toApiMessages(entries), max_tokens: presetFor(selectedModel).max_tokens, ...thinkingOptions() };
+  const messages = toApiMessages(entries).map(m =>
+    Array.isArray(m.content)
+      ? { ...m, content: m.content.map(part => part.type === "image_url" ? { type: "image_url", image_url: { url: "" } } : part) }
+      : m
+  );
+  return { model: selectedModel, messages, max_tokens: presetFor(selectedModel).max_tokens, ...thinkingOptions() };
 }
 
 function thinkingOptions() {

@@ -39,6 +39,8 @@ import {
   testPresetShapesRequest,
   testTextAttachmentExtensionFallback,
   testImagesNeedVisionModel,
+  testLargePhotoResizedAndBudgetDropsImageData,
+  testWebpConvertedToJpegOrPng,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -216,6 +218,8 @@ const TESTS = [
   ["chat-history-components", testChatHistoryComponents],
   ["chat-rename", testChatRename],
   ["paste-image", testPasteImage],
+  ["image-resize-and-budget", testLargePhotoResizedAndBudgetDropsImageData],
+  ["webp-converted-to-jpeg-or-png", testWebpConvertedToJpegOrPng],
   ["chat-send", testChatSend],
   ["phone-chat-without-admin", testPhoneChatWithoutAdmin],
   ["think-toggle", testThinkToggle],
