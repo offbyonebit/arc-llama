@@ -7,13 +7,14 @@ name = "arc-llama"
 version = "1.3.2"
 description = "Run local LLMs on Intel Arc GPUs with one command. Detects your card, installs a verified llama.cpp runtime (Vulkan or SYCL), and serves OpenAI and Ollama compatible APIs."
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
+license-files = ["LICENSE", "NOTICE", "LICENSES/MIT.txt"]
 authors = [{ name = "offbyonebit" }]
 requires-python = ">=3.10"
 keywords = ["llama.cpp", "intel", "arc", "sycl", "llm", "inference", "battlemage", "alchemist"]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3 :: Only",

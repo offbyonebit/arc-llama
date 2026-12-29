@@ -167,4 +167,6 @@ If you'd like to support development, you can [sponsor me on GitHub](https://git
 
 ## License
 
-MIT , see [LICENSE](https://github.com/offbyonebit/arc-llama/blob/main/LICENSE).
+Apache-2.0, see [LICENSE](https://github.com/offbyonebit/arc-llama/blob/main/LICENSE) and [NOTICE](https://github.com/offbyonebit/arc-llama/blob/main/NOTICE).
+Code from before the switch (releases 1.3.2 and older) came in under the MIT License; see [LICENSES/MIT.txt](https://github.com/offbyonebit/arc-llama/blob/main/LICENSES/MIT.txt).
+Forks and products built on Arc Llama should credit it and not use its name as their own.
