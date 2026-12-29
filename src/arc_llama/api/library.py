@@ -160,7 +160,9 @@ def register_library_routes(
         size_mb = body.get("size_mb")
         if not isinstance(repo, str) or not isinstance(file, str):
             raise HTTPException(status_code=400, detail="repo and file must be strings")
-        total = int(size_mb) * 1_048_576 if type(size_mb) is int and size_mb > 0 else None
+        if type(size_mb) is int and size_mb >= 10_000_000:
+            raise HTTPException(status_code=400, detail="size_mb must be smaller than 10000000")
+        total = size_mb * 1_048_576 if type(size_mb) is int and size_mb > 0 else None
         dest_dir = body.get("dest_dir")
         if dest_dir is not None and not isinstance(dest_dir, str):
             raise HTTPException(status_code=400, detail="dest_dir must be a string")
