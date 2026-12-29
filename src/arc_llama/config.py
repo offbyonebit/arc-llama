@@ -139,8 +139,9 @@ class ServerConfig:
     actionable StartupFailureError and leaves the incumbent serving."""
 
     model_load_seconds: float = 300.0
-    """How long a model load may take before it is stopped (also the runtime update
-    canary's budget). Raise it for very large models or slow drives such as USB."""
+    """How long a normal model load may take before it is stopped. Raise it for very
+    large models or slow drives such as USB. The runtime update canary adds extra read
+    time on top based on model size (all split GGUF shards at 50 MiB/s)."""
     inference_first_response_seconds: float = 600.0
     """Header/first-byte deadline after loading completes. Zero means unlimited."""
     inference_stream_idle_seconds: float = 120.0

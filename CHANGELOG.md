@@ -101,6 +101,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - The built-in agent now runs synchronous tools and shell commands off the event loop, decodes
   command output as UTF-8 with replacement, kills the entire command process group on timeout,
   Stop, or Ctrl+C, and lets in-flight file edits finish on Stop so Undo captures them.
+- The runtime update canary now adds extra load time based on total model size (all split GGUF
+  shards at 50 MiB/s) on top of `server.model_load_seconds` when no explicit timeout is given.
 
 ## [1.3.2] - 2026-12-28
 

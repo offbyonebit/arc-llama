@@ -519,6 +519,27 @@ def pick_canary_model(cfg: Config, name: str | None = None) -> ModelConfig | Non
     return min(present, key=lambda item: (item[0], item[1]))[2]
 
 
+# Conservative read speed for canary load budget; slowest measured drive was ~95 MB/s.
+CANARY_MIN_READ_MB_S = 50
+
+
+def _canary_load_timeout(cfg: Config, model: ModelConfig) -> float:
+    """Compute the default canary wait_ready budget: base + model size / CANARY_MIN_READ_MB_S.
+
+    Counts every shard of a split GGUF model via gguf_shards(). Falls back to
+    cfg.server.model_load_seconds if any shard's size cannot be read.
+    """
+    from arc_llama.gguf_meta import gguf_shards
+
+    base = float(cfg.server.model_load_seconds)
+    try:
+        shards = gguf_shards(Path(model.path).expanduser())
+        total_bytes = sum(shard.stat().st_size for shard in shards)
+    except OSError:
+        return base
+    return base + total_bytes / (CANARY_MIN_READ_MB_S * 1024 * 1024)
+
+
 async def run_canary(
     cfg: Config, binary: Path, model: ModelConfig, *, timeout: float | None = None
 ) -> CanaryResult:
@@ -528,7 +549,8 @@ async def run_canary(
     running service. It honours the single-resident lock, so it refuses to
     start (rather than competing for VRAM) while ``arc-llama serve`` has a
     model loaded. A new runtime compiles its GPU kernels on this first load,
-    so it gets the same budget as any load (server.model_load_seconds).
+    so without an explicit ``timeout`` it gets ``server.model_load_seconds``
+    plus extra time for reading all model shards at ``CANARY_MIN_READ_MB_S``.
     """
     from arc_llama.launcher import LlamaServer, build_plan
 
@@ -551,7 +573,8 @@ async def run_canary(
             await asyncio.to_thread(server.start, log_dir)
         except OSError as exc:
             return CanaryResult(False, f"could not start: {exc}", model.name)
-        if not await server.wait_ready(timeout=timeout or cfg.server.model_load_seconds):
+        load_timeout = timeout if timeout is not None else _canary_load_timeout(cfg, model)
+        if not await server.wait_ready(timeout=load_timeout):
             tail = server.tail_log(15).strip().splitlines()
             last = tail[-1] if tail else "no log output"
             return CanaryResult(False, f"did not become healthy: {last}", model.name)
