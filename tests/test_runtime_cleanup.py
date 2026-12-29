@@ -332,7 +332,7 @@ def test_runtime_history_reports_sizes_even_without_extras(tmp_path: Path) -> No
     assert hist["current"]["size_bytes"] >= 1024
 
 
-@pytest.mark.parametrize(("error", "refused"), [("ConnectError", False), ("ReadTimeout", True)])
+@pytest.mark.parametrize(("error", "refused"), [("ConnectError", False), ("ConnectTimeout", False), ("ReadTimeout", True)])
 def test_a_busy_server_is_not_taken_for_a_stopped_one(tmp_path, monkeypatch, error, refused):
     import httpx
 
@@ -351,3 +351,16 @@ def test_a_busy_server_is_not_taken_for_a_stopped_one(tmp_path, monkeypatch, err
             running_server_runtime(cfg)
     else:
         assert running_server_runtime(cfg) is None
+
+
+def test_a_server_too_busy_to_accept_still_counts_as_running(tmp_path):
+    import socket
+
+    from arc_llama.runtime_update import RuntimeRemoveError, running_server_runtime
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:  # listens, never accepts or answers
+        cfg, _ = _base_config(
+            tmp_path, _make_runtime(tmp_path / "state" / "runtime", "b1", "b1"), port=listener.getsockname()[1]
+        )
+        with pytest.raises(RuntimeRemoveError, match="ReadTimeout"):
+            running_server_runtime(cfg, timeout=0.5)

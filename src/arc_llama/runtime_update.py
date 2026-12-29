@@ -159,8 +159,10 @@ def running_server_runtime(cfg: Config, *, timeout: float = 2.0) -> str | None:
     try:
         with sync_http_client(base_url=url, timeout=timeout) as client:
             resp = client.get("/admin/runtime/history", headers=headers)
-    except httpx.ConnectError:
-        return None  # nothing is listening
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        # Nothing is listening. Windows takes about 2 seconds to refuse, so it can look like a
+        # timeout. A busy server still connects, because the system accepts for it.
+        return None
     except httpx.HTTPError as exc:
         # A busy server still uses its runtime, so silence is not a yes.
         raise RuntimeRemoveError(
