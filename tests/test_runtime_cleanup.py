@@ -330,3 +330,24 @@ def test_runtime_history_reports_sizes_even_without_extras(tmp_path: Path) -> No
     cfg, _ = _base_config(tmp_path, current)
     hist = runtime_history(cfg)
     assert hist["current"]["size_bytes"] >= 1024
+
+
+@pytest.mark.parametrize(("error", "refused"), [("ConnectError", False), ("ReadTimeout", True)])
+def test_a_busy_server_is_not_taken_for_a_stopped_one(tmp_path, monkeypatch, error, refused):
+    import httpx
+
+    from arc_llama import http_client
+    from arc_llama.runtime_update import RuntimeRemoveError, running_server_runtime
+
+    def answer(request):
+        raise getattr(httpx, error)("no answer", request=request)
+
+    monkeypatch.setattr(
+        http_client, "sync_http_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(answer), **kw)
+    )
+    cfg, _ = _base_config(tmp_path, _make_runtime(tmp_path / "state" / "runtime", "b1", "b1"))
+    if refused:
+        with pytest.raises(RuntimeRemoveError, match="did not answer in time"):
+            running_server_runtime(cfg)
+    else:
+        assert running_server_runtime(cfg) is None

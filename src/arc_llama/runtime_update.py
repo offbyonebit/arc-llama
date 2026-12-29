@@ -159,8 +159,14 @@ def running_server_runtime(cfg: Config, *, timeout: float = 2.0) -> str | None:
     try:
         with sync_http_client(base_url=url, timeout=timeout) as client:
             resp = client.get("/admin/runtime/history", headers=headers)
-    except httpx.HTTPError:
-        return None
+    except httpx.ConnectError:
+        return None  # nothing is listening
+    except httpx.HTTPError as exc:
+        # A busy server still uses its runtime, so silence is not a yes.
+        raise RuntimeRemoveError(
+            f"A server is on this port but did not answer in time ({type(exc).__name__}). "
+            "Try again, or stop it before removing runtimes."
+        ) from exc
     if resp.status_code in (401, 403):
         raise RuntimeRemoveError(
             "A server is running on this port, but its admin token did not match; "
