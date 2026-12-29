@@ -169,6 +169,9 @@ def test_sessions_list_skips_and_logs_bad_files(
     (tmp_path / "inf_updated.json").write_text(
         '{"id": "inf_updated_1", "updated": Infinity}', encoding="utf-8"
     )
+    (tmp_path / "huge_updated.json").write_text(
+        '{"id": "huge_updated_1", "updated": ' + "1" + "0" * 400 + "}", encoding="utf-8"
+    )
     (tmp_path / "bad_runs_1.json").write_text(
         json.dumps({"id": "bad_runs_1", "updated": 1, "runs": 42}), encoding="utf-8"
     )
@@ -181,6 +184,7 @@ def test_sessions_list_skips_and_logs_bad_files(
     assert items[1]["tasks"] == 0
     assert any("stray_list.json" in rec.message for rec in caplog.records)
     assert any("bad_updated.json" in rec.message for rec in caplog.records)
+    assert any("huge_updated.json" in rec.message for rec in caplog.records)
 
 
 def test_sessions_prune_ignores_non_session_filenames(

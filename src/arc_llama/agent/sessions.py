@@ -122,7 +122,7 @@ class SessionStore:
                     raise ValueError("session updated timestamp must be a finite number")
                 summary["harness_sessions"] = self._links(sid)
                 out.append(summary)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                 log.warning("Skipping unreadable session file %s: %s", path.name, exc)
                 continue
         return sorted(out, key=lambda item: item["updated"], reverse=True)
