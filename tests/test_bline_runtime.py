@@ -94,7 +94,7 @@ def test_the_container_is_pinned_closed_in_and_text_only(cfg: Config) -> None:
     plan = build_plan(cfg, model, cfg.gpus[0])
     line = " ".join(plan.argv)
     assert plan.argv[plan.argv.index("scripts/start-server.sh") - 1] == NEWEST.image
-    for part in ("--pull=never", "--init", "--rm", "--cap-drop ALL", "no-new-privileges:true",
+    for part in ("--pull=never", "--init", "--rm", "--cap-drop ALL", "no-new-privileges:true", "--ulimit core=0",
                  "-p 127.0.0.1:18990:18990", "--api-key-file /run/xen/api-key", ":/run/xen/api-key:ro"):
         assert part in line
     env = _env(plan.argv)

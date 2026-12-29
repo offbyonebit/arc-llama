@@ -951,6 +951,7 @@ def build_bline_launch_plan(
     argv = [
         docker, "run", "--rm", "--init", "--pull=never", "--name", container,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--ulimit", "memlock=-1",
+        "--ulimit", "core=0",  # a crash dump would hold chats and the key
         "--device", "/dev/dri", "--user", f"{os.getuid()}:{os.getgid()}",
         "-p", f"{host}:{model.port}:{model.port}",
         "-v", f"{Path(model.path).expanduser()}:{model_dir}:ro",
