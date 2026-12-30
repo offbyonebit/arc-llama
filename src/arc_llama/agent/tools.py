@@ -443,6 +443,73 @@ def read_file(path: str, root: Path) -> ToolResult:
     return ToolResult(text)
 
 
+def patch_file_bytes(
+    target: Path,
+    old_string: str,
+    new_string: str,
+    *,
+    replace_all: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[bytes, int]:
+    """Apply a surgical search/replace edit preserving original encoding and line endings.
+
+    Returns ``(updated_bytes, replacement_count)``. Raises ``ValueError`` with a
+    plain-text explanation if the edit cannot be matched or encoded losslessly.
+    """
+    if not old_string:
+        raise ValueError("old_string must not be empty")
+    raw = target.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+        encoding = "utf-8"
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+        encoding = "latin-1"
+
+    if encoding != "utf-8" and "\ufffd" in old_string:
+        raise ValueError(
+            "old_string contains replacement characters that cannot match a non-UTF-8 file"
+        )
+
+    eol = "\r\n" if "\r\n" in text else "\n"
+    old_match = old_string
+    new_match = new_string
+    if eol == "\r\n":
+        if old_match not in text and "\n" in old_match:
+            candidate = old_match.replace("\r\n", "\n").replace("\n", "\r\n")
+            if candidate in text:
+                old_match = candidate
+        if "\n" in new_match and "\r\n" not in new_match:
+            new_match = new_match.replace("\n", "\r\n")
+
+    if old_match not in text:
+        raise ValueError(f"old_string not found in {target.name}")
+
+    count = text.count(old_match)
+    if not replace_all and count > 1:
+        raise ValueError(
+            f"old_string occurs {count} times in {target.name}; "
+            "set replace_all=true to replace all occurrences"
+        )
+
+    updated = (
+        text.replace(old_match, new_match)
+        if replace_all
+        else text.replace(old_match, new_match, 1)
+    )
+    try:
+        out_bytes = updated.encode(encoding)
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"new_string contains characters that cannot be encoded in {encoding}"
+        ) from exc
+
+    if max_bytes is not None and len(out_bytes) > max_bytes:
+        raise ValueError(f"Patched file exceeds the size limit ({max_bytes} bytes)")
+
+    return out_bytes, count if replace_all else 1
+
+
 def apply_patch(
     path: str,
     old_string: str,
@@ -460,36 +527,19 @@ def apply_patch(
     if target.is_dir():
         return ToolResult(f"Error: {path} is a directory", error=True)
     try:
-        text = target.read_text(encoding="utf-8", errors="replace")
+        out_bytes, replaced = patch_file_bytes(
+            target, old_string, new_string, replace_all=replace_all
+        )
+    except ValueError as e:
+        return ToolResult(f"Error: {e}", error=True)
     except OSError as e:
         return ToolResult(f"Error reading {path}: {e}", error=True)
 
-    if old_string not in text:
-        return ToolResult(
-            f"Error: old_string not found in {path}",
-            error=True,
-        )
-
-    count = text.count(old_string)
-    if not replace_all and count > 1:
-        return ToolResult(
-            f"Error: old_string occurs {count} times in {path}; "
-            "set replace_all=true to replace all occurrences",
-            error=True,
-        )
-
-    new_text = (
-        text.replace(old_string, new_string)
-        if replace_all
-        else text.replace(old_string, new_string, 1)
-    )
-
     try:
-        target.write_text(new_text, encoding="utf-8")
+        target.write_bytes(out_bytes)
     except OSError as e:
         return ToolResult(f"Error writing {path}: {e}", error=True)
 
-    replaced = count if replace_all else 1
     return ToolResult(f"Patched {path} ({replaced} replacement(s))")
 
 
