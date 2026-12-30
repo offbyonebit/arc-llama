@@ -152,11 +152,13 @@ def register_diagnostic_commands(
         report = DoctorReport()
 
         cfg: Config | None = None
+        cfg_error: str | None = None
         if config_path.exists():
             try:
                 cfg = load_config(config_path)
-            except Exception:
-                console.print("[yellow]  warning: could not read config[/yellow]")
+            except Exception as exc:
+                cfg_error = str(exc) or exc.__class__.__name__
+                console.print(f"  warning: could not read config: {cfg_error}", markup=False, style="red")
 
         # Kernel + driver (Linux-only diagnostics)
         if is_windows():
@@ -546,6 +548,15 @@ def register_diagnostic_commands(
                         f"      - {gpu_cfg.pci_slot}  {gpu_cfg.name or gpu_cfg.arch}  "
                         f"backend={gpu_cfg.backend}  [{status}]"
                     )
+        elif cfg_error is not None:
+            console.print(f"    invalid/unreadable at {config_path}: {cfg_error}", markup=False, style="red")
+            report.add(
+                "config",
+                False,
+                f"invalid/unreadable at {config_path}: {cfg_error}",
+                severity="fail",
+                hint=f"Fix or restore {config_path}.",
+            )
         else:
             console.print(
                 f"    [yellow]missing[/yellow] at {config_path} — run [bold]arc-llama init[/bold]."
