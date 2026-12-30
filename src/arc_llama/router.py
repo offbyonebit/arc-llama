@@ -1195,6 +1195,7 @@ class Router:
         single = self.cfg.server.single_resident
         policy = self.cfg.server.switch_interrupt_policy
         drain = self.cfg.server.switch_drain_seconds if drain_seconds is None else drain_seconds
+        target_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, target) or [target_gpu]}
         for name, srv in self._servers.items():
             if name == target.name:
                 continue
@@ -1211,7 +1212,10 @@ class Router:
                 finally:
                     self._stopping.discard(name)
                 continue
-            if single or other_model.gpu_pci_slot == target_gpu.pci_slot:
+            other_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, other_model)} or {
+                other_model.gpu_pci_slot
+            }
+            if single or (other_slots & target_slots):
                 still = await self._stop_draining(name, srv, target, drain, policy)
                 if still is None:
                     continue

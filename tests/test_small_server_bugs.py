@@ -109,3 +109,47 @@ def test_parse_pdf_runs_reader_and_page_loop_off_event_loop(
     assert len(seen_threads) == 3
     assert all(tid != main_thread for tid in seen_threads)
     assert len(set(seen_threads)) == 1
+
+
+@pytest.mark.parametrize("target_name,expected_stopped", [("b", ["a"]), ("a", ["b"])])
+def test_evict_for_checks_split_gpu_slot_overlap(
+    target_name: str, expected_stopped: list[str]
+) -> None:
+    from arc_llama.config import Config, GPUConfig, ModelConfig, ServerConfig
+    from arc_llama.router import Router
+
+    gpu0 = GPUConfig("0000:03:00.0", 0, "battlemage", 24576, "B60-0")
+    gpu1 = GPUConfig("0000:04:00.0", 1, "battlemage", 24576, "B60-1")
+    split_model = ModelConfig(
+        "a",
+        "/a.gguf",
+        18080,
+        gpu0.pci_slot,
+        recipe={"tensor_split": [1.0, 1.0], "split_gpus": [gpu0.pci_slot, gpu1.pci_slot]},
+    )
+    single_model = ModelConfig("b", "/b.gguf", 18081, gpu1.pci_slot)
+    cfg = Config(
+        server=ServerConfig(single_resident=False),
+        gpus=[gpu0, gpu1],
+        models=[split_model, single_model],
+    )
+    rt = Router(cfg)
+    stopped: list[str] = []
+
+    class FakeSrv:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.is_running = True
+            self.ready = True
+            self.process = None
+
+        async def astop(self) -> None:
+            stopped.append(self.name)
+            self.is_running = False
+            self.ready = False
+
+    rt._servers = {"a": FakeSrv("a"), "b": FakeSrv("b")}  # type: ignore[assignment]
+    target = split_model if target_name == "a" else single_model
+    target_gpu = gpu0 if target_name == "a" else gpu1
+    asyncio.run(rt._evict_for(target, target_gpu))
+    assert stopped == expected_stopped
