@@ -630,52 +630,79 @@ async def benchmark_sweep(
         async_http_client(base_url=server_url, timeout=330.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
-        for ctx in ctx_values:
-            for kv in kv_types:
-                # Apply config
-                edit_body = {
-                    "ctx": ctx,
-                    "cache_type_k": kv,
-                    "cache_type_v": kv,
-                }
-                r = await client.post(f"/admin/models/{model_name}/edit", json=edit_body)
-                if r.status_code != 200:
-                    results.append(
-                        BenchmarkResult(
-                            model=model_name,
-                            ctx=ctx,
-                            cache_type_k=kv,
-                            cache_type_v=kv,
-                            prompt_tokens=prompt_tokens,
-                            gen_tokens=gen_tokens,
-                            error=f"Edit failed: {r.status_code} {r.text}",
+        edited = False
+        try:
+            for ctx in ctx_values:
+                for kv in kv_types:
+                    # Apply config as a non-persisted trial edit so an interrupted
+                    # sweep never overwrites the saved recipe on disk.
+                    edit_body = {
+                        "ctx": ctx,
+                        "cache_type_k": kv,
+                        "cache_type_v": kv,
+                        "persist": False,
+                    }
+                    r = await client.post(f"/admin/models/{model_name}/edit", json=edit_body)
+                    if r.status_code != 200:
+                        results.append(
+                            BenchmarkResult(
+                                model=model_name,
+                                ctx=ctx,
+                                cache_type_k=kv,
+                                cache_type_v=kv,
+                                prompt_tokens=prompt_tokens,
+                                gen_tokens=gen_tokens,
+                                error=f"Edit failed: {r.status_code} {r.text}",
+                            )
                         )
+                        continue
+                    edited = True
+
+                    # Benchmark
+                    res = await benchmark_model(
+                        server_url,
+                        model_name,
+                        prompt_tokens=prompt_tokens,
+                        gen_tokens=gen_tokens,
+                        load=True,
+                        cfg=cfg,
                     )
-                    continue
-
-                # Benchmark
-                res = await benchmark_model(
-                    server_url,
-                    model_name,
-                    prompt_tokens=prompt_tokens,
-                    gen_tokens=gen_tokens,
-                    load=True,
-                    cfg=cfg,
-                )
-                # Override result fields to reflect the sweep config, not the original recipe.
-                res.ctx = ctx
-                res.cache_type_k = kv
-                res.cache_type_v = kv
-                results.append(res)
-
-        # Restore original recipe
-        restore_body = {
-            k: v
-            for k, v in original_recipe.items()
-            if k in ("ctx", "cache_type_k", "cache_type_v", "parallel", "n_gpu_layers")
-        }
-        if restore_body:
-            await client.post(f"/admin/models/{model_name}/edit", json=restore_body)
+                    # Override result fields to reflect the sweep config, not the original recipe.
+                    res.ctx = ctx
+                    res.cache_type_k = kv
+                    res.cache_type_v = kv
+                    results.append(res)
+        finally:
+            if edited:
+                restore_keys = ("ctx", "cache_type_k", "cache_type_v", "parallel")
+                restore_body: dict[str, Any] = {
+                    k: v for k, v in original_recipe.items() if k in restore_keys
+                }
+                if restore_body:
+                    # Only persist when the original recipe already had every
+                    # swept key; otherwise keep disk untouched so omitted keys
+                    # are not written back with trial values.
+                    if not all(k in original_recipe for k in ("ctx", "cache_type_k", "cache_type_v")):
+                        restore_body["persist"] = False
+                    try:
+                        resp = await client.post(
+                            f"/admin/models/{model_name}/edit",
+                            json=restore_body,
+                            timeout=30.0,
+                        )
+                        if resp.status_code != 200:
+                            log.warning(
+                                "benchmark_sweep %s: failed to restore original recipe (%s %s)",
+                                model_name,
+                                resp.status_code,
+                                resp.text,
+                            )
+                    except Exception:  # noqa: BLE001 - best-effort restore must not mask original error
+                        log.warning(
+                            "benchmark_sweep %s: failed to restore original recipe",
+                            model_name,
+                            exc_info=True,
+                        )
 
     return results
 
