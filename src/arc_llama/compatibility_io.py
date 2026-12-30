@@ -82,6 +82,11 @@ async def _diagnostics(stream: asyncio.StreamReader | None) -> bytes:
 
 
 async def probe_output(binary: str, architecture: str, *, env: dict[str, str] | None = None) -> tuple[int, str]:
+    import os
+
+    from arc_llama.config import apply_llama_config_env
+
+    probe_env = apply_llama_config_env(dict(env) if env is not None else os.environ.copy())
     with tempfile.TemporaryDirectory(prefix="arc-architecture-") as folder:
         fixture = Path(folder) / "architecture.gguf"
         fixture.write_bytes(_fixture(architecture))
@@ -98,7 +103,7 @@ async def probe_output(binary: str, architecture: str, *, env: dict[str, str] | 
             "0",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
+            env=probe_env,
         )
         stdout = asyncio.create_task(_diagnostics(process.stdout))
         stderr = asyncio.create_task(_diagnostics(process.stderr))

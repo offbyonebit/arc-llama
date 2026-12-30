@@ -588,10 +588,10 @@ def test_runtime_tls_respects_platform_and_explicit_ca(monkeypatch, windows, ove
 
 
 def test_default_install_uses_the_pinned_build(monkeypatch, tmp_path):
-    """New installs get the pinned llama.cpp build, not whatever is newest."""
+    """New installs get the pinned llama.cpp build for the host OS and backend."""
     import arc_llama.runtime as rt
     from arc_llama.config import Config, PathsConfig
-    from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+    from arc_llama.runtime_pin import pinned_build
 
     fake_archive = _build_fake_archive(tmp_path)
     requested = []
@@ -607,12 +607,12 @@ def test_default_install_uses_the_pinned_build(monkeypatch, tmp_path):
 
     cfg = Config(paths=PathsConfig(state_dir=str(tmp_path), llama_server=""))
     install_runtime(backend="vulkan", cfg=cfg, set_default=False, config_path=tmp_path / "c.toml")
-    assert requested == [LLAMA_CPP_BUILD]
+    assert requested == [pinned_build("linux", "vulkan")]
 
 
 def test_pinned_build_without_the_asset_fails_clearly_without_fallback(monkeypatch, tmp_path):
     import arc_llama.runtime as rt
-    from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+    from arc_llama.runtime_pin import pinned_build
 
     monkeypatch.setattr(rt, "resolve_release", lambda client, version: {"tag_name": version, "assets": []})
     monkeypatch.setattr(rt, "host_platform", lambda: ("windows", "x64"))
@@ -624,7 +624,7 @@ def test_pinned_build_without_the_asset_fails_clearly_without_fallback(monkeypat
     with pytest.raises(RuntimeInstallError) as exc:
         install_runtime(backend="sycl", dest=tmp_path / "rt", set_default=False)
     message = str(exc.value)
-    assert f"pinned llama.cpp build {LLAMA_CPP_BUILD}" in message
+    assert f"pinned llama.cpp build {pinned_build('windows', 'sycl')}" in message
     assert "bin-win-sycl-x64.zip" in message
     assert "--runtime-version" in message
 
@@ -664,8 +664,7 @@ def test_missing_release_tag_is_a_clear_install_error():
 
 def test_install_commands_default_to_the_pinned_build():
     from arc_llama.cli import cli
-    from arc_llama.runtime_pin import LLAMA_CPP_BUILD
 
     for name in ("install-runtime", "run", "setup"):
         option = next(p for p in cli.commands[name].params if p.name == "runtime_version")
-        assert option.default == LLAMA_CPP_BUILD, name
+        assert option.default is None, name

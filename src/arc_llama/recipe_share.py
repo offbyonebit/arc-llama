@@ -166,13 +166,16 @@ def llama_server_build_identity(binary_path: str | Path, *, env: dict[str, str] 
     try:
         import subprocess
 
+        from arc_llama.config import apply_llama_config_env
+
+        probe_env = apply_llama_config_env({**os.environ, **env} if env is not None else os.environ.copy())
         proc = subprocess.run(
             [str(path), "--version"],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
-            env={**os.environ, **env} if env is not None else None,
+            env=probe_env,
         )
         text = (proc.stdout or "") + "\n" + (proc.stderr or "")
         for line in text.splitlines():

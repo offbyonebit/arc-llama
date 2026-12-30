@@ -103,6 +103,47 @@ def default_state_dir() -> Path:
     return _xdg_state_home() / "arc-llama"
 
 
+def apply_llama_config_env(
+    env: dict[str, str],
+    *,
+    state_dir: str | Path | None = None,
+    overrides: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> dict[str, str]:
+    """Point ``llama-server`` at a private config folder inside Arc Llama's state dir.
+
+    Prevents personal ``~/.config/llama.cpp/config.ini`` (or newer ``llama/config.ini``)
+    files from altering model launches or getting migrated by ``--help`` probes.
+    On Linux, preserves the user's previous config directory at the front of
+    ``XDG_CONFIG_DIRS`` so Vulkan loader ICD/layer files remain discoverable.
+    On Windows, only ``APPDATA`` is redirected; ``LOCALAPPDATA`` stays untouched
+    because the Intel driver stores compiled kernels there.
+    """
+    target_os = (os_name or ("windows" if sys.platform == "win32" else "linux")).lower()
+    base = Path(state_dir).expanduser() if state_dir else default_state_dir()
+    cfg_dir = base / "llama-config"
+    try:
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    explicit = overrides or {}
+    if target_os == "windows":
+        if "APPDATA" not in {k.upper() for k in explicit}:
+            env["APPDATA"] = str(cfg_dir)
+    else:
+        if "XDG_CONFIG_HOME" not in explicit:
+            prev = env.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+            cfg_str = str(cfg_dir)
+            if prev != cfg_str:
+                env["XDG_CONFIG_HOME"] = cfg_str
+                if "XDG_CONFIG_DIRS" not in explicit:
+                    existing = env.get("XDG_CONFIG_DIRS") or "/etc/xdg"
+                    parts = [p for p in existing.split(":") if p]
+                    if not parts or parts[0] != prev:
+                        env["XDG_CONFIG_DIRS"] = ":".join([prev, *[p for p in parts if p != prev]])
+    return env
+
+
 def default_skills_dir() -> Path:
     return _xdg_config_home() / "arc-llama" / "skills"
 

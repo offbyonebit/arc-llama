@@ -33,7 +33,7 @@ from arc_llama.launcher import default_stop_grace
 from arc_llama.models import parse_hf_spec, scan_models
 from arc_llama.recipes import KV_PER_TOKEN_F16_BYTES, KVCacheType, estimate_kv_bytes, suggest_ctx
 from arc_llama.router import estimate_model_vram_quick_mb
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 
 def tell_running_server(cfg: Config) -> None:
@@ -631,8 +631,9 @@ def register_model_commands(
                 raise click.ClickException(
                     f"No {backend} runtime installed. Run: arc-llama install-runtime --backend {backend} --no-set-default"
                 )
+            target_pin = pinned_build(backend=backend)
             runtime_override = max(candidates, key=lambda item: (
-                item[0] == LLAMA_CPP_BUILD,
+                item[0] == target_pin,
                 int(item[0][1:]) if item[0].startswith("b") and item[0][1:].isdigit() else -1,
             ))[2]
 

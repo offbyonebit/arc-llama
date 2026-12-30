@@ -9,6 +9,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ### Changed
 - License switched from MIT to Apache-2.0 starting in 1.4. Releases 1.3.2 and older stay under MIT.
+- Pinned llama.cpp builds are now tracked per OS and backend (`runtime_pin.py`, all still `b12986` for now), so each path can advance independently after hardware verification. Update hints skip builds blocked by the known-bad list, and Linux now checks that list too (including `b12411`–`b12497`).
+- Personal `llama.cpp` `config.ini` files no longer change models started by Arc Llama: probes and launches now use a private config folder inside Arc Llama's state directory.
 - When a chat interrupts auto-tune, the model is loaded again with its old settings right away, so
   the next message doesn't wait for it. Auto-tune then leaves that model alone for 30 minutes, then
   2 hours, then 12 hours. "Tune now" doesn't wait.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -200,6 +201,9 @@ def probe_backend_devices(
     binary fails, times out, cannot run, or prints unrecognized output so
     callers never mistake an unknown state for a missing GPU.
     """
+    from arc_llama.config import apply_llama_config_env
+
+    probe_env = apply_llama_config_env(dict(env) if env is not None else os.environ.copy())
     try:
         proc = subprocess.run(  # noqa: S603
             [str(binary_path), "--list-devices"],
@@ -208,7 +212,7 @@ def probe_backend_devices(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=env,
+            env=probe_env,
         )
     except (OSError, subprocess.SubprocessError):
         return None

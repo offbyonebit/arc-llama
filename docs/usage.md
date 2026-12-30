@@ -160,7 +160,7 @@ curl http://127.0.0.1:11437/v1/chat/completions \
 
 ## Updating llama.cpp safely
 
-New portable installs default to llama.cpp **b12986**. If you stay on oneAPI 2026.1 for SYCL, use `--runtime-version b12243`.
+New portable installs default to llama.cpp **b12986** on every platform and backend (pinned per OS and backend in `runtime_pin.py`, so each path can move independently once verified). Personal `llama.cpp` `config.ini` files do not affect models started by Arc Llama, which isolates `llama-server` probes and launches in its own config folder under the Arc Llama state directory. If you stay on oneAPI 2026.1 for SYCL, use `--runtime-version b12243`.
 Linux SYCL needs the oneAPI 2026.2 runtime: install the versioned 2026.2 packages beside 2026.1, then point `paths.oneapi_setvars` at its `setvars.sh` if your shell already sources 2026.1.
 Windows needs nothing extra beyond a current Arc driver: 32.0.101.8860 or newer (Arc Pro driver: 32.0.101.8976 or newer). Older drivers often still work, but update first if SYCL shows no device.
 `arc-llama runtime update` installs the newest llama.cpp release beside your

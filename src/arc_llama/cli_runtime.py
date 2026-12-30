@@ -13,7 +13,7 @@ from rich.table import Table
 
 from arc_llama.config import Config
 from arc_llama.runtime import _find_llama_server
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 
 def register_runtime_commands(
@@ -367,9 +367,8 @@ def register_runtime_commands(
     @click.option(
         "--runtime-version",
         "runtime_version",
-        default=LLAMA_CPP_BUILD,
-        show_default=True,
-        help="llama.cpp release tag (e.g. b10092) or 'latest'.",
+        default=None,
+        help="llama.cpp release tag (e.g. b12986), 'latest', or omit for the pinned build for your OS and backend.",
     )
     @click.option(
         "--dest",
@@ -461,10 +460,11 @@ def register_runtime_commands(
             console.print("[red]install-runtime failed:[/red] --archive needs --optimized.")
             sys.exit(1)
         if optimized:
-            _install_optimized(ctx, cfg, runtime_version, dest, archive, set_default, force)
+            _install_optimized(ctx, cfg, runtime_version or pinned_build("linux", "sycl"), dest, archive, set_default, force)
             return
+        resolved_version = runtime_version if runtime_version is not None else pinned_build(backend=backend)
         console.print(
-            f"[bold]Fetching {backend} llama-server[/bold] (llama.cpp {runtime_version}) ..."
+            f"[bold]Fetching {backend} llama-server[/bold] (llama.cpp {resolved_version}) ..."
         )
 
         progress = Progress(
@@ -485,7 +485,7 @@ def register_runtime_commands(
             with progress:
                 result = install_runtime(
                     backend=backend,
-                    version=runtime_version,
+                    version=resolved_version,
                     dest=dest,
                     cfg=cfg,
                     set_default=set_default,

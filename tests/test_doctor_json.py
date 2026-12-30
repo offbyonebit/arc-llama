@@ -12,7 +12,7 @@ from arc_llama.arch import Arch
 from arc_llama.config import Config, ModelConfig
 from arc_llama.detect import DetectedGPU
 from arc_llama.platform_checks import DoctorReport
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def test_json_is_one_redacted_document_with_shared_check_results(environment, mo
     data = json.loads(result.output)
     assert data["schema_version"] == 1
     assert data["arc_llama_version"] == __version__
-    assert data["pinned_runtime_build"] == LLAMA_CPP_BUILD
+    assert data["pinned_runtime_build"] == pinned_build(backend="vulkan")
     assert data["os"] and data["python"]
     assert data["gpus"] == [{"name": "Test B60", "pci_slot": "0000:03:00.0", "device_id": "0xe212",
                              "arch": "battlemage", "driver": "test-driver", "vram_mb": 24576}]

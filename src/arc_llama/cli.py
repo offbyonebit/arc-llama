@@ -91,7 +91,7 @@ from arc_llama.platform_checks import (
     rebar_likely_enabled,
 )
 from arc_llama.runtime import older_runtime_notice
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -667,7 +667,7 @@ def _ensure_run_runtime(
     available: set[Backend],
     backend: str,
     backend_explicit: bool,
-    version: str,
+    version: str | None,
     may_install: bool,
 ) -> Path:
     """Resolve or install a compatible runtime for ``arc-llama run``."""
@@ -693,7 +693,8 @@ def _ensure_run_runtime(
             f"or run `arc-llama install-runtime --backend {backend}`."
         )
 
-    console.print(f"[bold blue]2/4[/bold blue] Installing verified {backend} llama-server ...")
+    resolved_version = version if version is not None else pinned_build(backend=backend)
+    console.print(f"[bold blue]2/4[/bold blue] Installing verified {backend} llama-server ({resolved_version}) ...")
     from rich.progress import BarColumn, DownloadColumn, Progress, TaskProgressColumn
 
     from arc_llama.runtime import RuntimeInstallError, install_runtime
@@ -710,7 +711,7 @@ def _ensure_run_runtime(
         with progress:
             result = install_runtime(
                 backend=backend,
-                version=version,
+                version=resolved_version,
                 cfg=cfg,
                 set_default=True,
                 config_path=config_path,
@@ -929,9 +930,8 @@ def _print_run_readiness(cfg: Config, model: ModelConfig) -> bool:
 )
 @click.option(
     "--runtime-version",
-    default=LLAMA_CPP_BUILD,
-    show_default=True,
-    help="llama.cpp release tag used when a runtime must be installed.",
+    default=None,
+    help="llama.cpp release tag used when a runtime must be installed (default: pinned build for your OS and backend).",
 )
 @click.option(
     "--install-runtime/--no-install-runtime",
@@ -958,7 +958,7 @@ def run_cmd(
     name: str | None,
     gpu_pci_slot: str | None,
     backend: str | None,
-    runtime_version: str,
+    runtime_version: str | None,
     install_runtime: bool,
     hf_token: str | None,
     host: str | None,
@@ -1072,9 +1072,8 @@ def run_cmd(
 )
 @click.option(
     "--runtime-version",
-    default=LLAMA_CPP_BUILD,
-    show_default=True,
-    help="llama.cpp release tag used when a runtime must be installed.",
+    default=None,
+    help="llama.cpp release tag used when a runtime must be installed (default: pinned build for your OS and backend).",
 )
 @click.option(
     "--install-runtime/--no-install-runtime",
@@ -1091,7 +1090,7 @@ def setup_cmd(
     name: str | None,
     gpu_pci_slot: str | None,
     backend: str | None,
-    runtime_version: str,
+    runtime_version: str | None,
     install_runtime: bool,
     hf_token: str | None,
     host: str | None,

@@ -129,9 +129,11 @@ def hardware_lines(cfg: Any | None) -> list[str]:
     """
     from arc_llama.autotune import driver_stack_key
     from arc_llama.platform_checks import mesa_version
-    from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+    from arc_llama.runtime_pin import pinned_build
 
-    lines = [f"Pinned llama.cpp: {LLAMA_CPP_BUILD}"]
+    lines = [
+        f"Pinned llama.cpp: vulkan={pinned_build(backend='vulkan')}, sycl={pinned_build(backend='sycl')}"
+    ]
     if sys.platform != "win32":
         mesa = mesa_version()
         lines.append(f"Mesa: {'.'.join(map(str, mesa)) if mesa else 'unknown'}")

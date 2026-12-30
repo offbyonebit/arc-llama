@@ -11,7 +11,7 @@ from arc_llama.arch import Backend
 from arc_llama.cli import cli
 from arc_llama.config import Config, GPUConfig, PathsConfig, load_config
 from arc_llama.runtime import older_runtime_notice
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 
 def _runtime_config(tmp_path: Path) -> tuple[Path, Config]:
@@ -107,7 +107,7 @@ def test_missing_release_says_why_and_that_nothing_was_installed():
         fetch_release(client, "latest")
 
 
-@pytest.mark.parametrize(("tag", "nudged"), [("b12193", True), (LLAMA_CPP_BUILD, False), ("b99999", False)])
+@pytest.mark.parametrize(("tag", "nudged"), [("b12193", True), (pinned_build(backend="sycl"), False), ("b99999", False)])
 def test_older_runtime_notice_only_for_installs_older_than_the_pin(tmp_path, tag, nudged):
     install = tmp_path / "runtime" / f"llama-{tag}-sycl"
     (install / "bin").mkdir(parents=True)

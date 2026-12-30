@@ -15,9 +15,12 @@ SYMBOL_ERROR = (
 
 
 def test_runtime_pin():
-    from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+    from arc_llama.runtime_pin import PINNED_BUILDS, pinned_build
 
-    assert LLAMA_CPP_BUILD == "b12986"
+    for os_name in ("linux", "windows"):
+        for backend in ("vulkan", "sycl"):
+            assert PINNED_BUILDS[(os_name, backend)] == "b12986"
+            assert pinned_build(os_name, backend) == "b12986"
 
 
 @pytest.mark.parametrize("platform_name", ["linux", "win32"])

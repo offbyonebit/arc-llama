@@ -427,6 +427,18 @@ def test_doctor_warns_for_current_known_bad_runtime(tmp_path, monkeypatch):
     assert "fall back to CPU" in " ".join(result.output.split())
 
 
+@pytest.mark.parametrize("tag,blocked", [("b12410", False), ("b12411", True), ("b12497", True), ("b12498", False)])
+@pytest.mark.parametrize("os_name", ["linux", "windows"])
+@pytest.mark.parametrize("backend", ["vulkan", "sycl"])
+def test_server_prompt_cache_range_is_known_bad(tag, blocked, os_name, backend):
+    from arc_llama.known_bad_runtimes import known_bad_reason
+
+    reason = known_bad_reason(tag, os_name, backend)
+    assert bool(reason) is blocked
+    if blocked:
+        assert "prompt cache" in reason and "b12498" in reason
+
+
 async def test_canary_gets_the_full_load_budget(tmp_path, monkeypatch) -> None:
     """A cold canary spent 164.5 s of the old 180 s compiling kernels (Linux B60)."""
     import arc_llama.launcher as launcher

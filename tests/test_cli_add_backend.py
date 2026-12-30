@@ -14,7 +14,7 @@ from arc_llama.cli import cli
 from arc_llama.config import Config, GPUConfig, ModelConfig, PathsConfig, ServerConfig, load_config
 from arc_llama.launcher import model_backend
 from arc_llama.recipes import LaunchRecipe
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 
 def _binary(folder: Path, backend: str) -> Path:
@@ -54,7 +54,7 @@ def _add(setup, backend):
 
 def test_add_backend_uses_model_runtime_and_preserves_gpu_and_other_models(add_setup):
     s = add_setup
-    binary = _install(s, LLAMA_CPP_BUILD)
+    binary = _install(s, pinned_build(backend="sycl"))
     result = _add(s, "sycl")
     assert result.exit_code == 0, result.output
     saved = load_config(s.path)
@@ -70,7 +70,7 @@ def test_add_backend_uses_model_runtime_and_preserves_gpu_and_other_models(add_s
     assert "Warning:" not in result.output
 
 
-@pytest.mark.parametrize("tags,expected", [([LLAMA_CPP_BUILD, "b99999"], LLAMA_CPP_BUILD), (["b9", "b10"], "b10")])
+@pytest.mark.parametrize("tags,expected", [([pinned_build(backend="sycl"), "b99999"], pinned_build(backend="sycl")), (["b9", "b10"], "b10")])
 def test_add_backend_prefers_pin_else_newest_numeric_tag(add_setup, tags, expected):
     binaries = {tag: _install(add_setup, tag) for tag in tags}
     result = _add(add_setup, "sycl")
@@ -103,7 +103,7 @@ def test_add_backend_help_is_model_only():
 
 
 def test_add_tells_a_running_server_to_load_the_new_model(add_setup, monkeypatch):
-    _install(add_setup, LLAMA_CPP_BUILD)
+    _install(add_setup, pinned_build(backend="sycl"))
     calls = []
 
     class FakeClient:

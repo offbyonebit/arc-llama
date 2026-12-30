@@ -24,8 +24,6 @@ def known_bad_reason(tag: str, os_name: str, backend: str) -> str | None:
 
 
 def installed_runtime_warning(binary: Path, os_name: str, backend: str | None) -> str | None:
-    if os_name != "windows":
-        return None
     try:
         marker = json.loads((binary.resolve().parent / ".arc-llama-runtime.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):

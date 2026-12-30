@@ -39,7 +39,7 @@ from arc_llama.platform_checks import (
     user_in_groups,
 )
 from arc_llama.runtime import older_runtime_notice
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 
 def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> dict[str, Any]:
@@ -67,12 +67,14 @@ def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> d
             return {key: clean(item) for key, item in value.items()}
         return value
 
+    active_gpu = next((g for g in (cfg.gpus if cfg else []) if g.enabled), None)
+    active_backend = active_gpu.backend if active_gpu and active_gpu.backend else "vulkan"
     data = clean({
         "schema_version": 1,
         "arc_llama_version": __version__,
         "os": platform.platform(),
         "python": platform.python_version(),
-        "pinned_runtime_build": LLAMA_CPP_BUILD,
+        "pinned_runtime_build": pinned_build(backend=active_backend),
         "gpus": [{"name": g.name, "pci_slot": g.pci_slot, "device_id": f"0x{g.device_id:04x}",
                   "arch": g.arch.value, "driver": g.driver, "vram_mb": g.vram_mb} for g in gpus],
         "checks": [{"name": c.name,

@@ -148,7 +148,7 @@ def test_report_text_names_the_chosen_device_without_home_paths(tmp_path, monkey
     monkeypatch.setattr("arc_llama.launcher.vulkan_device_arg", lambda gpus, binary, env=None: "Vulkan1")
     result = CliRunner().invoke(cli_mod.cli, ["--config", str(cfg_path), "report", "--text"])
     assert result.exit_code == 0, result.output
-    assert "Pinned llama.cpp: b12" in result.output
+    assert "Pinned llama.cpp: vulkan=b12" in result.output and "sycl=b12" in result.output
     assert "RAM: " in result.output
     assert "Vulkan1 Intel(R) Arc(TM) Pro B60 Graphics (24480 MiB)" in result.output
     assert "Chosen device: Vulkan1 for Intel(R) Arc(TM) Pro B60 Graphics (matched" in result.output

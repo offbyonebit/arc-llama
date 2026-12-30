@@ -514,6 +514,7 @@ def build_env(
     extra_gpus: list[GPUConfig] | None = None,
     overrides: dict[str, str] | None = None,
     force_setvars: bool = False,
+    state_dir: str | Path | None = None,
 ) -> dict[str, str]:
     """Compose the environment for llama-server based on backend and arch.
 
@@ -533,6 +534,9 @@ def build_env(
         # after ~1-3 minutes without a display; keepalive is in seconds.
         if _IS_WINDOWS:
             env.setdefault("GGML_VK_KEEPALIVE", "30")
+        from arc_llama.config import apply_llama_config_env
+
+        apply_llama_config_env(env, state_dir=state_dir, overrides=overrides)
         # The device itself is picked with --device in build_plan.
         return env
 
@@ -590,6 +594,9 @@ def build_env(
         indices = [_sycl_index_for(g, llama_server, probe) for g in [gpu, *(extra_gpus or [])]]
         if len(set(indices)) == len(indices):
             env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:" + ",".join(str(i) for i in indices)
+    from arc_llama.config import apply_llama_config_env
+
+    apply_llama_config_env(env, state_dir=state_dir, overrides=overrides)
     return env
 
 
@@ -624,6 +631,7 @@ def build_model_env(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> dict[str
         oneapi_setvars=model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None),
         force_setvars=bool(model.oneapi_setvars),
         extra_gpus=split_gpus[1:] if split_gpus else None,
+        state_dir=getattr(cfg.paths, "state_dir", None),
         **({"overrides": model.env} if model.env else {}),
     )
     # an Arc Llama Runtime ships tuned per-architecture settings; the model's own env still wins
@@ -643,7 +651,7 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
     setvars = model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None)
     if model.env or model.oneapi_setvars:
         env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
-        return probe(binary, env=env, oneapi_setvars=setvars)
+        return probe(binary, env=env, oneapi_setvars=setvars, overrides=model.env or None)
     return probe(binary, oneapi_setvars=setvars)
 
 

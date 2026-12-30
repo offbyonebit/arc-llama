@@ -29,7 +29,7 @@ import httpx
 from arc_llama.arch import Backend
 from arc_llama.binary import detect_llama_server_backend
 from arc_llama.config import Config, default_state_dir, load_config
-from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+from arc_llama.runtime_pin import pinned_build
 
 log = logging.getLogger("arc_llama.runtime")
 
@@ -226,12 +226,20 @@ def older_runtime_notice(llama_server: str | Path) -> str | None:
         except (OSError, ValueError):
             continue
         tag, backend = str(marker.get("tag", "")), str(marker.get("backend", ""))
-        have, pinned = re.fullmatch(r"b(\d+)", tag), re.fullmatch(r"b(\d+)", LLAMA_CPP_BUILD)
-        if have and pinned and int(have[1]) < int(pinned[1]) and backend in ("vulkan", "sycl"):
+        if backend not in ("vulkan", "sycl"):
+            return None
+        os_name, _ = host_platform()
+        target = pinned_build(os_name, backend)
+        from arc_llama.known_bad_runtimes import known_bad_reason
+
+        if known_bad_reason(target, os_name, backend):
+            return None
+        have, pinned = re.fullmatch(r"b(\d+)", tag), re.fullmatch(r"b(\d+)", target)
+        if have and pinned and int(have[1]) < int(pinned[1]):
             return (
                 f"A newer llama.cpp runtime is available: you have {tag}, and this Arc Llama is "
-                f"tested with {LLAMA_CPP_BUILD}. Run `arc-llama runtime update --runtime-version "
-                f"{LLAMA_CPP_BUILD} --backend {backend}` to update; it keeps your current runtime "
+                f"tested with {target}. Run `arc-llama runtime update --runtime-version "
+                f"{target} --backend {backend}` to update; it keeps your current runtime "
                 "if the new one fails a test launch. Nothing changes until you do."
             )
         return None
@@ -439,7 +447,7 @@ def _runtime_ssl_context() -> ssl.SSLContext | bool:
 def install_runtime(
     *,
     backend: str = "vulkan",
-    version: str = LLAMA_CPP_BUILD,
+    version: str | None = None,
     dest: Path | None = None,
     cfg: Config | None = None,
     set_default: bool = True,
@@ -476,6 +484,8 @@ def install_runtime(
         raise RuntimeInstallError(f"Unsupported backend '{backend}'. Choose 'vulkan' or 'sycl'.")
 
     os_name, arch = host_platform()
+    pin = pinned_build(os_name, backend)
+    effective_version = version if version is not None else pin
 
     if dest is None:
         if cfg is not None:
@@ -496,16 +506,16 @@ def install_runtime(
         )
     assert client is not None
     try:
-        release = resolve_release(client, version)
+        release = resolve_release(client, effective_version)
         try:
             asset = select_asset(release, os_name, arch, backend)
         except RuntimeInstallError:
-            if version in ("latest", "", None):
+            if effective_version in ("latest", ""):
                 release = _resolve_release_with_asset(client, os_name, arch, backend)
                 asset = select_asset(release, os_name, arch, backend)
-            elif version == LLAMA_CPP_BUILD:
+            elif effective_version == pin:
                 raise RuntimeInstallError(
-                    f"Arc Llama's pinned llama.cpp build {version} has no "
+                    f"Arc Llama's pinned llama.cpp build {effective_version} has no "
                     f"{asset_suffix(os_name, arch, backend)} download any more. "
                     "Install another build with --runtime-version (a tag, or 'latest'), "
                     "or update Arc Llama."

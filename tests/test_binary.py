@@ -516,7 +516,10 @@ class TestVerifyIntelGpuVisible:
         monkeypatch.setattr(subprocess, "run", fake_run)
         verify_intel_gpu_visible(tmp_path / "llama-server", Backend.SYCL, env=env, before_download=True)
         assert len(calls) == 1
-        assert calls[0] is env
+        assert calls[0] is not None
+        assert calls[0]["PATH"] == "/usr/bin"
+        assert "ONEAPI_DEVICE_SELECTOR" not in calls[0]
+        assert (calls[0].get("XDG_CONFIG_HOME") or calls[0].get("APPDATA", "")).endswith("llama-config")
 
 
 

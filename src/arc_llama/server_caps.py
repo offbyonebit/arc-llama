@@ -168,7 +168,11 @@ def _env_with_oneapi(
 
 
 def probe_server_caps(
-    llama_server: str, *, env: dict[str, str] | None = None, oneapi_setvars: str | None = None
+    llama_server: str,
+    *,
+    env: dict[str, str] | None = None,
+    oneapi_setvars: str | None = None,
+    overrides: dict[str, str] | None = None,
 ) -> ServerCaps:
     """Return the capabilities of the given llama-server binary, cached.
 
@@ -197,6 +201,11 @@ def probe_server_caps(
     hit = _cache.get(key)
     if hit is not None:
         return hit
+    from arc_llama.config import apply_llama_config_env
+
+    probe_env = apply_llama_config_env(
+        dict(env) if env is not None else os.environ.copy(), overrides=overrides
+    )
     try:
         proc = subprocess.run(
             [llama_server, "--help"],
@@ -205,14 +214,15 @@ def probe_server_caps(
             encoding="utf-8",
             errors="replace",
             timeout=_HELP_TIMEOUT_S,
-            env=env,
+            env=probe_env,
         )
         output = (proc.stdout or "") + (proc.stderr or "")
         symbol_error = sycl_runtime_error_hint(output)
         if proc.returncode != 0 and (symbol_error or "error while loading shared libraries" in output):
             # A SYCL build started outside a oneAPI shell; launches source setvars, so the probe must too.
-            oneapi_env = _env_with_oneapi(env, force=bool(symbol_error), oneapi_setvars=oneapi_setvars)
+            oneapi_env = _env_with_oneapi(probe_env, force=bool(symbol_error), oneapi_setvars=oneapi_setvars)
             if oneapi_env is not None:
+                apply_llama_config_env(oneapi_env, overrides=overrides)
                 proc = subprocess.run(
                     [llama_server, "--help"],
                     capture_output=True,

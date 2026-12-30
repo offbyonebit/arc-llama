@@ -10,6 +10,7 @@ benchmark inherits the correct SYCL env, arch profile, and router policy.
 from __future__ import annotations
 
 import logging
+import os
 import random
 import re
 import statistics
@@ -925,10 +926,11 @@ def llama_cpp_build(binary: str, *, oneapi_setvars: str | None = None) -> str | 
     """
     import subprocess
 
+    from arc_llama.config import apply_llama_config_env
     from arc_llama.platform_checks import sycl_runtime_error_hint
     from arc_llama.server_caps import _env_with_oneapi
 
-    env = None
+    env: dict[str, str] | None = apply_llama_config_env(os.environ.copy())
     for attempt in range(2):
         try:
             out = subprocess.run(
@@ -948,12 +950,13 @@ def llama_cpp_build(binary: str, *, oneapi_setvars: str | None = None) -> str | 
             if hint:
                 log.warning("%s", hint)
             return None
-        env = (_env_with_oneapi(None, force=True, oneapi_setvars=oneapi_setvars) if hint else
-               _env_with_oneapi(None, oneapi_setvars=oneapi_setvars) if "error while loading shared libraries" in text else None)
+        env = (_env_with_oneapi(env, force=True, oneapi_setvars=oneapi_setvars) if hint else
+               _env_with_oneapi(env, oneapi_setvars=oneapi_setvars) if "error while loading shared libraries" in text else None)
         if env is None:
             if hint:
                 log.warning("%s", hint)
             return None
+        apply_llama_config_env(env)
     return None
 
 
@@ -963,7 +966,7 @@ def bench_lines(
     """Plain text for `arc-llama bench`. No paths, user names or host names."""
     from arc_llama import __version__
     from arc_llama.launcher import model_backend
-    from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+    from arc_llama.runtime_pin import pinned_build
 
     model = cfg.find_model(model_name)
     assert model is not None
@@ -971,7 +974,8 @@ def bench_lines(
     gpu = next((g for g in cfg.gpus if g.pci_slot == model.gpu_pci_slot), None)
     backend = model_backend(cfg, model, gpu).value if gpu else "unknown"
     binary = model.llama_server or cfg.paths.llama_server
-    build = (llama_cpp_build(binary, oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None)) if binary else None) or f"unknown (pinned {LLAMA_CPP_BUILD})"
+    pin = pinned_build(backend=backend if backend in ("vulkan", "sycl") else "vulkan")
+    build = (llama_cpp_build(binary, oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None)) if binary else None) or f"unknown (pinned {pin})"
     kv = f"{recipe.get('cache_type_k', 'f16')}/{recipe.get('cache_type_v', 'f16')}"
     spec = recipe.get("spec_type") or "off"
     lines = [
