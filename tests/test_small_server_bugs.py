@@ -153,3 +153,53 @@ def test_evict_for_checks_split_gpu_slot_overlap(
     target_gpu = gpu0 if target_name == "a" else gpu1
     asyncio.run(rt._evict_for(target, target_gpu))
     assert stopped == expected_stopped
+
+
+def test_watchdog_does_not_stop_twice_when_initial_stop_fails() -> None:
+    from arc_llama.config import Config, GPUConfig, ModelConfig, ServerConfig
+    from arc_llama.router import Router
+    from arc_llama.watchdog import ServerWatchdog
+
+    cfg = Config(
+        server=ServerConfig(watchdog=True),
+        gpus=[GPUConfig("0000:03:00.0", 0, "battlemage", 24576, "B60")],
+        models=[ModelConfig("qwen", "/qwen.gguf", 18080, "0000:03:00.0")],
+    )
+    rt = Router(cfg)
+    stops = 0
+    starts = 0
+
+    class StuckSrv:
+        name = "qwen"
+        is_running = True
+        ready = True
+        process = None
+
+        class plan:
+            health_url = "http://127.0.0.1:18080/health"
+            accept_empty_health = False
+            auth_token = None
+
+        async def astop(self) -> None:
+            nonlocal stops
+            stops += 1
+            raise RuntimeError("timed out stopping")
+
+        def start(self, log_dir=None) -> None:
+            nonlocal starts
+            starts += 1
+
+    rt._servers = {"qwen": StuckSrv()}  # type: ignore[assignment]
+    wd = ServerWatchdog(rt, failures_before_restart=1)
+    wd.states["qwen"].failures = 1
+
+    async def run_once() -> None:
+        async def unhealthy(_srv) -> bool:
+            return False
+
+        wd._probe = unhealthy  # type: ignore[method-assign]
+        await wd.check_once()
+
+    asyncio.run(run_once())
+    assert stops == 1
+    assert starts == 0
