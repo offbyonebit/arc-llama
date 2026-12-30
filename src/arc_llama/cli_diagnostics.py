@@ -299,13 +299,18 @@ def register_diagnostic_commands(
             console.print(f"    {tool:<14} {path or '— missing —'}")
             report.add(f"tool_{tool}", True if path else None, path or "Optional tool not found")
 
+        uses_sycl = bool(
+            cfg is not None
+            and any(g.enabled and g.backend == Backend.SYCL.value for g in cfg.gpus)
+        )
+
         # Level Zero loader (required for SYCL)
         console.print("\n  Level Zero:")
         lz_ok, lz_path = level_zero_loader_present()
         if lz_ok:
             console.print(f"    loader:      {_doctor_marker(True)}  {lz_path}")
             report.add("level_zero", True, lz_path)
-        else:
+        elif uses_sycl:
             console.print(
                 f"    loader:      {_doctor_marker(False, 'warn')}  not found "
                 f"(install intel-level-zero-gpu / compute-runtime for SYCL)"
@@ -316,6 +321,15 @@ def register_diagnostic_commands(
                 "Level Zero loader not found",
                 severity="warn",
                 hint="Install intel-level-zero-gpu / intel-compute-runtime packages.",
+            )
+        else:
+            console.print(
+                "    loader:      [dim]not found (only needed for SYCL)[/dim]"
+            )
+            report.add(
+                "level_zero",
+                None,
+                "Level Zero loader not found (not needed for Vulkan)",
             )
 
         # Permissions (Linux-only)
@@ -351,7 +365,7 @@ def register_diagnostic_commands(
         if setvars is not None:
             console.print(f"    setvars:     {_doctor_marker(True)}  {setvars}")
             report.add("oneapi_setvars", True, str(setvars))
-        else:
+        elif uses_sycl:
             console.print(
                 f"    setvars:     {_doctor_marker(False, 'warn')}  not found — "
                 f"install Intel oneAPI Base Toolkit if building llama.cpp from source"
@@ -362,6 +376,15 @@ def register_diagnostic_commands(
                 "setvars not found",
                 severity="warn",
                 hint="Install Intel oneAPI Base Toolkit to build a SYCL llama-server.",
+            )
+        else:
+            console.print(
+                "    setvars:     [dim]not found (only needed for SYCL)[/dim]"
+            )
+            report.add(
+                "oneapi_setvars",
+                None,
+                "setvars not found (not needed for Vulkan)",
             )
 
         # llama-server binary
