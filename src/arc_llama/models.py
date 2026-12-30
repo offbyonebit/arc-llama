@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -33,6 +34,7 @@ from arc_llama.gguf_meta import (
     is_hybrid_ssm,
     is_moe,
     is_secondary_shard,
+    kv_bytes_f16_at_ctx,
     kv_bytes_per_token_f16,
     missing_shards,
     read_gguf_meta,
@@ -42,6 +44,13 @@ from arc_llama.gguf_meta import (
 from arc_llama.recipes import default_recipe, recipe_to_dict
 
 log = logging.getLogger("arc_llama.models")
+
+
+def _make_kv_sizer(path: Path) -> Callable[[int, int, int], int | None]:
+    def _size(ctx: int, ub: int, par: int) -> int | None:
+        return kv_bytes_f16_at_ctx(path, ctx, n_ubatch=ub, n_seq=par)
+
+    return _size
 
 
 def _suggest_moe_offload(
@@ -213,6 +222,7 @@ def add_local_model(
         trained_ctx=trained_ctx,
         llama_server=cfg.paths.llama_server,
         f16_bytes_per_token=exact_kv_bytes,
+        kv_f16_at_ctx=_make_kv_sizer(p),
     )
     recipe_dict: dict[str, Any] = recipe_to_dict(recipe)
     mmproj = find_mmproj(p)
@@ -791,6 +801,7 @@ def register_discovered(
             trained_ctx=trained_ctx,
             llama_server=cfg.paths.llama_server,
             f16_bytes_per_token=exact_kv_bytes,
+            kv_f16_at_ctx=_make_kv_sizer(rp),
         )
         recipe_dict: dict[str, Any] = recipe_to_dict(recipe)
         flags = recipe_dict.get("extra_flags") or []
