@@ -26,13 +26,22 @@ from arc_llama.cli import cli
     ],
 )
 def test_probe_local_port_classifies_responses(monkeypatch: pytest.MonkeyPatch, handler, expected: str) -> None:
-    def fake_get(url: str, *, timeout: float = 1.5, trust_env: bool = True):
-        assert trust_env is False
-        assert url == "http://127.0.0.1:11437/health"
-        req = httpx.Request("GET", url)
-        return handler(req)
+    class FakeClient:
+        def __init__(self, *, timeout: float = 1.5, trust_env: bool = True):
+            assert trust_env is False
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url: str):
+            assert url == "http://127.0.0.1:11437/health"
+            req = httpx.Request("GET", url)
+            return handler(req)
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
     assert probe_local_port(11437) == expected
 
 

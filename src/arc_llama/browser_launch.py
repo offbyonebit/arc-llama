@@ -21,12 +21,12 @@ def probe_local_port(port: int, timeout: float = 1.5) -> str:
     """
     import httpx
 
+    from arc_llama.http_client import sync_http_client
+
+    url = f"http://127.0.0.1:{port}/health"
     try:
-        resp = httpx.get(
-            f"http://127.0.0.1:{port}/health",
-            timeout=timeout,
-            trust_env=False,
-        )
+        with sync_http_client(url, timeout=timeout) as client:
+            resp = client.get(url)
     except httpx.ConnectError:
         return "free"
     except httpx.HTTPError:
