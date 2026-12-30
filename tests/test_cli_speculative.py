@@ -116,6 +116,8 @@ def test_speculative_auto_rolls_back_when_draft_is_slower(tmp_path, monkeypatch)
             "spec_type": "ngram-simple",
             "spec_draft_name": None,
             "spec_draft_n_max": 2,
+            "spec_draft_model": None,
+            "spec_draft_ngl": None,
             "speculation_result": None,
         }
     ]
