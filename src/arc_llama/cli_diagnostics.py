@@ -211,8 +211,14 @@ def register_diagnostic_commands(
                             hint="The slot is likely chipset-wired or lane-limited; check the board manual and BIOS slot setting. "
                             "If it should run full width, reseat the card. Idle power saving can lower speed, so confirm under load.",
                         )
-                # ReBAR aperture — critical for Arc llama.cpp performance
-                if not is_windows() and g.sysfs_path:
+                # ReBAR aperture — critical for discrete Arc llama.cpp performance.
+                # Skip integrated graphics at PCI slot 0000:00:02.0 (never by "unknown card").
+                if not is_windows() and g.pci_slot == "0000:00:02.0":
+                    console.print(
+                        "        ReBAR:   [dim]skipped (integrated graphics @ 0000:00:02.0)[/dim]"
+                    )
+                    report.add("rebar", None, f"{g.pci_slot} skipped (integrated graphics)")
+                elif not is_windows() and g.sysfs_path:
                     bar = max_memory_bar_bytes(g.sysfs_path)
                     rebar = rebar_likely_enabled(g.sysfs_path, g.vram_mb)
                     bar_txt = format_bytes(bar) if bar is not None else "unknown"
