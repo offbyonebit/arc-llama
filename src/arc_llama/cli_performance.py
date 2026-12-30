@@ -684,12 +684,16 @@ def register_performance_commands(
             "spec_type": original.get("spec_type"),
             "spec_draft_name": original.get("spec_draft_name"),
             "spec_draft_n_max": original.get("spec_draft_n_max"),
+            "spec_draft_model": original.get("spec_draft_model"),
+            "spec_draft_ngl": original.get("spec_draft_ngl"),
             "speculation_result": original.get("speculation_result"),
         }
         target_only = {
             "spec_type": None,
             "spec_draft_name": None,
             "spec_draft_n_max": None,
+            "spec_draft_model": None,
+            "spec_draft_ngl": None,
             "speculation_result": None,
         }
 
