@@ -509,6 +509,12 @@ def register_runtime_commands(
         console.print(f"  llama.cpp tag:    {result.tag}")
         if result.set_as_default:
             console.print("  [dim]config paths.llama_server updated.[/dim]")
+        from arc_llama.runtime import check_windows_runtime_dlls
+
+        dll_error = check_windows_runtime_dlls(result.binary_path)
+        if dll_error:
+            console.print(f"  {dll_error}", markup=False, style="red")
+            sys.exit(1)
         if backend == "sycl" and _platform.system() == "Linux":
             from arc_llama.platform_checks import sycl_runtime_error_hint
             from arc_llama.server_caps import probe_server_caps

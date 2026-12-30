@@ -363,6 +363,19 @@ def register_diagnostic_commands(
         if cfg is not None:
             llama_server = Path(shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server).expanduser()
             if llama_server.exists():
+                if is_windows() and cfg.paths.llama_server:
+                    from arc_llama.runtime import VC_REDIST_URL, check_windows_runtime_dlls
+
+                    dll_error = check_windows_runtime_dlls(llama_server)
+                    if dll_error:
+                        console.print(f"    {dll_error}", markup=False, style="red")
+                        report.add(
+                            "windows_vc_redist",
+                            False,
+                            dll_error,
+                            severity="fail",
+                            hint=VC_REDIST_URL,
+                        )
                 backends = detect_backends(llama_server)
                 primary = detect_llama_server_backend(llama_server)
                 backend_list = (
