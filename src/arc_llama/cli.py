@@ -1120,6 +1120,17 @@ def setup_cmd(
     )
 
 
+def _load_toml_readonly(path: Path) -> dict[str, Any]:
+    """Read TOML without persisting tokens or modifying the file."""
+    import sys
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+    return tomllib.loads(path.read_text(encoding="utf-8-sig"))  # type: ignore[no-any-return]
+
+
 def _detect_missing_gpus(cfg: Config) -> None:
     """Fill an empty GPU list from hardware detection, as on a fresh home."""
     if not cfg.gpus:
@@ -1141,6 +1152,41 @@ def start(ctx: click.Context, port: int | None, open_browser: bool) -> None:
     the browser. Existing configuration and model choices are preserved.
     """
     path = ctx.obj["config_path"]
+    from arc_llama.browser_launch import probe_local_port
+
+    peek_port = 11437
+    peek_has_models = False
+    if path.exists():
+        try:
+            raw = _load_toml_readonly(path)
+            server_tbl = raw.get("server")
+            if isinstance(server_tbl, dict) and isinstance(server_tbl.get("port"), int):
+                peek_port = server_tbl["port"]
+            models_list = raw.get("models")
+            peek_has_models = isinstance(models_list, list) and bool(models_list)
+        except Exception:  # noqa: BLE001 - fall back to load_config validation when port is free
+            pass
+    target_port = port or peek_port
+    port_state = probe_local_port(target_port)
+    if port_state == "arc_llama":
+        browser_path = "/chat" if peek_has_models else "/"
+        url = f"http://127.0.0.1:{target_port}{browser_path}"
+        console.print(f"Arc Llama is already running at {url}", markup=False)
+        if open_browser:
+            import webbrowser
+
+            try:
+                if not webbrowser.open(url, new=2):
+                    console.print(f"Open {url} manually.", markup=False)
+            except Exception:  # noqa: BLE001
+                console.print(f"Open {url} manually.", markup=False)
+        return
+    if port_state == "other":
+        alt_port = target_port + 1 if target_port < 65535 else 11438
+        raise click.ClickException(
+            f"Another program is already using port {target_port}. "
+            f"Run: arc-llama start --port {alt_port}"
+        )
     cfg = load_config(path)
     _detect_missing_gpus(cfg)
     _save_or_die(cfg, path)
