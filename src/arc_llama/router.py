@@ -595,7 +595,14 @@ def min_moe_offload_layers(
     recipe = model.recipe or {}
     eff_ctx = ctx if ctx is not None else int(recipe.get("ctx", 8192))
     kv_mb = _model_kv_mb(model, eff_ctx, kv_type)
-    fixed_mb = kv_mb + _recurrent_state_mb(model) + _mtp_draft_kv_mb(model, eff_ctx) + _VRAM_COMPUTE_BUFFER_MB + _VRAM_SAFETY_MARGIN_MB
+    fixed_mb = (
+        kv_mb
+        + mmproj_vram_mb(recipe)
+        + _recurrent_state_mb(model)
+        + _mtp_draft_kv_mb(model, eff_ctx)
+        + _VRAM_COMPUTE_BUFFER_MB
+        + _VRAM_SAFETY_MARGIN_MB
+    )
     fixed_mb += _sycl_fa_staging_mb(model, recipe, eff_ctx, kv_type, backend=backend)
     n_layers = max(expert_by_layer) + 1
     # Saved bytes grow monotonically with N, so a linear scan from 0 finds

@@ -596,8 +596,8 @@ def test_add_local_model_moe_offload_on_tight_vram(tmp_path):
     model_file.write_bytes(b"fake")
 
     # Fake tensor table: 12 GiB total, 8 MoE layers of 1 GiB expert tensors
-    # each. Fixed costs (KV q8_0 @4096 + buffers) are ~1.1 GiB, so the model
-    # fits only once 4 layers' expert bytes are host-side.
+    # each. Offloading targets at least a 32K context (raising from the 4K
+    # fallback), where fixed costs require 5 layers host-side.
     fake_scan = (12 * 1024**3, {i: 1024**3 for i in range(8)})
 
     with (
@@ -623,7 +623,8 @@ def test_add_local_model_moe_offload_on_tight_vram(tmp_path):
             gpu_pci_slot="0000:03:00.0",
         )
 
-    assert mc.recipe["n_cpu_moe"] == 4
+    assert mc.recipe["ctx"] == 32768
+    assert mc.recipe["n_cpu_moe"] == 5
 
 
 def test_add_local_model_moe_no_offload_when_vram_headroom(tmp_path):
