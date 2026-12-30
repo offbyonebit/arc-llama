@@ -322,6 +322,10 @@ def suggest_ctx(
         if probe_min is not None:
             if int(probe_min * scale) > budget_bytes:
                 return 4096
+            if ceiling >= 4096 and ceiling % 4096 != 0:
+                probe_ceil = kv_f16_at_ctx(ceiling, ubatch_size, parallel)
+                if probe_ceil is not None and int(probe_ceil * scale) <= budget_bytes:
+                    return ceiling
             hi = max(1, ceiling // 4096)
             lo = 1
             best = 4096

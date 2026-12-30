@@ -350,10 +350,11 @@ def _make_config_with_gpu(tmp_path):
 
 @pytest.mark.parametrize("discover", [False, True])
 @pytest.mark.parametrize("flags", [[], ["--reasoning", "off"], ["--reasoning=off"]])
-def test_new_model_gets_budget_unless_reasoning_is_off(tmp_path, mock_recipe_and_mtp, monkeypatch, discover, flags):
+def test_new_model_gets_budget_unless_reasoning_is_off(tmp_path, mock_recipe_and_mtp, discover, flags):
     from arc_llama.recipes import LaunchRecipe
 
-    monkeypatch.setattr("arc_llama.models.default_recipe", lambda **_: LaunchRecipe(extra_flags=flags))
+    mock_recipe, _ = mock_recipe_and_mtp
+    mock_recipe.side_effect = lambda **_: LaunchRecipe(extra_flags=flags)
     cfg = _make_config_with_gpu(tmp_path)
     path = tmp_path / "thinking.gguf"
     path.write_bytes(b"fixture")
