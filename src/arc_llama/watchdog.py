@@ -167,10 +167,12 @@ class ServerWatchdog:
                     state.pending = True
                     rt._stopping.add(name)
                     log.warning("watchdog: %s unhealthy; restarting llama-server", name)
+                    started = False
                     try:
                         await srv.astop()
                         rt.metrics["stops"] += 1
                         await rt.recheck_bline(srv)
+                        started = True
                         srv.start(log_dir=rt.log_dir)
                         if not await srv.wait_ready(rt.cfg.server.model_load_seconds):
                             raise RuntimeError("llama-server did not become healthy")
@@ -186,9 +188,10 @@ class ServerWatchdog:
                         state.error = f"Watchdog recovery failed for {name}: {exc}"
                         rt.metrics["last_error"] = state.error
                         log.exception("%s", state.error)
-                        try:
-                            await srv.astop()
-                        except Exception:
-                            log.exception("watchdog: failed to stop %s after recovery failure", name)
+                        if started:
+                            try:
+                                await srv.astop()
+                            except Exception:
+                                log.exception("watchdog: failed to stop %s after recovery failure", name)
                     finally:
                         rt._stopping.discard(name)

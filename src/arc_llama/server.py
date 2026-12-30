@@ -2620,9 +2620,12 @@ def create_app(
             content = await file.read(MAX_UPLOAD_BYTES + 1)
             if len(content) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="PDF must be under 50 MB")
+            def _extract_pdf(data: bytes) -> str:
+                reader = PdfReader(io.BytesIO(data))
+                return "\n".join(page.extract_text() or "" for page in reader.pages)
+
             try:
-                reader = PdfReader(io.BytesIO(content))
-                text = "\n".join(page.extract_text() or "" for page in reader.pages)
+                text = await asyncio.to_thread(_extract_pdf, content)
             except Exception as e:
                 raise HTTPException(status_code=422, detail=f"Could not parse PDF: {e}") from e
             return {"filename": file.filename, "text": text}
@@ -3386,6 +3389,11 @@ async def _ollama_events(response: StreamingResponse) -> AsyncGenerator[dict[str
                     if not isinstance(value, dict):
                         raise ValueError("Upstream completion event must be an object")
                     yield value
+        if data and not buffer.strip() and b"\n".join(data).strip() == b"[DONE]":
+            return
+        trailing = buffer.rstrip(b"\r\n")
+        if not data and trailing.startswith(b"data:") and trailing[5:].strip() == b"[DONE]":
+            return
         raise ValueError("Upstream completion stream ended before [DONE]")
     finally:
         close = getattr(response.body_iterator, "aclose", None)
