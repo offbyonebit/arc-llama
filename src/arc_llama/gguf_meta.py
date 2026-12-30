@@ -1377,6 +1377,22 @@ def _is_host_only_tensor(name: str) -> bool:
     return name.startswith("per_layer_token_embd.")
 
 
+def input_embedding_bytes(path: Path | str) -> int:
+    """Combined byte size of ``token_embd.*`` and ``per_layer_token_embd.*`` tensors.
+
+    Includes quantized ``.scale`` sub-tensors. Returns ``0`` when the file or
+    tensor table cannot be read.
+    """
+    table = weight_tensor_table(path)
+    if not table:
+        return 0
+    return sum(
+        int(size)
+        for name, size in table.items()
+        if name.startswith(("token_embd.", "per_layer_token_embd."))
+    )
+
+
 def gguf_weight_bytes(path: Path | str) -> int:
     """Weight bytes llama.cpp puts on the GPU: the file size, or the tensor
     scan for models with per-layer input embeddings that stay in host RAM."""
