@@ -666,6 +666,7 @@ def register_performance_commands(
                 else:
                     recipe[key] = value
             recipe.pop("spec_draft_model", None)
+            recipe.pop("spec_draft_ngl", None)
             recipe["speculation_result"] = result
             save_or_die(cfg, cfg_path)
 

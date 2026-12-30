@@ -674,16 +674,35 @@ async def benchmark_sweep(
                     results.append(res)
         finally:
             if edited:
-                restore_body = {
-                    k: v
-                    for k, v in original_recipe.items()
-                    if k in ("ctx", "cache_type_k", "cache_type_v", "parallel", "n_gpu_layers")
+                restore_keys = ("ctx", "cache_type_k", "cache_type_v", "parallel")
+                restore_body: dict[str, Any] = {
+                    k: v for k, v in original_recipe.items() if k in restore_keys
                 }
                 if restore_body:
+                    # Only persist when the original recipe already had every
+                    # swept key; otherwise keep disk untouched so omitted keys
+                    # are not written back with trial values.
+                    if not all(k in original_recipe for k in ("ctx", "cache_type_k", "cache_type_v")):
+                        restore_body["persist"] = False
                     try:
-                        await client.post(f"/admin/models/{model_name}/edit", json=restore_body)
+                        resp = await client.post(
+                            f"/admin/models/{model_name}/edit",
+                            json=restore_body,
+                            timeout=30.0,
+                        )
+                        if resp.status_code != 200:
+                            log.warning(
+                                "benchmark_sweep %s: failed to restore original recipe (%s %s)",
+                                model_name,
+                                resp.status_code,
+                                resp.text,
+                            )
                     except Exception:  # noqa: BLE001 - best-effort restore must not mask original error
-                        log.warning("benchmark_sweep %s: failed to restore original recipe", model_name, exc_info=True)
+                        log.warning(
+                            "benchmark_sweep %s: failed to restore original recipe",
+                            model_name,
+                            exc_info=True,
+                        )
 
     return results
 
