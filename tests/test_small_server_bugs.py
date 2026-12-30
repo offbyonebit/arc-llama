@@ -67,3 +67,45 @@ def test_stop_all_marks_all_targets_stopping_before_first_stop() -> None:
     assert seen_stopping["a"] == {"a", "b"}
     assert seen_stopping["b"] == {"a", "b"}
     assert rt._stopping == set()
+
+
+def test_parse_pdf_runs_reader_and_page_loop_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import threading
+    import types
+
+    from fastapi.testclient import TestClient
+
+    from arc_llama.config import Config
+    from arc_llama.server import create_app
+
+    main_thread = threading.get_ident()
+    seen_threads: list[int] = []
+
+    class FakePage:
+        def extract_text(self) -> str:
+            seen_threads.append(threading.get_ident())
+            return "hello pdf"
+
+    class FakePdfReader:
+        def __init__(self, _stream) -> None:
+            seen_threads.append(threading.get_ident())
+            self.pages = [FakePage(), FakePage()]
+
+    fake_pypdf = types.ModuleType("pypdf")
+    fake_pypdf.PdfReader = FakePdfReader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdf", fake_pypdf)
+
+    app = create_app(Config())
+    with TestClient(app) as client:
+        resp = client.post(
+            "/admin/parse-pdf",
+            files={"file": ("doc.pdf", b"%PDF-1.4\nfake", "application/pdf")},
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"filename": "doc.pdf", "text": "hello pdf\nhello pdf"}
+    assert len(seen_threads) == 3
+    assert all(tid != main_thread for tid in seen_threads)
+    assert len(set(seen_threads)) == 1
