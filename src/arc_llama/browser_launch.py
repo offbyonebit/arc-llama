@@ -11,6 +11,40 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 
+def probe_local_port(port: int, timeout: float = 1.5) -> str:
+    """Return ``'free'``, ``'arc_llama'``, or ``'other'`` for a local port.
+
+    Always bypasses system proxies (``trust_env=False``). A plain llama.cpp
+    server answers ``/health`` with ``{"status": "ok"}``, so only responses
+    carrying ``loaded_model_count`` or ``status == "starting"`` count as
+    Arc Llama.
+    """
+    import httpx
+
+    try:
+        resp = httpx.get(
+            f"http://127.0.0.1:{port}/health",
+            timeout=timeout,
+            trust_env=False,
+        )
+    except httpx.ConnectError:
+        return "free"
+    except httpx.HTTPError:
+        return "other"
+    if resp.status_code not in (200, 503):
+        return "other"
+    try:
+        data = resp.json()
+    except ValueError:
+        return "other"
+    if isinstance(data, dict) and (
+        (resp.status_code == 200 and "loaded_model_count" in data)
+        or data.get("status") == "starting"
+    ):
+        return "arc_llama"
+    return "other"
+
+
 def wait_and_open(
     server: Any, url: str, stopped: threading.Event, timeout: float = 60
 ) -> None:
