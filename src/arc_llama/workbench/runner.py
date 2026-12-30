@@ -671,15 +671,16 @@ class WorkManager:
                 old, new = args.get("old_string"), args.get("new_string")
                 if not isinstance(old, str) or not isinstance(new, str) or not old:
                     raise ValueError("Patch requires nonempty old_string and a new_string")
-                original = target.read_text(encoding="utf-8")
-                if old not in original or (
-                    original.count(old) > 1 and args.get("replace_all") is not True
-                ):
-                    raise ValueError("Patch text was missing or ambiguous")
-                content = original.replace(old, new, -1 if args.get("replace_all") is True else 1)
-                if len(content.encode()) > files.MAX_FILE:
-                    raise ValueError("Patched file exceeds the Work size limit")
-                files.atomic_file(target, content.encode(), target.stat().st_mode & 0o777)
+                from arc_llama.agent.tools import patch_file_bytes
+
+                out_bytes, _ = patch_file_bytes(
+                    target,
+                    old,
+                    new,
+                    replace_all=args.get("replace_all") is True,
+                    max_bytes=files.MAX_FILE,
+                )
+                files.atomic_file(target, out_bytes, target.stat().st_mode & 0o777)
                 result = ToolResult(f"Patched {path}")
             return result.content, result.error
         except (ValueError, OSError) as exc:
