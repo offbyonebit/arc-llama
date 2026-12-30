@@ -12,6 +12,7 @@ import mmap
 import re
 import struct
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -446,6 +447,94 @@ def _per_layer_values(value: object, layers: int) -> list[int] | None:
 
 
 @lru_cache(maxsize=128)
+@dataclass(frozen=True)
+class _SwaSpec:
+    default_pattern: int | None = None
+    dense_first: bool = False
+    default_window: int | None = None
+    swa_disabled: bool = False
+    uses_swa_head_dims: bool = False
+    supports_shared_kv: bool = False
+
+
+# Defaults verified against ggml-org/llama.cpp src/models/*.cpp and
+# llama_hparams::set_swa_pattern (src/llama-hparams.cpp).
+_SWA_ARCH_DEFAULTS: dict[str, _SwaSpec] = {
+    "phi3": _SwaSpec(swa_disabled=True),
+    "gemma2": _SwaSpec(default_pattern=2, default_window=4096),
+    "gemma3": _SwaSpec(default_pattern=6),
+    "gemma3n": _SwaSpec(default_pattern=5, supports_shared_kv=True),
+    "gemma4": _SwaSpec(uses_swa_head_dims=True, supports_shared_kv=True),
+    "gpt-oss": _SwaSpec(default_pattern=2),
+    "muse-glimmer": _SwaSpec(default_pattern=4),
+    "cohere2": _SwaSpec(default_pattern=4),
+    "cohere2moe": _SwaSpec(default_pattern=4, dense_first=True),
+    "exaone4": _SwaSpec(default_pattern=4),
+    "exaone-moe": _SwaSpec(default_pattern=4, default_window=128),
+    "olmo2": _SwaSpec(default_pattern=4),
+    "afmoe": _SwaSpec(default_pattern=4),
+    "mellum": _SwaSpec(default_pattern=4),
+    "laguna": _SwaSpec(default_pattern=4, dense_first=True),
+    "granite-swa": _SwaSpec(),
+    "lfm3": _SwaSpec(),
+    "mimo2": _SwaSpec(),
+    "inkling2": _SwaSpec(),
+    "flint": _SwaSpec(),
+}
+
+
+def _resolve_layer_kv_geometry(
+    meta: dict[str, Any],
+    layers: int,
+    *,
+    key_field: str = "attention.key_length",
+    value_field: str = "attention.value_length",
+) -> tuple[list[int], list[int], list[int]] | None:
+    """Resolve per-layer (kv_heads, key_lengths, value_lengths) with llama.cpp defaults.
+
+    Missing ``head_count_kv`` defaults to ``head_count``; missing
+    ``key_length``/``value_length`` default to ``embedding_length // head_count``.
+    """
+    heads = _per_layer_values(meta.get("attention.head_count"), layers)
+    embeddings = _per_layer_values(meta.get("embedding_length"), layers)
+    kv_heads = _per_layer_values(meta.get("attention.head_count_kv"), layers)
+    if kv_heads is None:
+        kv_heads = heads
+    if kv_heads is None:
+        return None
+    raw_keys = _per_layer_values(meta.get(key_field), layers)
+    raw_values = _per_layer_values(meta.get(value_field), layers)
+    resolved_keys: list[int] = []
+    resolved_values: list[int] = []
+    for i in range(layers):
+        n_kv = kv_heads[i]
+        if n_kv < 0:
+            return None
+        if n_kv == 0:
+            resolved_keys.append(0)
+            resolved_values.append(0)
+            continue
+        key_len = raw_keys[i] if raw_keys is not None else None
+        val_len = raw_values[i] if raw_values is not None else None
+        if key_len is None or val_len is None:
+            if (
+                heads is None
+                or embeddings is None
+                or heads[i] <= 0
+                or embeddings[i] <= 0
+                or embeddings[i] % heads[i] != 0
+            ):
+                return None
+            default_dim = embeddings[i] // heads[i]
+            key_len = default_dim if key_len is None else key_len
+            val_len = default_dim if val_len is None else val_len
+        if key_len <= 0 or val_len <= 0:
+            return None
+        resolved_keys.append(key_len)
+        resolved_values.append(val_len)
+    return kv_heads, resolved_keys, resolved_values
+
+
 def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> int | None:
     """Cached implementation keyed by file identity-relevant stat fields."""
     del file_size, mtime_ns  # values deliberately participate in the cache key
@@ -459,46 +548,30 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
 
     # llama.cpp's sliding-window allocation is architecture-specific and is
     # often much smaller than full-context KV. Keep the measured family
-    # fallback for those models rather than replacing it with an overestimate.
-    sliding = meta.get("attention.sliding_window")
-    if isinstance(sliding, int) and sliding > 0:
-        return None
-    if isinstance(sliding, list) and any(int(item) > 0 for item in sliding):
-        return None
-
-    raw_kv_heads = meta.get("attention.head_count_kv")
+    # fallback for those models unless SWA is disabled in llama.cpp (phi3).
     architecture = str(meta.get("architecture", "")).lower()
+    swa_spec = _SWA_ARCH_DEFAULTS.get(architecture)
+    if not (swa_spec is not None and swa_spec.swa_disabled):
+        sliding = meta.get("attention.sliding_window")
+        if isinstance(sliding, int) and sliding > 0:
+            return None
+        if isinstance(sliding, list) and any(int(item) > 0 for item in sliding):
+            return None
+
     if architecture in _QWEN_HYBRID_ARCHS:
         return _hybrid_kv_bytes_per_token_f16(meta, layers)
-    kv_heads = _per_layer_values(raw_kv_heads, layers)
-    if kv_heads is None:
+    geometry = _resolve_layer_kv_geometry(meta, layers)
+    if geometry is None:
         return None
-    heads = _per_layer_values(meta.get("attention.head_count"), layers)
-    embeddings = _per_layer_values(meta.get("embedding_length"), layers)
-    key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
-    value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
+    kv_heads, key_lengths, value_lengths = geometry
 
     total_elements = 0
     for layer in range(layers):
         n_kv = kv_heads[layer]
-        if n_kv < 0:
-            return None
         if n_kv == 0:
             # Hybrid recurrent layers have no token-growing KV allocation.
             continue
-        key_length = key_lengths[layer] if key_lengths is not None else None
-        value_length = value_lengths[layer] if value_lengths is not None else None
-        if key_length is None or value_length is None:
-            if heads is None or embeddings is None or heads[layer] <= 0:
-                return None
-            if embeddings[layer] <= 0 or embeddings[layer] % heads[layer] != 0:
-                return None
-            default_head_length = embeddings[layer] // heads[layer]
-            key_length = key_length or default_head_length
-            value_length = value_length or default_head_length
-        if key_length <= 0 or value_length <= 0:
-            return None
-        total_elements += n_kv * (key_length + value_length)
+        total_elements += n_kv * (key_lengths[layer] + value_lengths[layer])
 
     # One f16 K element and one f16 V element are already represented in the
     # sum above; each element occupies two bytes.
@@ -605,52 +678,89 @@ def kv_bytes_f16_at_ctx(
         return None
     meta = read_gguf_meta(path)
     arch = str(meta.get("architecture", "")).lower()
-    if arch not in {"flint", "gemma3", "gemma4", "gpt-oss", "muse-glimmer"}:
+    spec = _SWA_ARCH_DEFAULTS.get(arch)
+    if spec is None:
         per_token = kv_bytes_per_token_f16(path)
         return per_token * ctx if per_token is not None else None
     try:
         layers = int(meta["block_count"])
-        window = int(meta["attention.sliding_window"])
         shared = int(meta.get("attention.shared_kv_layers", 0))
     except (KeyError, TypeError, ValueError):
         return None
-    if layers <= 0 or window <= 0 or shared != 0:
+    if layers <= 0 or not (0 <= shared < layers):
         return None
-    pattern = meta.get(
-        "attention.sliding_window_pattern",
-        {"gemma3": 6, "gpt-oss": 2, "muse-glimmer": 4}.get(arch),
-    )
-    if isinstance(pattern, list) and len(pattern) == layers:
-        swa_layers = [bool(value) for value in pattern]
-    elif isinstance(pattern, int) and pattern >= 0:
-        swa_layers = [pattern == 0 or i % pattern < pattern - 1 for i in range(layers)]
-    else:
+    if shared != 0 and not spec.supports_shared_kv:
         return None
-    kv_heads = _per_layer_values(meta.get("attention.head_count_kv"), layers)
-    key_lengths = _per_layer_values(meta.get("attention.key_length"), layers)
-    value_lengths = _per_layer_values(meta.get("attention.value_length"), layers)
-    swa_key_lengths = _per_layer_values(
-        meta.get("attention.key_length_swa") if arch == "gemma4" else meta.get("attention.key_length"),
-        layers,
-    )
-    swa_value_lengths = _per_layer_values(
-        meta.get("attention.value_length_swa") if arch == "gemma4" else meta.get("attention.value_length"),
-        layers,
-    )
-    if kv_heads is None or key_lengths is None or value_lengths is None:
+    own_layers = layers - shared
+    full_geom = _resolve_layer_kv_geometry(meta, layers)
+    if full_geom is None:
         return None
-    if swa_key_lengths is None or swa_value_lengths is None:
-        return None
+    kv_heads, key_lengths, value_lengths = full_geom
+
     seq_ctx = ctx if n_seq == 1 else ((ctx // n_seq + 255) // 256) * 256
-    swa_cells = ((min(seq_ctx, window + n_ubatch) + 255) // 256) * 256 * n_seq
-    ctx = seq_ctx * n_seq
+    full_cells = seq_ctx * n_seq
+
+    if spec.swa_disabled:
+        total = 0
+        for i in range(own_layers):
+            if kv_heads[i] == 0:
+                continue
+            total += kv_heads[i] * (key_lengths[i] + value_lengths[i]) * 2 * full_cells
+        return total if total > 0 else None
+
+    raw_window = meta.get("attention.sliding_window", spec.default_window)
+    if raw_window is None:
+        return None
+    try:
+        window = int(raw_window)
+    except (TypeError, ValueError):
+        return None
+    if window < 0:
+        return None
+
+    if window == 0:
+        swa_layers = [False] * layers
+        swa_cells = full_cells
+    else:
+        pattern = meta.get("attention.sliding_window_pattern", spec.default_pattern)
+        if isinstance(pattern, list) and len(pattern) == layers:
+            swa_layers = [bool(value) for value in pattern]
+        elif isinstance(pattern, int) and not isinstance(pattern, bool) and pattern >= 0:
+            if spec.dense_first:
+                swa_layers = [pattern == 0 or i % pattern != 0 for i in range(layers)]
+            else:
+                swa_layers = [pattern == 0 or i % pattern < pattern - 1 for i in range(layers)]
+        else:
+            return None
+        swa_cells = ((min(seq_ctx, window + n_ubatch) + 255) // 256) * 256 * n_seq
+
+    swa_key_lengths = key_lengths
+    swa_value_lengths = value_lengths
+    if spec.uses_swa_head_dims:
+        # gemma4.cpp requires key_length_swa and value_length_swa.
+        if (
+            meta.get("attention.key_length_swa") is None
+            or meta.get("attention.value_length_swa") is None
+        ):
+            return None
+        swa_geom = _resolve_layer_kv_geometry(
+            meta,
+            layers,
+            key_field="attention.key_length_swa",
+            value_field="attention.value_length_swa",
+        )
+        if swa_geom is None:
+            return None
+        _, swa_key_lengths, swa_value_lengths = swa_geom
+
     total = 0
-    for i, is_swa in enumerate(swa_layers):
+    for i in range(own_layers):
+        if kv_heads[i] == 0:
+            continue
+        is_swa = swa_layers[i]
         key_length = swa_key_lengths[i] if is_swa else key_lengths[i]
         value_length = swa_value_lengths[i] if is_swa else value_lengths[i]
-        if kv_heads[i] < 0 or key_length <= 0 or value_length <= 0:
-            return None
-        total += kv_heads[i] * (key_length + value_length) * 2 * (swa_cells if is_swa else ctx)
+        total += kv_heads[i] * (key_length + value_length) * 2 * (swa_cells if is_swa else full_cells)
     return total if total > 0 else None
 
 
