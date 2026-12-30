@@ -203,3 +203,12 @@ def test_watchdog_does_not_stop_twice_when_initial_stop_fails() -> None:
     asyncio.run(run_once())
     assert stops == 1
     assert starts == 0
+
+
+def test_chat_switch_model_does_not_html_escape_plain_text_error() -> None:
+    from pathlib import Path
+
+    chat_js = Path(__file__).resolve().parents[1] / "src" / "arc_llama" / "static" / "chat.js"
+    text = chat_js.read_text(encoding="utf-8")
+    assert "showError(`Model not found: ${modelId}`)" in text
+    assert "showError(`Model not found: ${escapeHtml(modelId)}`)" not in text

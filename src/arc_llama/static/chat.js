@@ -1858,7 +1858,7 @@ function switchModel(modelId) {
   }
   const m = models.find((x) => x.id === modelId || x.id.endsWith("/" + modelId) || (x.display_name && x.display_name.toLowerCase() === modelId.toLowerCase()));
   if (!m) {
-    showError(`Model not found: ${escapeHtml(modelId)}`);
+    showError(`Model not found: ${modelId}`);
     return;
   }
   selectedModel = m.id;
