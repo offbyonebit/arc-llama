@@ -118,6 +118,20 @@ _LOG_BACKUPS = 3
 _USING_DEVICE_RE = re.compile(r"using device (\S+) \((.*)\) - \d+ MiB free")
 _OFFLOADED_RE = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
 _MODEL_BUFFER_RE = re.compile(r"load_tensors:\s+(\S+) model buffer size")
+_MODEL_BUFFER_SIZE_RE = re.compile(
+    r"load_tensors:\s+(\S+)\s+model buffer size\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*MiB"
+)
+_LOG_BUILD_RE = re.compile(r"\bversion:\s*(\d+)\b|\bb(\d{4,6})\b")
+_GEMMA4_MOE_SYCL_MIN_BUILD = 12827
+_GEMMA4_MOE_SYCL_MAX_BUILD = 13070
+_PARTIAL_CPU_FLAGS = (
+    "--n-cpu-moe",
+    "-ncmoe",
+    "--cpu-moe",
+    "-ot",
+    "--override-tensor",
+    "--n-cpu-ffn",
+)
 
 
 def _used_devices(log_text: str) -> dict[str, str]:
@@ -144,7 +158,81 @@ def _requests_cpu_only(argv: list[str] | tuple[str, ...]) -> bool:
     return last == "0"
 
 
-def startup_device_warning(log_text: str, gpu_name: str = "") -> str | None:
+def _is_cpu_buffer(name: str) -> bool:
+    return "CPU" in name or name.endswith("_Host")
+
+
+def _format_gb(nbytes: int) -> str:
+    gb = nbytes / (1024**3)
+    return f"{round(gb)}" if gb >= 1.0 else f"{gb:.1f}"
+
+
+def _extract_model_arg(argv: list[str] | tuple[str, ...]) -> str | None:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-m", "--model") and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--model="):
+            return arg.split("=", 1)[1]
+        i += 1
+    return None
+
+
+def _requests_partial_cpu_offload(argv: list[str] | tuple[str, ...]) -> bool:
+    """Return True when launch arguments explicitly put part of the model on CPU."""
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in _PARTIAL_CPU_FLAGS or arg.startswith(tuple(f"{f}=" for f in _PARTIAL_CPU_FLAGS)):
+            return True
+        val: str | None = None
+        if arg in ("-ngl", "--n-gpu-layers", "--gpu-layers") and i + 1 < len(argv):
+            val = argv[i + 1]
+            i += 2
+        elif arg.startswith(("--n-gpu-layers=", "--gpu-layers=", "-ngl=")):
+            val = arg.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        lowered = val.strip().lower()
+        if lowered in ("all", "auto", "-1"):
+            continue
+        try:
+            if 0 <= int(lowered) < 999:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def gemma4_moe_sycl_affected(build_tag: str | None, backend: str | None) -> bool:
+    """True when SYCL runs a llama.cpp build that keeps Gemma 4 MoE experts on CPU."""
+    if not build_tag or (backend or "").lower() != "sycl":
+        return False
+    m = re.search(r"b?(\d+)", build_tag)
+    if not m:
+        return False
+    build = int(m.group(1))
+    return _GEMMA4_MOE_SYCL_MIN_BUILD <= build <= _GEMMA4_MOE_SYCL_MAX_BUILD
+
+
+def _log_build_number(log_text: str) -> str | None:
+    m = _LOG_BUILD_RE.search(log_text)
+    if not m:
+        return None
+    return f"b{m.group(1) or m.group(2)}"
+
+
+def startup_device_warning(
+    log_text: str,
+    gpu_name: str = "",
+    *,
+    input_embd_bytes: int = 0,
+    explicit_cpu_split: bool = False,
+    gemma4_moe_sycl_hint: bool = False,
+) -> str | None:
     """Why llama-server's startup log looks like a CPU or wrong-GPU load, or None.
 
     A log without the lines is unknown, never reported as a fallback.
@@ -154,7 +242,7 @@ def startup_device_warning(log_text: str, gpu_name: str = "") -> str | None:
     devices = _used_devices(log_text)
     if offloaded and offloaded.group(1) == "0":
         return f"0/{offloaded.group(2)} layers were offloaded to the GPU, so the model runs on the CPU"
-    if buffers and all("CPU" in b or b.endswith("_Host") for b in buffers):
+    if buffers and all(_is_cpu_buffer(b) for b in buffers):
         return "llama.cpp put all model weights in CPU memory, so the model runs on the CPU"
     wanted = set(re.findall(r"[0-9a-z]+", gpu_name.lower()))
     wanted_models = {t for t in wanted if re.fullmatch(r"[ab]\d{2,3}[a-z]?", t)}  # b60, a770
@@ -165,6 +253,27 @@ def startup_device_warning(log_text: str, gpu_name: str = "") -> str | None:
             and (("arc" in wanted and "arc" not in have) or (wanted_models and not wanted_models & have))
         ):
             return f"llama.cpp loaded the model on {dev} ({desc}), not the configured GPU {gpu_name or ''}".rstrip()
+    if not explicit_cpu_split:
+        cpu_mib = 0.0
+        gpu_mib = 0.0
+        for buf_name, size_text in _MODEL_BUFFER_SIZE_RE.findall(log_text):
+            size_mib = float(size_text)
+            if _is_cpu_buffer(buf_name):
+                cpu_mib += size_mib
+            else:
+                gpu_mib += size_mib
+        if cpu_mib > 0 and gpu_mib > 0:
+            cpu_bytes = max(0, int(cpu_mib * 1024 * 1024) - max(0, input_embd_bytes))
+            gpu_bytes = int(gpu_mib * 1024 * 1024)
+            total_bytes = cpu_bytes + gpu_bytes
+            if cpu_bytes > 0 and total_bytes > 0 and cpu_bytes > 0.10 * total_bytes:
+                msg = (
+                    f"About {_format_gb(cpu_bytes)} of {_format_gb(total_bytes)} GB "
+                    "is on the processor, so this is slow."
+                )
+                if gemma4_moe_sycl_hint:
+                    msg += " Use Vulkan for this one."
+                return msg
     return None
 
 
@@ -1139,11 +1248,40 @@ class LlamaServer:
                 fh.seek(self._log_offset)
                 text = fh.read().decode("utf-8", errors="replace")
             summary = startup_device_summary(text)
-            warning = (
-                None
-                if _requests_cpu_only(self.plan.argv)
-                else startup_device_warning(text, self.plan.gpu_name or "")
-            )
+            if _requests_cpu_only(self.plan.argv):
+                warning = None
+            else:
+                model_arg = _extract_model_arg(self.plan.argv)
+                embd_bytes = 0
+                gemma4_sycl_hint = False
+                if model_arg:
+                    from arc_llama.gguf_meta import (
+                        input_embedding_bytes,
+                        is_moe,
+                        read_gguf_meta,
+                    )
+
+                    model_path = Path(model_arg)
+                    embd_bytes = input_embedding_bytes(model_path)
+                    used_sycl = any(
+                        "SYCL" in b for b in _MODEL_BUFFER_RE.findall(text)
+                    )
+                    if used_sycl:
+                        meta = read_gguf_meta(model_path)
+                        if str(meta.get("architecture", "")).lower() == "gemma4" and is_moe(model_path):
+                            build_tag = _log_build_number(text)
+                            if build_tag is None and self.plan.argv:
+                                from arc_llama.benchmark import llama_cpp_build
+
+                                build_tag = llama_cpp_build(self.plan.argv[0])
+                            gemma4_sycl_hint = gemma4_moe_sycl_affected(build_tag, "sycl")
+                warning = startup_device_warning(
+                    text,
+                    self.plan.gpu_name or "",
+                    input_embd_bytes=embd_bytes,
+                    explicit_cpu_split=_requests_partial_cpu_offload(self.plan.argv),
+                    gemma4_moe_sycl_hint=gemma4_sycl_hint,
+                )
         except Exception:
             log.debug("[%s] could not read the startup log", self.name, exc_info=True)
             return

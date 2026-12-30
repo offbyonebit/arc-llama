@@ -121,13 +121,47 @@ def register_library_routes(
             catalog = make_catalog()
             request.app.state.featured = catalog
         gpu = next((g for g in c.gpus if g.enabled), None)
-        return await catalog.get(  # type: ignore[no-any-return]
+        data: dict[str, Any] = await catalog.get(
             _library_vram(c),
             gpu.name if gpu is not None else None,
             _library_kv(c),
             scope=scope,
             refresh=refresh,
         )
+        if gpu is not None and gpu.backend == "sycl" and c.paths.llama_server:
+            from arc_llama.benchmark import llama_cpp_build
+            from arc_llama.launcher import gemma4_moe_sycl_affected
+
+            tag = await asyncio.to_thread(llama_cpp_build, c.paths.llama_server)
+            if gemma4_moe_sycl_affected(tag, "sycl"):
+                hint = "Use Vulkan for this one."
+                entries = data.get("entries")
+                if isinstance(entries, list):
+                    updated_entries: list[Any] = []
+                    changed = False
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            updated_entries.append(entry)
+                            continue
+                        ident = f"{entry.get('id', '')} {entry.get('repo', '')}".lower()
+                        desc = str(entry.get("description", "")).strip()
+                        if (
+                            "gemma-4" in ident
+                            and ("a4b" in ident or "moe" in ident)
+                            and hint not in desc
+                        ):
+                            updated_entries.append(
+                                {
+                                    **entry,
+                                    "description": f"{desc} {hint}".strip() if desc else hint,
+                                }
+                            )
+                            changed = True
+                        else:
+                            updated_entries.append(entry)
+                    if changed:
+                        data = {**data, "entries": updated_entries}
+        return data
 
     @app.get("/admin/library/repo")
     async def library_repo(
