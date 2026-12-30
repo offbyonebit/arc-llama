@@ -32,3 +32,38 @@ def test_ollama_events_accepts_split_done_marker(chunks: list[bytes]) -> None:
     events = asyncio.run(collect())
     assert events == [{"choices": []}]
     assert json.dumps(events)
+
+
+def test_stop_all_marks_all_targets_stopping_before_first_stop() -> None:
+    from arc_llama.config import Config, GPUConfig, ModelConfig, ServerConfig
+    from arc_llama.router import Router
+
+    cfg = Config(
+        server=ServerConfig(single_resident=False),
+        gpus=[GPUConfig("0000:03:00.0", 0, "battlemage", 24576, "B60")],
+        models=[
+            ModelConfig("a", "/a.gguf", 18080, "0000:03:00.0"),
+            ModelConfig("b", "/b.gguf", 18081, "0000:03:00.0"),
+        ],
+    )
+    rt = Router(cfg)
+    seen_stopping: dict[str, set[str]] = {}
+
+    class FakeSrv:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.is_running = True
+            self.ready = True
+            self.process = None
+
+        async def astop(self) -> None:
+            seen_stopping[self.name] = set(rt._stopping)
+            self.is_running = False
+            self.ready = False
+
+    rt._servers = {"a": FakeSrv("a"), "b": FakeSrv("b")}  # type: ignore[assignment]
+    stopped = asyncio.run(rt.stop_all())
+    assert stopped == 2
+    assert seen_stopping["a"] == {"a", "b"}
+    assert seen_stopping["b"] == {"a", "b"}
+    assert rt._stopping == set()

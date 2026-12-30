@@ -1386,14 +1386,21 @@ class Router:
             self._refuse_if_busy([n for n, s in self._servers.items() if s.is_running])
         stopped_loading = await self._stop_loading(list(self._loading_futures))
         async with self._lock:
-            if not force:
-                self._refuse_if_busy([n for n, s in self._servers.items() if s.is_running])
-            self.watchdog.states.clear()
-            stopped = 0
-            failure = None
-            for name, srv in self._servers.items():
-                running = srv.is_running
-                if running or srv.ready or getattr(srv, "process", None) is not None:
+            targets = [
+                (name, srv)
+                for name, srv in self._servers.items()
+                if srv.is_running or srv.ready or getattr(srv, "process", None) is not None
+            ]
+            target_names = [name for name, _ in targets]
+            self._stopping.update(target_names)
+            try:
+                if not force:
+                    self._refuse_if_busy([n for n, s in targets if s.is_running])
+                self.watchdog.states.clear()
+                stopped = 0
+                failure = None
+                for name, srv in targets:
+                    running = srv.is_running
                     try:
                         await srv.astop()
                     except StartupFailureError as exc:
@@ -1402,6 +1409,9 @@ class Router:
                         stopped += int(running)
                         if running:
                             self._emit("model_stopped", model=name, reason="stopped")
+            finally:
+                for name in target_names:
+                    self._stopping.discard(name)
             stopped += stopped_loading
             self.metrics["stops"] += stopped
             if failure is not None:
