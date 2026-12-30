@@ -104,7 +104,7 @@ export async function testGuidedHardwareAndSmallScreen({ page, origin }) {
 }
 
 export async function testWelcomePreservesDraftAndDoesNotClaimFailureAsSuccess({ page, origin }) {
-  await page.addInitScript(() => sessionStorage.setItem("arc-llama-draft-qwen", "My own question"));
+  await page.addInitScript(() => sessionStorage.setItem("arc-llama-draft", "My own question"));
   await page.route("**/v1/chat/completions", route => route.fulfill({ status: 503, json: { error: { message: "synthetic generation failure" } } }));
   await page.goto(`${origin}/chat?model=qwen&welcome=1`);
   await page.locator("#first-question").waitFor();

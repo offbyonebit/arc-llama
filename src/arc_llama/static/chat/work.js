@@ -1481,7 +1481,7 @@
       // Local history browsing needs neither a harness process nor a selected model/folder.
       const localCommand = /^\/sessions\s*$/i.test(task);
       if (localCommand) {
-        $("#work-task").value = ""; autosize();
+        $("#work-task").value = ""; clearWorkDraft(); autosize();
         document.querySelector("#paper-sessions-toggle")?.click();
         await loadRecent();
         refreshWorkContext();
@@ -1489,7 +1489,7 @@
       }
       await loadCommands();
       const command = parseCommand(task);
-      if (command && command.local) { await compactSession(command.args); if ($("#work-task").value.trim() === task) { $("#work-task").value = ""; autosize(); refreshWorkContext(); } return; }
+      if (command && command.local) { await compactSession(command.args); if ($("#work-task").value.trim() === task) { $("#work-task").value = ""; clearWorkDraft(); autosize(); refreshWorkContext(); } return; }
       const folder = normalizeFolder($("#work-root").value, info && info.home);
       $("#work-root").value = folder;
       if (!folder) {
@@ -1513,6 +1513,7 @@
       if (!sessionId) sessionId = newSessionId();
       persist();
       $("#work-task").value = "";
+      clearWorkDraft();
       autosize();
       clearInterval(tick);
       tick = setInterval(tickClock, 1000);
@@ -1615,6 +1616,21 @@
 
     function folderNote() { modelNote(); }
 
+    const WORK_DRAFT_KEY = "arc-llama-work-draft";
+    function saveWorkDraft() {
+      try { sessionStorage.setItem(WORK_DRAFT_KEY, $("#work-task").value); } catch (_) {}
+    }
+    function clearWorkDraft() {
+      try { sessionStorage.removeItem(WORK_DRAFT_KEY); } catch (_) {}
+    }
+    function restoreWorkDraft() {
+      try {
+        const draft = sessionStorage.getItem(WORK_DRAFT_KEY);
+        const t = $("#work-task");
+        if (draft && !t.value) { t.value = draft; autosize(); }
+      } catch (_) {}
+    }
+
     function autosize() {
       const t = $("#work-task");
       t.style.height = "auto";
@@ -1636,7 +1652,7 @@
       renderAutoChip();
       $("#work-model").addEventListener("change", () => { modelPicked = true; store(MODEL_KEY, $("#work-model").value); modelNote(); });
       const task = $("#work-task");
-      task.addEventListener("input", () => { refreshWorkContext(); autosize(); problem(""); notice(""); menuIndex = 0; if (typedCommand() !== null) loadCommands(); renderMenu(); });
+      task.addEventListener("input", () => { saveWorkDraft(); refreshWorkContext(); autosize(); problem(""); notice(""); menuIndex = 0; if (typedCommand() !== null) loadCommands(); renderMenu(); });
       task.addEventListener("blur", () => { $("#work-commands").hidden = true; });
       $("#work-harness").addEventListener("change", () => {
         const value = $("#work-harness").value, chosen = info?.harnesses?.find((h) => h.id === value.replace(/^install:/, ""));
@@ -1763,6 +1779,7 @@
 
     function begin_component() {
       wire();
+      restoreWorkDraft();
       render();
       initInfo();
     }
