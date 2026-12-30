@@ -1687,7 +1687,7 @@ def arcllama_main(
             config=cfg,
         )
     except SystemExit as e:
-        console.print(f"[red]{e}[/red]")
+        console.print(str(e), style="red", markup=False)
         sys.exit(1)
 
 
@@ -1711,7 +1711,7 @@ def tui_cmd(ctx: click.Context, server_url: str | None) -> None:
         from arc_llama.tui import run_tui
     except SystemExit as e:
         # The tui module raises SystemExit if textual is missing; surface its message.
-        console.print(f"[red]{e}[/red]")
+        console.print(str(e), style="red", markup=False)
         sys.exit(1)
     run_tui(server_url)
 

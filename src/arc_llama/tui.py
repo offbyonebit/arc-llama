@@ -26,8 +26,10 @@ try:
     from textual.screen import ModalScreen
     from textual.widgets import Button, DataTable, Footer, Input, Label, Select, Static
 except ImportError as e:  # pragma: no cover
+    from arc_llama.install_hint import install_command
+
     raise SystemExit(
-        "arc-llama TUI requires textual. Install with: pip install 'arc-llama[tui]'"
+        f"arc-llama TUI requires textual. Install with: {install_command('tui')}"
     ) from e
 
 
