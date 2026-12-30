@@ -90,6 +90,50 @@ def test_check_windows_runtime_dlls_ok_and_errors(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(subprocess, "run", raise_timeout)
     assert check_windows_runtime_dlls("llama-server.exe") is None
 
+    def raise_oserror(*_args, **_kwargs):
+        raise OSError("missing binary")
+
+    monkeypatch.setattr(subprocess, "run", raise_oserror)
+    assert check_windows_runtime_dlls("llama-server.exe") is None
+
+
+def test_check_windows_runtime_dlls_uses_get_and_restores_error_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    import arc_llama.runtime as rt
+
+    events: list[tuple[str, int | None]] = []
+
+    def get_error_mode() -> int:
+        events.append(("get", None))
+        return 0x8000
+
+    def set_error_mode(mode: int) -> int:
+        events.append(("set", mode))
+        return 0x8000
+
+    fake_kernel32 = SimpleNamespace(GetErrorMode=get_error_mode, SetErrorMode=set_error_mode)
+    fake_windll = SimpleNamespace(kernel32=fake_kernel32)
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(rt.sys, "platform", "win32")
+
+    def fake_run(cmd, **_kwargs):
+        events.append(("run", None))
+        return subprocess.CompletedProcess(cmd, STATUS_DLL_NOT_FOUND, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    msg = check_windows_runtime_dlls("llama-server.exe")
+    assert msg is not None
+    assert events == [
+        ("get", None),
+        ("set", 0x8003),
+        ("run", None),
+        ("set", 0x8000),
+    ]
+
 
 def test_starter_check_runtime_runs_dll_check_before_device_probe(
     monkeypatch: pytest.MonkeyPatch,

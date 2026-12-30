@@ -363,7 +363,7 @@ def register_diagnostic_commands(
         if cfg is not None:
             llama_server = Path(shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server).expanduser()
             if llama_server.exists():
-                if is_windows():
+                if is_windows() and cfg.paths.llama_server:
                     from arc_llama.runtime import VC_REDIST_URL, check_windows_runtime_dlls
 
                     dll_error = check_windows_runtime_dlls(llama_server)

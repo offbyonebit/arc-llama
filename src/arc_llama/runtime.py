@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ _STATUS_DLL_NOT_FOUND_SIGNED = -1073741515
 _SEM_FAILCRITICALERRORS = 0x0001
 _SEM_NOGPFAULTERRORBOX = 0x0002
 VC_REDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+_ERROR_MODE_LOCK = threading.Lock()
 
 
 def check_windows_runtime_dlls(command: str | Path, timeout: float = 15.0) -> str | None:
@@ -54,36 +56,49 @@ def check_windows_runtime_dlls(command: str | Path, timeout: float = 15.0) -> st
     """
     if sys.platform != "win32":
         return None
-    kernel32: Any = None
-    prev_mode: int | None = None
-    try:
-        import ctypes
+    # SetErrorMode is process-wide (inherited by the child, unlike
+    # SetThreadErrorMode), so serialize reading, overriding, spawning, and
+    # restoring it across threads.
+    with _ERROR_MODE_LOCK:
+        kernel32: Any = None
+        prev_mode: int | None = None
+        try:
+            import ctypes
 
-        windll = getattr(ctypes, "windll", None)
-        kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
-        if kernel32 is not None:
-            prev_mode = int(kernel32.SetErrorMode(0))
-            kernel32.SetErrorMode(
-                prev_mode | _SEM_FAILCRITICALERRORS | _SEM_NOGPFAULTERRORBOX
+            windll = getattr(ctypes, "windll", None)
+            kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
+            if kernel32 is not None:
+                get_error_mode = getattr(kernel32, "GetErrorMode", None)
+                set_error_mode = getattr(kernel32, "SetErrorMode", None)
+                if get_error_mode is not None and set_error_mode is not None:
+                    get_error_mode.argtypes = []
+                    get_error_mode.restype = ctypes.c_uint
+                    set_error_mode.argtypes = [ctypes.c_uint]
+                    set_error_mode.restype = ctypes.c_uint
+                    prev_mode = int(get_error_mode())
+                    set_error_mode(
+                        prev_mode | _SEM_FAILCRITICALERRORS | _SEM_NOGPFAULTERRORBOX
+                    )
+                else:
+                    kernel32 = None
+        except Exception:  # noqa: BLE001 - best-effort error dialog suppression
+            kernel32 = None
+            prev_mode = None
+        try:
+            result = subprocess.run(
+                [str(command), "--version"],
+                capture_output=True,
+                timeout=timeout,
+                check=False,
             )
-    except Exception:  # noqa: BLE001 - best-effort error dialog suppression
-        kernel32 = None
-        prev_mode = None
-    try:
-        result = subprocess.run(
-            [str(command), "--version"],
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    finally:
-        if kernel32 is not None and prev_mode is not None:
-            try:
-                kernel32.SetErrorMode(prev_mode)
-            except Exception:  # noqa: BLE001
-                pass
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        finally:
+            if kernel32 is not None and prev_mode is not None:
+                try:
+                    kernel32.SetErrorMode(prev_mode)
+                except Exception:  # noqa: BLE001
+                    pass
     if result.returncode in (STATUS_DLL_NOT_FOUND, _STATUS_DLL_NOT_FOUND_SIGNED):
         return (
             "Microsoft Visual C++ Redistributable (x64) is missing "
