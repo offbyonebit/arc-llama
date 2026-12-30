@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from arc_llama import __version__
 from arc_llama.arch import Arch
-from arc_llama.config import Config, ModelConfig
+from arc_llama.config import Config, GPUConfig, ModelConfig
 from arc_llama.detect import DetectedGPU
 from arc_llama.platform_checks import DoctorReport
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
@@ -26,6 +26,17 @@ def environment(tmp_path, monkeypatch):
     path = home / "config.toml"
     path.touch()
     cfg = Config()
+    cfg.gpus = [
+        GPUConfig(
+            pci_slot="0000:03:00.0",
+            name="Test B60",
+            arch="battlemage",
+            backend="sycl",
+            sycl_index=0,
+            vram_mb=24576,
+            enabled=True,
+        )
+    ]
     cfg.server.admin_token = "bare-admin-value"
     cfg.file_admin_token = "bare-file-admin-value"
     cfg.paths.llama_server = str(home / "missing-runtime")

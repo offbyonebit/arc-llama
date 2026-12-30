@@ -15,6 +15,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from arc_llama import __version__
 from arc_llama.arch import Arch, Backend, aot_arch_for, hardware_support
@@ -40,6 +41,29 @@ from arc_llama.platform_checks import (
 )
 from arc_llama.runtime import older_runtime_notice
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+
+
+def _render_nodes_accessible(dri_dir: Path = Path("/dev/dri")) -> tuple[bool | None, list[str]]:
+    """Return ``(accessible, nodes)`` for ``/dev/dri/renderD*``.
+
+    ``None`` means no render nodes exist on disk; ``True`` means at least one
+    could be opened read/write (so missing group names don't block GPU access).
+    """
+    try:
+        nodes = sorted(str(p) for p in dri_dir.glob("renderD*"))
+    except OSError:
+        return None, []
+    if not nodes:
+        return None, []
+    for node in nodes:
+        try:
+            fd = os.open(node, os.O_RDWR | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            continue
+        else:
+            os.close(fd)
+            return True, nodes
+    return False, nodes
 
 
 def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> dict[str, Any]:
@@ -129,11 +153,13 @@ def register_diagnostic_commands(
         report = DoctorReport()
 
         cfg: Config | None = None
+        cfg_error: str | None = None
         if config_path.exists():
             try:
                 cfg = load_config(config_path)
-            except Exception:
-                console.print("[yellow]  warning: could not read config[/yellow]")
+            except Exception as exc:
+                cfg_error = str(exc) or exc.__class__.__name__
+                console.print(f"  warning: could not read config: {cfg_error}", markup=False, style="red")
 
         # Kernel + driver (Linux-only diagnostics)
         if is_windows():
@@ -211,8 +237,14 @@ def register_diagnostic_commands(
                             hint="The slot is likely chipset-wired or lane-limited; check the board manual and BIOS slot setting. "
                             "If it should run full width, reseat the card. Idle power saving can lower speed, so confirm under load.",
                         )
-                # ReBAR aperture — critical for Arc llama.cpp performance
-                if not is_windows() and g.sysfs_path:
+                # ReBAR aperture — critical for discrete Arc llama.cpp performance.
+                # Skip integrated graphics at PCI slot 0000:00:02.0 (never by "unknown card").
+                if not is_windows() and g.pci_slot == "0000:00:02.0":
+                    console.print(
+                        "        ReBAR:   [dim]skipped (integrated graphics @ 0000:00:02.0)[/dim]"
+                    )
+                    report.add("rebar", None, f"{g.pci_slot} skipped (integrated graphics)")
+                elif not is_windows() and g.sysfs_path:
                     bar = max_memory_bar_bytes(g.sysfs_path)
                     rebar = rebar_likely_enabled(g.sysfs_path, g.vram_mb)
                     bar_txt = format_bytes(bar) if bar is not None else "unknown"
@@ -293,13 +325,18 @@ def register_diagnostic_commands(
             console.print(f"    {tool:<14} {path or '— missing —'}")
             report.add(f"tool_{tool}", True if path else None, path or "Optional tool not found")
 
+        uses_sycl = bool(
+            cfg is not None
+            and any(g.enabled and g.backend == Backend.SYCL.value for g in cfg.gpus)
+        )
+
         # Level Zero loader (required for SYCL)
         console.print("\n  Level Zero:")
         lz_ok, lz_path = level_zero_loader_present()
         if lz_ok:
             console.print(f"    loader:      {_doctor_marker(True)}  {lz_path}")
             report.add("level_zero", True, lz_path)
-        else:
+        elif uses_sycl:
             console.print(
                 f"    loader:      {_doctor_marker(False, 'warn')}  not found "
                 f"(install intel-level-zero-gpu / compute-runtime for SYCL)"
@@ -311,6 +348,15 @@ def register_diagnostic_commands(
                 severity="warn",
                 hint="Install intel-level-zero-gpu / intel-compute-runtime packages.",
             )
+        else:
+            console.print(
+                "    loader:      [dim]not found (only needed for SYCL)[/dim]"
+            )
+            report.add(
+                "level_zero",
+                None,
+                "Level Zero loader not found (only needed for SYCL)",
+            )
 
         # Permissions (Linux-only)
         if is_windows():
@@ -320,19 +366,32 @@ def register_diagnostic_commands(
                 report.add(f"group_{group}", None, "Group checks are not available on Windows.")
         else:
             console.print("\n  user groups:")
+            dri_ok, dri_nodes = _render_nodes_accessible()
+            if dri_ok is True:
+                console.print(f"    render nodes: {_doctor_marker(True)}  accessible ({', '.join(dri_nodes)})")
             membership = user_in_groups("render", "video")
             for needed, ok in membership.items():
-                console.print(
-                    f"    {needed:<14} {_doctor_marker(ok, 'warn' if not ok else 'info')}"
-                )
-                report.add(
-                    f"group_{needed}",
-                    ok,
-                    needed,
-                    severity="warn" if not ok else "info",
-                    hint=("sudo usermod -aG render,video $USER && re-login" if not ok else ""),
-                )
-            if not all(membership.values()):
+                if not ok and dri_ok is True:
+                    console.print(
+                        f"    {needed:<14} [dim]not in group (render device already accessible)[/dim]"
+                    )
+                    report.add(
+                        f"group_{needed}",
+                        None,
+                        f"{needed} (not in group, but /dev/dri/renderD* is accessible)",
+                    )
+                else:
+                    console.print(
+                        f"    {needed:<14} {_doctor_marker(ok, 'warn' if not ok else 'info')}"
+                    )
+                    report.add(
+                        f"group_{needed}",
+                        ok,
+                        needed,
+                        severity="warn" if not ok else "info",
+                        hint=("sudo usermod -aG render,video $USER && re-login" if not ok else ""),
+                    )
+            if not all(membership.values()) and dri_ok is not True:
                 console.print(
                     "    [yellow]→ add yourself with `sudo usermod -aG render,video $USER` "
                     "and re-login.[/yellow]"
@@ -345,7 +404,7 @@ def register_diagnostic_commands(
         if setvars is not None:
             console.print(f"    setvars:     {_doctor_marker(True)}  {setvars}")
             report.add("oneapi_setvars", True, str(setvars))
-        else:
+        elif uses_sycl:
             console.print(
                 f"    setvars:     {_doctor_marker(False, 'warn')}  not found — "
                 f"install Intel oneAPI Base Toolkit if building llama.cpp from source"
@@ -356,6 +415,15 @@ def register_diagnostic_commands(
                 "setvars not found",
                 severity="warn",
                 hint="Install Intel oneAPI Base Toolkit to build a SYCL llama-server.",
+            )
+        else:
+            console.print(
+                "    setvars:     [dim]not found (only needed for SYCL)[/dim]"
+            )
+            report.add(
+                "oneapi_setvars",
+                None,
+                "setvars not found (only needed for SYCL)",
             )
 
         # llama-server binary
@@ -481,6 +549,15 @@ def register_diagnostic_commands(
                         f"      - {gpu_cfg.pci_slot}  {gpu_cfg.name or gpu_cfg.arch}  "
                         f"backend={gpu_cfg.backend}  [{status}]"
                     )
+        elif cfg_error is not None:
+            console.print(f"    invalid/unreadable at {config_path}: {cfg_error}", markup=False, style="red")
+            report.add(
+                "config",
+                False,
+                f"invalid/unreadable at {config_path}: {cfg_error}",
+                severity="fail",
+                hint=f"Fix or restore {config_path}.",
+            )
         else:
             console.print(
                 f"    [yellow]missing[/yellow] at {config_path} — run [bold]arc-llama init[/bold]."
@@ -536,9 +613,9 @@ def register_diagnostic_commands(
             console.print("    [green]all checked gates look good[/green]")
         else:
             for c in fails + warns:
-                console.print(f"    {_doctor_marker(c.ok, c.severity)}  {c.name}: {c.detail}")
+                console.print(f"    {_doctor_marker(c.ok, c.severity)}  {c.name}: {escape(c.detail)}")
                 if c.hint:
-                    console.print(f"        → {c.hint}")
+                    console.print(f"        → {escape(c.hint)}")
         return report, gpus, cfg
 
     @cli.command("report")
