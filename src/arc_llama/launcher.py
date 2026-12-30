@@ -121,17 +121,13 @@ _MODEL_BUFFER_RE = re.compile(r"load_tensors:\s+(\S+) model buffer size")
 _MODEL_BUFFER_SIZE_RE = re.compile(
     r"load_tensors:\s+(\S+)\s+model buffer size\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*MiB"
 )
-_LOG_BUILD_RE = re.compile(r"\bversion:\s*(\d+)\b|\bb(\d{4,6})\b")
+_LOG_BUILD_RE = re.compile(
+    r"\(build (\d+),\s*commit\b|version:\s*(\d+)\s*\(|\bb(\d{4,6})\b"
+)
+_TAG_BUILD_RE = re.compile(r"\(build (\d+)[,)]|\bb(\d+)\b|^(\d+)$")
 _GEMMA4_MOE_SYCL_MIN_BUILD = 12827
 _GEMMA4_MOE_SYCL_MAX_BUILD = 13070
-_PARTIAL_CPU_FLAGS = (
-    "--n-cpu-moe",
-    "-ncmoe",
-    "--cpu-moe",
-    "-ot",
-    "--override-tensor",
-    "--n-cpu-ffn",
-)
+_COUNTED_CPU_FLAGS = ("--n-cpu-moe", "-ncmoe", "--n-cpu-ffn")
 
 
 def _used_devices(log_text: str) -> dict[str, str]:
@@ -181,29 +177,48 @@ def _extract_model_arg(argv: list[str] | tuple[str, ...]) -> str | None:
 
 def _requests_partial_cpu_offload(argv: list[str] | tuple[str, ...]) -> bool:
     """Return True when launch arguments explicitly put part of the model on CPU."""
+    last_ngl: str | None = None
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg in _PARTIAL_CPU_FLAGS or arg.startswith(tuple(f"{f}=" for f in _PARTIAL_CPU_FLAGS)):
+        if arg == "--cpu-moe":
             return True
-        val: str | None = None
-        if arg in ("-ngl", "--n-gpu-layers", "--gpu-layers") and i + 1 < len(argv):
-            val = argv[i + 1]
+        if arg in ("-ot", "--override-tensor") and i + 1 < len(argv):
+            return True
+        if arg.startswith(("-ot=", "--override-tensor=")):
+            return True
+        counted_val: str | None = None
+        if arg in _COUNTED_CPU_FLAGS and i + 1 < len(argv):
+            counted_val = argv[i + 1]
             i += 2
-        elif arg.startswith(("--n-gpu-layers=", "--gpu-layers=", "-ngl=")):
-            val = arg.split("=", 1)[1]
+        elif arg.startswith(tuple(f"{f}=" for f in _COUNTED_CPU_FLAGS)):
+            counted_val = arg.split("=", 1)[1]
             i += 1
+        elif arg in ("-ngl", "--n-gpu-layers", "--gpu-layers") and i + 1 < len(argv):
+            last_ngl = argv[i + 1]
+            i += 2
+            continue
+        elif arg.startswith(("--n-gpu-layers=", "--gpu-layers=", "-ngl=")):
+            last_ngl = arg.split("=", 1)[1]
+            i += 1
+            continue
         else:
             i += 1
             continue
-        lowered = val.strip().lower()
-        if lowered in ("all", "auto", "-1"):
-            continue
-        try:
-            if 0 <= int(lowered) < 999:
+        if counted_val is not None:
+            try:
+                if int(counted_val.strip()) > 0:
+                    return True
+            except ValueError:
                 return True
-        except ValueError:
-            continue
+    if last_ngl is not None:
+        lowered = last_ngl.strip().lower()
+        if lowered not in ("all", "auto", "-1"):
+            try:
+                if 0 <= int(lowered) < 999:
+                    return True
+            except ValueError:
+                pass
     return False
 
 
@@ -211,10 +226,10 @@ def gemma4_moe_sycl_affected(build_tag: str | None, backend: str | None) -> bool
     """True when SYCL runs a llama.cpp build that keeps Gemma 4 MoE experts on CPU."""
     if not build_tag or (backend or "").lower() != "sycl":
         return False
-    m = re.search(r"b?(\d+)", build_tag)
+    m = _TAG_BUILD_RE.search(build_tag.strip())
     if not m:
         return False
-    build = int(m.group(1))
+    build = int(m.group(1) or m.group(2) or m.group(3))
     return _GEMMA4_MOE_SYCL_MIN_BUILD <= build <= _GEMMA4_MOE_SYCL_MAX_BUILD
 
 
@@ -222,7 +237,7 @@ def _log_build_number(log_text: str) -> str | None:
     m = _LOG_BUILD_RE.search(log_text)
     if not m:
         return None
-    return f"b{m.group(1) or m.group(2)}"
+    return f"b{m.group(1) or m.group(2) or m.group(3)}"
 
 
 def startup_device_warning(
@@ -1217,7 +1232,7 @@ class LlamaServer:
                         elapsed = time.time() - self.started_at if self.started_at else 0
                         log.info("[%s] ready after %.1fs", self.name, elapsed)
                         self.ready = True
-                        self._check_startup_device()
+                        await asyncio.to_thread(self._check_startup_device)
                         return True
                 except Exception:
                     pass
@@ -1251,7 +1266,7 @@ class LlamaServer:
             if _requests_cpu_only(self.plan.argv):
                 warning = None
             else:
-                model_arg = _extract_model_arg(self.plan.argv)
+                model_arg = None if self.plan.container else _extract_model_arg(self.plan.argv)
                 embd_bytes = 0
                 gemma4_sycl_hint = False
                 if model_arg:

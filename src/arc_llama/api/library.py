@@ -132,7 +132,11 @@ def register_library_routes(
             from arc_llama.benchmark import llama_cpp_build
             from arc_llama.launcher import gemma4_moe_sycl_affected
 
-            tag = await asyncio.to_thread(llama_cpp_build, c.paths.llama_server)
+            tag = await asyncio.to_thread(
+                llama_cpp_build,
+                c.paths.llama_server,
+                oneapi_setvars=c.paths.oneapi_setvars or None,
+            )
             if gemma4_moe_sycl_affected(tag, "sycl"):
                 hint = "Use Vulkan for this one."
                 entries = data.get("entries")

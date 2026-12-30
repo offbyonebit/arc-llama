@@ -1378,15 +1378,18 @@ def _is_host_only_tensor(name: str) -> bool:
 
 
 def input_embedding_bytes(path: Path | str) -> int:
-    """Combined byte size of ``token_embd.weight`` and ``per_layer_token_embd.weight``.
+    """Combined byte size of ``token_embd.*`` and ``per_layer_token_embd.*`` tensors.
 
-    Returns ``0`` when the file or tensor table cannot be read.
+    Includes quantized ``.scale`` sub-tensors. Returns ``0`` when the file or
+    tensor table cannot be read.
     """
     table = weight_tensor_table(path)
     if not table:
         return 0
-    return int(table.get("token_embd.weight", 0)) + int(
-        table.get("per_layer_token_embd.weight", 0)
+    return sum(
+        int(size)
+        for name, size in table.items()
+        if name.startswith(("token_embd.", "per_layer_token_embd."))
     )
 
 

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from arc_llama.config import Config, GPUConfig, PathsConfig, ServerConfig
 from arc_llama.launcher import (
+    _log_build_number,
     _requests_partial_cpu_offload,
     gemma4_moe_sycl_affected,
     startup_device_warning,
@@ -122,13 +123,30 @@ def test_explicit_cpu_split_suppresses_warning(argv: list[str]) -> None:
     "argv",
     [
         ["llama-server", "-ngl", "999"],
+        ["llama-server", "-ngl", "16", "-ngl", "999"],
         ["llama-server", "--n-gpu-layers", "-1"],
         ["llama-server", "--n-gpu-layers", "all"],
         ["llama-server", "--n-gpu-layers", "auto"],
+        ["llama-server", "--n-cpu-moe", "0"],
+        ["llama-server", "--n-cpu-moe=0"],
+        ["llama-server", "-ncmoe", "0"],
+        ["llama-server", "--n-cpu-ffn", "0"],
     ],
 )
 def test_full_gpu_argv_not_treated_as_partial_split(argv: list[str]) -> None:
     assert _requests_partial_cpu_offload(argv) is False
+
+
+@pytest.mark.parametrize(
+    "line,expected",
+    [
+        ("version: 12986 (abc1234)", "b12986"),
+        ("version: 0.9.0-dev (build 12986, commit abc1234)", "b12986"),
+        ("llama-server b13070 starting", "b13070"),
+    ],
+)
+def test_log_build_number_parses_old_and_new_formats(line: str, expected: str) -> None:
+    assert _log_build_number(line) == expected
 
 
 @pytest.mark.parametrize(
@@ -137,6 +155,9 @@ def test_full_gpu_argv_not_treated_as_partial_split(argv: list[str]) -> None:
         ("b12826", "sycl", False),
         ("b12827", "sycl", True),
         ("b12986", "sycl", True),
+        ("v1.0-b12986", "sycl", True),
+        ("2026-12-01-b12986", "sycl", True),
+        ("0.9.0-dev (build 12986, commit abc1234)", "sycl", True),
         ("b13070", "sycl", True),
         ("b13071", "sycl", False),
         ("b12986", "vulkan", False),
@@ -147,6 +168,24 @@ def test_gemma4_moe_sycl_affected_range(
     tag: str | None, backend: str, expected: bool
 ) -> None:
     assert gemma4_moe_sycl_affected(tag, backend) is expected
+
+
+def test_input_embedding_bytes_includes_scales(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import arc_llama.gguf_meta as gm
+
+    monkeypatch.setattr(
+        gm,
+        "weight_tensor_table",
+        lambda _p: {
+            "token_embd.weight": 1000,
+            "per_layer_token_embd.weight": 2000,
+            "per_layer_token_embd.scale": 300,
+            "blk.0.attn_q.weight": 9999,
+        },
+    )
+    assert gm.input_embedding_bytes(tmp_path / "m.gguf") == 3300
 
 
 def test_discover_adds_vulkan_hint_for_gemma4_moe_on_sycl_b12986(
@@ -175,7 +214,7 @@ def test_discover_adds_vulkan_hint_for_gemma4_moe_on_sycl_b12986(
                 "offline": False,
             }
 
-    monkeypatch.setattr(bench_mod, "llama_cpp_build", lambda _path: "b12986")
+    monkeypatch.setattr(bench_mod, "llama_cpp_build", lambda _path, **_kwargs: "b12986")
 
     cfg = Config(
         paths=PathsConfig(llama_server="/usr/bin/llama-server", state_dir=str(tmp_path)),
