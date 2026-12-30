@@ -42,6 +42,29 @@ from arc_llama.runtime import older_runtime_notice
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
 
 
+def _render_nodes_accessible(dri_dir: Path = Path("/dev/dri")) -> tuple[bool | None, list[str]]:
+    """Return ``(accessible, nodes)`` for ``/dev/dri/renderD*``.
+
+    ``None`` means no render nodes exist on disk; ``True`` means at least one
+    could be opened read/write (so missing group names don't block GPU access).
+    """
+    try:
+        nodes = sorted(str(p) for p in dri_dir.glob("renderD*"))
+    except OSError:
+        return None, []
+    if not nodes:
+        return None, []
+    for node in nodes:
+        try:
+            fd = os.open(node, os.O_RDWR)
+        except OSError:
+            continue
+        else:
+            os.close(fd)
+            return True, nodes
+    return False, nodes
+
+
 def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> dict[str, Any]:
     from arc_llama.issue_report import redact
 
@@ -340,19 +363,32 @@ def register_diagnostic_commands(
                 report.add(f"group_{group}", None, "Group checks are not available on Windows.")
         else:
             console.print("\n  user groups:")
+            dri_ok, dri_nodes = _render_nodes_accessible()
+            if dri_ok is True:
+                console.print(f"    render nodes: {_doctor_marker(True)}  accessible ({', '.join(dri_nodes)})")
             membership = user_in_groups("render", "video")
             for needed, ok in membership.items():
-                console.print(
-                    f"    {needed:<14} {_doctor_marker(ok, 'warn' if not ok else 'info')}"
-                )
-                report.add(
-                    f"group_{needed}",
-                    ok,
-                    needed,
-                    severity="warn" if not ok else "info",
-                    hint=("sudo usermod -aG render,video $USER && re-login" if not ok else ""),
-                )
-            if not all(membership.values()):
+                if not ok and dri_ok is True:
+                    console.print(
+                        f"    {needed:<14} [dim]not in group (render device already accessible)[/dim]"
+                    )
+                    report.add(
+                        f"group_{needed}",
+                        None,
+                        f"{needed} (not in group, but /dev/dri/renderD* is accessible)",
+                    )
+                else:
+                    console.print(
+                        f"    {needed:<14} {_doctor_marker(ok, 'warn' if not ok else 'info')}"
+                    )
+                    report.add(
+                        f"group_{needed}",
+                        ok,
+                        needed,
+                        severity="warn" if not ok else "info",
+                        hint=("sudo usermod -aG render,video $USER && re-login" if not ok else ""),
+                    )
+            if not all(membership.values()) and dri_ok is not True:
                 console.print(
                     "    [yellow]→ add yourself with `sudo usermod -aG render,video $USER` "
                     "and re-login.[/yellow]"
