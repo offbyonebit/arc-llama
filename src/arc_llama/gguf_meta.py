@@ -446,7 +446,6 @@ def _per_layer_values(value: object, layers: int) -> list[int] | None:
     return None
 
 
-@lru_cache(maxsize=128)
 @dataclass(frozen=True)
 class _SwaSpec:
     default_pattern: int | None = None
@@ -502,8 +501,20 @@ def _resolve_layer_kv_geometry(
         kv_heads = heads
     if kv_heads is None:
         return None
-    raw_keys = _per_layer_values(meta.get(key_field), layers)
-    raw_values = _per_layer_values(meta.get(value_field), layers)
+    raw_keys = (
+        _per_layer_values(meta.get(key_field), layers)
+        if key_field in meta
+        else None
+    )
+    if key_field in meta and meta.get(key_field) is not None and raw_keys is None:
+        return None
+    raw_values = (
+        _per_layer_values(meta.get(value_field), layers)
+        if value_field in meta
+        else None
+    )
+    if value_field in meta and meta.get(value_field) is not None and raw_values is None:
+        return None
     resolved_keys: list[int] = []
     resolved_values: list[int] = []
     for i in range(layers):
@@ -535,6 +546,7 @@ def _resolve_layer_kv_geometry(
     return kv_heads, resolved_keys, resolved_values
 
 
+@lru_cache(maxsize=128)
 def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> int | None:
     """Cached implementation keyed by file identity-relevant stat fields."""
     del file_size, mtime_ns  # values deliberately participate in the cache key

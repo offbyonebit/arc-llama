@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -45,7 +46,7 @@ from arc_llama.recipes import default_recipe, recipe_to_dict
 log = logging.getLogger("arc_llama.models")
 
 
-def _make_kv_sizer(path: Path):
+def _make_kv_sizer(path: Path) -> Callable[[int, int, int], int | None]:
     def _size(ctx: int, ub: int, par: int) -> int | None:
         return kv_bytes_f16_at_ctx(path, ctx, n_ubatch=ub, n_seq=par)
 

@@ -238,6 +238,45 @@ def test_suggest_ctx_uses_nonlinear_swa_function() -> None:
     assert ctx == 32768
 
 
+def test_suggest_ctx_falls_back_to_linear_on_mid_search_none() -> None:
+    def flaky_kv(ctx: int, _ub: int, _par: int) -> int | None:
+        return 1024 * 1024 if ctx == 4096 else None
+
+    # Free VRAM = 8192 - 4096 - 768 - 256 = 3072 MiB = 3 GiB.
+    # Linear at 65536 B/tok -> 49152.
+    ctx = suggest_ctx(
+        vram_mb=8192,
+        model_file_mb=4096,
+        kv_type=KVCacheType.F16,
+        compute_buffer_mb=768,
+        safety_margin_mb=256,
+        f16_bytes_per_token=65536,
+        kv_f16_at_ctx=flaky_kv,
+    )
+    assert ctx == 49152
+
+
+def test_malformed_swa_key_length_returns_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    p = tmp_path / "gemma4-bad-swa.gguf"
+    p.write_bytes(b"GGUF")
+    meta = {
+        "architecture": "gemma4",
+        "block_count": 4,
+        "embedding_length": 1024,
+        "attention.head_count": 8,
+        "attention.sliding_window": 1024,
+        "attention.sliding_window_pattern": [True, True, False, True],
+        "attention.key_length": 128,
+        "attention.value_length": 128,
+        "attention.key_length_swa": [128, 128],  # wrong length
+        "attention.value_length_swa": 128,
+    }
+    monkeypatch.setattr(gm, "read_gguf_meta", lambda _path: meta)
+    assert gm.kv_bytes_f16_at_ctx(p, 8192) is None
+
+
 def test_add_local_model_uses_exact_phi3_and_swa_ctx(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

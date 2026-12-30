@@ -325,22 +325,21 @@ def suggest_ctx(
             hi = max(1, ceiling // 4096)
             lo = 1
             best = 4096
+            mid_search_failed = False
             while lo <= hi:
                 mid = (lo + hi) // 2
                 cand = mid * 4096
                 kv_bytes = kv_f16_at_ctx(cand, ubatch_size, parallel)
                 if kv_bytes is None:
-                    best = 4096
-                    hi = 0
+                    mid_search_failed = True
                     break
                 if int(kv_bytes * scale) <= budget_bytes:
                     best = cand
                     lo = mid + 1
                 else:
                     hi = mid - 1
-            if hi != 0 or best != 4096:
+            if not mid_search_failed:
                 return max(4096, min(best, ceiling))
-            return 4096
     f16_per_token = (
         f16_bytes_per_token
         if f16_bytes_per_token is not None and f16_bytes_per_token > 0
