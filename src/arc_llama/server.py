@@ -3386,6 +3386,11 @@ async def _ollama_events(response: StreamingResponse) -> AsyncGenerator[dict[str
                     if not isinstance(value, dict):
                         raise ValueError("Upstream completion event must be an object")
                     yield value
+        if data and b"\n".join(data).strip() == b"[DONE]":
+            return
+        trailing = buffer.rstrip(b"\r\n")
+        if trailing.startswith(b"data:") and trailing[5:].strip() == b"[DONE]":
+            return
         raise ValueError("Upstream completion stream ended before [DONE]")
     finally:
         close = getattr(response.body_iterator, "aclose", None)
