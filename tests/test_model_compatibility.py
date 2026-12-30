@@ -37,6 +37,66 @@ def test_architecture_comes_from_metadata_not_filename():
     assert compat.header_architecture(header("lfm2")) == "lfm2"
 
 
+_DASHED_ARCHITECTURES = (
+    "gpt-oss",
+    "command-r",
+    "muse-glimmer",
+    "qwen2-vl",
+    "qwen3-moe",
+    "deepseek-v2",
+    "deepseek-v3",
+    "deepseek-v4",
+    "llama-4",
+    "gemma-2",
+    "gemma-3",
+    "gemma-3n",
+    "gemma-4",
+    "granite-hybrid",
+    "granite-swa",
+    "mamba-2",
+    "starcoder2-moe",
+    "phi-3",
+    "phi-4",
+    "cohere2-moe",
+    "exaone-moe",
+    "nemotron-h",
+    "glm4-moe",
+    "hunyuan-moe",
+    "ernie4-5",
+    "minimax-m1",
+    "seed-oss",
+    "smallthinker-moe",
+    "olmo-2",
+    "olmo-3",
+    "arctic-moe",
+    "bailing-moe",
+    "grok-2",
+    "jamba-2",
+    "dbrx-moe",
+    "kimi-k2",
+)
+
+
+@pytest.mark.parametrize("arch", _DASHED_ARCHITECTURES)
+async def test_dashed_architectures_pass_header_and_probe(monkeypatch, arch):
+    from arc_llama.compatibility_io import _fixture
+
+    assert compat.header_architecture(_fixture(arch)) == arch
+    compat._PROBE_CACHE.clear()
+    monkeypatch.setattr(
+        compat,
+        "probe_output",
+        AsyncMock(return_value=(1, f"key not found in model: {arch}.context_length")),
+    )
+    assert await compat.probe_architecture("runtime", "identity", arch) == "recognized"
+    compat._PROBE_CACHE.clear()
+
+
+@pytest.mark.parametrize("bad", ["-leading", "Upper-Case", "has space", "a/b", "a\\b", "a..b"])
+def test_invalid_architecture_names_stay_rejected(bad):
+    assert compat.header_architecture(header(bad)) is None
+
+
 @pytest.mark.parametrize(
     "body",
     [
