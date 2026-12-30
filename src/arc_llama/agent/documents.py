@@ -22,6 +22,7 @@ from arc_llama.agent.tools import (
     _ensure_checkpoint_async,
     _resolve_path,
 )
+from arc_llama.install_hint import install_command
 
 DOCUMENT_TOOLS = ToolRegistry()
 
@@ -32,7 +33,7 @@ MAX_READ_CHARS = 60_000
 MAX_SHEET_ROWS = 200
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 OFFICE_SUFFIXES = {".docx", ".xlsx", ".pptx"}
-INSTALL_HINT = "Install the document libraries with: pip install 'arc-llama[documents]'"
+INSTALL_HINT = f"Install the document libraries with: {install_command('documents')}"
 
 
 def documents_registry() -> ToolRegistry:

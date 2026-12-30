@@ -408,9 +408,11 @@ class SemanticIndex:
     def index(self, root: Path) -> dict[str, Any]:
         """(Re-)index the project and return a status dict."""
         if not self._check_enabled():
+            from arc_llama.install_hint import install_command
+
             raise RuntimeError(
                 "Semantic search requires the 'semantic' extra. "
-                "Install with: pip install 'arc-llama[semantic]'"
+                f"Install with: {install_command('semantic')}"
             )
         import numpy as np
 
@@ -463,9 +465,11 @@ class SemanticIndex:
     def search(self, root: Path, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         """Return the top-k most semantically similar code chunks."""
         if not self._check_enabled():
+            from arc_llama.install_hint import install_command
+
             raise RuntimeError(
                 "Semantic search requires the 'semantic' extra. "
-                "Install with: pip install 'arc-llama[semantic]'"
+                f"Install with: {install_command('semantic')}"
             )
         root = root.resolve()
         for attempt in range(2):

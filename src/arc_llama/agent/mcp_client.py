@@ -259,8 +259,10 @@ class MCPClientManager:
     ) -> None:
         cfg = entry.cfg
         if not _MCP_AVAILABLE:
+            from arc_llama.install_hint import install_command
+
             entry.status = "error"
-            entry.error = "MCP support requires the 'mcp' extra. Install with: pip install 'arc-llama[mcp]'"
+            entry.error = f"MCP support requires the 'mcp' extra. Install with: {install_command('mcp')}"
             log.warning("Skipping MCP server %s: %s", cfg.name or "<unnamed>", entry.error)
             entry.task = None
             done_event.set()

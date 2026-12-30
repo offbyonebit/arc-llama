@@ -6,7 +6,7 @@ Run anywhere and the agent opens for the current directory:
 
 Requires a running `arc-llama serve` instance and the `[tui]` extra:
 
-    pip install 'arc-llama[tui]'
+    pip install "arc-llama[tui]"
 """
 
 from __future__ import annotations
@@ -26,7 +26,11 @@ try:
     from textual.screen import ModalScreen
     from textual.widgets import Button, Checkbox, Input, Label, RichLog, Static
 except ImportError as e:  # pragma: no cover
-    raise SystemExit("arcllama requires textual. Install with: pip install 'arc-llama[tui]'") from e
+    from arc_llama.install_hint import install_command
+
+    raise SystemExit(
+        f"arcllama requires textual. Install with: {install_command('tui')}"
+    ) from e
 
 from arc_llama.agent.checkpoints import CheckpointStore
 from arc_llama.agent.interactive import InteractiveAgent

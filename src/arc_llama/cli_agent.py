@@ -75,7 +75,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
                 console.print(f"[red]✗ {name} failed[/red]")
             else:
                 console.print(f"[green]✓ {name} done[/green]")
-            console.print(f"[dim]{content}[/dim]")
+            console.print(content, style="dim", markup=False)
         elif t == "confirm_required":
             console.print(
                 f"[yellow]⚠ Confirmation required for {event.get('tool', 'tool')}[/yellow]"
@@ -83,7 +83,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         elif t == "checkpoint":
             console.print(f"[dim]Checkpoint saved: {event.get('id', '')}[/dim]")
         elif t == "error":
-            console.print(f"[red]Error: {event.get('message', '')}[/red]")
+            console.print(f"Error: {event.get('message', '')}", style="red", markup=False)
         elif t == "done":
             console.print("[green]Agent finished.[/green]")
 

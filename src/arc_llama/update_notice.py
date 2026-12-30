@@ -45,9 +45,11 @@ def _version(value: Any) -> tuple[int, ...] | None:
 
 
 def _notice(latest: str | None) -> dict[str, str] | None:
+    from arc_llama.install_hint import install_command
+
     version, current = _version(latest), _version(__version__)
     if version is not None and current is not None and version > current:
-        return {"current": __version__, "latest": str(latest), "command": UPGRADE_COMMAND}
+        return {"current": __version__, "latest": str(latest), "command": install_command(upgrade=True)}
     return None
 
 
