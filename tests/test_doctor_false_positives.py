@@ -206,3 +206,38 @@ def test_windows_driver_warning_uses_single_constant(
     assert pc.old_windows_arc_driver_warning("32.0.101.8735") is not None
     assert "32.0.101.8860" in (pc.old_windows_arc_driver_warning("32.0.101.8735") or "")
     assert pc.old_windows_arc_driver_warning("32.0.101.8860") is None
+
+
+def test_render_nodes_accessible_direct(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert diag._render_nodes_accessible(tmp_path) == (None, [])
+    node = tmp_path / "renderD128"
+    node.write_bytes(b"")
+    closed: list[int] = []
+    monkeypatch.setattr(diag.os, "open", lambda _p, _flags: 42)
+    monkeypatch.setattr(diag.os, "close", lambda fd: closed.append(fd))
+    assert diag._render_nodes_accessible(tmp_path) == (True, [str(node)])
+    assert closed == [42]
+
+    def deny(_p, _flags):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(diag.os, "open", deny)
+    assert diag._render_nodes_accessible(tmp_path) == (False, [str(node)])
+
+
+def test_no_render_nodes_without_groups_still_warns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, cfg_path = _make_config(tmp_path, enabled_backend="vulkan", extra_disabled_sycl=False)
+    dgpu = _gpu("0000:03:00.0", "Intel Arc B580", sysfs_path="dgpu")
+    _base_patch(
+        monkeypatch,
+        gpus=[dgpu],
+        bar_by_slot={"dgpu": (16 * 1024**3, True)},
+        dri_ok=None,
+        groups={"render": False, "video": False},
+    )
+    result = CliRunner().invoke(cli, ["--config", str(cfg_path), "doctor"])
+    assert "usermod -aG render,video" in result.output

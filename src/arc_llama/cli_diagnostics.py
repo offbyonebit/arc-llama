@@ -15,6 +15,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from arc_llama import __version__
 from arc_llama.arch import Arch, Backend, aot_arch_for, hardware_support
@@ -56,7 +57,7 @@ def _render_nodes_accessible(dri_dir: Path = Path("/dev/dri")) -> tuple[bool | N
         return None, []
     for node in nodes:
         try:
-            fd = os.open(node, os.O_RDWR)
+            fd = os.open(node, os.O_RDWR | getattr(os, "O_NONBLOCK", 0))
         except OSError:
             continue
         else:
@@ -354,7 +355,7 @@ def register_diagnostic_commands(
             report.add(
                 "level_zero",
                 None,
-                "Level Zero loader not found (not needed for Vulkan)",
+                "Level Zero loader not found (only needed for SYCL)",
             )
 
         # Permissions (Linux-only)
@@ -422,7 +423,7 @@ def register_diagnostic_commands(
             report.add(
                 "oneapi_setvars",
                 None,
-                "setvars not found (not needed for Vulkan)",
+                "setvars not found (only needed for SYCL)",
             )
 
         # llama-server binary
@@ -612,9 +613,9 @@ def register_diagnostic_commands(
             console.print("    [green]all checked gates look good[/green]")
         else:
             for c in fails + warns:
-                console.print(f"    {_doctor_marker(c.ok, c.severity)}  {c.name}: {c.detail}")
+                console.print(f"    {_doctor_marker(c.ok, c.severity)}  {c.name}: {escape(c.detail)}")
                 if c.hint:
-                    console.print(f"        → {c.hint}")
+                    console.print(f"        → {escape(c.hint)}")
         return report, gpus, cfg
 
     @cli.command("report")
