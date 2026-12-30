@@ -357,7 +357,7 @@ export async function testRefreshPreservesEdits({ page, origin }) {
   const restoredModel = await page.evaluate(() => sessionStorage.getItem("arc-llama-selected-model"));
   if (restoredModel !== "gemma") throw new Error(`model selection lost after refresh: ${restoredModel}`);
   const restoredDraft = await page.evaluate(() =>
-    sessionStorage.getItem("arc-llama-draft-" + sessionStorage.getItem("arc-llama-selected-model"))
+    sessionStorage.getItem("arc-llama-draft")
   );
   if (restoredDraft !== "draft that must survive refresh") {
     throw new Error(`draft not persisted after refresh, got ${JSON.stringify(restoredDraft)}`);
@@ -365,6 +365,42 @@ export async function testRefreshPreservesEdits({ page, origin }) {
   const inputValue = await page.inputValue("#message-input");
   if (inputValue !== "draft that must survive refresh") {
     throw new Error(`composer did not restore draft, got ${JSON.stringify(inputValue)}`);
+  }
+}
+
+export async function testDraftSurvivesModelSwitchAndSlashPath({ page, origin }) {
+  const sent = [];
+  await openChat(page, origin, { model: "gemma" });
+  await page.route("**/v1/chat/completions", async route => {
+    const body = route.request().postDataJSON();
+    sent.push(body.messages[body.messages.length - 1].content);
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    });
+  });
+  await page.fill("#message-input", "Keep this draft when switching");
+  await choosePaperModel(page, "qwen");
+  if ((await page.inputValue("#message-input")) !== "Keep this draft when switching") {
+    throw new Error("draft vanished when switching models");
+  }
+  await page.locator("#send-button").click();
+  await page.waitForFunction(() => document.querySelectorAll("#chat-log .message.assistant .content")[0]?.textContent.includes("ok"), undefined, { timeout: 5000 });
+  if ((await page.evaluate(() => sessionStorage.getItem("arc-llama-draft"))) !== null) {
+    throw new Error("draft key was not cleared after send");
+  }
+  await choosePaperModel(page, "gemma");
+  if ((await page.inputValue("#message-input")) !== "") {
+    throw new Error("old draft came back after sending on another model");
+  }
+  // A message starting with a path like /etc/fstab sends normally instead of failing as an unknown command.
+  await choosePaperModel(page, "qwen");
+  await page.fill("#message-input", "/etc/fstab check this file");
+  await page.locator("#message-input").press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#chat-log .message.assistant .content")[1]?.textContent.includes("ok"), undefined, { timeout: 5000 });
+  if (!sent.includes("/etc/fstab check this file")) {
+    throw new Error(`path-prefixed message was not sent: ${JSON.stringify(sent)}`);
   }
 }
 

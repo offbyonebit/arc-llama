@@ -945,7 +945,6 @@ modelSelect.addEventListener("change", () => {
   loadingModel = null;
   updatePickerStatus();
   if (settingsPanel.classList.contains("open")) renderSettingsPanel();
-  restoreDraft();
   refreshBudget();
 });
 
@@ -1789,8 +1788,7 @@ async function executeSlashCommand(rawText) {
 
   const known = SLASH_COMMANDS.find((c) => c.name === parsed.command);
   if (!known) {
-    showError(`Unknown command: /${escapeHtml(parsed.command)}. Type /help for available commands.`);
-    return true;
+    return false;
   }
 
   switch (parsed.command) {
@@ -1867,7 +1865,6 @@ function switchModel(modelId) {
   modelSelect.value = m.id;
   updatePickerStatus();
   if (settingsPanel.classList.contains("open")) renderSettingsPanel();
-  restoreDraft();
   ensureModelLoaded().catch((e) => {
     if (e.structured) showStartupFailure(e.structured, { onRetry: () => switchModel(m.id), retryLabel: "Retry load" });
     else showError(e.message);
@@ -2079,22 +2076,18 @@ input.addEventListener("input", () => {
 $("#stop-reply").addEventListener("click", () => activeAbort?.abort());
 $("#queued-message-remove").addEventListener("click", () => { queuedMessages = []; renderQueuedMessage(); });
 
-// Draft persistence: an unsent composer draft survives a page refresh, per
-// model, so a reload never eats what the user already typed. Cleared on a
-// successful send. sessionStorage (not localStorage) keeps it tab-scoped.
-const DRAFT_KEY = "arc-llama-draft-";
+// Draft persistence: one unsent composer draft per tab survives a page
+// refresh and carries along when switching models. Cleared on send.
+const DRAFT_KEY = "arc-llama-draft";
 function saveDraft() {
-  if (!selectedModel) return;
-  try { sessionStorage.setItem(DRAFT_KEY + selectedModel, input.value); } catch (_) {}
+  try { sessionStorage.setItem(DRAFT_KEY, input.value); } catch (_) {}
 }
 function clearDraft() {
-  if (!selectedModel) return;
-  try { sessionStorage.removeItem(DRAFT_KEY + selectedModel); } catch (_) {}
+  try { sessionStorage.removeItem(DRAFT_KEY); } catch (_) {}
 }
 function restoreDraft() {
-  if (!selectedModel) return;
   try {
-    const draft = sessionStorage.getItem(DRAFT_KEY + selectedModel);
+    const draft = sessionStorage.getItem(DRAFT_KEY);
     input.value = draft || "";
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 96) + "px";

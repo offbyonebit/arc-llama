@@ -46,6 +46,26 @@ export async function testWorkViewHiddenUnlessExperimental({ page, origin }) {
   if (await page.evaluate(() => document.body.classList.contains("work-mode"))) throw new Error("work mode active without the flag");
 }
 
+export async function testWorkDraftSurvivesReload({ page, origin }) {
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+  await openChat(page, origin);
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.fill("#work-task", "Draft task that survives reload");
+  await page.reload();
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  if ((await page.inputValue("#work-task")) !== "Draft task that survives reload") {
+    throw new Error(`Work draft lost after reload: ${JSON.stringify(await page.inputValue("#work-task"))}`);
+  }
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  if ((await page.evaluate(() => sessionStorage.getItem("arc-llama-work-draft"))) !== null) {
+    throw new Error("Work draft was not cleared after submit");
+  }
+}
+
 export async function testWorkModeApprovalAndUndo({ page, origin }) {
   const calls = [];
   await page.addInitScript(() => {
