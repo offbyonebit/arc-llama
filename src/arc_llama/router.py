@@ -1401,6 +1401,31 @@ class Router:
                 raise failure
             return stopped
 
+    def launch_signature(
+        self, name: str
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None:
+        """Comparable snapshot of a model's launch command and environment.
+
+        Returns ``None`` if the plan cannot be built so callers fall back to
+        rebuilding the server.
+        """
+        cfg_model = next((m for m in self.cfg.models if m.name == name), None)
+        if cfg_model is None:
+            return None
+        gpu = self.cfg.find_gpu(cfg_model.gpu_pci_slot)
+        if gpu is None:
+            return None
+        try:
+            if cfg_model.engine == "bline":
+                plan = build_bline_launch_plan(
+                    self.cfg, cfg_model, gpu, host=BACKEND_HOST, to_start=False
+                )
+            else:
+                plan = build_plan(self.cfg, cfg_model, gpu, host=BACKEND_HOST)
+        except Exception:  # noqa: BLE001 - fall back to rebuild on any plan error
+            return None
+        return (tuple(plan.argv), tuple(sorted(plan.env.items())))
+
     async def rebuild_model(
         self, name: str, drain_seconds: float | None = None
     ) -> tuple[bool, bool]:

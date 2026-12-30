@@ -3015,6 +3015,8 @@ def create_app(
         previous_recipe, previous_kv_class = model.recipe, model.kv_class
         previous_runtime = model.llama_server, model.env
         previous_idle = model.idle_unload_minutes
+        launch_sig = getattr(rt, "launch_signature", None)
+        before_sig = launch_sig(name) if callable(launch_sig) else None
         saved_settings = c.model_saved_settings.get(name)
         persist = body.get("persist", True) is not False
         if not persist and saved_settings is None:
@@ -3048,13 +3050,17 @@ def create_app(
                 status_code=500,
                 detail=f"Could not persist config; edit rolled back: {e}",
             ) from e
-        rebuilt, was_running = await rt.rebuild_model(name)
-        # Tuners leave reload unset: they load each trial themselves.
-        reloading = body.get("reload") is True and rebuilt and was_running
-        if reloading:
-            task = asyncio.create_task(_reload_after_edit(rt, name))
-            reload_tasks.add(task)
-            task.add_done_callback(reload_tasks.discard)
+        after_sig = launch_sig(name) if callable(launch_sig) else None
+        if before_sig is not None and after_sig is not None and before_sig == after_sig:
+            rebuilt, was_running, reloading = False, False, False
+        else:
+            rebuilt, was_running = await rt.rebuild_model(name)
+            # Tuners leave reload unset: they load each trial themselves.
+            reloading = body.get("reload") is True and rebuilt and was_running
+            if reloading:
+                task = asyncio.create_task(_reload_after_edit(rt, name))
+                reload_tasks.add(task)
+                task.add_done_callback(reload_tasks.discard)
         return {
             "name": name,
             "changed": changed,
