@@ -141,19 +141,88 @@ def _short_name_from(repo: str, file: str | None) -> str:
     return base or "model"
 
 
+def _apply_moe_offload_and_ctx(
+    path: Path,
+    *,
+    vram_mb: int,
+    recipe_dict: dict[str, Any],
+    kv_class: str,
+    backend: str | None = None,
+    trained_ctx: int | None = None,
+    preserve_ctx: bool = False,
+    label: str = "model",
+) -> None:
+    """Populate ``n_cpu_moe`` (and target ctx >= 32K when offloading)."""
+    n_cpu = _suggest_moe_offload(
+        path,
+        vram_mb=vram_mb,
+        recipe_dict=recipe_dict,
+        kv_class=kv_class,
+        backend=backend,
+    )
+    if not n_cpu:
+        log.debug(
+            "%s is MoE and fits without offload (or its expert tensors could not be accounted)",
+            label,
+        )
+        return
+    if not preserve_ctx:
+        if trained_ctx is not None and trained_ctx >= 4096:
+            target_ctx = min(32768, (trained_ctx // 4096) * 4096)
+        else:
+            target_ctx = trained_ctx or 32768
+        env_max = os.environ.get("ARC_LLAMA_MAX_CTX")
+        if env_max:
+            try:
+                target_ctx = min(target_ctx, max(4096, int(env_max)))
+            except ValueError:
+                pass
+        if int(recipe_dict.get("ctx", 4096)) < target_ctx:
+            n_cpu_target = _suggest_moe_offload(
+                path,
+                vram_mb=vram_mb,
+                recipe_dict={**recipe_dict, "ctx": target_ctx},
+                kv_class=kv_class,
+                backend=backend,
+            )
+            if n_cpu_target:
+                recipe_dict["ctx"] = target_ctx
+                n_cpu = n_cpu_target
+    recipe_dict["n_cpu_moe"] = n_cpu
+    log.info(
+        "%s is MoE; offloading expert tensors of %d layer(s) to CPU at ctx=%s",
+        label,
+        n_cpu,
+        recipe_dict.get("ctx"),
+    )
+
+
 def _fit_new_recipe(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> None:
     """Lower a new model's ctx until the load guard accepts it.
 
     `suggest_ctx` sees only the weights. The guard also counts the vision
     projector, a draft model and SYCL staging, so ask it instead of guessing.
-    When the projector leaves no room even at the smallest context, keep it
-    in system RAM.
+    For MoE models already offloading experts, try offloading additional layers
+    before pushing the vision projector into system RAM.
     """
-    from arc_llama.router import guard_capacity_mb, largest_fitting_ctx
+    from arc_llama.router import guard_capacity_mb, largest_fitting_ctx, min_moe_offload_layers
 
     recipe = model.recipe
     budget_mb = guard_capacity_mb(cfg, model, gpu) or 8192
     ctx = largest_fitting_ctx(cfg, model, gpu, budget_mb)
+    if ctx is None and recipe.get("n_cpu_moe"):
+        bumped = min_moe_offload_layers(
+            model,
+            budget_mb,
+            ctx=int(recipe.get("ctx", 4096)),
+            backend=gpu.backend,
+        )
+        if bumped is not None and bumped > int(recipe["n_cpu_moe"]):
+            with_more_cpu = replace(model, recipe={**recipe, "n_cpu_moe": bumped})
+            bumped_ctx = largest_fitting_ctx(cfg, with_more_cpu, gpu, budget_mb)
+            if bumped_ctx is not None:
+                recipe["n_cpu_moe"] = bumped
+                ctx = bumped_ctx
     if ctx is None and recipe.get("mmproj") and "mmproj_offload" not in recipe:
         in_ram = replace(model, recipe={**recipe, "mmproj_offload": False})
         ctx = largest_fitting_ctx(cfg, in_ram, gpu, budget_mb)
@@ -250,26 +319,16 @@ def add_local_model(
             )
     # Suggest MoE expert offload when the estimated footprint needs it.
     if is_moe(p):
-        n_cpu = _suggest_moe_offload(
+        _apply_moe_offload_and_ctx(
             p,
             vram_mb=gpu.vram_mb or 8192,
             recipe_dict=recipe_dict,
             kv_class=kv_class,
             backend=backend.value,
+            trained_ctx=trained_ctx,
+            preserve_ctx=bool(recipe_overrides and "ctx" in recipe_overrides),
+            label=f"model {name}",
         )
-        if n_cpu:
-            recipe_dict["n_cpu_moe"] = n_cpu
-            log.info(
-                "model %s is MoE; offloading expert tensors of %d layer(s) to CPU",
-                name,
-                n_cpu,
-            )
-        else:
-            log.debug(
-                "model %s is MoE and fits without offload (or its expert "
-                "tensors could not be accounted)",
-                name,
-            )
     if recipe_overrides:
         recipe_dict.update(recipe_overrides)
     flags = recipe_dict.get("extra_flags") or []
@@ -830,26 +889,15 @@ def register_discovered(
                 )
         # Suggest MoE expert offload when the estimated footprint needs it.
         if is_moe(rp):
-            n_cpu = _suggest_moe_offload(
+            _apply_moe_offload_and_ctx(
                 rp,
                 vram_mb=gpu.vram_mb or 8192,
                 recipe_dict=recipe_dict,
                 kv_class=kv_class,
                 backend=backend.value,
+                trained_ctx=trained_ctx,
+                label=f"discovered {rp.name}",
             )
-            if n_cpu:
-                recipe_dict["n_cpu_moe"] = n_cpu
-                log.info(
-                    "discovered %s is MoE; offloading expert tensors of %d layer(s) to CPU",
-                    rp.name,
-                    n_cpu,
-                )
-            else:
-                log.debug(
-                    "discovered %s is MoE and fits without offload (or its "
-                    "expert tensors could not be accounted)",
-                    rp.name,
-                )
         name = short_name_from_path(rp, used_names)
         used_names.add(name)
         port = port_start
