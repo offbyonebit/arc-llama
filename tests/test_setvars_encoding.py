@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,8 +32,9 @@ def test_windows_setvars_utf16_unicode_and_ascii_wrapper(
             "ONEAPI_ROOT=C:\\Users\\Иван\\oneAPI",
             f"_ARC_LLAMA_SETVARS={setvars}",
             f"_ARC_LLAMA_SETVARS_DIR={user_dir}",
+            "_ARC_LLAMA_RC=0",
         ]
-        stdout = ("\r\n".join(lines) + "\r\n").encode("utf-16-le")
+        stdout = ("\ufeff" + "\r\n".join(lines) + "\r\n").encode("utf-16-le")
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr=b"")
 
     monkeypatch.setattr(checks.sys, "platform", "win32")
@@ -74,6 +76,7 @@ def test_windows_setvars_nonzero_warns_and_keeps_vars(
     assert "exited with code 1" in caplog.text
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
 def test_linux_setvars_quotes_single_quote_in_path(tmp_path: Path) -> None:
     quoted_dir = tmp_path / "it's a dir"
     quoted_dir.mkdir()
@@ -84,6 +87,7 @@ def test_linux_setvars_quotes_single_quote_in_path(tmp_path: Path) -> None:
     assert env.get("ARC_TEST_SETVARS") == "quoted-ok"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
 def test_linux_setvars_nonzero_warns_and_keeps_vars(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

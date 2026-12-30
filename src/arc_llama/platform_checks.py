@@ -439,8 +439,9 @@ def source_setvars(setvars_path: Path | str, *, force: bool = False) -> dict[str
 
     On Linux, runs the script in a bash subprocess and parses null-delimited
     env output. On Windows, runs the equivalent ``setvars.bat`` in ``cmd.exe``
-    and parses the ``set`` output. If the script does not exist or fails,
-    returns an empty dict.
+    with ``/U`` and parses UTF-16 ``set`` output. Returns an empty dict if the
+    script does not exist or cannot be run. If it exits non-zero, logs a
+    warning and still returns any variables it set.
     """
     setvars_path = Path(setvars_path)
     if not setvars_path.exists():
@@ -503,7 +504,11 @@ def source_setvars(setvars_path: Path | str, *, force: bool = False) -> dict[str
             if "=" not in line:
                 continue
             key, _, value = line.partition("=")
-            if key in ("_ARC_LLAMA_SETVARS", "_ARC_LLAMA_SETVARS_DIR", "_ARC_LLAMA_RC"):
+            if key.upper() in (
+                "_ARC_LLAMA_SETVARS",
+                "_ARC_LLAMA_SETVARS_DIR",
+                "_ARC_LLAMA_RC",
+            ):
                 continue
             sourced[key] = value
         return sourced
@@ -543,7 +548,7 @@ def source_setvars(setvars_path: Path | str, *, force: bool = False) -> dict[str
         key, _, value = item.partition(b"=")
         key_str = key.decode(errors="replace")
         # Skip bash-only bookkeeping variables.
-        if key_str in ("PWD", "SHLVL", "_", "SHELLOPTS"):
+        if key_str in ("PWD", "SHLVL", "_", "SHELLOPTS", "_arc_rc"):
             continue
         sourced[key_str] = value.decode(errors="replace")
 
