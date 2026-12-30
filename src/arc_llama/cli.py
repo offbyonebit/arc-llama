@@ -1190,6 +1190,15 @@ def start(ctx: click.Context, port: int | None, open_browser: bool) -> None:
     cfg = load_config(path)
     _detect_missing_gpus(cfg)
     _save_or_die(cfg, path)
+    if cfg.paths.llama_server:
+        llama_server = shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server
+        if Path(llama_server).expanduser().exists():
+            from arc_llama.runtime import check_windows_runtime_dlls
+
+            dll_error = check_windows_runtime_dlls(Path(llama_server).expanduser())
+            if dll_error:
+                console.print(dll_error, markup=False, style="red")
+                sys.exit(1)
     browser_path = "/chat" if cfg.models else "/"
     url = f"http://127.0.0.1:{port or cfg.server.port}{browser_path}"
     console.print(f"[bold]Open Arc Llama:[/bold] [cyan]{url}[/cyan]")

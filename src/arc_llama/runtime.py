@@ -15,6 +15,7 @@ import platform
 import re
 import shutil
 import ssl
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -22,7 +23,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 
@@ -36,6 +37,60 @@ log = logging.getLogger("arc_llama.runtime")
 LLAMA_CPP_REPO = "ggml-org/llama.cpp"
 GITHUB_API = "https://api.github.com"
 _IS_WINDOWS = sys.platform == "win32"
+
+STATUS_DLL_NOT_FOUND = 0xC0000135
+_STATUS_DLL_NOT_FOUND_SIGNED = -1073741515
+_SEM_FAILCRITICALERRORS = 0x0001
+_SEM_NOGPFAULTERRORBOX = 0x0002
+VC_REDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+
+
+def check_windows_runtime_dlls(command: str | Path, timeout: float = 15.0) -> str | None:
+    """Run ``llama-server --version`` on Windows to detect missing VC++ DLLs.
+
+    Suppresses Windows' GUI missing-DLL dialog via ``SetErrorMode`` so the
+    check cannot hang waiting for a click. Returns an actionable message on
+    ``STATUS_DLL_NOT_FOUND`` (``0xC0000135``), or ``None`` otherwise.
+    """
+    if sys.platform != "win32":
+        return None
+    kernel32: Any = None
+    prev_mode: int | None = None
+    try:
+        import ctypes
+
+        windll = getattr(ctypes, "windll", None)
+        kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
+        if kernel32 is not None:
+            prev_mode = int(kernel32.SetErrorMode(0))
+            kernel32.SetErrorMode(
+                prev_mode | _SEM_FAILCRITICALERRORS | _SEM_NOGPFAULTERRORBOX
+            )
+    except Exception:  # noqa: BLE001 - best-effort error dialog suppression
+        kernel32 = None
+        prev_mode = None
+    try:
+        result = subprocess.run(
+            [str(command), "--version"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        if kernel32 is not None and prev_mode is not None:
+            try:
+                kernel32.SetErrorMode(prev_mode)
+            except Exception:  # noqa: BLE001
+                pass
+    if result.returncode in (STATUS_DLL_NOT_FOUND, _STATUS_DLL_NOT_FOUND_SIGNED):
+        return (
+            "Microsoft Visual C++ Redistributable (x64) is missing "
+            "(needed for MSVCP140.dll / VCRUNTIME140.dll / VCRUNTIME140_1.dll). "
+            f"Install it from {VC_REDIST_URL} and try again."
+        )
+    return None
 
 
 class RuntimeInstallError(RuntimeError):
