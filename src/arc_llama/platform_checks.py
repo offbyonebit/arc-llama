@@ -6,13 +6,17 @@ root. Unknown results return None so the UI can say "could not determine".
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+log = logging.getLogger("arc_llama.platform_checks")
 
 # PCI resource flag bits (linux/ioport.h)
 _IORESOURCE_MEM = 0x00000200
@@ -444,25 +448,38 @@ def source_setvars(setvars_path: Path | str, *, force: bool = False) -> dict[str
 
     if sys.platform == "win32":
         # setvars.bat must be run from its own directory or it complains.
-        # We run a tiny wrapper batch that calls setvars.bat (using `call` so
-        # control returns to the wrapper) then dumps the environment.
+        # Pass paths via environment variables so the temporary batch file
+        # stays pure ASCII, redirect setvars' own output to nul so only `set`
+        # writes UTF-16 (`cmd /U`), and strip the helper variables afterwards.
         import tempfile
 
         wrapper_path: Path | None = None
+        run_env = {
+            **os.environ,
+            "_ARC_LLAMA_SETVARS": str(setvars_path),
+            "_ARC_LLAMA_SETVARS_DIR": str(setvars_path.parent),
+        }
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".bat", delete=False, encoding="utf-8"
+                mode="w", suffix=".bat", delete=False, encoding="ascii"
             ) as wrapper:
                 wrapper_path = Path(wrapper.name)
                 wrapper.write("@echo off\n")
-                wrapper.write(f'cd /d "{setvars_path.parent}"\n')
+                wrapper.write('cd /d "%_ARC_LLAMA_SETVARS_DIR%"\n')
                 # `call` is required so cmd resumes the wrapper after the batch.
-                wrapper.write(f'call "{setvars_path}"' + (" --force" if force else "") + "\n")
+                wrapper.write(
+                    'call "%_ARC_LLAMA_SETVARS%"'
+                    + (" --force" if force else "")
+                    + " >nul 2>&1\n"
+                )
+                wrapper.write('set "_ARC_LLAMA_RC=%errorlevel%"\n')
                 wrapper.write("set\n")
+                wrapper.write("exit /b %_ARC_LLAMA_RC%\n")
             out = subprocess.run(
-                ["cmd", "/C", str(wrapper_path)],
+                ["cmd", "/U", "/C", str(wrapper_path)],
                 capture_output=True,
-                text=True,
+                text=False,
+                env=run_env,
                 timeout=60,
                 check=False,
             )
@@ -475,18 +492,31 @@ def source_setvars(setvars_path: Path | str, *, force: bool = False) -> dict[str
                 except OSError:
                     pass
         if out.returncode != 0:
-            return {}
+            log.warning(
+                "oneAPI setvars %s exited with code %s; keeping any variables it set",
+                setvars_path,
+                out.returncode,
+            )
+        text = out.stdout.decode("utf-16-le", errors="replace").lstrip("\ufeff")
         sourced: dict[str, str] = {}
-        for line in out.stdout.splitlines():
+        for line in text.splitlines():
             if "=" not in line:
                 continue
             key, _, value = line.partition("=")
+            if key in ("_ARC_LLAMA_SETVARS", "_ARC_LLAMA_SETVARS_DIR", "_ARC_LLAMA_RC"):
+                continue
             sourced[key] = value
         return sourced
 
     # Use bash to source the script and dump the environment. setvars.sh is
     # a bash script, so this is the most reliable way to capture its effects.
-    script = f"source '{setvars_path}'" + (" --force" if force else "") + " > /dev/null 2>&1; env -0 | sort -z"
+    # Avoid `&&`: Intel's script can exit non-zero after already setting what
+    # the runtime needs, so capture its exit code while still dumping env.
+    script = (
+        f"source {shlex.quote(str(setvars_path))}"
+        + (" --force" if force else "")
+        + " > /dev/null 2>&1; _arc_rc=$?; env -0 | sort -z; exit $_arc_rc"
+    )
     try:
         out = subprocess.run(
             ["bash", "-c", script],
@@ -499,7 +529,11 @@ def source_setvars(setvars_path: Path | str, *, force: bool = False) -> dict[str
         return {}
 
     if out.returncode != 0:
-        return {}
+        log.warning(
+            "oneAPI setvars %s exited with code %s; keeping any variables it set",
+            setvars_path,
+            out.returncode,
+        )
 
     # Parse null-delimited env output.
     sourced = {}

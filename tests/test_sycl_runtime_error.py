@@ -31,8 +31,8 @@ def test_setvars_force_argument(tmp_path, monkeypatch, platform_name, force):
     def run(cmd, **kwargs):
         script = Path(cmd[-1]).read_text() if platform_name == "win32" else cmd[-1]
         assert (" --force" in script) is force
-        output = "FORCED=yes\n" if platform_name == "win32" else b"FORCED=yes\0"
-        return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+        output = "FORCED=yes\r\n".encode("utf-16-le") if platform_name == "win32" else b"FORCED=yes\0"
+        return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr=b"")
 
     monkeypatch.setattr(checks.sys, "platform", platform_name)
     monkeypatch.setattr(subprocess, "run", run)
