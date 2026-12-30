@@ -1212,7 +1212,7 @@ class Router:
                 finally:
                     self._stopping.discard(name)
                 continue
-            other_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, other_model)} or {
+            other_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, other_model) or []} or {
                 other_model.gpu_pci_slot
             }
             if single or (other_slots & target_slots):

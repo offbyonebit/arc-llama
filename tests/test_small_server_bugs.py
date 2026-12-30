@@ -158,7 +158,7 @@ def test_evict_for_checks_split_gpu_slot_overlap(
 def test_watchdog_does_not_stop_twice_when_initial_stop_fails() -> None:
     from arc_llama.config import Config, GPUConfig, ModelConfig, ServerConfig
     from arc_llama.router import Router
-    from arc_llama.watchdog import ServerWatchdog
+    from arc_llama.watchdog import ServerWatchdog, _Health
 
     cfg = Config(
         server=ServerConfig(watchdog=True),
@@ -175,10 +175,13 @@ def test_watchdog_does_not_stop_twice_when_initial_stop_fails() -> None:
         ready = True
         process = None
 
-        class plan:
-            health_url = "http://127.0.0.1:18080/health"
-            accept_empty_health = False
-            auth_token = None
+        from types import SimpleNamespace
+
+        plan = SimpleNamespace(
+            health_url="http://127.0.0.1:18080/health",
+            accept_empty_health=False,
+            auth_token=None,
+        )
 
         async def astop(self) -> None:
             nonlocal stops
@@ -189,16 +192,17 @@ def test_watchdog_does_not_stop_twice_when_initial_stop_fails() -> None:
             nonlocal starts
             starts += 1
 
-    rt._servers = {"qwen": StuckSrv()}  # type: ignore[assignment]
-    wd = ServerWatchdog(rt, failures_before_restart=1)
-    wd.states["qwen"].failures = 1
+    srv = StuckSrv()
+    rt._servers = {"qwen": srv}  # type: ignore[assignment]
+    wd = ServerWatchdog(rt)
+    wd.states["qwen"] = _Health(server=srv, failures=2)  # type: ignore[arg-type]
 
     async def run_once() -> None:
         async def unhealthy(_srv) -> bool:
             return False
 
-        wd._probe = unhealthy  # type: ignore[method-assign]
-        await wd.check_once()
+        wd._healthy = unhealthy  # type: ignore[method-assign]
+        await wd.tick()
 
     asyncio.run(run_once())
     assert stops == 1
