@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 from starlette.responses import StreamingResponse
@@ -31,7 +30,26 @@ def test_ollama_events_accepts_split_done_marker(chunks: list[bytes]) -> None:
 
     events = asyncio.run(collect())
     assert events == [{"choices": []}]
-    assert json.dumps(events)
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [b"data: {broken\n", b"data: [DONE]"],
+        [b"data: [DONE]\n", b"data: {truncated"],
+    ],
+)
+def test_ollama_events_rejects_unflushed_or_trailing_garbage(chunks: list[bytes]) -> None:
+    async def gen():
+        for chunk in chunks:
+            yield chunk
+
+    async def collect():
+        resp = StreamingResponse(gen())
+        return [ev async for ev in _ollama_events(resp)]
+
+    with pytest.raises(ValueError, match="ended before"):
+        asyncio.run(collect())
 
 
 def test_stop_all_marks_all_targets_stopping_before_first_stop() -> None:
@@ -156,6 +174,8 @@ def test_evict_for_checks_split_gpu_slot_overlap(
 
 
 def test_watchdog_does_not_stop_twice_when_initial_stop_fails() -> None:
+    from types import SimpleNamespace
+
     from arc_llama.config import Config, GPUConfig, ModelConfig, ServerConfig
     from arc_llama.router import Router
     from arc_llama.watchdog import ServerWatchdog, _Health
@@ -174,8 +194,6 @@ def test_watchdog_does_not_stop_twice_when_initial_stop_fails() -> None:
         is_running = True
         ready = True
         process = None
-
-        from types import SimpleNamespace
 
         plan = SimpleNamespace(
             health_url="http://127.0.0.1:18080/health",
