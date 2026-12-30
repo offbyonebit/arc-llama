@@ -23,7 +23,7 @@ from arc_llama.config import Config, ModelConfig
 from arc_llama.platform_checks import SYCL_RUNTIME_HINT, sycl_runtime_error_hint
 
 _MAX_HEADER = 262_144
-_ARCH = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+_ARCH = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 log = logging.getLogger(__name__)
 _PROBE_LOCK = Lock()
 _PROBE_CACHE: dict[tuple[str, str, str], str] = {}
