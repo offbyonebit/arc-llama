@@ -463,6 +463,25 @@ const hNewFolder     = $("#h-new-folder");
 
 let currentChatId = null;
 let currentChatVersion = null;
+const ACTIVE_CHAT_KEY = "arc-llama-active-chat";
+const PARTIAL_SAVE_FIRST_MS = 1000;
+const PARTIAL_SAVE_INTERVAL_MS = 2000;
+
+function rememberActiveChat(id) {
+  try {
+    if (id) sessionStorage.setItem(ACTIVE_CHAT_KEY, id);
+    else sessionStorage.removeItem(ACTIVE_CHAT_KEY);
+  } catch (_) {}
+}
+
+function storedActiveChat() {
+  try { return sessionStorage.getItem(ACTIVE_CHAT_KEY) || null; } catch (_) { return null; }
+}
+
+function setCurrentChatId(id) {
+  currentChatId = id || null;
+  rememberActiveChat(currentChatId);
+}
 
 const renderingComponent = window.ArcChat.createRendering({
   chatLog,
@@ -594,7 +613,7 @@ const historyComponent = window.ArcChat.createHistory({
   get budgetBase() { return budgetBase; },
   set budgetBase(value) { budgetBase = value; },
   get currentChatId() { return currentChatId; },
-  set currentChatId(value) { currentChatId = value; },
+  set currentChatId(value) { setCurrentChatId(value); },
   get currentChatVersion() { return currentChatVersion; },
   set currentChatVersion(value) { currentChatVersion = value; },
   get lastAssistantDiv() { return lastAssistantDiv; },
@@ -733,7 +752,7 @@ function applyServerChatSnapshot(serverChat, { renderActions = true } = {}) {
 
   conversation.length = 0;
   conversation.push(...local.messages);
-  currentChatId = local.id;
+  setCurrentChatId(local.id);
   currentChatVersion = validChatVersion(local.version);
   compactionState = local.compaction || null;
   refreshCompactionControls();
@@ -758,22 +777,23 @@ function applyServerChatSnapshot(serverChat, { renderActions = true } = {}) {
   refreshBudget();
 }
 
-async function saveCurrentChat({ strict = false, state = compactionState } = {}) {
+async function saveCurrentChat({ strict = false, state = compactionState, messagesOverride = null } = {}) {
   if (conversation.length === 0 && !currentChatId) return { ok: false, conflict: false };
   const firstUser = conversation.find(m => m.role === "user");
   const savedTitle = loadChats().find(c => c.id === currentChatId)?.title;
   const title = savedTitle || truncateTitle(firstUser ? firstUser.content : "New chat");
   const now = Date.now();
   if (!currentChatId) {
-    currentChatId = generateId();
+    setCurrentChatId(generateId());
     currentChatVersion = null;
   }
 
+  const serializedMessages = messagesOverride || conversation.map(serializeChatMessage);
   const chatDoc = {
     id: currentChatId,
     title,
     model: selectedModel,
-    messages: conversation.map(serializeChatMessage),
+    messages: serializedMessages,
     compaction: state,
     thinking_enabled: thinkingEnabled,
     createdAt: now,
@@ -781,7 +801,7 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
   };
   const body = {
     title,
-    messages: chatDoc.messages,
+    messages: serializedMessages,
     compaction: state,
     thinking_enabled: thinkingEnabled,
     ...(validChatVersion(currentChatVersion) ? { expected_version: currentChatVersion } : {}),
@@ -802,8 +822,8 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
     }
     const savedVersion = validChatVersion(saved?.version);
     if (savedVersion) {
-      currentChatVersion = savedVersion;
-      chatDoc.version = savedVersion;
+      currentChatVersion = Math.max(validChatVersion(currentChatVersion) || 0, savedVersion);
+      chatDoc.version = currentChatVersion;
     }
     result = { ok: true, saved };
   } catch (e) {
@@ -836,7 +856,7 @@ async function newChat() {
   budgetBase = null;
   lastUserDiv = null;
   lastAssistantDiv = null;
-  currentChatId = null;
+  setCurrentChatId(null);
   currentChatVersion = null;
   setThinkingEnabled(true);
   chatLog.innerHTML = "";
@@ -959,6 +979,14 @@ function renderModelPicker() {
     modelSelect.value = selectedModel;
   }
   if (selectedModel) sessionStorage.setItem("arc-llama-selected-model", selectedModel);
+  if (requested) {
+    const params = new URLSearchParams(window.location.search);
+    params.delete("model");
+    const qs = params.toString();
+    try {
+      history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+    } catch (_) {}
+  }
   syncThinkControl();
   openSettingsFromLink();
 }
@@ -1508,8 +1536,59 @@ function renderTurnActions() {
   }
 }
 
-async function persistAssistantTurn(entry) {
+async function persistAssistantTurn(
+  entry,
+  { replacePartial = false, previousPartial = null, previousMessage = null } = {},
+) {
   const serialized = serializeChatMessage(entry);
+  if (replacePartial) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const putRes = await saveCurrentChat();
+      if (!putRes?.conflict) {
+        if (!putRes?.ok) {
+          showError("Could not save the final reply; reloading may show an earlier partial answer.");
+        }
+        return;
+      }
+      const latest = putRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+        return;
+      }
+      const messages = Array.isArray(latest.messages) ? latest.messages : [];
+      let matchIdx = -1;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        const prevOk = !previousMessage || (
+          i > 0 &&
+          messages[i - 1].role === previousMessage.role &&
+          messages[i - 1].content === previousMessage.content
+        );
+        if (
+          prevOk &&
+          m.role === "assistant" &&
+          m.status === "interrupted" &&
+          m.content === (previousPartial?.content || "") &&
+          (m.thinking || "") === (previousPartial?.thinking || "")
+        ) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx === -1) {
+        applyServerChatSnapshot(latest, { renderActions: false });
+        conversation.push(entry);
+        const rendered = renderChatMessageEntry(entry);
+        lastAssistantDiv = rendered.div;
+        await persistAssistantTurn(entry);
+        return;
+      }
+      const updated = { ...latest, messages: messages.map((m, i) => (i === matchIdx ? serialized : m)) };
+      applyServerChatSnapshot(updated, { renderActions: false });
+    }
+    showError("Could not save the reply because this chat kept changing in another tab. Please reload and try again.");
+    return;
+  }
   for (let attempt = 0; attempt < 3; attempt++) {
     const patchRes = await serverAppendMessages(currentChatId, [serialized]);
     if (patchRes?.conflict) {
@@ -1808,6 +1887,86 @@ async function runSend() {
   let currentThinking = "";
   let replyFinished = false;
   let succeeded = false;
+  let checkpointTimer = null;
+  let checkpointInFlight = null;
+  let checkpointDisabled = false;
+  let streamEnding = false;
+  let partialPersisted = false;
+  let lastCheckpointKey = "";
+  let lastCheckpointEntry = null;
+
+  function schedulePartialCheckpoint() {
+    if (streamEnding || checkpointDisabled || checkpointTimer || !currentChatId || currentChatId !== retryChatId) return;
+    checkpointTimer = setTimeout(
+      flushPartialCheckpoint,
+      partialPersisted ? PARTIAL_SAVE_INTERVAL_MS : PARTIAL_SAVE_FIRST_MS,
+    );
+  }
+
+  async function flushPartialCheckpoint() {
+    checkpointTimer = null;
+    if (streamEnding || checkpointDisabled || !currentChatId || currentChatId !== retryChatId) return;
+    const snap = parseThinking(streamRaw);
+    const content = snap.hasPartialTag ? lastDisplayedContent : snap.content;
+    const thinking = snap.hasPartialTag ? currentThinking : snap.thinking;
+    if (!content.trim() && !thinking.trim()) return;
+    const partialEntry = serializeChatMessage({
+      role: "assistant",
+      content,
+      thinking,
+      status: "interrupted",
+    });
+    const snapKey = JSON.stringify(partialEntry);
+    if (snapKey === lastCheckpointKey) return;
+    const checkpointMessages = [
+      ...conversation.slice(0, convoIndex).map(serializeChatMessage),
+      partialEntry,
+    ];
+    const task = (async () => {
+      const res = await saveCurrentChat({ messagesOverride: checkpointMessages });
+      if (res?.conflict) {
+        checkpointDisabled = true;
+        return;
+      }
+      if (res?.ok) {
+        partialPersisted = true;
+        lastCheckpointKey = snapKey;
+        lastCheckpointEntry = partialEntry;
+      }
+    })();
+    checkpointInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (checkpointInFlight === task) checkpointInFlight = null;
+    }
+    if (!streamEnding && !checkpointDisabled) {
+      const latestSnap = parseThinking(streamRaw);
+      if (!latestSnap.hasPartialTag && (latestSnap.content.trim() || latestSnap.thinking.trim())) {
+        const latestKey = JSON.stringify(
+          serializeChatMessage({
+            role: "assistant",
+            content: latestSnap.content,
+            thinking: latestSnap.thinking,
+            status: "interrupted",
+          }),
+        );
+        if (latestKey !== lastCheckpointKey) schedulePartialCheckpoint();
+      }
+    }
+  }
+
+  async function stopPartialCheckpoints() {
+    streamEnding = true;
+    if (checkpointTimer) {
+      clearTimeout(checkpointTimer);
+      checkpointTimer = null;
+    }
+    if (checkpointInFlight) {
+      await checkpointInFlight;
+      checkpointInFlight = null;
+    }
+  }
 
   try {
     const r = await fetch("/v1/chat/completions", {
@@ -1875,6 +2034,7 @@ async function runSend() {
               thinkingContent.textContent = "";
             }
           }
+          if (parsed.content.trim() || parsed.thinking.trim()) schedulePartialCheckpoint();
         }
       }
     });
@@ -1891,6 +2051,7 @@ async function runSend() {
       try { await reader.cancel(); } catch (_) {}
       reader.releaseLock();
     }
+    await stopPartialCheckpoints();
     const finalParsed = parseThinking(streamRaw);
     conversation[convoIndex].content = finalParsed.content;
     conversation[convoIndex].thinking = finalParsed.thinking;
@@ -1912,7 +2073,11 @@ async function runSend() {
     }
     updateCtxMeter(totalToks, m?.usableCtx || m?.ctx || 131072, !lastUsage);
     budgetBase = lastUsage ? { tokens: lastUsage.total_tokens, length: conversation.length } : null;
-    await persistAssistantTurn(conversation[convoIndex]);
+    await persistAssistantTurn(conversation[convoIndex], {
+      replacePartial: partialPersisted,
+      previousPartial: lastCheckpointEntry,
+      previousMessage: convoIndex > 0 ? conversation[convoIndex - 1] : null,
+    });
     renderTurnActions();
     if (replyFinished) {
       if (replyAnnouncement && finalParsed.content.trim()) replyAnnouncement.textContent = "Reply ready";
@@ -1920,6 +2085,7 @@ async function runSend() {
     }
     succeeded = replyFinished && !controller.signal.aborted;
   } catch (e) {
+    await stopPartialCheckpoints();
     const partial = parseThinking(streamRaw);
     if (partial.content.trim() || partial.thinking.trim()) {
       const entry = conversation[convoIndex];
@@ -1930,7 +2096,11 @@ async function runSend() {
       renderThinking(assistantMsg.div, partial.thinking);
       renderResponseStatus(assistantMsg.div, entry.status);
       budgetBase = null;
-      await persistAssistantTurn(entry);
+      await persistAssistantTurn(entry, {
+        replacePartial: partialPersisted,
+        previousPartial: lastCheckpointEntry,
+        previousMessage: convoIndex > 0 ? conversation[convoIndex - 1] : null,
+      });
       renderTurnActions();
     } else {
       assistantMsg.div.remove();
@@ -1943,6 +2113,7 @@ async function runSend() {
       else showError("Generation failed: " + e.message);
     }
   } finally {
+    await stopPartialCheckpoints();
     clearInterval(liveTimer); live.remove();
     controller.abort();
     if (activeAbort === controller) activeAbort = null;
@@ -2430,6 +2601,8 @@ function restoreDraft() {
 
 (async function init() {
   takeKeyFromLink();
+  const startedFromModelLink = !!new URLSearchParams(window.location.search).get("model");
+  if (startedFromModelLink) rememberActiveChat(null);
   await initAdminToken();
   installClientAuth();
   renderingComponent.start();
@@ -2450,6 +2623,10 @@ function restoreDraft() {
   refreshCompactionControls();
   await loadFolders();
   await syncChatsFromServer();
+  const previousChatId = !startedFromModelLink ? storedActiveChat() : null;
+  if (previousChatId && !currentChatId) {
+    await loadChat(previousChatId, { silentMissing: true });
+  }
   restoreDraft();
   window.ArcFirstAnswer?.begin({ input, selectedModel });
   statusPoller = setInterval(() => { if (!document.hidden) fetchStatus(); }, 3000);

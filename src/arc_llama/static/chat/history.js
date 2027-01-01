@@ -528,7 +528,7 @@
       cancel.focus();
     }
 
-    async function loadChat(id) {
+    async function loadChat(id, { silentMissing = false } = {}) {
       if (!ctx.allowChatChange()) return;
       // Always refresh from the server so switching browsers / clearing localStorage
       // shows the latest persisted state.
@@ -545,6 +545,12 @@
         const cached = chatCache.find(c => c.id === id);
         if (localOnly || (cached?.onlyHere && Array.isArray(cached.messages))) {
           chat = cached;
+        } else if (silentMissing && e?.status === 404) {
+          if (!ctx.currentChatId || ctx.currentChatId === id) {
+            ctx.currentChatId = null;
+            ctx.currentChatVersion = null;
+          }
+          return;
         } else {
           ctx.historyPanel.classList.remove("open");
           ctx.historyToggle.classList.remove("open");

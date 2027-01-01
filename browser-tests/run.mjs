@@ -50,6 +50,7 @@ import {
   testThinkSwitchAdaptsToModel,
   testChatFailedReadKeepsMessagesAndRetries,
   testChatTwoTabsAndRenameVersioning,
+  testChatReloadKeepsOpenChatAndPartial,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -341,6 +342,7 @@ const TESTS = [
   ["think-switch-adapts-to-model", testThinkSwitchAdaptsToModel],
   ["chat-failed-read-keeps-messages-and-retries", testChatFailedReadKeepsMessagesAndRetries],
   ["chat-two-tabs-and-rename-versioning", testChatTwoTabsAndRenameVersioning],
+  ["chat-reload-keeps-open-chat-and-partial", testChatReloadKeepsOpenChatAndPartial],
 ];
 
 // ---------------------------------------------------------------------------
