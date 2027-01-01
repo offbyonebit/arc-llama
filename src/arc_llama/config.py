@@ -443,7 +443,7 @@ class GPUConfig:
     Resolved from `llama-server --list-devices`; set it by hand to override.
     """
     device_id: int | None = None
-    """PCI device ID (e.g. 0xE212) recorded at detection time for swap checks."""
+    """PCI device ID (e.g. 0xE211) recorded at detection time for swap checks."""
 
 
 VALID_ENGINES: tuple[str, ...] = ("llama_cpp", "bline")

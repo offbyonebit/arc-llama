@@ -60,7 +60,7 @@ class GPUChangeReport:
 
     @property
     def has_changes(self) -> bool:
-        return bool(self.swapped or self.moved or self.gone or self.added)
+        return bool(self.swapped or self.moved or self.gone or self.added or self.split_cleared)
 
     @property
     def has_warnings(self) -> bool:
@@ -237,7 +237,13 @@ def _remap_split_gpus(
             else:
                 changed = True
     model_slot_key = _slot_key(model.gpu_pci_slot)
-    if removed_any and (len(updated) < 2 or model_slot_key not in seen):
+    raw_tensor_split = recipe.get("tensor_split")
+    tensor_mismatch = (
+        isinstance(raw_tensor_split, list) and len(raw_tensor_split) != len(updated)
+    )
+    if (removed_any and (len(updated) < 2 or model_slot_key not in seen or tensor_mismatch)) or (
+        len(updated) < 2 and raw_tensor_split is not None
+    ):
         recipe.pop("split_gpus", None)
         recipe.pop("tensor_split", None)
         recipe.pop("split_mode", None)

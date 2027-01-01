@@ -177,6 +177,30 @@ def test_split_gpus_collapses_cleanly_when_partner_gone_and_handles_non_list() -
     assert split_model.tune_state == "untuned"
     assert weird_model.recipe["ctx"] == 32768
 
+    # 3-GPU split losing one card clears mismatched tensor_split as well.
+    g3 = GPUConfig("0000:09:00.0", 2, Arch.ALCHEMIST.value, 16384, True, "Intel Arc A770", device_id=0x56A0)
+    tri = _tuned_model("tri", "0000:03:00.0")
+    tri.recipe["split_gpus"] = ["0000:03:00.0", "0000:08:00.0", "0000:09:00.0"]
+    tri.recipe["tensor_split"] = [2.0, 1.0, 1.0]
+    tri.recipe["split_mode"] = "layer"
+    tri_cfg = Config(gpus=[g1, g2, g3], models=[tri])
+    det2 = _gpu("0000:08:00.0", 0xE20B, Arch.BATTLEMAGE, "Intel Arc B580", 12288, index=1)
+    tri_report = refresh_config_gpus(tri_cfg, [det1, det2])
+    assert tri_report.split_cleared == ["tri"]
+    assert "split_gpus" not in tri.recipe
+    assert "tensor_split" not in tri.recipe
+    assert "split_mode" not in tri.recipe
+    assert tri.tune_state == "untuned"
+
+    # Corrupt non-string split_gpus entry on unchanged hardware sets has_changes=True.
+    bad = _tuned_model("bad-split", "0000:03:00.0")
+    bad.recipe["split_gpus"] = [123]
+    bad_cfg = Config(gpus=[g1], models=[bad])
+    bad_report = refresh_config_gpus(bad_cfg, [det1])
+    assert bad_report.split_cleared == ["bad-split"]
+    assert bad_report.has_changes is True
+    assert "split_gpus" not in bad.recipe
+
 
 def test_added_card_appended_disabled_and_all_disabled_stays_disabled_without_reassign() -> None:
     existing = GPUConfig(
