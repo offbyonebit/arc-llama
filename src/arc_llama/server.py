@@ -1089,6 +1089,94 @@ def create_app(
         response = await _proxy_post(request, "/v1/chat/completions")
         return _openai_response_as_ollama(response, body.get("model", ""), generate=True)
 
+    @app.post("/api/embed")
+    async def ollama_embed(request: Request):
+        body = await _read_json_body(request)
+        model_name = body.get("model")
+        if not isinstance(model_name, str) or not model_name.strip():
+            return JSONResponse({"error": "model must be a nonempty string"}, status_code=400)
+        input_val = body.get("input")
+        if isinstance(input_val, str):
+            pass
+        elif isinstance(input_val, list) and all(isinstance(item, str) for item in input_val):
+            pass
+        else:
+            return JSONResponse(
+                {"error": "Ollama embed requests require a string or string array input"},
+                status_code=400,
+            )
+        if input_val == []:
+            rt = request.app.state.router
+            local = _find_local_exact(rt, model_name) or rt.cfg.find_model(model_name)
+            if local is not None:
+                try:
+                    _check_local_capabilities(rt, model_name, {"model": model_name, "input": []}, "/v1/embeddings")
+                except HTTPException as exc:
+                    return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
+            else:
+                upstream_match = request.app.state.upstream_mgr.find_model(model_name)
+                if upstream_match is None:
+                    return JSONResponse({"error": f"Unknown model: {model_name!r}"}, status_code=404)
+            return JSONResponse({"model": model_name, "embeddings": []})
+        payload: dict[str, Any] = {"model": model_name, "input": input_val}
+        dimensions = body.get("dimensions")
+        if dimensions is not None:
+            if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
+                return JSONResponse({"error": "dimensions must be a positive integer"}, status_code=400)
+            payload["dimensions"] = dimensions
+        request._body = json.dumps(payload).encode("utf-8")  # type: ignore[attr-defined]
+        try:
+            response = await _proxy_post(request, "/v1/embeddings", streaming_ok=False)
+        except HTTPException as exc:
+            return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
+        if hasattr(response, "body_iterator"):
+            chunks = [
+                chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+                async for chunk in response.body_iterator
+            ]
+            raw_bytes = b"".join(chunks)
+        else:
+            raw_bytes = bytes(getattr(response, "body", b"") or b"")
+        try:
+            data = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = {}
+        if response.status_code >= 400:
+            err = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err, dict):
+                msg = str(err.get("message") or raw_bytes.decode("utf-8", errors="replace"))
+            elif isinstance(err, str):
+                msg = err
+            elif isinstance(data, dict) and data.get("detail"):
+                msg = str(data["detail"])
+            else:
+                msg = raw_bytes.decode("utf-8", errors="replace") or f"Upstream error ({response.status_code})"
+            return JSONResponse({"error": msg}, status_code=response.status_code)
+        rows = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return JSONResponse({"error": "Embedding backend returned an unexpected payload"}, status_code=502)
+        indexed = sorted(
+            enumerate(rows),
+            key=lambda pair: (
+                pair[1]["index"]
+                if isinstance(pair[1], dict)
+                and isinstance(pair[1].get("index"), int)
+                and not isinstance(pair[1].get("index"), bool)
+                else pair[0]
+            ),
+        )
+        embeddings: list[Any] = []
+        for _idx, item in indexed:
+            if not isinstance(item, dict) or "embedding" not in item:
+                return JSONResponse({"error": "Embedding backend omitted vector data"}, status_code=502)
+            embeddings.append(item["embedding"])
+        result: dict[str, Any] = {"model": model_name, "embeddings": embeddings}
+        usage = data.get("usage") if isinstance(data, dict) else None
+        prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
+            result["prompt_eval_count"] = prompt_tokens
+        return JSONResponse(result)
+
     @app.post("/api/show")
     async def ollama_show(request: Request):
         body = await _read_json_body(request)
@@ -2968,7 +3056,7 @@ def create_app(
                     )
                 recipe["mmproj"] = str(mmproj_path)
             changed.append("mmproj")
-        for flag in ("mmproj_offload", "reranking"):
+        for flag in ("mmproj_offload", "embedding", "reranking"):
             if flag in body:
                 v = body[flag]
                 if not isinstance(v, bool):
@@ -3820,9 +3908,11 @@ def model_capabilities(model: Any) -> list[str]:
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("reranking"):
         return ["rerank"]
+    if recipe.get("embedding"):
+        return ["embedding"]
     if getattr(model, "engine", "") == "bline":
         return ["chat", "completion"]
-    caps = ["chat", "completion", "embedding"]
+    caps = ["chat", "completion"]
     flags = [str(f) for f in recipe.get("extra_flags") or []]
     if recipe.get("mmproj") or any(f in ("--mmproj", "-mm") or f.startswith("--mmproj=") for f in flags):
         caps.append("vision")
@@ -3839,6 +3929,24 @@ def _check_local_capabilities(
     caps = model_capabilities(model)
     if target_path == "/v1/embeddings" and getattr(model, "engine", "") == "bline":
         raise HTTPException(status_code=400, detail=f"{model.name} runs on B-Line, which has no embeddings.")
+    if target_path == "/v1/embeddings" and "embedding" not in caps:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Model {model.name!r} is not an embedding model. Set embedding = true in its "
+                "recipe, or choose an embedding model."
+            ),
+        )
+    if target_path in ("/v1/chat/completions", "/v1/completions") and "chat" not in caps:
+        role_label = "reranker" if "rerank" in caps else "embedding"
+        article = "a" if role_label == "reranker" else "an"
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Model {model.name!r} is {article} {role_label} model and does not support chat or "
+                "text completions."
+            ),
+        )
     if getattr(model, "engine", "") == "bline" and bline_runtime.endless_schema(body):
         raise HTTPException(
             status_code=400, detail="A tool or answer format in this request only refers back to itself, so it can't be used."

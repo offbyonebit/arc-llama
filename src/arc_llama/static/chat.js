@@ -741,7 +741,12 @@ async function fetchModels() {
       return r.status !== 401;
     }
     const data = await r.json();
-    const local = (data.data || []).filter(m => m.object === "model" && m.owned_by !== "arc-llama-alias" && m.metadata?.missing !== true);
+    const local = (data.data || []).filter(m => {
+      if (m.object !== "model" || m.owned_by === "arc-llama-alias" || m.metadata?.missing === true) return false;
+      const caps = m.metadata?.capabilities;
+      if (Array.isArray(caps) && caps.length > 0 && !caps.includes("chat") && !caps.includes("completion")) return false;
+      return true;
+    });
     for (const m of local) {
       m.ctx = m.ctx ?? m.metadata?.ctx;
       m.capabilities = m.metadata?.capabilities || [];

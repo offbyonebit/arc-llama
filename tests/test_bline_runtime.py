@@ -286,7 +286,7 @@ def test_the_page_gets_plain_sentences_for_tune_and_edit(cfg: Config, tmp_path: 
         assert vector.status_code == 400 and "no embeddings" in vector.json()["detail"]
         listed = {m["id"]: m for m in client.get("/v1/models").json()["data"]}
         assert "embedding" not in str(listed["qwen4"])
-        assert "embedding" in str(listed["llama"])
+        assert listed["llama"]["metadata"]["capabilities"] == ["chat", "completion"]
 
 
 def test_delete_takes_the_model_and_its_drafter_and_nothing_else(cfg: Config, tmp_path: Path) -> None:

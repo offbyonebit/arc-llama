@@ -606,6 +606,7 @@ class ModelConfig:
             mmproj=r.get("mmproj") or None,
             mmproj_offload=bool(r.get("mmproj_offload", True)),
             reranking=bool(r.get("reranking", False)),
+            embedding=bool(r.get("embedding", False)),
             tensor_split=[float(v) for v in r["tensor_split"]] if r.get("tensor_split") else None,
             split_mode=r.get("split_mode") or None,
         )

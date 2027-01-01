@@ -146,6 +146,8 @@ class LaunchRecipe:
     saves its VRAM at the cost of slower image encoding."""
     reranking: bool = False
     """Serve /v1/rerank (--reranking) for reranker models."""
+    embedding: bool = False
+    """Serve /v1/embeddings (--embeddings) for embedding models."""
     tensor_split: list[float] | None = None
     """Proportions for spreading one model across several GPUs
     (--tensor-split), e.g. [1, 1] for two equal cards."""
@@ -163,6 +165,7 @@ class LaunchRecipe:
     """
 
     def to_argv(self, fa_takes_value: bool = True, load_mode_flag: bool = False) -> list[str]:
+        non_chat = self.embedding or self.reranking
         argv = [
             "-ngl",
             str(self.n_gpu_layers),
@@ -181,7 +184,7 @@ class LaunchRecipe:
             argv += ["--rope-scale", str(self.rope_scale)]
         if self.yarn_orig_ctx is not None:
             argv += ["--yarn-orig-ctx", str(self.yarn_orig_ctx)]
-        if self.reasoning_budget is not None:
+        if not non_chat and self.reasoning_budget is not None:
             argv += ["--reasoning-budget", str(self.reasoning_budget)]
         if self.threads is not None:
             argv += ["-t", str(self.threads)]
@@ -191,18 +194,21 @@ class LaunchRecipe:
             argv += ["--top-p", str(self.top_p)]
         if self.top_k is not None:
             argv += ["--top-k", str(self.top_k)]
-        if self.spec_type:
-            argv += ["--spec-type", self.spec_type]
-        if self.spec_draft_model:
-            argv += ["--spec-draft-model", self.spec_draft_model]
-        if self.spec_draft_ngl is not None:
-            argv += ["--spec-draft-ngl", str(self.spec_draft_ngl)]
-        if self.spec_type and self.spec_draft_n_max is not None:
-            argv += ["--spec-draft-n-max", str(self.spec_draft_n_max)]
-        if self.ubatch_size is not None:
-            argv += ["-ub", str(self.ubatch_size)]
-        if self.batch_size is not None:
-            argv += ["-b", str(self.batch_size)]
+        if not non_chat:
+            if self.spec_type:
+                argv += ["--spec-type", self.spec_type]
+            if self.spec_draft_model:
+                argv += ["--spec-draft-model", self.spec_draft_model]
+            if self.spec_draft_ngl is not None:
+                argv += ["--spec-draft-ngl", str(self.spec_draft_ngl)]
+            if self.spec_type and self.spec_draft_n_max is not None:
+                argv += ["--spec-draft-n-max", str(self.spec_draft_n_max)]
+        ub = self.ubatch_size if self.ubatch_size is not None else (self.ctx if non_chat else None)
+        b = self.batch_size if self.batch_size is not None else (self.ctx if non_chat else None)
+        if ub is not None:
+            argv += ["-ub", str(ub)]
+        if b is not None:
+            argv += ["-b", str(b)]
         if self.flash_attn in FLASH_ATTN_VALUES:
             if fa_takes_value:
                 argv += ["-fa", self.flash_attn]
@@ -240,12 +246,14 @@ class LaunchRecipe:
                 argv += ["--no-mmproj-offload"]
         if self.reranking:
             argv += ["--reranking"]
+        elif self.embedding:
+            argv += ["--embeddings"]
         if self.tensor_split:
             argv += ["--tensor-split", ",".join(_fmt_ratio(v) for v in self.tensor_split)]
             if self.split_mode in SPLIT_MODES:
                 argv += ["--split-mode", self.split_mode]
         extra = list(self.extra_flags)
-        if self.spec_type and self.spec_draft_p_min is not None:
+        if not non_chat and self.spec_type and self.spec_draft_p_min is not None:
             from arc_llama.speculation import confidence_value, without_confidence_flags
 
             value = confidence_value(self.spec_draft_p_min)
@@ -628,6 +636,8 @@ def recipe_to_dict(recipe: LaunchRecipe) -> dict:
             d["mmproj_offload"] = False
     if recipe.reranking:
         d["reranking"] = True
+    if recipe.embedding:
+        d["embedding"] = True
     if recipe.tensor_split:
         d["tensor_split"] = list(recipe.tensor_split)
         if recipe.split_mode:

@@ -360,12 +360,13 @@ def _make_app_for_forward(monkeypatch, *, recipe: dict | None = None):
 def test_forward_marks_suspect_for_chat_failures_and_skips_embed_rerank_and_cancel(monkeypatch) -> None:
     from unittest.mock import AsyncMock
 
-    # 1. Embedding recipe + /v1/embeddings + /v1/rerank HTTP 500 mark nothing.
-    for path, recipe in [
-        ("/v1/chat/completions", {"embedding": True}),
-        ("/v1/chat/completions", {"reranking": True}),
-        ("/v1/embeddings", {"embedding": True}),
-        ("/v1/rerank", {"reranking": True}),
+    # 1. Non-chat models reject chat (400); embedding/rerank/extra_flags HTTP 500 mark nothing.
+    for path, recipe, expected_status in [
+        ("/v1/chat/completions", {"embedding": True}, 400),
+        ("/v1/chat/completions", {"reranking": True}, 400),
+        ("/v1/chat/completions", {"extra_flags": ["--embeddings"]}, 500),
+        ("/v1/embeddings", {"embedding": True}, 500),
+        ("/v1/rerank", {"reranking": True}, 500),
     ]:
         client_app, srv, _app = _make_app_for_forward(monkeypatch, recipe=recipe)
 
@@ -382,7 +383,7 @@ def test_forward_marks_suspect_for_chat_failures_and_skips_embed_rerank_and_canc
         with patch("arc_llama.http_client.async_http_client", lambda **_kw: _Resp500Client()):
             with client_app as tc:
                 resp = tc.post(path, json={"model": "qwen", "input": "x", "messages": []})
-        assert resp.status_code == 500
+        assert resp.status_code == expected_status
         assert srv.suspect_reason is None
 
     # 2. Chat HTTP 500 marks suspect.
