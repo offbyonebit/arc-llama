@@ -996,6 +996,8 @@ class Router:
                         },
                     ) from exc
                 ready = await target_srv.wait_ready(self.cfg.server.model_load_seconds)
+                if ready and hasattr(target_srv, "probe_runtime_caps"):
+                    await target_srv.probe_runtime_caps()
                 if not ready:
                     tail = target_srv.tail_log(lines=40)
                     log.error(

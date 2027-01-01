@@ -607,6 +607,14 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
                         meta["quantization_level"] = ft_name
         except (TypeError, ValueError, AttributeError):
             pass
+    chat_tpl_field = reader.get_field("tokenizer.chat_template")
+    if chat_tpl_field is not None:
+        try:
+            raw_tpl = chat_tpl_field.contents()
+            if isinstance(raw_tpl, str) and raw_tpl:
+                meta["chat_template"] = raw_tpl[:_MAX_CHAT_TEMPLATE_BYTES]
+        except Exception:
+            pass
 
     arch = meta.get("architecture", "")
     if arch:
@@ -711,6 +719,61 @@ def detect_model_role(path: Path | str) -> str:
     if arch in _EMBEDDING_ARCHS or _EMBED_STEM_RE.search(stem):
         return "embedding"
     return "chat"
+
+
+_MAX_CHAT_TEMPLATE_BYTES = 256 * 1024
+
+_TOOLS_TEMPLATE_RE = re.compile(
+    r"\[AVAILABLE_TOOLS\]"
+    r"|\[TOOL_CALLS\]"
+    r"|\[TOOL_RESULTS\]"
+    r"|<tool_call>"
+    r"|<tools>"
+    r"|<\|tool_call>"
+    r"|<\|python_tag\|>"
+    r"|\bbuiltin_tools\b"
+    r"|\bcustom_tools\b"
+    r"|\bnamespace\s+functions\b"
+    r"|\bdeclaration:"
+    r"|\btool_calls\b"
+    r"|\bfor\s+\w+\s+in\s+tools\b"
+    r"|\bif\s+(?:not\s+)?tools\b"
+    r"|\btools\s+is\s+(?:not\s+)?(?:defined|none)\b"
+    r"|\btools\s*\|\s*length\b",
+    re.IGNORECASE,
+)
+
+_THINKING_TEMPLATE_RE = re.compile(
+    r"<think>"
+    r"|</think>"
+    r"|\[THINK\]"
+    r"|<\|thought\|>"
+    r"|<\|channel>thought"
+    r"|<\|channel\|>analysis"
+    r"|\benable_thinking\b"
+    r"|\breasoning_effort\b"
+    r"|\breasoning_content\b"
+    r"|\bmessage\.thinking\b"
+    r"|\bthinking_budget\b",
+    re.IGNORECASE,
+)
+
+
+def read_chat_template(path: Path | str) -> str | None:
+    """Return a bounded ``tokenizer.chat_template`` string from a GGUF file, if present."""
+    meta = read_gguf_meta(path)
+    tpl = meta.get("chat_template")
+    if isinstance(tpl, str) and tpl:
+        return tpl[:_MAX_CHAT_TEMPLATE_BYTES]
+    return None
+
+
+def detect_template_capabilities(template: str | None) -> tuple[bool, bool]:
+    """Infer ``(supports_tools, supports_thinking)`` from a Jinja chat template."""
+    if not isinstance(template, str) or not template.strip():
+        return False, False
+    bounded = template[:_MAX_CHAT_TEMPLATE_BYTES]
+    return bool(_TOOLS_TEMPLATE_RE.search(bounded)), bool(_THINKING_TEMPLATE_RE.search(bounded))
 
 
 # Gated-delta-net hybrids: KV only on full-attention layers, plus f32 recurrent state.

@@ -235,3 +235,5 @@ body.work-mode #chat-log, body.work-mode .ctx-meter, body.work-mode .input-area,
 
 .work-session-duplicates { margin: 2px 0 12px 12px; border-left: 1px solid var(--border); padding-left: 10px; }
 .work-session-duplicates summary { color: var(--fg-dim); cursor: pointer; font-size: 12px; padding: 6px 0; }
+.work-tools-warn[hidden] { display: none; }
+.work-tools-warn { margin: 8px 0 4px; padding: 8px 12px; border-radius: var(--radius-md); border: 1px solid var(--w-wait); background: var(--w-wait-soft); color: var(--fg); font-size: 13px; line-height: 1.4; }

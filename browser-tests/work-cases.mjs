@@ -1305,3 +1305,37 @@ export async function testWorkUndoReloadBeforePersistShowsRestored({ page, origi
   const text = await page.locator(".work-result").innerText();
   if (text.includes("backup is no longer on the server")) throw new Error("reopened session showed wrong backup-gone message: " + text);
 }
+
+export async function testWorkWarnsOnModelWithoutToolSupport({ page, origin }) {
+  await installAgentStream(page);
+  await page.route("**/v1/models", route => route.fulfill(json({
+    object: "list",
+    data: [
+      { id: "tool-model", object: "model", owned_by: "arc-llama", metadata: { loaded: true, ctx: 8192, capabilities: ["chat", "completion", "tools"], tools_supported: true } },
+      { id: "plain-model", object: "model", owned_by: "arc-llama", metadata: { loaded: false, ctx: 8192, capabilities: ["chat", "completion"], tools_supported: false } },
+    ],
+  })));
+  await page.route("**/v1/agent/info", route => route.fulfill(json({ ...INFO, no_tools_models: ["plain-model"] })));
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.waitForSelector("body.work-mode");
+  await page.waitForFunction(() => document.querySelectorAll("#work-model option").length >= 2);
+  await page.evaluate(() => {
+    const sel = document.querySelector("#work-model");
+    sel.value = "plain-model";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForSelector("#work-tools-warn:not([hidden])");
+  const warnText = await page.locator("#work-tools-warn").innerText();
+  if (!warnText.includes("plain-model") || !warnText.toLowerCase().includes("tool")) {
+    throw new Error("unexpected tools warning text: " + warnText);
+  }
+  await page.evaluate(() => {
+    const sel = document.querySelector("#work-model");
+    sel.value = "tool-model";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForSelector("#work-tools-warn", { state: "hidden" });
+}
+
