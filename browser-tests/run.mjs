@@ -52,6 +52,7 @@ import {
   testChatTwoTabsAndRenameVersioning,
   testChatReloadKeepsOpenChatAndPartial,
   testChatTitlesNoEmptiesAndNewFolder,
+  testChatHistoryShowsAllAndRestoresModel,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -345,6 +346,7 @@ const TESTS = [
   ["chat-two-tabs-and-rename-versioning", testChatTwoTabsAndRenameVersioning],
   ["chat-reload-keeps-open-chat-and-partial", testChatReloadKeepsOpenChatAndPartial],
   ["chat-titles-no-empties-and-new-folder", testChatTitlesNoEmptiesAndNewFolder],
+  ["chat-history-shows-all-and-restores-model", testChatHistoryShowsAllAndRestoresModel],
 ];
 
 // ---------------------------------------------------------------------------

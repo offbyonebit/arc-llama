@@ -748,7 +748,7 @@ function applyServerChatSnapshot(serverChat, { renderActions = true } = {}) {
     chats.unshift(local);
   }
   chats.sort((a, b) => b.updatedAt - a.updatedAt);
-  saveChats(historyComponent.trimChats(chats));
+  saveChats(chats);
 
   conversation.length = 0;
   conversation.push(...local.messages);
@@ -809,6 +809,7 @@ async function saveCurrentChat({ strict = false, state = compactionState, messag
     messages: serializedMessages,
     compaction: state,
     thinking_enabled: thinkingEnabled,
+    ...(selectedModel ? { model: selectedModel } : {}),
     ...(validChatVersion(currentChatVersion) ? { expected_version: currentChatVersion } : {}),
   };
 
@@ -850,7 +851,7 @@ async function saveCurrentChat({ strict = false, state = compactionState, messag
     chats.unshift(chatDoc);
   }
   chats.sort((a, b) => b.updatedAt - a.updatedAt);
-  saveChats(historyComponent.trimChats(chats));
+  saveChats(chats);
   return result;
 }
 

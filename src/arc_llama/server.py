@@ -2129,6 +2129,8 @@ def create_app(
                 raise HTTPException(
                     status_code=400, detail="expected_version must be a positive integer"
                 )
+        if "model" in body and body["model"] is not None and not isinstance(body["model"], str):
+            raise HTTPException(status_code=400, detail="model must be a string")
         return body
 
     def _chat_messages(body: dict[str, Any]) -> list[ChatMessage]:
@@ -2204,7 +2206,13 @@ def create_app(
             raise HTTPException(status_code=400, detail="folder must be a string")
         store: ChatStore = request.app.state.chat_store
         try:
-            chat = store.create(chat_id, title, folder=folder, thinking_enabled=body.get("thinking_enabled", True))
+            chat = store.create(
+                chat_id,
+                title,
+                folder=folder,
+                thinking_enabled=body.get("thinking_enabled", True),
+                model=body.get("model") or "",
+            )
         except FileExistsError:
             raise HTTPException(status_code=409, detail=f"Chat already exists: {chat_id}") from None
         except ValueError as exc:
@@ -2327,6 +2335,8 @@ def create_app(
             chat.title = str(body["title"])
         if "thinking_enabled" in body:
             chat.thinking_enabled = body["thinking_enabled"]
+        if "model" in body and body["model"] is not None:
+            chat.model = str(body["model"])
         if "messages" in body:
             chat.messages = _chat_messages(body)
             # A replacement transcript invalidates an old summary unless the
@@ -2368,6 +2378,8 @@ def create_app(
             chat.title = str(body["title"])
         if "thinking_enabled" in body:
             chat.thinking_enabled = body["thinking_enabled"]
+        if "model" in body and body["model"] is not None:
+            chat.model = str(body["model"])
         if "folder" in body and body["folder"] is not None:
             chat.folder = str(body["folder"])
         if "messages" in body:

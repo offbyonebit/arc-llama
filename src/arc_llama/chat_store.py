@@ -118,6 +118,7 @@ class Chat:
     compaction: dict[str, Any] | None = None
     thinking_enabled: bool = True
     version: int = 1
+    model: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +131,7 @@ class Chat:
             "compaction": self.compaction,
             "thinking_enabled": self.thinking_enabled,
             "version": self.version,
+            "model": self.model,
         }
 
     @classmethod
@@ -137,6 +139,8 @@ class Chat:
         _validate_record(data, ("id", "title"), ("created_at", "updated_at"))
         if data.get("folder") is not None and not isinstance(data["folder"], str):
             raise ValueError("folder must be a string")
+        if data.get("model") is not None and not isinstance(data["model"], str):
+            raise ValueError("model must be a string")
         if not isinstance(data.get("messages", []), list):
             raise ValueError("messages must be an array")
         if not isinstance(data.get("thinking_enabled", True), bool):
@@ -154,6 +158,7 @@ class Chat:
             compaction=validate_compaction(data.get("compaction"), len(data.get("messages", []))),
             thinking_enabled=data.get("thinking_enabled", True),
             version=version,
+            model=data.get("model", "") or "",
         )
 
     def summary(self) -> dict[str, Any]:
@@ -166,6 +171,7 @@ class Chat:
             "updated_at": self.updated_at,
             "message_count": len(self.messages),
             "version": self.version,
+            "model": self.model,
         }
 
 
@@ -232,6 +238,7 @@ class ChatStore:
         *,
         folder: str = "",
         thinking_enabled: bool = True,
+        model: str = "",
     ) -> Chat:
         """Create a new chat. Raises ``FileExistsError`` if it already exists."""
         if self._find_chat_path(chat_id) is not None:
@@ -245,6 +252,7 @@ class ChatStore:
             messages=list(messages or []),
             folder=folder,
             thinking_enabled=thinking_enabled,
+            model=model,
         )
         self._save(chat)
         return chat
