@@ -1984,3 +1984,122 @@ export async function testChatTitlesNoEmptiesAndNewFolder({ page, origin }) {
     throw new Error(`Expected WorkNotes (1) after first send, got ${JSON.stringify(workOptText)}`);
   }
 }
+
+export async function testChatHistoryShowsAllAndRestoresModel({ page, origin }) {
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  const chats = Array.from({ length: 120 }, (_, i) => {
+    const num = String(i + 1).padStart(3, "0");
+    return {
+      id: `chat-${num}`,
+      title: `History chat ${num}`,
+      folder: "",
+      model: i === 119 ? "gemma" : "qwen",
+      created_at: 1000 - i,
+      updated_at: 1000 - i,
+      version: 1,
+      thinking_enabled: true,
+      compaction: null,
+      messages: [{ role: "user", content: `Prompt from ${num}` }],
+    };
+  });
+  const puts = [];
+
+  await page.route("**/v1/models", (route) => route.fulfill(json(MODELS)));
+  await page.route("**/admin/status", (route) => route.fulfill(json({
+    ...ADMIN_STATUS,
+    models: ADMIN_STATUS.models.map((m) => ({ ...m, loaded: true, state: "ready" })),
+  })));
+  await page.route("**/v1/chats/folders", (route) => route.fulfill(json({ data: [{ name: "", count: chats.length }] })));
+  await page.route("**/v1/chats", (route) => route.fulfill(json({
+    object: "list",
+    data: chats.map((c) => ({
+      id: c.id, title: c.title, folder: c.folder, model: c.model,
+      created_at: c.created_at, updated_at: c.updated_at,
+      message_count: c.messages.length, version: c.version,
+    })),
+  })));
+  await page.route("**/v1/chats/chat-*", (route) => {
+    const id = route.request().url().split("/").pop();
+    const chat = chats.find((c) => c.id === id);
+    if (!chat) return route.fulfill(json({ detail: "Not found" }, 404));
+    const method = route.request().method();
+    if (method === "GET") return route.fulfill(json(chat));
+    const body = route.request().postDataJSON();
+    if (body.expected_version !== undefined && body.expected_version !== chat.version) {
+      return route.fulfill(json({ detail: "conflict", code: "chat_conflict", chat }, 409));
+    }
+    if (method === "PATCH") {
+      if (body.title !== undefined) chat.title = body.title;
+      if (body.model !== undefined) chat.model = body.model;
+      if (body.messages) chat.messages = [...chat.messages, ...body.messages];
+    } else if (method === "PUT") {
+      puts.push({ id, ...body });
+      if (body.title !== undefined) chat.title = body.title;
+      if (body.model !== undefined) chat.model = body.model;
+      if (body.messages !== undefined) chat.messages = body.messages;
+    }
+    chat.version += 1;
+    chat.updated_at = Math.max(...chats.map((c) => c.updated_at)) + 1;
+    return route.fulfill(json(chat));
+  });
+
+  // Fresh browser (empty localStorage), open with default model qwen.
+  await openChat(page, origin, { model: "qwen" });
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("arc-llama-chats") || "[]").length === 50);
+
+  await page.click("#history-toggle");
+  await page.waitForFunction(() => document.querySelectorAll("#h-list .h-card").length === 50);
+  if ((await page.locator(".h-show-older").textContent()) !== "Show older (70 more)") {
+    throw new Error(`Unexpected first Show older label: ${await page.locator(".h-show-older").textContent()}`);
+  }
+
+  await page.click(".h-show-older");
+  await page.waitForFunction(() => document.querySelectorAll("#h-list .h-card").length === 100);
+  const focusAfterFirst = await page.evaluate(() => document.activeElement?.getAttribute("data-id"));
+  if (focusAfterFirst !== "chat-051") {
+    throw new Error(`Expected focus on chat-051 after first Show older click, got ${JSON.stringify(focusAfterFirst)}`);
+  }
+  if ((await page.locator(".h-show-older").textContent()) !== "Show older (20 more)") {
+    throw new Error(`Unexpected second Show older label: ${await page.locator(".h-show-older").textContent()}`);
+  }
+
+  await page.click(".h-show-older");
+  await page.waitForFunction(() => document.querySelectorAll("#h-list .h-card").length === 120);
+  const focusAfterSecond = await page.evaluate(() => document.activeElement?.getAttribute("data-id"));
+  if (focusAfterSecond !== "chat-101") {
+    throw new Error(`Expected focus on chat-101 after second Show older click, got ${JSON.stringify(focusAfterSecond)}`);
+  }
+  if ((await page.locator(".h-show-older").count()) !== 0) {
+    throw new Error("Show older button should disappear once all 120 chats are visible");
+  }
+  const oldestMeta = await page.locator('.h-card[data-id="chat-120"] .h-card-meta').textContent();
+  if (!oldestMeta?.includes("gemma") || oldestMeta.includes("unknown")) {
+    throw new Error(`Oldest chat card did not display saved model gemma: ${JSON.stringify(oldestMeta)}`);
+  }
+  const storedCount1 = await page.evaluate(() => JSON.parse(localStorage.getItem("arc-llama-chats") || "[]").length);
+  if (storedCount1 !== 50) {
+    throw new Error(`Expected localStorage cap of 50 chats, got ${storedCount1}`);
+  }
+
+  // Opening chat-120 in a fresh browser switches to its saved model (gemma) and loads its prompt.
+  await page.locator('.h-card[data-id="chat-120"] .h-card-title').click();
+  await page.waitForFunction(() => document.getElementById("model-select")?.value === "gemma" && document.getElementById("chat-log")?.innerText.includes("Prompt from 120"));
+
+  // Sending a message must keep model="gemma" and must not trim the in-memory list back to 50.
+  await page.fill("#message-input", "Follow up on oldest");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => !!document.querySelector(".message.assistant .turn-action"));
+  if (!puts.some((p) => p.id === "chat-120" && p.model === "gemma")) {
+    throw new Error(`PUT did not persist model gemma: ${JSON.stringify(puts)}`);
+  }
+  const storedCount2 = await page.evaluate(() => JSON.parse(localStorage.getItem("arc-llama-chats") || "[]").length);
+  if (storedCount2 !== 50) {
+    throw new Error(`Expected localStorage cap of 50 chats after send, got ${storedCount2}`);
+  }
+
+  await page.click("#history-toggle");
+  await page.waitForFunction(() => document.querySelectorAll("#h-list .h-card").length === 120);
+  if ((await page.locator('.h-card[data-id="chat-119"]').count()) !== 1) {
+    throw new Error("Sending a message truncated chat-119 out of the in-memory history list");
+  }
+}

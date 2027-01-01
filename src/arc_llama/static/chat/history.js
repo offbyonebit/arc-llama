@@ -3,8 +3,10 @@
   ArcChat.createHistory = function (ctx) {
     const HISTORY_KEY = "arc-llama-chats";
     const MAX_HISTORY = 50;
+    const PAGE_SIZE = MAX_HISTORY;
     const ALL_FOLDERS = "__all__";
     let chatCache = [];
+    let visibleLimit = PAGE_SIZE;
     let currentFolder = ALL_FOLDERS;
     let folders = [];
     const pendingFolders = new Set();
@@ -20,6 +22,7 @@
       clearTimeout(searchTimer);
       const epoch = ++searchEpoch;
       const query = searchInput.value.trim();
+      visibleLimit = PAGE_SIZE;
       searchMatches = query ? [] : null;
       searching = !!query;
       renderHistoryPanel();
@@ -73,7 +76,7 @@
     function saveChats(chats) {
       chatCache = chats;
       if (localOnly) for (const c of chats) c.onlyHere = true;
-      if (store(chats)) { storageWarning = ""; return; }
+      if (store(localOnly ? chats : trimChats(chats))) { storageWarning = ""; return; }
       if (!localOnly) return;
       // This is the only copy, so make room: photos go first, the biggest first.
       const size = c => JSON.stringify((c.messages || []).map(m => m.images)).length;
@@ -128,7 +131,7 @@
         id: data.id,
         title: data.title || "New chat",
         folder: data.folder || "",
-        model: modelHint || null,
+        model: data.model || modelHint || null,
         createdAt: Math.round((data.created_at || Date.now() / 1000) * 1000),
         updatedAt: Math.round((data.updated_at || Date.now() / 1000) * 1000),
         messages: (data.messages || []).map(m => ({ role: m.role, content: m.content,
@@ -150,6 +153,7 @@
 
     function localChatToServer(chat) {
       return { id: chat.id, title: chat.title, folder: chat.folder || "",
+        model: chat.model || "",
         created_at: chat.createdAt / 1000, updated_at: chat.updatedAt / 1000, messages: chat.messages || [],
         compaction: chat.compaction || null, thinking_enabled: chat.thinking_enabled !== false,
         version: validVersion(chat?.version) || 1 };
@@ -252,6 +256,7 @@
           if (existing) {
             existing.title = s.title;
             existing.folder = s.folder || "";
+            if (s.model) existing.model = s.model;
             existing.createdAt = Math.round((s.created_at || 0) * 1000);
             existing.updatedAt = updatedAt;
             existing.message_count = s.message_count;
@@ -261,7 +266,7 @@
               id: s.id,
               title: s.title,
               folder: s.folder || "",
-              model: null,
+              model: s.model || null,
               messages: [],
               createdAt: Math.round((s.created_at || 0) * 1000),
               updatedAt: updatedAt,
@@ -271,7 +276,7 @@
           }
         }
         const merged = Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-        saveChats(trimChats(merged));
+        saveChats(merged);
         if (ctx.historyPanel.classList.contains("open")) renderHistoryPanel();
       } catch (e) {
         console.warn("Could not sync chats from server:", e.message);
@@ -283,7 +288,11 @@
       const title = truncateTitle(titleHint || "New chat");
       const chatFolder = folder === ALL_FOLDERS ? "" : folder;
       try {
-        const body = { title, thinking_enabled: ctx.thinkingEnabled };
+        const body = {
+          title,
+          thinking_enabled: ctx.thinkingEnabled,
+          ...(ctx.selectedModel ? { model: ctx.selectedModel } : {}),
+        };
         if (chatFolder !== undefined) body.folder = chatFolder;
         const data = await apiRequest("/v1/chats", {
           method: "POST",
@@ -380,14 +389,15 @@
     }
 
     function renderHistoryPanel() {
-      const chats = (searchMatches || loadChats()).filter(c => currentFolder === ALL_FOLDERS || c.folder === currentFolder);
+      const allChats = (searchMatches || loadChats()).filter(c => currentFolder === ALL_FOLDERS || c.folder === currentFolder);
       const note = localOnly ? '<div class="h-empty">Chats on this device are saved in this browser only.</div>' : "";
       ctx.hList.innerHTML = note;
-      if (chats.length === 0) {
+      if (allChats.length === 0) {
         const empty = searching ? "Searching…" : searchMatches ? "No matching chats." : "No chats in this folder yet.";
         ctx.hList.innerHTML = `${note}<div class="h-empty">${empty}</div>`;
         return;
       }
+      const chats = allChats.slice(0, visibleLimit);
       for (const c of chats) {
         const card = document.createElement("div");
         card.className = "h-card";
@@ -431,6 +441,21 @@
         markdown.addEventListener("click", e => { e.stopPropagation(); exportChatMarkdown(c.id); });
         card.appendChild(markdown);
         ctx.hList.appendChild(card);
+      }
+      const remaining = allChats.length - chats.length;
+      if (remaining > 0) {
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "h-show-older";
+        more.textContent = `Show older (${remaining} more)`;
+        more.addEventListener("click", () => {
+          const prevCount = chats.length;
+          visibleLimit += PAGE_SIZE;
+          renderHistoryPanel();
+          const nextFocus = ctx.hList.querySelectorAll(".h-card")[prevCount] || ctx.hList.querySelector(".h-show-older");
+          nextFocus?.focus();
+        });
+        ctx.hList.appendChild(more);
       }
     }
 
@@ -655,6 +680,7 @@
         ctx.hFolder.value = saved;
       } else {
         ctx.hFolder.value = ALL_FOLDERS;
+        if (currentFolder !== ALL_FOLDERS) visibleLimit = PAGE_SIZE;
         currentFolder = ALL_FOLDERS;
       }
 
@@ -691,6 +717,7 @@
       } else if (!folders.some(f => f.name === folder)) {
         pendingFolders.add(folder);
       }
+      if (currentFolder !== folder) visibleLimit = PAGE_SIZE;
       currentFolder = folder;
       populateFolderSelects();
       if (ctx.hFolder) ctx.hFolder.value = folder;
@@ -837,7 +864,11 @@
           searchInput?.addEventListener("input", searchHistory);
           chatCache = loadChatsFromStorage();
           ctx.hNew?.addEventListener("click", ctx.newChat);
-          if (ctx.hFolder) ctx.hFolder.addEventListener("change", () => { currentFolder = ctx.hFolder.value; renderHistoryPanel(); });
+          if (ctx.hFolder) ctx.hFolder.addEventListener("change", () => {
+            currentFolder = ctx.hFolder.value;
+            visibleLimit = PAGE_SIZE;
+            renderHistoryPanel();
+          });
           if (ctx.hNewFolder) ctx.hNewFolder.addEventListener("click", createFolder);
           if (ctx.hExport) ctx.hExport.addEventListener("click", exportChats);
           if (ctx.hImport) ctx.hImport.addEventListener("click", () => ctx.hImportInput?.click());
