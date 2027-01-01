@@ -595,7 +595,7 @@ class DownloadJob:
     file: str
     target_dir: str
     status: str = "queued"
-    """queued, downloading, cancelling, cancelled, interrupted, registering, done, or error."""
+    """queued, downloading, cancelling, cancelled, interrupted, deleting, registering, done, or error."""
     bytes_done: int = 0
     bytes_total: int | None = None
     error: str | None = None
@@ -658,11 +658,16 @@ def _staging_bytes(path: Path) -> int:
 
 def _staging_bytes_for_revision(staging: Path, repo: str, revision: str | None) -> int:
     """Scope staged byte count to ``repo@revision`` when revision is known."""
-    if revision and _REVISION_RE.match(revision):
-        key = hashlib.sha256(f"{repo}@{revision}".encode()).hexdigest()[:16]
-        rev_dir = staging / f".arc-download-{key}"
-        if rev_dir.is_dir() and not _is_link_or_junction(rev_dir):
-            return _staging_bytes(rev_dir)
+    try:
+        if not staging.exists() or _is_link_or_junction(staging):
+            return 0
+        if revision and _REVISION_RE.match(revision):
+            key = hashlib.sha256(f"{repo}@{revision}".encode()).hexdigest()[:16]
+            rev_dir = staging / f".arc-download-{key}"
+            if rev_dir.is_dir() and not _is_link_or_junction(rev_dir):
+                return _staging_bytes(rev_dir)
+            return 0
+    except OSError:
         return 0
     return _staging_bytes(staging)
 
@@ -869,6 +874,11 @@ class DownloadManager:
             and j.status not in ("done", "error", "cancelled", "interrupted")
             for j in self.jobs.values()
         ):
+            if any(
+                j.repo == repo and j.file == file and j.status == "deleting"
+                for j in self.jobs.values()
+            ):
+                raise ValueError("that download is currently being deleted")
             raise ValueError("that file is already downloading")
         root = (
             resolve_download_dir(dest_dir)
@@ -971,6 +981,10 @@ class DownloadManager:
                 freed_bytes = _staging_bytes(staging)
                 try:
                     await asyncio.to_thread(shutil.rmtree, staging)
+                except asyncio.CancelledError:
+                    job.status = prev_status
+                    self._save_state()
+                    raise
                 except OSError as exc:
                     job.status = prev_status
                     job.error = f"Partial files could not be removed: {exc}"
@@ -1060,7 +1074,7 @@ class DownloadManager:
         staging = self._staging_root(job)
         job.staging_dir = str(staging)
         initial_staged = _staging_bytes_for_revision(staging, job.repo, job.revision)
-        other_baseline = max(0, _dir_bytes(target) - _staging_bytes(staging))
+        other_baseline = max(0, _dir_bytes(target) - initial_staged)
         job.bytes_done = initial_staged
         job.status = "downloading"
         self._save_state()
@@ -1084,6 +1098,8 @@ class DownloadManager:
                     rev = _read_staged_revision(staging)
                     if rev is not None:
                         job.revision = rev
+                        rev_staged = _staging_bytes_for_revision(staging, job.repo, job.revision)
+                        other_baseline = max(0, _dir_bytes(target) - rev_staged)
                         self._save_state()
                 staged_now = _staging_bytes_for_revision(staging, job.repo, job.revision)
                 job.bytes_done = max(staged_now, _dir_bytes(target) - other_baseline)

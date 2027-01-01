@@ -38,6 +38,18 @@ def test_resumable_download_range_206_and_200_fallback_and_416(tmp_path: Path) -
         def do_GET(self):
             rng = self.headers.get("Range")
             seen_ranges.append(rng)
+            if mode["behavior"] in {"206-star", "206-star-then-200"} and rng and rng.startswith("bytes="):
+                if mode["behavior"] == "206-star-then-200":
+                    mode["behavior"] = "200"
+                start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                end = min(len(payload) - 1, start + 249)
+                body = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/*")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if mode["behavior"] == "206-capped" and rng and rng.startswith("bytes="):
                 start = int(rng.split("=", 1)[1].split("-", 1)[0])
                 end = min(len(payload) - 1, start + 249)
@@ -118,6 +130,24 @@ def test_resumable_download_range_206_and_200_fallback_and_416(tmp_path: Path) -
         with pytest.raises(RuntimeError, match="ended early"):
             _download_file_resumable(f"{base_url}/m.gguf", dest_short, expected_size=len(payload))
         assert dest_short.exists()
+        assert dest_short.stat().st_size == 350
+
+        # 1c-2. 206 with unknown total ('*') loops using expected_size and restarts when size unknown.
+        mode["behavior"] = "206-star"
+        seen_ranges.clear()
+        dest_star = tmp_path / "model-206-star.gguf"
+        dest_star.write_bytes(payload[:300])
+        _download_file_resumable(f"{base_url}/m.gguf", dest_star, expected_size=len(payload))
+        assert seen_ranges == ["bytes=300-", "bytes=550-", "bytes=800-"]
+        assert dest_star.read_bytes() == payload
+
+        mode["behavior"] = "206-star-then-200"
+        seen_ranges.clear()
+        dest_star_unk = tmp_path / "model-206-star-unknown.gguf"
+        dest_star_unk.write_bytes(payload[:300])
+        _download_file_resumable(f"{base_url}/m.gguf", dest_star_unk)
+        assert seen_ranges == ["bytes=300-", None]
+        assert dest_star_unk.read_bytes() == payload
 
         # 1d. 206 with non-identity Content-Encoding restarts cleanly from byte 0.
         mode["behavior"] = "206-gzip"
@@ -293,6 +323,9 @@ async def test_download_manager_persists_resumes_with_missing_space_and_deletes(
     m1 = DownloadManager(cfg, register)
     job = m1.submit("org/repo", "model.gguf", total)
     await asyncio.wait_for(started.wait(), 5)
+    # Give _process() a real 1.0s poll tick to confirm old_inner (500 bytes) never inflates bytes_done.
+    await asyncio.sleep(1.15)
+    assert job.bytes_done == partial_size
     await m1.shutdown()
     assert job.status == "interrupted"
     assert job.revision == pinned
@@ -319,13 +352,30 @@ async def test_download_manager_persists_resumes_with_missing_space_and_deletes(
     assert registered == [Path(job.target_dir) / "model.gguf"]
     assert job.id not in (Path(cfg.paths.state_dir) / "download-jobs.json").read_text(encoding="utf-8")
 
-    # Delete removes leftovers and rejects active jobs.
+    # Delete removes leftovers, rolls back status on OSError, and rejects active jobs.
     m3 = DownloadManager(cfg, register)
     leftover_job = m3.submit("org/other", "other.gguf", None)
     await m3.shutdown()
     leftover_dir = m3._staging_root(leftover_job)
     leftover_dir.mkdir(parents=True, exist_ok=True)
     (leftover_dir / "part.bin").write_bytes(b"x" * 2048)
+
+    orig_rmtree = shutil.rmtree
+
+    def _fail_rmtree(_path):
+        assert leftover_job.status == "deleting"
+        with pytest.raises(ValueError, match="being deleted"):
+            m3.submit("org/other", "other.gguf", None)
+        with pytest.raises(ValueError, match="Only interrupted or failed"):
+            m3.resume(leftover_job.id)
+        raise OSError("busy")
+
+    monkeypatch.setattr(shutil, "rmtree", _fail_rmtree)
+    with pytest.raises(ValueError, match="could not be removed"):
+        await m3.delete_job(leftover_job.id)
+    assert leftover_job.status == "interrupted"
+    monkeypatch.setattr(shutil, "rmtree", orig_rmtree)
+
     deleted = await m3.delete_job(leftover_job.id)
     assert deleted["deleted"] == leftover_job.id
     assert deleted["freed_bytes"] == 2048

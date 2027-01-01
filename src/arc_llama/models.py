@@ -1238,6 +1238,9 @@ def _download_file_resumable(
 
     base_headers = {str(k): str(v) for k, v in (headers or {}).items()}
     restarted = False
+    pinned_total: int | None = expected_size if (expected_size is not None and expected_size > 0) else None
+    max_windows = 10_000
+    windows = 0
 
     while True:
         current_url = url
@@ -1295,16 +1298,23 @@ def _download_file_resumable(
                             raw_total = match.group(3)
                             if start == existing_size and end >= start:
                                 if raw_total == "*":
-                                    valid = True
+                                    if pinned_total is not None:
+                                        total = pinned_total
+                                        valid = end < total
                                 else:
                                     total = int(raw_total)
-                                    valid = end < total and (
-                                        expected_size is None or total == expected_size
-                                    )
+                                    if end < total and (pinned_total is None or total == pinned_total):
+                                        pinned_total = total
+                                        valid = True
                         if not valid:
                             if not restarted:
                                 dest.unlink(missing_ok=True)
                                 existing_size = 0
+                                pinned_total = (
+                                    expected_size
+                                    if (expected_size is not None and expected_size > 0)
+                                    else None
+                                )
                                 restarted = True
                                 restart_from_zero = True
                                 break
@@ -1318,15 +1328,23 @@ def _download_file_resumable(
                             out.seek(existing_size)
                             out.truncate(existing_size)
                             for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                                if chunk:
-                                    out.write(chunk)
-                                    written += len(chunk)
+                                if not chunk:
+                                    continue
+                                if written + len(chunk) > expected_slice:
+                                    raise RuntimeError(
+                                        "Partial response exceeded advertised Content-Range length"
+                                    )
+                                out.write(chunk)
+                                written += len(chunk)
                             out.flush()
                         if written != expected_slice:
                             raise RuntimeError(
                                 f"Partial download ended early: received {written} of {expected_slice} bytes"
                             )
                         if total is not None and end < total - 1:
+                            windows += 1
+                            if windows > max_windows:
+                                raise RuntimeError(f"Too many partial range responses for {url}")
                             existing_size = end + 1
                             continue_next_window = True
                             break
@@ -1342,7 +1360,7 @@ def _download_file_resumable(
                             out.flush()
                         encoding = resp.headers.get("content-encoding", "").strip().lower()
                         raw_cl = resp.headers.get("content-length")
-                        if encoding in {"", "identity"} and raw_cl and raw_cl.isdigit():
+                        if encoding in {"", "identity"} and raw_cl and raw_cl.isascii() and raw_cl.isdigit():
                             if written != int(raw_cl):
                                 raise RuntimeError(
                                     f"Download ended early: received {written} of {raw_cl} bytes"
@@ -1365,6 +1383,11 @@ def _download_file_resumable(
                         if not restarted:
                             dest.unlink(missing_ok=True)
                             existing_size = 0
+                            pinned_total = (
+                                expected_size
+                                if (expected_size is not None and expected_size > 0)
+                                else None
+                            )
                             restarted = True
                             restart_from_zero = True
                             break
