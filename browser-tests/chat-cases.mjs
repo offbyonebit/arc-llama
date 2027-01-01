@@ -1463,6 +1463,8 @@ export async function testChatTwoTabsAndRenameVersioning({ page, origin }) {
   };
   let conflicts = 0;
   let completionsCount = 0;
+  let failNextAssistantPatch = false;
+  let bumpBeforeNextPut = false;
 
   const summary = () => ({
     id: chat.id,
@@ -1483,6 +1485,21 @@ export async function testChatTwoTabsAndRenameVersioning({ page, origin }) {
       const method = route.request().method();
       if (method === "GET") return route.fulfill(json(chat));
       const body = route.request().postDataJSON();
+      if (
+        method === "PATCH" &&
+        failNextAssistantPatch &&
+        Array.isArray(body.messages) &&
+        body.messages.some((m) => m.role === "assistant")
+      ) {
+        failNextAssistantPatch = false;
+        return route.fulfill(json({ detail: "Temporary write failure" }, 503));
+      }
+      if (method === "PUT" && bumpBeforeNextPut) {
+        bumpBeforeNextPut = false;
+        chat.messages = [...chat.messages, { role: "user", content: "Mid-save turn" }];
+        chat.version += 1;
+        chat.updated_at += 1;
+      }
       if (body.expected_version !== undefined && body.expected_version !== chat.version) {
         conflicts += 1;
         return route.fulfill(json({
@@ -1598,20 +1615,21 @@ export async function testChatTwoTabsAndRenameVersioning({ page, origin }) {
     await page.locator(".chat-conflict-card button", { hasText: "Keep newer chat" }).click();
     await page.waitForFunction(() => !document.querySelector(".chat-conflict-card"));
 
-    // Part C2: Advance server by one turn so tab1 is stale again, then test Edit conflict.
+    // Part C2: Advance server by one turn so tab1 is stale again, then test Edit conflict + draft restore.
     chat.messages = [
       ...chat.messages,
       { role: "user", content: "External turn" },
       { role: "assistant", content: "External reply" },
     ];
     chat.version += 1;
+    await page.fill("#message-input", "keep my draft");
     await page.locator(".message.user .turn-action", { hasText: "Edit" }).click();
     await page.waitForSelector(".chat-conflict-card");
     if (chat.messages.length !== 12) {
       throw new Error(`Conflicted Edit overwrote server messages: len=${chat.messages.length}`);
     }
-    if ((await page.inputValue("#message-input")) !== "") {
-      throw new Error("Conflicted Edit left stale message text in composer");
+    if ((await page.inputValue("#message-input")) !== "keep my draft") {
+      throw new Error("Conflicted Edit did not restore previous composer draft");
     }
     const tab1AfterEdit = await page.locator("#chat-log").innerText();
     if (!tab1AfterEdit.includes("External turn") || !tab1AfterEdit.includes("External reply")) {
@@ -1619,6 +1637,45 @@ export async function testChatTwoTabsAndRenameVersioning({ page, origin }) {
     }
     if (!(await page.locator(".chat-conflict-card button", { hasText: "Edit latest message" }).isVisible())) {
       throw new Error("Conflicted Edit did not ask user before retrying");
+    }
+    await page.locator(".chat-conflict-card button", { hasText: "Keep newer chat" }).click();
+    await page.waitForFunction(() => !document.querySelector(".chat-conflict-card"));
+
+    // Part D1: PATCH 503 followed by PUT 409 must preserve the assistant reply and retry.
+    failNextAssistantPatch = true;
+    bumpBeforeNextPut = true;
+    await page.fill("#message-input", "Keep reply test");
+    await page.press("#message-input", "Enter");
+    await waitTurnSaved(page, 7);
+    const afterD1Texts = chat.messages.map((m) => m.content);
+    if (!afterD1Texts.includes("Mid-save turn") || !afterD1Texts.includes("Reply to: Keep reply test")) {
+      throw new Error(`PATCH 503 + PUT 409 dropped a message: ${JSON.stringify(afterD1Texts)}`);
+    }
+    const tab1AfterD1 = await page.locator("#chat-log").innerText();
+    if (!tab1AfterD1.includes("Mid-save turn") || !tab1AfterD1.includes("Reply to: Keep reply test")) {
+      throw new Error("Tab 1 did not render both Mid-save turn and retried assistant reply");
+    }
+
+    // Part D2: /clear conflict shows newer chat and asks before wiping.
+    const countBeforeClear = chat.messages.length;
+    chat.messages = [
+      ...chat.messages,
+      { role: "user", content: "After reload" },
+      { role: "assistant", content: "After reply" },
+    ];
+    chat.version += 1;
+    await page.fill("#message-input", "/clear ");
+    await page.press("#message-input", "Enter");
+    await page.waitForSelector(".chat-conflict-card");
+    if (chat.messages.length !== countBeforeClear + 2) {
+      throw new Error(`Conflicted /clear wiped server messages: len=${chat.messages.length}`);
+    }
+    if (!(await page.locator(".chat-conflict-card button", { hasText: "Clear newer chat" }).isVisible())) {
+      throw new Error("Conflicted /clear did not ask user before retrying");
+    }
+    const tab1AfterClear = await page.locator("#chat-log").innerText();
+    if (!tab1AfterClear.includes("After reload")) {
+      throw new Error("Conflicted /clear did not reload the newer chat");
     }
   } finally {
     await tab2.close();

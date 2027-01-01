@@ -103,17 +103,21 @@
     function noteChatVersion(chatId, data, { persist = true } = {}) {
       const version = validVersion(data?.version);
       if (!version) return null;
+      let nextVersion = version;
       if (persist) {
         const chats = loadChats();
         const existing = chats.find(c => c.id === chatId);
         if (existing) {
-          existing.version = version;
+          nextVersion = Math.max(validVersion(existing.version) || 0, version);
+          existing.version = nextVersion;
           if (data.updated_at) existing.updatedAt = Math.round(data.updated_at * 1000);
           saveChats(chats);
         }
       }
-      if (ctx.currentChatId === chatId) ctx.currentChatVersion = version;
-      return version;
+      if (ctx.currentChatId === chatId) {
+        ctx.currentChatVersion = Math.max(validVersion(ctx.currentChatVersion) || 0, nextVersion);
+      }
+      return nextVersion;
     }
 
     function serverChatToLocal(data, modelHint) {
@@ -459,10 +463,16 @@
             body: JSON.stringify({ title: value }),
           });
           chat.title = saved.title || value;
-          const version = noteChatVersion(chat.id, saved);
-          if (version) chat.version = version;
+          const version = noteChatVersion(chat.id, saved, { persist: !localOnly });
+          if (version) chat.version = Math.max(validVersion(chat.version) || 0, version);
+          const chats = loadChats();
+          const target = chats.find(c => c.id === chat.id);
+          if (target) {
+            target.title = chat.title;
+            if (version) target.version = Math.max(validVersion(target.version) || 0, version);
+            saveChats(chats);
+          }
           title.textContent = chat.title;
-          saveChats(loadChats());
           finish();
         } catch (error) {
           editor.disabled = false;
@@ -655,6 +665,7 @@
     }
 
     async function moveChat(chatId, folder) {
+      if (!ctx.allowChatChange()) return;
       let saved = null;
       try {
         saved = await apiRequest(`/v1/chats/${encodeURIComponent(chatId)}`, {
@@ -667,12 +678,12 @@
         ctx.showError("Could not move chat: " + e.message);
         return;
       }
+      const version = noteChatVersion(chatId, saved, { persist: !localOnly });
       const chats = loadChats();
       const chat = chats.find(c => c.id === chatId);
-      const version = noteChatVersion(chatId, saved);
       if (chat) {
         chat.folder = folder;
-        if (version) chat.version = version;
+        if (version) chat.version = Math.max(validVersion(chat.version) || 0, version);
         saveChats(chats);
       }
       await loadFolders();

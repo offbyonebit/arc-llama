@@ -270,9 +270,9 @@ class ChatStore:
         prev_version = chat.version
         chat.updated_at = time.time()
         chat.version = prev_version + 1
-        old_path = self._find_chat_path(chat.id)
-        new_path = self._chat_path(chat.id, chat.folder)
         try:
+            old_path = self._find_chat_path(chat.id)
+            new_path = self._chat_path(chat.id, chat.folder)
             new_path.parent.mkdir(parents=True, exist_ok=True)
             self._write(new_path, chat)
         except Exception:

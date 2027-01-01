@@ -67,6 +67,13 @@ def test_chat_store_versioning_legacy_and_rollback(tmp_path: Path, monkeypatch):
     assert chat.version == 3
     assert chat.updated_at == prev_updated_at
 
+    # Path validation failure also rolls back in-memory version and updated_at.
+    bad_chat = Chat(id="..", title="Invalid", version=3, updated_at=prev_updated_at)
+    with pytest.raises(ValueError, match="reserved"):
+        store.save(bad_chat)
+    assert bad_chat.version == 3
+    assert bad_chat.updated_at == prev_updated_at
+
     # Legacy file without version defaults to 1 and bumps to 2 on save.
     legacy_path = tmp_path / "chats" / "legacy.json"
     legacy_path.write_text(
