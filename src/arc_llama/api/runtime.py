@@ -13,6 +13,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from arc_llama import runtime_update
 
 
+def _config_lock(app: Any) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(app.state, "config_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.config_lock = lock
+    return lock
+
+
 def _busy_reason(state: Any, *, own_lease: bool = False) -> str | None:
     rt = state.router
     if not own_lease and getattr(state, "runtime_rollback_running", False):
@@ -127,18 +135,19 @@ def register_runtime_routes(
                         raise HTTPException(status_code=409, detail=reason)
                     # The synchronous local switch keeps config edits atomic on
                     # the event loop. Only publish live fields after it succeeds.
-                    candidate = copy.deepcopy(state.cfg)
-                    try:
-                        restored = runtime_update.rollback_runtime(candidate, config_path)
-                    except (OSError, ValueError) as exc:
-                        raise HTTPException(status_code=500, detail=f"Could not restore the runtime: {exc}") from exc
-                    if restored is None:
-                        raise HTTPException(status_code=409, detail="The earlier runtime is no longer available.")
-                    state.cfg.paths.llama_server = candidate.paths.llama_server
-                    for gpu, restored_gpu in zip(state.cfg.gpus, candidate.gpus, strict=True):
-                        gpu.backend = restored_gpu.backend
-                    rt._servers.clear()
-                    rt._build_servers()
+                    async with _config_lock(request.app):
+                        candidate = copy.deepcopy(state.cfg)
+                        try:
+                            restored = runtime_update.rollback_runtime(candidate, config_path)
+                        except (OSError, ValueError) as exc:
+                            raise HTTPException(status_code=500, detail=f"Could not restore the runtime: {exc}") from exc
+                        if restored is None:
+                            raise HTTPException(status_code=409, detail="The earlier runtime is no longer available.")
+                        state.cfg.paths.llama_server = candidate.paths.llama_server
+                        for gpu, restored_gpu in zip(state.cfg.gpus, candidate.gpus, strict=True):
+                            gpu.backend = restored_gpu.backend
+                        rt._servers.clear()
+                        rt._build_servers()
                     for name in names:
                         try:
                             # This operation owns the exclusive lease already;

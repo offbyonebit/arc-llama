@@ -12,6 +12,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from arc_llama.onboarding import FirstAnswerSetup
 
 
+def _config_lock(app: Any) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(app.state, "config_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.config_lock = lock
+    return lock
+
+
 def register_onboarding_routes(
     app: FastAPI,
     *,
@@ -69,13 +77,14 @@ def register_onboarding_routes(
                         raise ValueError(
                             "No Intel GPU was detected. Run arc-llama doctor for driver and device-permission guidance."
                         )
-                    previous = manager.cfg.gpus
-                    manager.cfg.gpus = init_config_from_detection(detected).gpus
-                    try:
-                        manager.cfg.save(config_path)
-                    except OSError:
-                        manager.cfg.gpus = previous
-                        raise
+                    async with _config_lock(request.app):
+                        previous = manager.cfg.gpus
+                        manager.cfg.gpus = init_config_from_detection(detected).gpus
+                        try:
+                            manager.cfg.save(config_path)
+                        except OSError:
+                            manager.cfg.gpus = previous
+                            raise
                 manager.refresh(force=True)
             elif action == "start":
                 starter = body.get("starter")

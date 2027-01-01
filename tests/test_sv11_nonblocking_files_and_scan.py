@@ -730,6 +730,8 @@ def test_admin_scan_preserves_concurrent_paths_update(
         assert resp.status_code == 200
         assert cfg.paths.llama_server == "/rolled-back/llama-server"
         assert cfg.paths.scan_paths == [extra]
+        if cfg.disk_base is not None:
+            assert cfg.disk_base["paths"]["scan_paths"] == [extra]
 
     asyncio.run(run())
 
@@ -826,5 +828,75 @@ def test_admin_scan_reconciles_concurrent_registration_collisions(
         assert "dup-tilde" in on_disk
         assert str(other_file) in on_disk
         assert new_name in on_disk
+
+    asyncio.run(run())
+
+
+def test_admin_scan_save_serializes_with_reload_without_blocking_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path, cfg, app = _make_app(tmp_path, monkeypatch)
+    new_file = tmp_path / "serialized.gguf"
+    new_file.write_bytes(b"GGUF")
+    save_entered = threading.Event()
+    allow_save = threading.Event()
+    reload_done = False
+    orig_save = Config.save
+
+    def fake_register(c: Config, _found: list[Path]) -> list[ModelConfig]:
+        added = ModelConfig(
+            name="serialized",
+            path=str(new_file),
+            port=18098,
+            gpu_pci_slot=GPU.pci_slot,
+            recipe={"ctx": 4096},
+        )
+        c.models.append(added)
+        return [added]
+
+    def paused_save(self: Config, path: Path | None = None) -> None:
+        save_entered.set()
+        allow_save.wait(2.0)
+        orig_save(self, path)
+
+    monkeypatch.setattr(models_mod, "discover_ggufs", lambda _c: [new_file])
+    monkeypatch.setattr(models_mod, "register_discovered", fake_register)
+    monkeypatch.setattr(Config, "save", paused_save)
+
+    async def run() -> None:
+        nonlocal reload_done
+        async with app.router.lifespan_context(app):
+            await _wait_started(app)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                scan_task = asyncio.create_task(client.post("/admin/scan", headers=AUTH))
+                assert await asyncio.to_thread(save_entered.wait, 2.0)
+
+                async def _reload() -> httpx.Response:
+                    nonlocal reload_done
+                    res = await client.post("/admin/models/reload", headers=AUTH)
+                    reload_done = True
+                    return res
+
+                reload_task = asyncio.create_task(_reload())
+                await asyncio.sleep(0.05)
+                assert not reload_done
+
+                t0 = time.monotonic()
+                health = await client.get("/health")
+                health_elapsed = time.monotonic() - t0
+                assert health.status_code == 200
+                assert health_elapsed < 0.5
+                assert not reload_done
+
+                allow_save.set()
+                scan_resp, reload_resp = await asyncio.gather(scan_task, reload_task)
+
+        assert scan_resp.status_code == 200
+        assert scan_resp.json() == {"found": 1, "added": ["serialized"]}
+        assert reload_resp.status_code == 200
+        assert reload_resp.json() == {"added": []}
+        assert [m.name for m in cfg.models] == ["serialized"]
+        assert cfg_path.read_text(encoding="utf-8").count("serialized") >= 1
 
     asyncio.run(run())

@@ -448,19 +448,20 @@ def create_app(
 
     async def _add_bline_model(entry: bline_runtime.BLineModel, image: str) -> None:
         """Put a finished install into the config and the router."""
-        previous, models = cfg.bline.image, list(cfg.models)
-        cfg.bline.image = image
-        try:
-            if not any(m.name == entry.id and m.engine == "bline" for m in cfg.models):
-                gpu = bline_runtime.pick_gpu(cfg, entry)
-                problem = bline_runtime.unfit_reason(entry, gpu)
-                if gpu is None or problem:
-                    raise BLineError(problem)
-                bline_runtime.register_bline_model(cfg, entry, gpu=gpu)
-            cfg.save(config_path or default_config_path())
-        except Exception:
-            cfg.bline.image, cfg.models[:] = previous, models
-            raise
+        async with _get_config_lock(app):
+            previous, models = cfg.bline.image, list(cfg.models)
+            cfg.bline.image = image
+            try:
+                if not any(m.name == entry.id and m.engine == "bline" for m in cfg.models):
+                    gpu = bline_runtime.pick_gpu(cfg, entry)
+                    problem = bline_runtime.unfit_reason(entry, gpu)
+                    if gpu is None or problem:
+                        raise BLineError(problem)
+                    bline_runtime.register_bline_model(cfg, entry, gpu=gpu)
+                cfg.save(config_path or default_config_path())
+            except Exception:
+                cfg.bline.image, cfg.models[:] = previous, models
+                raise
         # A new version is for every B-Line model, or two of them would run different ones.
         for model in list(cfg.models):
             if model.name == entry.id or (model.engine == "bline" and previous != cfg.bline.image):
@@ -481,6 +482,7 @@ def create_app(
         app.state.compatibility_checks = CompatibilityChecks()
         app.state.model_file_cache = _ModelFileInfoCache()
         app.state.scan_lock = asyncio.Lock()
+        app.state.config_lock = asyncio.Lock()
         app.state.started_at = time.time()
         # Exclusive GPU arbitration for plugin tasks (vision, ...). Built
         # after the router — it delegates all llama-server process
@@ -1352,7 +1354,8 @@ def create_app(
             if any(model.engine == "bline" for model in fresh.models):  # added from a terminal, maybe
                 raise BLineError("A model still runs on B-Line. Delete it first, or restart Arc Llama if you don't see one.")
             kept = await asyncio.to_thread(bline_runtime.remove_bline, cfg)
-            cfg.save(config_path or default_config_path())
+            async with _get_config_lock(request.app):
+                cfg.save(config_path or default_config_path())
         except (BLineError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         finally:
@@ -1893,13 +1896,14 @@ def create_app(
         body = await _read_json_body(request)
         if set(body) != {"work_mode"} or type(body["work_mode"]) is not bool:
             raise HTTPException(status_code=400, detail="work_mode must be a boolean")
-        previous = cfg.server.work_mode
-        cfg.server.work_mode = body["work_mode"]
-        try:
-            cfg.save(config_path or default_config_path())
-        except OSError as exc:
-            cfg.server.work_mode = previous
-            raise HTTPException(status_code=500, detail="Could not save Work setting") from exc
+        async with _get_config_lock(request.app):
+            previous = cfg.server.work_mode
+            cfg.server.work_mode = body["work_mode"]
+            try:
+                cfg.save(config_path or default_config_path())
+            except OSError as exc:
+                cfg.server.work_mode = previous
+                raise HTTPException(status_code=500, detail="Could not save Work setting") from exc
         return {"work_mode": cfg.server.work_mode, "experimental": experimental_enabled(cfg)}
 
     @app.get("/admin/harnesses/jobs")
@@ -3296,44 +3300,45 @@ def create_app(
                 fit.update(headroom_mb=None, fit=None,
                            detail="Per-model estimate; available memory depends on co-resident models.")
             return {"name": name, "preview": True, "vram_estimate": fit}
-        previous_recipe, previous_kv_class = model.recipe, model.kv_class
-        previous_runtime = model.llama_server, model.env
-        previous_idle = model.idle_unload_minutes
         launch_sig = getattr(rt, "launch_signature", None)
         before_sig = launch_sig(name) if callable(launch_sig) else None
-        saved_settings = c.model_saved_settings.get(name)
-        persist = body.get("persist", True) is not False
-        if not persist and saved_settings is None:
-            c.model_saved_settings[name] = copy.deepcopy({
-                "recipe": previous_recipe, "kv_class": previous_kv_class,
-                "llama_server": model.llama_server, "env": model.env,
-            })
-        model.recipe, model.kv_class = recipe, kv_class
-        model.llama_server, model.env = runtime_binary, dict(runtime_env)
-        model.idle_unload_minutes = idle_minutes
-        try:
-            # Auto-tune trials send persist=false: only its final pick is saved.
-            if persist:
-                c.model_saved_settings.pop(name, None)
-                c.save(config_path or default_config_path())
-        except OSError as e:
-            # Previously this was logged and the edit continued, so the caller
-            # got a 200 listing the fields it "changed" while the config on
-            # disk still held the old recipe. The running server was then
-            # rebuilt to match the unsaved version, so memory and disk
-            # disagreed until the next restart quietly reverted the edit. Undo
-            # and fail loudly instead: a rejected edit is recoverable, an edit
-            # that silently un-applies later is not.
-            model.recipe, model.kv_class = previous_recipe, previous_kv_class
-            model.llama_server, model.env = previous_runtime
-            model.idle_unload_minutes = previous_idle
-            if saved_settings is not None:
-                c.model_saved_settings[name] = saved_settings
-            log.warning("edit %s: persist failed: %s", name, e)
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not persist config; edit rolled back: {e}",
-            ) from e
+        async with _get_config_lock(request.app):
+            previous_recipe, previous_kv_class = model.recipe, model.kv_class
+            previous_runtime = model.llama_server, model.env
+            previous_idle = model.idle_unload_minutes
+            saved_settings = c.model_saved_settings.get(name)
+            persist = body.get("persist", True) is not False
+            if not persist and saved_settings is None:
+                c.model_saved_settings[name] = copy.deepcopy({
+                    "recipe": previous_recipe, "kv_class": previous_kv_class,
+                    "llama_server": model.llama_server, "env": model.env,
+                })
+            model.recipe, model.kv_class = recipe, kv_class
+            model.llama_server, model.env = runtime_binary, dict(runtime_env)
+            model.idle_unload_minutes = idle_minutes
+            try:
+                # Auto-tune trials send persist=false: only its final pick is saved.
+                if persist:
+                    c.model_saved_settings.pop(name, None)
+                    c.save(config_path or default_config_path())
+            except OSError as e:
+                # Previously this was logged and the edit continued, so the caller
+                # got a 200 listing the fields it "changed" while the config on
+                # disk still held the old recipe. The running server was then
+                # rebuilt to match the unsaved version, so memory and disk
+                # disagreed until the next restart quietly reverted the edit. Undo
+                # and fail loudly instead: a rejected edit is recoverable, an edit
+                # that silently un-applies later is not.
+                model.recipe, model.kv_class = previous_recipe, previous_kv_class
+                model.llama_server, model.env = previous_runtime
+                model.idle_unload_minutes = previous_idle
+                if saved_settings is not None:
+                    c.model_saved_settings[name] = saved_settings
+                log.warning("edit %s: persist failed: %s", name, e)
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Could not persist config; edit rolled back: {e}",
+                ) from e
         after_sig = launch_sig(name) if callable(launch_sig) else None
         if before_sig is not None and after_sig is not None and before_sig == after_sig:
             rebuilt, was_running, reloading = False, False, False
@@ -3361,22 +3366,28 @@ def create_app(
     async def admin_models_reload(request: Request, _auth: None = Depends(_require_admin)) -> dict:
         """Pick up models another process (``arc-llama add``) saved to config.toml."""
         c: Config = request.app.state.cfg
-        fresh = await asyncio.to_thread(load_config, config_path or default_config_path())
-        known = {m.name for m in c.models}
-        added = [m for m in fresh.models if m.name not in known]
-        if added:
-            c.models.extend(added)
-            if c.disk_base is not None and fresh.disk_base is not None:
-                names = {m.name for m in added}
-                c.disk_base.setdefault("models", []).extend(
-                    e for e in fresh.disk_base["models"] if e["name"] in names
-                )
-            request.app.state.router._build_servers()  # type: ignore[attr-defined]
-            _get_model_file_cache(request.app).invalidate()
-        if fresh.bline != c.bline:  # updated or removed from a terminal; the next start takes it
-            c.bline = fresh.bline
-            if c.disk_base is not None and fresh.disk_base is not None:
-                c.disk_base["bline"] = fresh.disk_base.get("bline", {})
+        async with _get_config_lock(request.app):
+            fresh = await asyncio.to_thread(load_config, config_path or default_config_path())
+            known = {m.name for m in c.models}
+            added = [m for m in fresh.models if m.name not in known]
+            same_disk = (
+                c.disk_base is not None
+                and fresh.disk_base is not None
+                and c.disk_path == fresh.disk_path
+            )
+            if added:
+                c.models.extend(added)
+                if same_disk and c.disk_base is not None and fresh.disk_base is not None:
+                    names = {m.name for m in added}
+                    c.disk_base.setdefault("models", []).extend(
+                        e for e in fresh.disk_base["models"] if e["name"] in names
+                    )
+                request.app.state.router._build_servers()  # type: ignore[attr-defined]
+                _get_model_file_cache(request.app).invalidate()
+            if fresh.bline != c.bline:  # updated or removed from a terminal; the next start takes it
+                c.bline = fresh.bline
+                if same_disk and c.disk_base is not None and fresh.disk_base is not None:
+                    c.disk_base["bline"] = fresh.disk_base.get("bline", {})
         return {"added": [m.name for m in added]}
 
     @app.post("/admin/scan")
@@ -3426,39 +3437,41 @@ def create_app(
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
 
-            # Merge only disk-adopted PathsConfig fields that were not concurrently changed in memory.
-            live_disk_base = c.disk_base
-            staged_disk_base = staged.disk_base
-            same_disk_file = (
-                live_disk_base is not None
-                and c.disk_path == resolved_cfg
-                and staged_disk_base is not None
-            )
-            staged_paths_base = (
-                staged_disk_base.get("paths")
-                if same_disk_file and staged_disk_base is not None
-                else None
-            )
-            for f in dataclass_fields(PathsConfig):
-                before_val = getattr(before_paths, f.name)
-                staged_val = getattr(staged.paths, f.name)
-                live_val = getattr(c.paths, f.name)
-                if staged_val != before_val and live_val == before_val:
-                    setattr(c.paths, f.name, copy.deepcopy(staged_val))
-                    if (
-                        same_disk_file
-                        and live_disk_base is not None
-                        and isinstance(staged_paths_base, dict)
-                        and f.name in staged_paths_base
-                    ):
-                        live_disk_base.setdefault("paths", {})[f.name] = copy.deepcopy(
-                            staged_paths_base[f.name]
-                        )
+            # Acquire config_lock only for the fast merge, save, and commit phase so
+            # slow folder walks never block other config edits or read/health endpoints.
+            async with _get_config_lock(request.app):
+                # Merge only disk-adopted PathsConfig fields that were not concurrently changed in memory.
+                live_disk_base = c.disk_base
+                staged_disk_base = staged.disk_base
+                same_disk_file = (
+                    live_disk_base is not None
+                    and c.disk_path == resolved_cfg
+                    and staged_disk_base is not None
+                )
+                staged_paths_base = (
+                    staged_disk_base.get("paths")
+                    if same_disk_file and staged_disk_base is not None
+                    else None
+                )
+                for f in dataclass_fields(PathsConfig):
+                    before_val = getattr(before_paths, f.name)
+                    staged_val = getattr(staged.paths, f.name)
+                    live_val = getattr(c.paths, f.name)
+                    if staged_val != before_val and live_val == before_val:
+                        setattr(c.paths, f.name, copy.deepcopy(staged_val))
+                        if (
+                            same_disk_file
+                            and live_disk_base is not None
+                            and isinstance(staged_paths_base, dict)
+                            and f.name in staged_paths_base
+                        ):
+                            live_disk_base.setdefault("paths", {})[f.name] = copy.deepcopy(
+                                staged_paths_base[f.name]
+                            )
 
-            if not resolved_added:
-                return {"found": len(found), "added": []}
+                if not resolved_added:
+                    return {"found": len(found), "added": []}
 
-            for _attempt in range(3):
                 new_raw_paths = {m.path for m in c.models if m.path and m.path not in resolved_map}
                 if new_raw_paths:
                     extra_map = await asyncio.to_thread(
@@ -3498,11 +3511,6 @@ def create_app(
                         detail=f"Found {len(added_now)} new model(s), but could not save config: {e}",
                     ) from e
 
-                live_names = {m.name for m in c.models}
-                live_ports = {m.port for m in c.models}
-                if any(m.name in live_names or m.port in live_ports for m in added_now):
-                    continue
-
                 c.models.extend(added_now)
                 save_disk_base = save_copy.disk_base
                 if c.disk_base is None and save_disk_base is not None:
@@ -3530,11 +3538,6 @@ def create_app(
                     "found": len(found),
                     "added": [m.name for m in added_now],
                 }
-
-            raise HTTPException(
-                status_code=409,
-                detail="Config changed while saving scan results; try scanning again.",
-            )
 
     register_library_routes(
         app,
@@ -4416,6 +4419,14 @@ def _get_scan_lock(app: Any) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         app.state.scan_lock = lock
+    return lock
+
+
+def _get_config_lock(app: Any) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(app.state, "config_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.config_lock = lock
     return lock
 
 
