@@ -3487,6 +3487,8 @@ def _ollama_to_openai(body: dict[str, Any], *, messages: list[Any], generate: bo
             )
         },
     }
+    if "repeat_penalty" in payload:
+        payload["repetition_penalty"] = payload["repeat_penalty"]
     if payload["stream"]:
         payload["stream_options"] = {"include_usage": True}
     if body.get("format") is not None:
@@ -3639,13 +3641,16 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
             raise ValueError("Upstream message content must be text")
         if message.get("reasoning_content") is not None and not isinstance(message["reasoning_content"], str):
             raise ValueError("Upstream thinking content must be text")
+        if message.get("reasoning") is not None and not isinstance(message["reasoning"], str):
+            raise ValueError("Upstream thinking content must be text")
+        thinking = message.get("reasoning_content") or message.get("reasoning")
         if generate:
             result = {"response": message.get("content") or ""}
-            if message.get("reasoning_content"):
-                result["thinking"] = message["reasoning_content"]
+            if thinking:
+                result["thinking"] = thinking
             return result
         return {"message": {"role": "assistant", "content": message.get("content") or "",
-                            **({"thinking": message["reasoning_content"]} if message.get("reasoning_content") else {})}}
+                            **({"thinking": thinking} if thinking else {})}}
 
     if isinstance(response, StreamingResponse):
         async def stream() -> AsyncIterator[bytes]:
@@ -3664,6 +3669,10 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
                     choice = (obj.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}
                     content = delta.get("content") or choice.get("text", "")
+                    if delta.get("reasoning_content") is not None and not isinstance(delta["reasoning_content"], str):
+                        raise ValueError("Upstream thinking content must be text")
+                    if delta.get("reasoning") is not None and not isinstance(delta["reasoning"], str):
+                        raise ValueError("Upstream thinking content must be text")
                     thinking = delta.get("reasoning_content") or delta.get("reasoning")
                     if content or thinking:
                         packet = {**envelope(), **message_result({"content": content, "reasoning_content": thinking})}
@@ -3995,6 +4004,73 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
             await _drop(work)
 
 
+def _add_reasoning_content(obj: dict[str, Any]) -> bool:
+    choices = obj.get("choices")
+    if not isinstance(choices, list):
+        return False
+    changed = False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        for key in ("message", "delta"):
+            part = choice.get(key)
+            if not isinstance(part, dict):
+                continue
+            reasoning = part.get("reasoning")
+            if isinstance(reasoning, str) and reasoning and part.get("reasoning_content") in (None, ""):
+                part["reasoning_content"] = reasoning
+                changed = True
+    return changed
+
+
+def _normalize_reasoning_bytes(raw: bytes) -> bytes:
+    if b'"reasoning"' not in raw:
+        return raw
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(obj, dict) or not _add_reasoning_content(obj):
+        return raw
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+class _ReasoningSSELineNormalizer:
+    """Line-buffered SSE byte filter that mirrors reasoning -> reasoning_content."""
+
+    def __init__(self) -> None:
+        self._buf = b""
+
+    def _normalize_line(self, body: bytes) -> bytes:
+        if b'"reasoning"' not in body or not body.startswith(b"data:"):
+            return body
+        payload = body[5:].lstrip()
+        if payload.strip() == b"[DONE]":
+            return body
+        normalized = _normalize_reasoning_bytes(payload)
+        if normalized is payload:
+            return body
+        return b"data: " + normalized
+
+    def feed(self, chunk: bytes) -> bytes:
+        self._buf += chunk
+        out: list[bytes] = []
+        while b"\n" in self._buf:
+            line, self._buf = self._buf.split(b"\n", 1)
+            if line.endswith(b"\r"):
+                out.append(self._normalize_line(line[:-1]) + b"\r\n")
+            else:
+                out.append(self._normalize_line(line) + b"\n")
+        return b"".join(out)
+
+    def flush(self) -> bytes:
+        if not self._buf:
+            return b""
+        rem = self._buf
+        self._buf = b""
+        return self._normalize_line(rem)
+
+
 async def _forward(
     request: Request, body: dict[str, Any], body_bytes: bytes, target_path: str, streaming_ok: bool
 ) -> Response:
@@ -4079,6 +4155,8 @@ async def _forward(
                 except Exception:
                     log.debug("upstream proxy: client close failed", exc_info=True)
 
+            normalizer = _ReasoningSSELineNormalizer() if upstream_resp.status_code < 400 else None
+
             async def upstream_body_iter():
                 try:
                     iterator = _iter_sse_body(upstream_resp).__aiter__()
@@ -4097,7 +4175,16 @@ async def _forward(
                         except StopAsyncIteration:
                             break
                         first = False
-                        yield chunk
+                        if normalizer is not None:
+                            out = normalizer.feed(chunk)
+                            if out:
+                                yield out
+                        else:
+                            yield chunk
+                    if normalizer is not None:
+                        tail = normalizer.flush()
+                        if tail:
+                            yield tail
                 except (asyncio.TimeoutError, httpx.HTTPError):
                     error = {
                         "error": {
@@ -4134,6 +4221,8 @@ async def _forward(
                 await upstream_resp.aclose()
             finally:
                 await upstream_client.aclose()
+        if upstream_resp.status_code < 400:
+            content = _normalize_reasoning_bytes(content)
         return Response(
             content=content,
             status_code=upstream_resp.status_code,
@@ -4397,6 +4486,11 @@ async def _forward(
 
             observer = StreamMetricsObserver()
             ttft_recorded = False
+            local_normalizer = (
+                _ReasoningSSELineNormalizer()
+                if model.engine != "llama_cpp" and upstream.status_code < 400
+                else None
+            )
 
             async def body_iter():
                 nonlocal ttft_recorded
@@ -4432,9 +4526,18 @@ async def _forward(
                                     ttft_recorded = True
                             except Exception:
                                 log.debug("stream metrics observation failed", exc_info=True)
-                        # Forward the original bytes immediately, including malformed
-                        # or oversized events that the observer ignores.
-                        yield chunk
+                        # Forward llama.cpp bytes untouched; mirror reasoning ->
+                        # reasoning_content on non-llama_cpp engines (e.g. B-Line).
+                        if local_normalizer is not None:
+                            out = local_normalizer.feed(chunk)
+                            if out:
+                                yield out
+                        else:
+                            yield chunk
+                    if local_normalizer is not None:
+                        tail = local_normalizer.flush()
+                        if tail:
+                            yield tail
                     if upstream.status_code < 400:
                         _clear_after_success()
                     if timings is not None:
@@ -4511,8 +4614,13 @@ async def _forward(
             _mark_suspect(f"backend returned HTTP {r.status_code}")
         elif r.status_code < 400:
             _clear_after_success()
+        resp_content = (
+            _normalize_reasoning_bytes(r.content)
+            if model.engine != "llama_cpp" and r.status_code < 400
+            else r.content
+        )
         return Response(
-            content=r.content,
+            content=resp_content,
             status_code=r.status_code,
             headers=_strip_response_headers(dict(r.headers)),
             media_type=r.headers.get("content-type", "application/json"),
