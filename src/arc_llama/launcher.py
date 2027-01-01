@@ -1024,6 +1024,8 @@ class LlamaServer:
         # traffic must check this, not is_running. Cleared on start and stop.
         self.ready: bool = False
         self.startup_device_warning: str | None = None
+        self.suspect_reason: str | None = None
+        self.first_load_after_runtime_change: bool = False
         self._log_file: Any = None  # file handle opened in start(), closed in stop()
         self._log_path: Path | None = None
         self._log_offset = 0  # where this run's output starts in the appended log
@@ -1044,6 +1046,8 @@ class LlamaServer:
             self._finish_stop()
         self.ready = False
         self.startup_device_warning = None
+        self.suspect_reason = None
+        self.first_load_after_runtime_change = False
         stdout = subprocess.DEVNULL
         stderr = subprocess.DEVNULL
         self._log_path = None
