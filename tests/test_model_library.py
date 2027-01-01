@@ -644,7 +644,7 @@ else:
         (queued_root / "old.incomplete").write_bytes(b"earlier attempt")
         await asyncio.wait_for(manager.shutdown(), 5)
         assert processes[0].returncode is not None
-        assert job.status == queued.status == "error"
+        assert job.status == queued.status == "interrupted"
         assert "retry resumes" in job.error
         assert not registered
         assert (root / "model.incomplete").read_bytes() == b"partial"

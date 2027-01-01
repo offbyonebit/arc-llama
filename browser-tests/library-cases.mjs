@@ -674,3 +674,71 @@ export async function testDiscoverDraftOptionOnMainCard({ page, origin }) {
   const focusedLabel = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") || "");
   if (!focusedLabel.includes("Other versions of LFM3")) throw new Error(`focus not restored on close (got: ${focusedLabel})`);
 }
+
+export async function testInterruptedDownloadResumeAndDelete({ page, origin }) {
+  const actions = [];
+  const gb = 1024 ** 3;
+  let jobs = [{
+    id: "cut-1",
+    repo: "org/BigModel-GGUF",
+    file: "BigModel-Q4_K_M.gguf",
+    status: "interrupted",
+    bytes_done: 15 * gb,
+    bytes_total: 20 * gb,
+    started_at: 10,
+  }];
+  let failResume = true;
+  await page.route("**/admin/library/jobs", route => route.fulfill({
+    status: 200, contentType: "application/json", body: JSON.stringify({ jobs }),
+  }));
+  await page.route("**/admin/library/jobs/cut-1/resume", route => {
+    if (failResume) {
+      failResume = false;
+      actions.push("resume-fail");
+      return route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ detail: "Not enough disk space" }) });
+    }
+    actions.push("resume");
+    jobs = [{ ...jobs[0], status: "queued" }];
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(jobs[0]) });
+  });
+  await page.route("**/admin/library/jobs/cut-1", route => {
+    if (route.request().method() === "DELETE") {
+      actions.push("delete");
+      jobs = [];
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ deleted: "cut-1", freed_mb: 15360, freed_bytes: 15 * gb }) });
+    }
+    return route.fallback();
+  });
+  let diskLeftover = { leftover_mb: 0, leftover_bytes: 512 };
+  await page.route("**/admin/library/disk", route => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ models_dir: "/models", free_mb: 51200, total_mb: 102400, models: [], ...diskLeftover, leftovers: [] }),
+  }));
+
+  await page.goto(origin);
+  await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("Interrupted, 15 of 20 GB"));
+  await page.locator("#library-disk-details summary").click();
+  await page.waitForFunction(() => document.querySelector("#library-disk")?.textContent.includes("<1 MB in partial downloads"));
+  diskLeftover = { leftover_mb: 15360, leftover_bytes: 15 * gb };
+  await page.evaluate(() => libraryController.loadDisk());
+  await page.waitForFunction(() => document.querySelector("#library-disk")?.textContent.includes("15.0 GB in partial downloads"));
+
+  const deleteBtn = page.getByRole("button", { name: "Delete partial download BigModel-Q4_K_M.gguf" });
+  const resumeBtn = page.getByRole("button", { name: "Resume download BigModel-Q4_K_M.gguf" });
+  if (!(await deleteBtn.isVisible()) || !(await resumeBtn.isVisible())) {
+    throw new Error("interrupted row missing Resume or Delete button");
+  }
+  await resumeBtn.click();
+  await page.waitForFunction(() => document.querySelector("#library-recovery-status")?.textContent.includes("Could not resume download: Not enough disk space"));
+  await page.getByRole("button", { name: "Resume download BigModel-Q4_K_M.gguf" }).click();
+  await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("queued"));
+  if (actions[0] !== "resume-fail" || actions[1] !== "resume") throw new Error(`expected resume-fail then resume, got ${actions}`);
+
+  // Switch back to interrupted to exercise Delete as well.
+  jobs = [{ id: "cut-1", repo: "org/BigModel-GGUF", file: "BigModel-Q4_K_M.gguf", status: "interrupted", bytes_done: 15 * gb, bytes_total: 20 * gb, started_at: 10 }];
+  await page.evaluate(() => pollLibraryJobs({ refreshStatus: false }));
+  await page.getByRole("button", { name: "Delete partial download BigModel-Q4_K_M.gguf" }).click();
+  await page.waitForFunction(() => document.querySelector("#library-recovery-status")?.textContent.includes("Removed partial download files."));
+  if (!actions.includes("delete")) throw new Error(`expected delete action, got ${actions}`);
+}
+

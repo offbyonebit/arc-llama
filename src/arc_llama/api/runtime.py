@@ -22,7 +22,7 @@ def _busy_reason(state: Any, *, own_lease: bool = False) -> str | None:
     ):
         return "A model is loading. Wait for it to finish before rolling back."
     downloads = getattr(state, "downloads", None)
-    if downloads and any(job.status in {"queued", "downloading", "registering", "cancelling"}
+    if downloads and any(job.status in {"queued", "downloading", "registering", "cancelling", "deleting"}
                          for job in downloads.jobs.values()):
         return "A download is running or queued. Finish or cancel it before rolling back."
     setup = getattr(state, "first_answer", None)

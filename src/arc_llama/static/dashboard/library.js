@@ -913,6 +913,47 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         row.append(name, state, actions);
         host.appendChild(row);
         continue;
+      } else if (job.status === "interrupted") {
+        state.textContent = formatInterruptedProgress(job.bytes_done, job.bytes_total);
+        const actions = doc.createElement("div");
+        actions.className = "library-job-actions";
+        const resume = makeButton("Resume", "secondary", async () => {
+          resume.disabled = true;
+          try {
+            const response = await request(`/admin/library/jobs/${encodeURIComponent(job.id)}/resume`, {
+              method: "POST", headers: authHeaders(),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+            recoveryMessage("Download resumed from retained partial files.");
+          } catch (error) {
+            resume.disabled = false;
+            recoveryMessage(`Could not resume download: ${error.message}`, true);
+          }
+          await poll({ force: true });
+        });
+        resume.setAttribute("aria-label", `Resume download ${job.file}`);
+        const remove = makeButton("Delete", "ghost", async () => {
+          remove.disabled = true;
+          try {
+            const response = await request(`/admin/library/jobs/${encodeURIComponent(job.id)}`, {
+              method: "DELETE", headers: authHeaders(),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+            recoveryMessage("Removed partial download files.");
+          } catch (error) {
+            remove.disabled = false;
+            recoveryMessage(`Could not delete partial download: ${error.message}`, true);
+          }
+          await poll({ force: true });
+          if (doc.querySelector("#library-disk-details")?.open) loadLibraryDisk();
+        });
+        remove.setAttribute("aria-label", `Delete partial download ${job.file}`);
+        actions.append(resume, remove);
+        row.append(name, state, actions);
+        host.appendChild(row);
+        continue;
       } else if (job.status === "error") {
         state.textContent = "Download did not finish";
         state.className = "library-error";
@@ -958,6 +999,22 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     renderedJobsSignature = signature;
   }
 
+  function formatInterruptedProgress(doneBytes, totalBytes) {
+    const done = Number.isFinite(doneBytes) && doneBytes > 0 ? doneBytes : 0;
+    const total = Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : 0;
+    const gb = 1024 ** 3;
+    const mb = 1024 ** 2;
+    const fmt = (val) => {
+      const rounded = Math.round(val * 10) / 10;
+      return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+    };
+    if (total >= gb) return `Interrupted, ${fmt(done / gb)} of ${fmt(total / gb)} GB`;
+    if (total > 0) return `Interrupted, ${fmt(done / mb)} of ${fmt(total / mb)} MB`;
+    if (done >= gb) return `Interrupted, ${fmt(done / gb)} GB downloaded`;
+    if (done > 0) return `Interrupted, ${done >= mb ? fmt(done / mb) + " MB" : "<1 MB"} downloaded`;
+    return "Interrupted";
+  }
+
   function showDiskNotice(host, text, error = false) {
     let note = host.querySelector(":scope > .library-note");
     if (!note) {
@@ -981,7 +1038,10 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
       const summary = doc.createElement("p");
       summary.className = "plugin-meta";
       const used = data.models.reduce((n, m) => n + m.size_mb, 0);
-      summary.textContent = `${formatMb(used)} in ${data.models.length} model(s) · ${formatMb(data.free_mb)} free in ${data.models_dir}`;
+      const leftoverText = (data.leftover_mb > 0 || data.leftover_bytes > 0)
+        ? ` · ${data.leftover_mb > 0 ? formatMb(data.leftover_mb) : "<1 MB"} in partial downloads`
+        : "";
+      summary.textContent = `${formatMb(used)} in ${data.models.length} model(s)${leftoverText} · ${formatMb(data.free_mb)} free in ${data.models_dir}`;
       host.appendChild(summary);
       for (const m of data.models) {
         const row = doc.createElement("div");

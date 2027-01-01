@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -582,6 +583,11 @@ def repo_options(
 # -- downloads -----------------------------------------------------------
 
 
+_REVISION_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+_JOBS_FILENAME = "download-jobs.json"
+_LEFTOVER_PREFIXES = (".arc-transfer-", ".arc-download-")
+
+
 @dataclass
 class DownloadJob:
     id: str
@@ -589,7 +595,7 @@ class DownloadJob:
     file: str
     target_dir: str
     status: str = "queued"
-    """queued, downloading, cancelling, cancelled, registering, done, or error."""
+    """queued, downloading, cancelling, cancelled, interrupted, deleting, registering, done, or error."""
     bytes_done: int = 0
     bytes_total: int | None = None
     error: str | None = None
@@ -597,6 +603,7 @@ class DownloadJob:
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     revision: str | None = None
+    staging_dir: str | None = None
 
     def public(self) -> dict[str, Any]:
         return asdict(self)
@@ -623,6 +630,111 @@ def _dir_bytes(path: Path) -> int:
     return total
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _staging_bytes(path: Path) -> int:
+    """Return regular non-symlink byte count inside ``path``, excluding ``.arc-revision``."""
+    total = 0
+    try:
+        if not path.exists() or _is_link_or_junction(path):
+            return 0
+        for root, dirnames, filenames in os.walk(path, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not _is_link_or_junction(Path(root) / d)]
+            for fname in filenames:
+                if fname == ".arc-revision":
+                    continue
+                fp = Path(root) / fname
+                try:
+                    if not _is_link_or_junction(fp) and fp.is_file():
+                        total += fp.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def _staging_bytes_for_revision(staging: Path, repo: str, revision: str | None) -> int:
+    """Scope staged byte count to ``repo@revision`` when revision is known."""
+    try:
+        if not staging.exists() or _is_link_or_junction(staging):
+            return 0
+        if revision and _REVISION_RE.match(revision):
+            key = hashlib.sha256(f"{repo}@{revision}".encode()).hexdigest()[:16]
+            rev_dir = staging / f".arc-download-{key}"
+            if rev_dir.is_dir() and not _is_link_or_junction(rev_dir):
+                return _staging_bytes(rev_dir)
+            return 0
+    except OSError:
+        return 0
+    return _staging_bytes(staging)
+
+
+def _read_staged_revision(staging: Path) -> str | None:
+    candidates: list[Path] = [staging / ".arc-revision"]
+    try:
+        if staging.is_dir() and not _is_link_or_junction(staging):
+            for child in staging.iterdir():
+                if child.is_dir() and not _is_link_or_junction(child) and child.name.startswith(".arc-download-"):
+                    candidates.append(child / ".arc-revision")
+    except OSError:
+        pass
+    for marker in candidates:
+        try:
+            if marker.is_file() and not _is_link_or_junction(marker):
+                val = marker.read_text(encoding="utf-8").strip()
+                if _REVISION_RE.match(val):
+                    return val
+        except OSError:
+            continue
+    return None
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".download-jobs-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name == "nt":
+            deadline = time.monotonic() + 0.5
+            while True:
+                try:
+                    os.replace(tmp_name, path)
+                    break
+                except PermissionError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.01)
+        else:
+            os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _default_staging_root(target_dir: str | Path, repo: str, file: str) -> Path:
+    key = hashlib.sha256(f"{repo}:{file}".encode()).hexdigest()[:16]
+    return Path(target_dir) / f".arc-transfer-{key}"
+
+
+def _valid_staging_dir(candidate: Path, target_dir: str | Path) -> bool:
+    try:
+        if _is_link_or_junction(candidate) or not candidate.name.startswith(".arc-transfer-"):
+            return False
+        return candidate.parent.resolve() == Path(target_dir).resolve()
+    except OSError:
+        return False
+
+
 class DownloadManager:
     """Runs Hugging Face downloads one at a time and registers the results.
 
@@ -639,6 +751,116 @@ class DownloadManager:
         self._worker: asyncio.Task[None] | None = None
         self._transfers: dict[str, asyncio.Task[Path]] = {}
         self._cancel_lock = asyncio.Lock()
+        self._state_path: Path | None = (
+            Path(cfg.paths.state_dir).expanduser() / _JOBS_FILENAME
+            if cfg.paths.state_dir
+            else None
+        )
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        items = raw.get("jobs") if isinstance(raw, dict) else None
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            job_id = item.get("id")
+            repo = item.get("repo")
+            file = item.get("file")
+            target_dir = item.get("target_dir")
+            if not all(isinstance(v, str) and v for v in (job_id, repo, file, target_dir)):
+                continue
+            assert isinstance(job_id, str)
+            assert isinstance(repo, str)
+            assert isinstance(file, str)
+            assert isinstance(target_dir, str)
+            if not _REPO_RE.match(repo) or not file.lower().endswith(".gguf") or ".." in file:
+                continue
+            raw_rev = item.get("revision")
+            revision = raw_rev if isinstance(raw_rev, str) and _REVISION_RE.match(raw_rev) else None
+            raw_staging = item.get("staging_dir")
+            candidate = Path(raw_staging) if isinstance(raw_staging, str) and raw_staging else None
+            staging = (
+                candidate
+                if candidate is not None and _valid_staging_dir(candidate, target_dir)
+                else _default_staging_root(target_dir, repo, file)
+            )
+            if revision is None:
+                revision = _read_staged_revision(staging)
+            # Skip already-published downloads that have no remaining partial bytes.
+            if (Path(target_dir) / file).is_file() and not staging.exists():
+                continue
+            raw_total = item.get("bytes_total")
+            bytes_total = (
+                raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total > 0 else None
+            )
+            raw_started = item.get("started_at")
+            started_at = (
+                float(raw_started)
+                if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool)
+                else time.time()
+            )
+            raw_finished = item.get("finished_at")
+            finished_at = (
+                float(raw_finished)
+                if isinstance(raw_finished, (int, float)) and not isinstance(raw_finished, bool)
+                else None
+            )
+            self.jobs[job_id] = DownloadJob(
+                id=job_id,
+                repo=repo,
+                file=file,
+                target_dir=target_dir,
+                status="interrupted",
+                bytes_done=_staging_bytes_for_revision(staging, repo, revision),
+                bytes_total=bytes_total,
+                error=item.get("error") if isinstance(item.get("error"), str) else None,
+                registered=[],
+                started_at=started_at,
+                finished_at=finished_at,
+                revision=revision,
+                staging_dir=str(staging),
+            )
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        persistable = [
+            j.public()
+            for j in self.jobs.values()
+            if j.status in {"queued", "downloading", "registering", "interrupted"}
+            or (
+                j.status == "error"
+                and _staging_bytes_for_revision(self._staging_root(j), j.repo, j.revision) > 0
+            )
+        ]
+        try:
+            _atomic_write_json(self._state_path, {"jobs": persistable})
+        except OSError:
+            log.debug("could not persist download-jobs state", exc_info=True)
+
+    def _check_space(self, target: Path, required_bytes: int, message: str) -> None:
+        if required_bytes <= 0:
+            return
+        probe = target
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        if free < required_bytes:
+            raise ValueError(
+                message.format(
+                    parent=target.parent,
+                    need=required_bytes / 2**30,
+                    free=free / 2**30,
+                )
+            )
 
     def submit(
         self, repo: str, file: str, bytes_total: int | None, dest_dir: str | None = None,
@@ -647,9 +869,16 @@ class DownloadManager:
         if not _REPO_RE.match(repo) or not file.lower().endswith(".gguf") or ".." in file:
             raise ValueError("invalid repo or file")
         if any(
-            j.repo == repo and j.file == file and j.status not in ("done", "error", "cancelled")
+            j.repo == repo
+            and j.file == file
+            and j.status not in ("done", "error", "cancelled", "interrupted")
             for j in self.jobs.values()
         ):
+            if any(
+                j.repo == repo and j.file == file and j.status == "deleting"
+                for j in self.jobs.values()
+            ):
+                raise ValueError("that download is currently being deleted")
             raise ValueError("that file is already downloading")
         root = (
             resolve_download_dir(dest_dir)
@@ -657,34 +886,117 @@ class DownloadManager:
             else Path(self.cfg.paths.models_dir).expanduser()
         )
         target = root / repo.split("/")[-1]
+        candidate_staging = _default_staging_root(target, repo, file)
+        resolved_target = target.resolve()
+        matching_interrupted = [
+            j
+            for j in self.jobs.values()
+            if j.status == "interrupted"
+            and j.repo == repo
+            and j.file == file
+            and Path(j.target_dir).resolve() == resolved_target
+        ]
+        if revision is None:
+            for prev in matching_interrupted:
+                if prev.revision:
+                    revision = prev.revision
+                    break
+            if revision is None:
+                revision = _read_staged_revision(candidate_staging)
+        staged_have = _staging_bytes_for_revision(candidate_staging, repo, revision)
         planned = cached_download_bytes(repo, file)
         effective_total = max(bytes_total or 0, planned or 0) or None
         if effective_total:
-            probe = target
-            while not probe.exists() and probe != probe.parent:
-                probe = probe.parent
-            free = shutil.disk_usage(probe).free
-            # Reserve the full requested size: this folder can contain other
-            # quantizations or stale downloads, not reusable bytes for this job.
-            need = effective_total
-            if free < need:
-                raise ValueError(
-                    f"Not enough disk space in {target.parent}: need {need / 2**30:.1f} GiB, "
-                    f"{free / 2**30:.1f} GiB free. Point paths.models_dir at a larger disk."
-                )
+            need = max(0, effective_total - staged_have)
+            self._check_space(
+                target,
+                need,
+                "Not enough disk space in {parent}: need {need:.1f} GiB, "
+                "{free:.1f} GiB free. Point paths.models_dir at a larger disk.",
+            )
         job = DownloadJob(
             id=uuid.uuid4().hex[:12],
             repo=repo,
             file=file,
             target_dir=str(target),
+            bytes_done=staged_have,
             bytes_total=effective_total,
             revision=revision,
+            staging_dir=str(candidate_staging),
         )
+        for prev in matching_interrupted:
+            self.jobs.pop(prev.id, None)
         self.jobs[job.id] = job
+        self._save_state()
         self._queue.put_nowait(job)
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._run())
         return job
+
+    def resume(self, job_id: str) -> DownloadJob:
+        job = self.jobs[job_id]
+        if job.status not in {"interrupted", "error"}:
+            raise ValueError("Only interrupted or failed downloads can be resumed")
+        if any(
+            j.id != job.id
+            and j.repo == job.repo
+            and j.file == job.file
+            and j.status not in ("done", "error", "cancelled", "interrupted")
+            for j in self.jobs.values()
+        ):
+            raise ValueError("that file is already downloading")
+        staging = self._staging_root(job)
+        job.staging_dir = str(staging)
+        if job.revision is None:
+            job.revision = _read_staged_revision(staging)
+        staged_have = _staging_bytes_for_revision(staging, job.repo, job.revision)
+        if job.bytes_total:
+            need = max(0, job.bytes_total - staged_have)
+            self._check_space(
+                Path(job.target_dir),
+                need,
+                "Not enough disk space in {parent}: need {need:.1f} GiB, "
+                "{free:.1f} GiB free. Point paths.models_dir at a larger disk.",
+            )
+        job.status = "queued"
+        job.error = None
+        job.finished_at = None
+        job.bytes_done = staged_have
+        self._save_state()
+        self._queue.put_nowait(job)
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(self._run())
+        return job
+
+    async def delete_job(self, job_id: str) -> dict[str, Any]:
+        async with self._cancel_lock:
+            job = self.jobs[job_id]
+            if job.status in {"queued", "downloading", "cancelling", "registering", "deleting"}:
+                raise ValueError("Cancel the active download before deleting it")
+            prev_status = job.status
+            job.status = "deleting"
+            freed_bytes = 0
+            staging = self._staging_root(job)
+            if prev_status != "done" and staging.exists() and _valid_staging_dir(staging, job.target_dir):
+                freed_bytes = _staging_bytes(staging)
+                try:
+                    await asyncio.to_thread(shutil.rmtree, staging)
+                except asyncio.CancelledError:
+                    job.status = prev_status
+                    self._save_state()
+                    raise
+                except OSError as exc:
+                    job.status = prev_status
+                    job.error = f"Partial files could not be removed: {exc}"
+                    self._save_state()
+                    raise ValueError(job.error) from exc
+            self.jobs.pop(job_id, None)
+            self._save_state()
+            return {
+                "deleted": job_id,
+                "freed_mb": freed_bytes // 1_048_576,
+                "freed_bytes": freed_bytes,
+            }
 
     async def _run(self) -> None:
         while not self._queue.empty():
@@ -693,8 +1005,9 @@ class DownloadManager:
                 await self._process(job)
 
     def _staging_root(self, job: DownloadJob) -> Path:
-        key = hashlib.sha256(f"{job.repo}:{job.file}@{job.revision or 'latest'}".encode()).hexdigest()[:16]
-        return Path(job.target_dir) / f".arc-transfer-{key}"
+        if job.staging_dir:
+            return Path(job.staging_dir)
+        return _default_staging_root(job.target_dir, job.repo, job.file)
 
     async def _download(self, job: DownloadJob) -> Path:
         staging = self._staging_root(job)
@@ -741,51 +1054,62 @@ class DownloadManager:
             except (asyncio.CancelledError, Exception):
                 pass
         staging = self._staging_root(job)
-        if staging.exists():
+        if staging.exists() and _valid_staging_dir(staging, job.target_dir):
             try:
                 await asyncio.to_thread(shutil.rmtree, staging)
             except OSError as exc:
                 job.status = "error"
                 job.error = f"Transfer stopped but partial files could not be removed: {exc}"
+                self._save_state()
                 raise ValueError(job.error) from exc
         job.status = "cancelled"
         job.bytes_done = 0
         job.error = None
         job.finished_at = time.time()
+        self._save_state()
         return job
 
     async def _process(self, job: DownloadJob) -> None:
         target = Path(job.target_dir)
-        baseline = _dir_bytes(target)
+        staging = self._staging_root(job)
+        job.staging_dir = str(staging)
+        initial_staged = _staging_bytes_for_revision(staging, job.repo, job.revision)
+        other_baseline = max(0, _dir_bytes(target) - initial_staged)
+        job.bytes_done = initial_staged
         job.status = "downloading"
+        self._save_state()
         task = None
         try:
             # Queued jobs must recheck: another job may have used the free space.
-            required_bytes = job.bytes_total
-            if required_bytes:
-
-                def check_space() -> None:
-                    probe = target
-                    while not probe.exists() and probe != probe.parent:
-                        probe = probe.parent
-                    if shutil.disk_usage(probe).free < required_bytes:
-                        raise ValueError(
-                            "Not enough disk space in the download folder. Choose a larger disk and retry."
-                        )
-
-                await asyncio.to_thread(check_space)
+            required_bytes = max(0, (job.bytes_total or 0) - initial_staged)
+            if required_bytes > 0:
+                await asyncio.to_thread(
+                    self._check_space,
+                    target,
+                    required_bytes,
+                    "Not enough disk space in the download folder. Choose a larger disk and retry.",
+                )
             if job.status in {"cancelling", "cancelled"}:
                 return
             task = asyncio.create_task(self._download(job))
             self._transfers[job.id] = task
             while not task.done():
-                job.bytes_done = max(0, _dir_bytes(target) - baseline)
+                if job.revision is None:
+                    rev = _read_staged_revision(staging)
+                    if rev is not None:
+                        job.revision = rev
+                        rev_staged = _staging_bytes_for_revision(staging, job.repo, job.revision)
+                        other_baseline = max(0, _dir_bytes(target) - rev_staged)
+                        self._save_state()
+                staged_now = _staging_bytes_for_revision(staging, job.repo, job.revision)
+                job.bytes_done = max(staged_now, _dir_bytes(target) - other_baseline)
                 await asyncio.wait({task}, timeout=1.0)
             path = task.result()
             if job.status in {"cancelling", "cancelled"}:
                 return
             job.bytes_done = job.bytes_total or job.bytes_done
             job.status = "registering"
+            self._save_state()
             # Registration reads the GGUF on the event loop, and parsing a large
             # vocabulary takes seconds; fill the read caches in a thread first.
             await asyncio.to_thread(_warm_gguf_caches, Path(path))
@@ -797,17 +1121,20 @@ class DownloadManager:
         except Exception as exc:  # noqa: BLE001 - surface every failure on the job
             if job.status in {"cancelling", "cancelled"}:
                 return
+            if job.revision is None:
+                job.revision = _read_staged_revision(staging)
             job.status = "error"
             job.error = str(exc)[:500]
             log.warning("download %s/%s failed: %s", job.repo, job.file, exc)
         finally:
             self._transfers.pop(job.id, None)
             job.finished_at = time.time()
+            self._save_state()
 
     async def shutdown(self) -> None:
         async with self._cancel_lock:
             # Stop the queue and reap its writer, but keep staged bytes for
-            # resume. Only an explicit user Cancel removes partial downloads.
+            # resume. Only an explicit user Cancel/Delete removes partial downloads.
             tasks: list[asyncio.Task[Any]] = list(self._transfers.values())
             if self._worker is not None:
                 tasks.append(self._worker)
@@ -817,9 +1144,15 @@ class DownloadManager:
             await asyncio.gather(*tasks, return_exceptions=True)
             for job in self.jobs.values():
                 if job.status in {"queued", "downloading", "registering"}:
-                    job.status = "error"
+                    staging = self._staging_root(job)
+                    job.staging_dir = str(staging)
+                    if job.revision is None:
+                        job.revision = _read_staged_revision(staging)
+                    job.bytes_done = _staging_bytes_for_revision(staging, job.repo, job.revision)
+                    job.status = "interrupted"
                     job.error = "Interrupted by shutdown; retry resumes retained partial files."
                     job.finished_at = time.time()
+            self._save_state()
 
 
 def resolve_download_dir(raw: str) -> Path:
@@ -873,6 +1206,34 @@ def model_files(model: ModelConfig) -> list[Path]:
     return paths
 
 
+def _leftover_downloads(models_dir: Path) -> list[dict[str, Any]]:
+    leftovers: list[dict[str, Any]] = []
+    if not models_dir.is_dir():
+        return leftovers
+    for root, dirnames, _filenames in os.walk(models_dir, followlinks=False):
+        keep: list[str] = []
+        for name in sorted(dirnames):
+            candidate = Path(root) / name
+            if _is_link_or_junction(candidate):
+                continue
+            if name.startswith(_LEFTOVER_PREFIXES):
+                size_bytes = _staging_bytes(candidate)
+                leftovers.append(
+                    {
+                        "path": str(candidate),
+                        "name": name,
+                        "size_mb": size_bytes // 1_048_576,
+                        "size_bytes": size_bytes,
+                    }
+                )
+                # Do not recurse into matched staging folders (avoids double-counting
+                # nested .arc-download-* inside .arc-transfer-*).
+                continue
+            keep.append(name)
+        dirnames[:] = keep
+    return leftovers
+
+
 def disk_report(cfg: Config, last_used: dict[str, float] | None = None) -> dict[str, Any]:
     models_dir = Path(cfg.paths.models_dir).expanduser()
     rows: list[dict[str, Any]] = []
@@ -896,13 +1257,23 @@ def disk_report(cfg: Config, last_used: dict[str, float] | None = None) -> dict[
             }
         )
     rows.sort(key=lambda r: -r["size_mb"])
+    leftovers = _leftover_downloads(models_dir)
+    leftover_bytes = sum(int(item["size_bytes"]) for item in leftovers)
     free = total = None
     try:
         usage = shutil.disk_usage(models_dir if models_dir.exists() else models_dir.parent)
         free, total = usage.free // 1_048_576, usage.total // 1_048_576
     except OSError:
         pass
-    return {"models_dir": str(models_dir), "free_mb": free, "total_mb": total, "models": rows}
+    return {
+        "models_dir": str(models_dir),
+        "free_mb": free,
+        "total_mb": total,
+        "models": rows,
+        "leftover_mb": leftover_bytes // 1_048_576,
+        "leftover_bytes": leftover_bytes,
+        "leftovers": leftovers,
+    }
 
 
 def _inside(path: Path, root: Path) -> bool:

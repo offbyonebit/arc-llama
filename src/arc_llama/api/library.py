@@ -232,19 +232,56 @@ def register_library_routes(
     async def library_jobs(
         request: Request, _auth: None = Depends(require_admin)
     ) -> dict[str, Any]:
-        manager = getattr(request.app.state, "downloads", None)
-        jobs = list(manager.jobs.values()) if manager is not None else []
+        manager = _downloads(request)
+        jobs = list(manager.jobs.values())
         return {"jobs": [j.public() for j in sorted(jobs, key=lambda j: -j.started_at)]}
 
     @app.post("/admin/library/jobs/{job_id}/cancel")
     async def library_cancel(
         job_id: str, request: Request, _auth: None = Depends(require_admin)
     ) -> dict[str, Any]:
-        manager = getattr(request.app.state, "downloads", None)
-        if manager is None or job_id not in manager.jobs:
+        manager = _downloads(request)
+        if job_id not in manager.jobs:
             raise HTTPException(status_code=404, detail="Unknown download")
         try:
             return (await manager.cancel(job_id)).public()
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+
+    @app.post("/admin/library/jobs/{job_id}/resume")
+    async def library_resume(
+        job_id: str, request: Request, _auth: None = Depends(require_admin)
+    ) -> dict[str, Any]:
+        if getattr(request.app.state, "runtime_rollback_running", False):
+            raise HTTPException(
+                status_code=409,
+                detail="A runtime rollback is running. Wait before resuming a download.",
+            )
+        manager = _downloads(request)
+        if job_id not in manager.jobs:
+            raise HTTPException(status_code=404, detail="Unknown download")
+        try:
+            return manager.resume(job_id).public()
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail="Unknown download") from e
+        except OSError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except ValueError as e:
+            detail = str(e)
+            status = 400 if "disk space" in detail.lower() else 409
+            raise HTTPException(status_code=status, detail=detail) from e
+
+    @app.delete("/admin/library/jobs/{job_id}")
+    async def library_delete_job(
+        job_id: str, request: Request, _auth: None = Depends(require_admin)
+    ) -> dict[str, Any]:
+        manager = _downloads(request)
+        if job_id not in manager.jobs:
+            raise HTTPException(status_code=404, detail="Unknown download")
+        try:
+            return await manager.delete_job(job_id)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail="Unknown download") from e
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
 
