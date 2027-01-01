@@ -20,6 +20,8 @@ from arc_llama.model_library import (
     DraftOption,
     QuantOption,
     _api,
+    _default_system_ram_mib,
+    _header_summaries_for_options,
     group_draft_files,
     group_repo_files,
     pick_draft_option,
@@ -201,7 +203,7 @@ def pick_option(options: list[QuantOption]) -> QuantOption | None:
     short conversation. Unquantized files are never the default.
     """
     quantized = [o for o in options if o.size_mb > 0 and _bits(o.quant) is not None]
-    for fit in ("fits", "tight", "unknown"):
+    for fit in ("fits", "tight", "offload", "unknown"):
         group = [o for o in quantized if o.fit == fit]
         four = [o for o in group if _bits(o.quant) == 4]
         if four:
@@ -554,6 +556,8 @@ def dynamic_entry(
     kv_type: KVCacheType = KVCacheType.Q8_0,
     *,
     api: Any = None,
+    system_ram_mib: int | None = None,
+    header_fn: Any = None,
 ) -> dict[str, Any] | None:
     """Hydrate one live Hugging Face candidate and pick a fitting quantized GGUF."""
     repo = _repo_id(meta)
@@ -562,8 +566,29 @@ def dynamic_entry(
     hub = _api(api)
     info = hub.model_info(repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (getattr(info, "siblings", None) or [])]
-    options, vision = group_repo_files(files, vram_mb, kv_type)
+    ram_mib = system_ram_mib if system_ram_mib is not None else _default_system_ram_mib()
+    options, vision = group_repo_files(files, vram_mb, kv_type, system_ram_mib=ram_mib)
     pick = pick_option(options)
+    revision = getattr(info, "sha", None)
+    needs_probe = any(o.size_mb > 0 and o.fit in ("tight", "too_big", "offload") for o in options)
+    if (
+        needs_probe
+        and isinstance(revision, str)
+        and revision
+        and (header_fn is not None or api is None)
+    ):
+        summaries = _header_summaries_for_options(
+            repo, revision, options, vram_mb, header_fn=header_fn
+        )
+        if summaries:
+            options, vision = group_repo_files(
+                files,
+                vram_mb,
+                kv_type,
+                system_ram_mib=ram_mib,
+                header_summaries=summaries,
+            )
+            pick = pick_option(options)
     if pick is None or (vram_mb and pick.fit == "too_big"):
         return None
     draft = pick_draft_option(group_draft_files(files, repo=repo))
@@ -635,6 +660,8 @@ def featured_entry(
     kv_type: KVCacheType = KVCacheType.Q8_0,
     *,
     api: Any = None,
+    system_ram_mib: int | None = None,
+    header_fn: Any = None,
 ) -> dict[str, Any]:
     """One card: curated text plus live Hub figures and the file to download."""
     owner = item.repo.split("/", 1)[0]
@@ -645,7 +672,21 @@ def featured_entry(
     }
     info = _api(api).model_info(item.repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (info.siblings or [])]
-    options, vision = group_repo_files(files, vram_mb, kv_type)
+    ram_mib = system_ram_mib if system_ram_mib is not None else _default_system_ram_mib()
+    options, vision = group_repo_files(files, vram_mb, kv_type, system_ram_mib=ram_mib)
+    revision = getattr(info, "sha", None)
+    if isinstance(revision, str) and revision and (header_fn is not None or api is None):
+        summaries = _header_summaries_for_options(
+            item.repo, revision, options, vram_mb, header_fn=header_fn
+        )
+        if summaries:
+            options, vision = group_repo_files(
+                files,
+                vram_mb,
+                kv_type,
+                system_ram_mib=ram_mib,
+                header_summaries=summaries,
+            )
     pick = pick_option(options)
     modified = _iso_date(getattr(info, "last_modified", None))
     entry.update(

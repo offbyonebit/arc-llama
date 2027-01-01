@@ -16,6 +16,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     switch (option.fit) {
       case "fits": return [need && card ? `Needs about ${need} of ${card}` : "Should fit in graphics memory", "ready", "Leaves room for a long conversation."];
       case "tight": return [need && card ? `Needs about ${need} of ${card} · short chats only` : "Short chats only", "warn", "Only a short conversation fits beside this file."];
+      case "offload": return ["Runs with part of it in normal RAM, slower", "warn", "This mixture model runs by placing part of its experts in normal system RAM, so replies are slower than a full-GPU fit."];
       case "too_big": return [need && card ? `Needs about ${need} · more than this card's ${card}` : "More than this card's memory", "error", "Needs more graphics memory, or part of the model running on the CPU."];
       default: return ["Graphics memory unknown", "warn", "The file size or the card's memory isn't reported, so fit can't be worked out."];
     }
@@ -273,16 +274,18 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     const spare = vram - pick.need_mb;
     const right = pick.fit === "tight"
       ? node("span", "discover-mem-warn", "Room for short chats only")
+      : pick.fit === "offload" ? node("span", "discover-mem-warn", "Runs with part of it in normal RAM, slower")
       : pick.fit === "too_big" ? node("span", "discover-mem-warn", "More than this card has")
       : node("span", null, `${Math.max(0, Math.floor(spare / 1024))} GB to spare`);
     text.append(need, right);
     const meter = node("div", "discover-meter");
     meter.setAttribute("aria-hidden", "true");
+    const weightMb = pick.gpu_size_mb > 0 ? pick.gpu_size_mb : pick.size_mb;
     const file = node("i", "discover-meter-file");
-    file.style.width = `${Math.min(100, pick.size_mb / vram * 100)}%`;
+    file.style.width = `${Math.min(100, weightMb / vram * 100)}%`;
     const chat = node("i", "discover-meter-chat");
     chat.style.left = file.style.width;
-    chat.style.width = `${Math.max(0, Math.min(100 - pick.size_mb / vram * 100, (pick.need_mb - pick.size_mb) / vram * 100))}%`;
+    chat.style.width = `${Math.max(0, Math.min(100 - weightMb / vram * 100, (pick.need_mb - weightMb) / vram * 100))}%`;
     meter.append(file, chat);
     line.append(text, meter);
     return line;
