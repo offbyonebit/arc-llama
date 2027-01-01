@@ -149,7 +149,8 @@ def test_proxy_keeps_estimated_speed_separate_from_measured(monkeypatch):
         async def aiter_raw(self):
             for idx, offset in enumerate(range(0, len(payload), 16)):
                 if idx == 4:
-                    await asyncio.sleep(0.06)
+                    # Windows time.monotonic() ticks in ~15.625ms steps, so 0.06s can round below MIN_ESTIMATE_ELAPSED_S (0.05s).
+                    await asyncio.sleep(0.12)
                 yield payload[offset : offset + 16]
 
     class SplitClient(FakeAsyncClient):
