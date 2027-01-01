@@ -29,6 +29,7 @@ class UpstreamModel:
     upstream_name: str
     upstream_url: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    api_key: str = field(default="", repr=False)
 
 
 class UpstreamManager:
@@ -95,7 +96,10 @@ class UpstreamManager:
             from arc_llama.http_client import async_http_client
 
             async with async_http_client(url, timeout=5.0) as client:
-                r = await client.get(url)
+                if upstream.api_key:
+                    r = await client.get(url, headers={"Authorization": f"Bearer {upstream.api_key}"})
+                else:
+                    r = await client.get(url)
                 r.raise_for_status()
                 data = r.json()
         except Exception as e:
@@ -117,6 +121,7 @@ class UpstreamManager:
                     upstream_name=upstream.name,
                     upstream_url=upstream.url,
                     metadata=m.get("metadata") or {},
+                    api_key=upstream.api_key,
                 )
             )
 
@@ -159,9 +164,14 @@ class UpstreamManager:
         target_url = f"{upstream.upstream_url}{path}"
         from arc_llama.http_client import async_http_client
 
+        fwd_headers = dict(headers)
+        api_key = getattr(upstream, "api_key", "")
+        if api_key and not any(k.lower() == "authorization" for k in fwd_headers):
+            fwd_headers["Authorization"] = f"Bearer {api_key}"
+
         client = async_http_client(target_url, timeout=None)
         try:
-            req = client.build_request("POST", target_url, content=body, headers=headers)
+            req = client.build_request("POST", target_url, content=body, headers=fwd_headers)
             if streaming_ok:
                 return client, await client.send(req, stream=True)
             else:
@@ -181,6 +191,7 @@ class UpstreamManager:
                     "url": u.url,
                     "model_count": len(models),
                     "last_fetch": self._last_fetch.get(u.label),
+                    "has_api_key": bool(u.api_key),
                 }
             )
         return result
