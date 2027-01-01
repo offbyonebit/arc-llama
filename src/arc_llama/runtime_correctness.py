@@ -8,6 +8,7 @@ import logging
 import re
 import shutil
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,54 @@ def _save(cfg: Config, records: dict[str, dict[str, Any]]) -> None:
 def _checkable_model(model: ModelConfig) -> bool:
     recipe = model.recipe or {}
     return model.engine == "llama_cpp" and not recipe.get("embedding") and not recipe.get("reranking")
+
+
+def _is_garbage_answer(message: dict[str, Any]) -> bool:
+    """Return True only for empty (no thinking) or strongly repetitive garbage output."""
+    raw_content = message.get("content")
+    content = raw_content if isinstance(raw_content, str) else ""
+    raw_reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+    reasoning = raw_reasoning if isinstance(raw_reasoning, str) else ""
+    think_blocks = re.findall(r"<think>(.*?)(?:</think>|$)", content, flags=re.S | re.I)
+    has_thinking = bool(reasoning.strip() or any(block.strip() for block in think_blocks))
+    text = re.sub(r"<think>.*?(?:</think>|$)", "", content, flags=re.S | re.I).strip()
+    if not text:
+        return not has_thinking
+
+    compact = re.sub(r"\s+", "", text).lower()
+    if len(compact) >= 4 and len(set(compact)) == 1:
+        return True
+    if len(compact) >= 8:
+        counts = Counter(compact)
+        if len(counts) <= 2 or max(counts.values()) / len(compact) >= 0.8:
+            return True
+    if len(compact) >= 12:
+        for period in range(1, 7):
+            best = max(
+                (m.end() - m.start() for m in re.finditer(rf"(.{{{period}}})\1{{3,}}", compact)),
+                default=0,
+            )
+            if best / len(compact) >= 0.8:
+                return True
+
+    words = text.lower().split()
+    return len(words) >= 6 and max(Counter(words).values()) / len(words) >= 0.75
+
+
+def _driver_version_for_model(cfg: Config, model: ModelConfig) -> str:
+    try:
+        from arc_llama.detect import detect_gpus
+
+        _ = cfg
+        gpus = detect_gpus(enrich=False)
+        slot = (model.gpu_pci_slot or "").lower()
+        matched = next((g for g in gpus if g.pci_slot.lower() == slot), None)
+        if matched is None and len(gpus) == 1:
+            matched = gpus[0]
+        driver = (matched.driver or "").strip() if matched is not None else ""
+        return driver
+    except Exception:  # noqa: BLE001 - warning must still be recorded without driver text
+        return ""
 
 
 def mark_runtime_changed(cfg: Config) -> None:
@@ -138,20 +187,68 @@ class RuntimeCorrectness:
             self.records.update(read_checks(self.cfg))
             previous = self.records.get(model.name, {})
             old = previous.get("fingerprint") or self.initial.get(model.name)
-            if not previous.get("pending") and (old is None or old == current):
-                if not previous:
-                    self.records[model.name] = {"fingerprint": current, "status": "baseline"}
-                    _save(self.cfg, self.records)
+            is_runtime_change = bool(previous.get("pending")) or (old is not None and old != current)
+            is_first_load = not previous and not is_runtime_change
+            if not is_runtime_change and not is_first_load:
                 return
             build = "build not reported"
             try:
                 build = await asyncio.wait_for(asyncio.to_thread(_build, self.cfg, model), 5)
+            except Exception:
+                pass
+            if is_first_load:
+                try:
+                    found_garbage = await asyncio.wait_for(self._check_first_load(model, backend_url), CHECK_TIMEOUT)
+                except Exception:
+                    self.records[model.name] = {
+                        "fingerprint": current,
+                        "pending": False,
+                        "status": "baseline",
+                        "build": build,
+                        "checked_at": time.time(),
+                    }
+                    _save(self.cfg, self.records)
+                    return
+                if not found_garbage:
+                    self.records[model.name] = {
+                        "fingerprint": current,
+                        "pending": False,
+                        "status": "passed",
+                        "build": build,
+                        "checked_at": time.time(),
+                    }
+                    _save(self.cfg, self.records)
+                    return
+                driver = await asyncio.to_thread(_driver_version_for_model, self.cfg, model)
+                msg = "This model answers nonsense on your card"
+                if driver:
+                    msg += f" (driver: {driver})"
+                gpu = self.cfg.find_gpu(model.gpu_pci_slot)
+                if gpu is not None and gpu.arch == "battlemage" and gpu.backend == "vulkan":
+                    msg += ". Try setting GGML_VK_DISABLE_COOPMAT=1 in this model's settings."
+                else:
+                    msg += "."
+                self.records[model.name] = {
+                    "fingerprint": current,
+                    "pending": False,
+                    "kind": "new_model",
+                    "status": "warning",
+                    "build": build,
+                    "driver": driver,
+                    "detail": msg,
+                    "checked_at": time.time(),
+                }
+                _save(self.cfg, self.records)
+                log.warning("First-load check for %s on %s: %s Model remains running.", model.name, build, msg)
+                return
+            try:
                 failures = await asyncio.wait_for(self._check(model, backend_url), CHECK_TIMEOUT)
                 detail = "; ".join(failures)
             except Exception as exc:
                 failures = ["check could not complete"]
                 detail = f"Check could not complete ({type(exc).__name__})."
             self.records[model.name] = {"fingerprint": current, "pending": False,
+                                        "kind": "runtime_change",
                                         "status": "warning" if failures else "passed", "build": build,
                                         "detail": detail, "checked_at": time.time()}
             _save(self.cfg, self.records)
@@ -159,6 +256,24 @@ class RuntimeCorrectness:
                 log.warning("Correctness check for %s on %s: %s. Model remains running; consider arc-llama runtime rollback.", model.name, build, detail)
         finally:
             self.active.discard(model.name)
+
+    async def _check_first_load(self, model: ModelConfig, backend_url: str) -> bool:
+        from arc_llama.http_client import async_http_client
+
+        async with async_http_client(
+            timeout=REQUEST_TIMEOUT, follow_redirects=False, httpx_module=httpx
+        ) as client:
+            for prompt, _expected in PROMPTS:
+                response = await client.post(backend_url + "/v1/chat/completions", json={
+                    "model": model.name, "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0, "max_tokens": 32, "stream": False,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                })
+                response.raise_for_status()
+                message = response.json()["choices"][0]["message"]
+                if isinstance(message, dict) and _is_garbage_answer(message):
+                    return True
+        return False
 
     async def _check(self, model: ModelConfig, backend_url: str) -> list[str]:
         from arc_llama.http_client import async_http_client

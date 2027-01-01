@@ -533,9 +533,13 @@ def register_diagnostic_commands(
             for name, record in read_checks(cfg).items():
                 if record.get("status") == "warning" and cfg.find_model(name) is not None:
                     detail = f"{name} on {record.get('build', 'build not reported')}: {record.get('detail', '')}"
+                    hint = (
+                        "Model remains available."
+                        if record.get("kind") == "new_model"
+                        else "Model remains available. Consider arc-llama runtime rollback."
+                    )
                     console.print(f"    [yellow]runtime self-check: {detail}[/yellow]")
-                    report.add(f"runtime_correctness_{name}", False, detail, severity="warn",
-                               hint="Model remains available. Consider arc-llama runtime rollback.")
+                    report.add(f"runtime_correctness_{name}", False, detail, severity="warn", hint=hint)
 
         console.print("\n  config:")
         if cfg is not None:
