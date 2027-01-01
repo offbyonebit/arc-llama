@@ -280,7 +280,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     text.append(need, right);
     const meter = node("div", "discover-meter");
     meter.setAttribute("aria-hidden", "true");
-    const weightMb = pick.gpu_size_mb > 0 ? pick.gpu_size_mb : pick.size_mb;
+    const weightMb = (pick.gpu_size_mb > 0 ? pick.gpu_size_mb : pick.size_mb) + (pick.mmproj_size_mb > 0 ? Math.round(pick.mmproj_size_mb * 1.25) : 0);
     const file = node("i", "discover-meter-file");
     file.style.width = `${Math.min(100, weightMb / vram * 100)}%`;
     const chat = node("i", "discover-meter-chat");
@@ -333,7 +333,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     if (entry.license) facts.append(node("span", null, LICENSES[entry.license] || entry.license));
     if (Number.isFinite(entry.downloads)) facts.append(node("span", null, `${compact(entry.downloads)} downloads`));
     if (Number.isFinite(entry.likes) && entry.likes > 0) facts.append(node("span", null, `${compact(entry.likes)} likes`));
-    if (entry.vision) facts.append(node("span", null, "Reads images"));
+    if (entry.vision) facts.append(node("span", null, pick.mmproj_size_mb > 0 ? `Reads images (+${gb(pick.mmproj_size_mb)} for pictures)` : "Reads images"));
     let draftCheck = null;
     let draftControl = null;
     if (entry.draft && entry.draft.file) {
@@ -348,7 +348,8 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
       draftControl.append(draftCheck, label);
     }
     const foot = node("div", "discover-foot");
-    const get = makeButton(`Get · ${gb(pick.size_mb)}`, "primary", async () => {
+    const totalPickMb = pick.size_mb + (pick.mmproj_size_mb > 0 ? pick.mmproj_size_mb : 0);
+    const get = makeButton(`Get · ${gb(totalPickMb)}`, "primary", async () => {
       get.disabled = true;
       get.textContent = "Starting…";
       status.textContent = "";
@@ -356,7 +357,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         const response = await request("/admin/library/download", {
           method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ repo: entry.repo, file: pick.file, size_mb: pick.size_mb }),
+          body: JSON.stringify({ repo: entry.repo, file: pick.file, size_mb: totalPickMb }),
         });
         const job = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(job.detail || `HTTP ${response.status}`);
@@ -380,13 +381,13 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         poll({ force: true });
       } catch (e) {
         get.disabled = false;
-        get.textContent = `Get · ${gb(pick.size_mb)}`;
+        get.textContent = `Get · ${gb(totalPickMb)}`;
         get.title = `Download did not start: ${e.message}`;
         status.textContent = `Download did not start: ${e.message}`;
       }
     });
-    get.setAttribute("aria-label", `Download ${entry.name}, ${gb(pick.size_mb)}`);
-    featuredButtons.set(JSON.stringify([entry.repo, pick.file]), { button: get, label: `Get · ${gb(pick.size_mb)}` });
+    get.setAttribute("aria-label", `Download ${entry.name}, ${gb(totalPickMb)}`);
+    featuredButtons.set(JSON.stringify([entry.repo, pick.file]), { button: get, label: `Get · ${gb(totalPickMb)}` });
     const other = makeButton("Other versions", "ghost", () => showOtherVersions(entry.repo, other));
     other.setAttribute("aria-label", `Other versions of ${entry.name}`);
     const status = node("p", "discover-status");
@@ -658,7 +659,9 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         summary.textContent = explanation;
         const size = doc.createElement("p");
         size.className = "library-option-size";
-        size.textContent = `Download: ${modelSize(option.size_mb)}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
+        const optTotalMb = option.size_mb + (option.mmproj_size_mb > 0 ? option.mmproj_size_mb : 0);
+        const mmprojNote = option.mmproj_size_mb > 0 ? ` (+${gb(option.mmproj_size_mb)} for pictures)` : "";
+        size.textContent = `Download: ${modelSize(optTotalMb)}${mmprojNote}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
         const [label, tone, fitExplanation] = fitLabel(option, data.vram_mb);
         const badge = doc.createElement("span");
         badge.className = `status-pill ${tone}`;
@@ -683,7 +686,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
             const resp = await request("/admin/library/download", {
               method: "POST",
               headers: authHeaders({ "Content-Type": "application/json" }),
-              body: JSON.stringify({ repo, file: option.file, size_mb: option.size_mb, dest_dir: folder.value() || undefined }),
+              body: JSON.stringify({ repo, file: option.file, size_mb: optTotalMb, dest_dir: folder.value() || undefined }),
             });
             const job = await resp.json().catch(() => ({}));
             if (!resp.ok) throw new Error(job.detail || `HTTP ${resp.status}`);

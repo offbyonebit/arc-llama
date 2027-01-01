@@ -32,7 +32,7 @@ from arc_llama.gguf_meta import (
     remote_header_weight_summary,
     split_info,
 )
-from arc_llama.models import is_auxiliary_gguf, is_draft_gguf, is_mmproj_gguf
+from arc_llama.models import is_auxiliary_gguf, is_draft_gguf, is_mmproj_gguf, pick_repo_mmproj
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
 
 log = logging.getLogger("arc_llama.model_library")
@@ -91,12 +91,18 @@ def gpu_weight_mb_from_header(size_mb: int, header_summary: dict[str, Any] | Non
     return size_mb - host_only_mb
 
 
+def mmproj_gpu_mb(mmproj_size_mb: int) -> int:
+    """Vision projector VRAM allowance matching router.mmproj_vram_mb (file + 25%)."""
+    return (mmproj_size_mb * 5 + 3) // 4 if mmproj_size_mb > 0 else 0
+
+
 def memory_need_mb(
     size_mb: int,
     ctx: int = FIT_CTX,
     kv_type: KVCacheType = KVCacheType.Q8_0,
     *,
     header_summary: dict[str, Any] | None = None,
+    mmproj_size_mb: int = 0,
 ) -> int:
     """GPU memory for a model file of ``size_mb`` plus a ``ctx``-token conversation.
 
@@ -107,7 +113,7 @@ def memory_need_mb(
     """
     weight_mb = gpu_weight_mb_from_header(size_mb, header_summary)
     kv = _kv_bytes_for_header(ctx, kv_type, header_summary) // 1_048_576
-    return weight_mb + kv + _COMPUTE_MB + _SAFETY_MB
+    return weight_mb + mmproj_gpu_mb(mmproj_size_mb) + kv + _COMPUTE_MB + _SAFETY_MB
 
 
 def _can_moe_offload(
@@ -118,12 +124,13 @@ def _can_moe_offload(
     system_ram_mib: int | None,
     *,
     shards: int = 1,
+    mmproj_size_mb: int = 0,
 ) -> bool:
     if not header_summary or not header_summary.get("is_moe") or not system_ram_mib:
         return False
     weight_mb = gpu_weight_mb_from_header(size_mb, header_summary)
     kv_mb = _kv_bytes_for_header(TIGHT_CTX, kv_type, header_summary) // 1_048_576
-    fixed_mb = kv_mb + _COMPUTE_MB + _SAFETY_MB
+    fixed_mb = kv_mb + mmproj_gpu_mb(mmproj_size_mb) + _COMPUTE_MB + _SAFETY_MB
     overflow_mb = weight_mb + fixed_mb - vram_mb
     if overflow_mb <= 0:
         return False
@@ -153,6 +160,7 @@ def fit_badge(
     header_summary: dict[str, Any] | None = None,
     system_ram_mib: int | None = None,
     shards: int = 1,
+    mmproj_size_mb: int = 0,
 ) -> str:
     """``fits``, ``tight``, ``offload``, ``too_big``, or ``unknown`` for a model of ``size_mb``.
 
@@ -163,11 +171,11 @@ def fit_badge(
         return "unknown"
     # "fits" keeps 10% of the card free for the driver, desktop, and
     # estimate error; "tight" only promises a short context.
-    if memory_need_mb(size_mb, FIT_CTX, kv_type, header_summary=header_summary) <= vram_mb * 0.9:
+    if memory_need_mb(size_mb, FIT_CTX, kv_type, header_summary=header_summary, mmproj_size_mb=mmproj_size_mb) <= vram_mb * 0.9:
         return "fits"
-    if memory_need_mb(size_mb, TIGHT_CTX, kv_type, header_summary=header_summary) <= vram_mb:
+    if memory_need_mb(size_mb, TIGHT_CTX, kv_type, header_summary=header_summary, mmproj_size_mb=mmproj_size_mb) <= vram_mb:
         return "tight"
-    if _can_moe_offload(size_mb, vram_mb, kv_type, header_summary, system_ram_mib, shards=shards):
+    if _can_moe_offload(size_mb, vram_mb, kv_type, header_summary, system_ram_mib, shards=shards, mmproj_size_mb=mmproj_size_mb):
         return "offload"
     return "too_big"
 
@@ -240,6 +248,9 @@ class QuantOption:
     """Estimated GPU memory in use: the file plus the conversation its badge promises."""
     gpu_size_mb: int = 0
     """Weight footprint on GPU after subtracting host-only tables (0 means same as size_mb)."""
+    mmproj_file: str | None = None
+    mmproj_size_mb: int = 0
+    """Companion vision projector file and size in MiB (included in size_mb when present)."""
 
 
 @dataclass
@@ -363,8 +374,17 @@ def group_repo_files(
             prefix = "" if folder == "." else folder + "/"
             shards = [prefix + p.name for p in gguf_shards(name)]
         size_mb = sum(sizes.get(s, 0) for s in shards) // 1_048_576
+        mmproj_file = pick_repo_mmproj(name, list(sizes))
+        mmproj_mb = sizes.get(mmproj_file, 0) // 1_048_576 if mmproj_file else 0
         options.append(
-            QuantOption(file=name, quant=quant_label(name), size_mb=size_mb, shards=len(shards))
+            QuantOption(
+                file=name,
+                quant=quant_label(name),
+                size_mb=size_mb,
+                shards=len(shards),
+                mmproj_file=mmproj_file,
+                mmproj_size_mb=mmproj_mb,
+            )
         )
     for option in options:
         summary = (header_summaries or {}).get(option.file)
@@ -376,6 +396,7 @@ def group_repo_files(
                 header_summary=summary,
                 system_ram_mib=system_ram_mib,
                 shards=option.shards,
+                mmproj_size_mb=option.mmproj_size_mb,
             )
             if option.size_mb
             else "unknown"
@@ -384,7 +405,11 @@ def group_repo_files(
             ctx = TIGHT_CTX if option.fit in ("tight", "offload") else FIT_CTX
             option.gpu_size_mb = gpu_weight_mb_from_header(option.size_mb, summary)
             option.need_mb = memory_need_mb(
-                option.size_mb, ctx, kv_type, header_summary=summary
+                option.size_mb,
+                ctx,
+                kv_type,
+                header_summary=summary,
+                mmproj_size_mb=option.mmproj_size_mb,
             )
     options.sort(key=lambda o: (o.size_mb, o.file))
     return options, vision
