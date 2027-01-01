@@ -1811,11 +1811,14 @@ export async function testChatReloadKeepsOpenChatAndPartial({ page, origin }) {
     return msgs.length === 2 && msgs[1].textContent.includes("Starting final answer") && !msgs[1].querySelector(".stopped-note");
   });
 
-  // Part C: Navigating with ?model=qwen starts a new empty chat on qwen and strips ?model=.
-  await page.goto(`${origin}/chat?model=qwen`, { waitUntil: "domcontentloaded" });
+  // Part C: Navigating with ?model=qwen starts a new empty chat on qwen and strips only ?model=.
+  await page.goto(`${origin}/chat?model=qwen&tab=note#top`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => {
+    const u = new URL(location.href);
     return document.getElementById("model-select")?.value === "qwen" &&
-      !new URL(location.href).searchParams.has("model") &&
+      !u.searchParams.has("model") &&
+      u.searchParams.get("tab") === "note" &&
+      u.hash === "#top" &&
       document.querySelectorAll("#chat-log .message.user").length === 0;
   });
 }

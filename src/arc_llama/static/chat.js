@@ -1536,12 +1536,20 @@ function renderTurnActions() {
   }
 }
 
-async function persistAssistantTurn(entry, { replacePartial = false, previousPartial = null } = {}) {
+async function persistAssistantTurn(
+  entry,
+  { replacePartial = false, previousPartial = null, previousMessage = null } = {},
+) {
   const serialized = serializeChatMessage(entry);
   if (replacePartial) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const putRes = await saveCurrentChat();
-      if (!putRes?.conflict) return;
+      if (!putRes?.conflict) {
+        if (!putRes?.ok) {
+          showError("Could not save the final reply; reloading may show an earlier partial answer.");
+        }
+        return;
+      }
       const latest = putRes.serverChat || await fetchServerChat(currentChatId);
       if (!latest) {
         showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
@@ -1551,7 +1559,13 @@ async function persistAssistantTurn(entry, { replacePartial = false, previousPar
       let matchIdx = -1;
       for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i];
+        const prevOk = !previousMessage || (
+          i > 0 &&
+          messages[i - 1].role === previousMessage.role &&
+          messages[i - 1].content === previousMessage.content
+        );
         if (
+          prevOk &&
           m.role === "assistant" &&
           m.status === "interrupted" &&
           m.content === (previousPartial?.content || "") &&
@@ -1882,7 +1896,7 @@ async function runSend() {
   let lastCheckpointEntry = null;
 
   function schedulePartialCheckpoint() {
-    if (streamEnding || checkpointDisabled || checkpointTimer || !currentChatId) return;
+    if (streamEnding || checkpointDisabled || checkpointTimer || !currentChatId || currentChatId !== retryChatId) return;
     checkpointTimer = setTimeout(
       flushPartialCheckpoint,
       partialPersisted ? PARTIAL_SAVE_INTERVAL_MS : PARTIAL_SAVE_FIRST_MS,
@@ -1893,11 +1907,13 @@ async function runSend() {
     checkpointTimer = null;
     if (streamEnding || checkpointDisabled || !currentChatId || currentChatId !== retryChatId) return;
     const snap = parseThinking(streamRaw);
-    if (!snap.content.trim() && !snap.thinking.trim()) return;
+    const content = snap.hasPartialTag ? lastDisplayedContent : snap.content;
+    const thinking = snap.hasPartialTag ? currentThinking : snap.thinking;
+    if (!content.trim() && !thinking.trim()) return;
     const partialEntry = serializeChatMessage({
       role: "assistant",
-      content: snap.content,
-      thinking: snap.thinking,
+      content,
+      thinking,
       status: "interrupted",
     });
     const snapKey = JSON.stringify(partialEntry);
@@ -1926,7 +1942,7 @@ async function runSend() {
     }
     if (!streamEnding && !checkpointDisabled) {
       const latestSnap = parseThinking(streamRaw);
-      if (latestSnap.content.trim() || latestSnap.thinking.trim()) {
+      if (!latestSnap.hasPartialTag && (latestSnap.content.trim() || latestSnap.thinking.trim())) {
         const latestKey = JSON.stringify(
           serializeChatMessage({
             role: "assistant",
@@ -2060,6 +2076,7 @@ async function runSend() {
     await persistAssistantTurn(conversation[convoIndex], {
       replacePartial: partialPersisted,
       previousPartial: lastCheckpointEntry,
+      previousMessage: convoIndex > 0 ? conversation[convoIndex - 1] : null,
     });
     renderTurnActions();
     if (replyFinished) {
@@ -2082,6 +2099,7 @@ async function runSend() {
       await persistAssistantTurn(entry, {
         replacePartial: partialPersisted,
         previousPartial: lastCheckpointEntry,
+        previousMessage: convoIndex > 0 ? conversation[convoIndex - 1] : null,
       });
       renderTurnActions();
     } else {
