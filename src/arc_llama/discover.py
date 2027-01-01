@@ -789,7 +789,7 @@ class FeaturedCatalog:
             "scope": scope,
             "live": False,
             "live_offline": live_offline,
-            "updated_at": dt.datetime.now(dt.UTC).isoformat(),
+            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
         cacheable = not has_error and not live_offline
         return data, cacheable
@@ -861,7 +861,7 @@ class FeaturedCatalog:
             "scope": scope,
             "live": True,
             "live_offline": False,
-            "updated_at": dt.datetime.now(dt.UTC).isoformat(),
+            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
 
     async def get(
