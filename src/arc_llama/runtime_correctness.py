@@ -69,6 +69,8 @@ def _is_garbage_answer(message: dict[str, Any]) -> bool:
         return not has_thinking
 
     compact = re.sub(r"\s+", "", text).lower()
+    if len(compact) >= 4 and len(set(compact)) == 1:
+        return True
     if len(compact) >= 8:
         counts = Counter(compact)
         if len(counts) <= 2 or max(counts.values()) / len(compact) >= 0.8:
@@ -88,10 +90,16 @@ def _is_garbage_answer(message: dict[str, Any]) -> bool:
 
 def _driver_version_for_model(cfg: Config, model: ModelConfig) -> str:
     try:
-        from arc_llama.autotune import driver_stack_key
+        from arc_llama.detect import detect_gpus
 
-        _ = cfg, model
-        return driver_stack_key().replace("|", ", ")
+        _ = cfg
+        gpus = detect_gpus(enrich=False)
+        slot = (model.gpu_pci_slot or "").lower()
+        matched = next((g for g in gpus if g.pci_slot.lower() == slot), None)
+        if matched is None and len(gpus) == 1:
+            matched = gpus[0]
+        driver = (matched.driver or "").strip() if matched is not None else ""
+        return driver
     except Exception:  # noqa: BLE001 - warning must still be recorded without driver text
         return ""
 
