@@ -52,7 +52,7 @@ _CHAT_LOG_LINE = re.compile(
 )
 _SLOT_UPDATE_RE = re.compile(r"(?i)\bslot\s+update_slots\b")
 _SLOT_DUMP_RE = re.compile(
-    r"(?i)\b(?:prompt|text)\s*[:=](?!\s*\d+(?:\s+tokens?)?(?:\s*[|,\]}]|\s*$))"
+    r"(?i)\b(?:prompt|tokens?|text)\s*[:=](?!\s*\d+(?:\s+tokens?)?(?:\s*[|\]}]|\s*$))"
 )
 _PROMPT_EVAL_RE = re.compile(r"(?i)\bprompt\s+eval\b")
 _PROMPT_EVAL_DUMP_RE = re.compile(r"""(?i)\b(?:text|prompt)\s*[:=]|:\s*["']""")

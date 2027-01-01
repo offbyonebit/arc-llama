@@ -185,15 +185,20 @@ def _collect_logs(
     from arc_llama.config import default_state_dir
     from arc_llama.issue_report import clean_log_text
 
-    if log_dir is None:
+    if max_log_bytes <= 0:
         return []
-    base = Path(log_dir).expanduser()
-    try:
-        all_logs = [p for p in base.glob("*.log") if p.is_file() and not p.is_symlink()]
-    except OSError:
-        all_logs = []
-    startup_logs = [p for p in all_logs if p.name.lower() == "startup.log"]
-    model_logs = [p for p in all_logs if p.name.lower() != "startup.log"]
+    model_logs: list[Path] = []
+    startup_logs: list[Path] = []
+    autostart_dirs: list[Path] = []
+    if log_dir is not None:
+        base = Path(log_dir).expanduser()
+        try:
+            all_logs = [p for p in base.glob("*.log") if p.is_file() and not p.is_symlink()]
+        except OSError:
+            all_logs = []
+        startup_logs = [p for p in all_logs if p.name.lower() == "startup.log"]
+        model_logs = [p for p in all_logs if p.name.lower() != "startup.log"]
+        autostart_dirs.append(base / "autostart")
 
     def _mtime(p: Path) -> float:
         try:
@@ -201,41 +206,44 @@ def _collect_logs(
         except OSError:
             return 0.0
 
-    autostart_dirs = [base / "autostart"]
     if include_default_autostart:
         try:
             default_auto = default_state_dir() / "autostart"
-            if default_auto.resolve() != (base / "autostart").resolve():
+            resolved_existing = {d.resolve() for d in autostart_dirs}
+            if default_auto.resolve() not in resolved_existing:
                 autostart_dirs.append(default_auto)
         except OSError:
             pass
     autostart_logs: list[Path] = []
     for auto_dir in autostart_dirs:
         try:
+            if auto_dir.is_symlink() or not auto_dir.is_dir():
+                continue
             autostart_logs.extend(
                 p for p in auto_dir.glob("*.log") if p.is_file() and not p.is_symlink()
             )
         except OSError:
             continue
 
-    selected = sorted(model_logs, key=_mtime, reverse=True)[: max(0, max_model_logs)]
-    selected.extend(sorted(startup_logs, key=_mtime, reverse=True)[:1])
-    selected.extend(sorted(autostart_logs, key=_mtime, reverse=True)[:1])
+    selected: list[tuple[str, Path]] = [
+        (p.name, p)
+        for p in sorted(model_logs, key=_mtime, reverse=True)[: max(0, max_model_logs)]
+    ]
+    selected.extend((p.name, p) for p in sorted(startup_logs, key=_mtime, reverse=True)[:1])
+    selected.extend(
+        (f"autostart/{p.name}", p)
+        for p in sorted(autostart_logs, key=_mtime, reverse=True)[:1]
+    )
     collected: list[tuple[str, str]] = []
     seen_names: set[str] = set()
-    for log_path in selected:
-        if log_path.name in seen_names:
+    for entry_name, log_path in selected:
+        if entry_name in seen_names:
             continue
         try:
             tail = _read_log_tail(log_path, max_log_bytes)
         except OSError:
             continue
-        seen_names.add(log_path.name)
-        entry_name = (
-            f"autostart/{log_path.name}"
-            if log_path.parent.name.lower() == "autostart"
-            else log_path.name
-        )
+        seen_names.add(entry_name)
         collected.append((entry_name, clean_log_text(tail) + "\n"))
     return collected
 

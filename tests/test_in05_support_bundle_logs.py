@@ -147,18 +147,31 @@ def test_clean_log_text_runs_linearly_on_long_lines_and_keeps_numeric_slot_count
 
     sample = (
         "slot update_slots: id 0 | task 0 | cached prompt: 42 tokens\n"
+        "slot update_slots: id 0 | task 0 | tokens: 42\n"
+        "slot update_slots: id 0 | task 0 | tokens: [15496, 995, 198]\n"
+        "slot update_slots: id 0 | prompt: 1234, secret text\n"
         "slot update_slots: id 0 | prompt: secret user question\n"
+        "prompt eval: text: secret eval text\n"
     )
     cleaned = clean_log_text(sample)
     assert "cached prompt: 42 tokens" in cleaned
+    assert "tokens: 42" in cleaned
+    assert "15496" not in cleaned
+    assert "secret text" not in cleaned
     assert "secret user question" not in cleaned
+    assert "secret eval text" not in cleaned
 
 
 def test_support_bundle_truncates_oversized_log_to_tail(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     big_log = state_dir / "huge.log"
-    big_log.write_text(("old café line\n" * 50) + "FINAL ERROR LINE\n", encoding="utf-8")
+    content = ("old café line\n" * 50) + "FINAL ERROR LINE\n"
+    big_log.write_text(content, encoding="utf-8")
+    raw = content.encode("utf-8")
+    # Slice strictly inside the 2-byte UTF-8 sequence for 'é' (0xC3 0xA9).
+    cut = raw.rfind(b"\xa9")
+    max_bytes = len(raw) - cut
     cfg = Config(paths=PathsConfig(state_dir=str(state_dir)))
     output = tmp_path / "tail.zip"
 
@@ -167,14 +180,103 @@ def test_support_bundle_truncates_oversized_log_to_tail(tmp_path: Path) -> None:
         config_path=tmp_path / "missing.toml",
         cfg=cfg,
         gpus=[],
-        max_log_bytes=120,
+        max_log_bytes=max_bytes,
     )
 
     with zipfile.ZipFile(output) as archive:
         text = archive.read("logs/huge.log").decode("utf-8")
-        assert "[truncated to last 120 bytes]" in text
+        assert f"[truncated to last {max_bytes} bytes]" in text
         assert "FINAL ERROR LINE" in text
-        assert len(text) < 200
+        assert "\ufffd" not in text
+
+
+def test_support_bundle_autostart_fallback_symlinks_collisions_and_zero_bytes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import arc_llama.config as config_mod
+
+    default_state = tmp_path / "default-state"
+    default_auto = default_state / "autostart"
+    default_auto.mkdir(parents=True)
+    (default_auto / "ArcLlama-default.log").write_text("default auto ready\n", encoding="utf-8")
+    monkeypatch.setattr(config_mod, "default_state_dir", lambda: default_state)
+
+    # Fallback works even when cfg is None (missing/broken config).
+    none_zip = tmp_path / "none-cfg.zip"
+    create_support_bundle(none_zip, config_path=tmp_path / "missing.toml", cfg=None, gpus=[])
+    with zipfile.ZipFile(none_zip) as archive:
+        assert "logs/autostart/ArcLlama-default.log" in archive.namelist()
+
+    # Cross-directory fallback when cfg.paths.state_dir differs from default_state_dir().
+    custom_state = tmp_path / "custom-state"
+    custom_state.mkdir()
+    (custom_state / "startup.log").write_text("root startup\n", encoding="utf-8")
+    custom_zip = tmp_path / "custom.zip"
+    create_support_bundle(
+        custom_zip,
+        config_path=tmp_path / "missing.toml",
+        cfg=Config(paths=PathsConfig(state_dir=str(custom_state))),
+        gpus=[],
+    )
+    with zipfile.ZipFile(custom_zip) as archive:
+        assert "logs/startup.log" in archive.namelist()
+        assert "logs/autostart/ArcLlama-default.log" in archive.namelist()
+
+    # Explicit log_dir suppresses default autostart and preserves duplicate basenames.
+    explicit = tmp_path / "autostart"
+    explicit.mkdir()
+    (explicit / "startup.log").write_text("explicit startup\n", encoding="utf-8")
+    nested_auto = explicit / "autostart"
+    nested_auto.mkdir()
+    (nested_auto / "startup.log").write_text("nested autostart\n", encoding="utf-8")
+    explicit_zip = tmp_path / "explicit.zip"
+    create_support_bundle(
+        explicit_zip,
+        config_path=tmp_path / "missing.toml",
+        cfg=Config(paths=PathsConfig(state_dir=str(custom_state))),
+        gpus=[],
+        log_dir=explicit,
+    )
+    with zipfile.ZipFile(explicit_zip) as archive:
+        names = set(archive.namelist())
+        assert "logs/startup.log" in names
+        assert "logs/autostart/startup.log" in names
+        assert "logs/autostart/ArcLlama-default.log" not in names
+
+    # Symlinked autostart/ directory is ignored.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.log").write_text("do not bundle\n", encoding="utf-8")
+    sym_state = tmp_path / "sym-state"
+    sym_state.mkdir()
+    (sym_state / "autostart").symlink_to(outside, target_is_directory=True)
+    sym_zip = tmp_path / "sym.zip"
+    create_support_bundle(
+        sym_zip,
+        config_path=tmp_path / "missing.toml",
+        cfg=Config(paths=PathsConfig(state_dir=str(sym_state))),
+        gpus=[],
+        log_dir=sym_state,
+    )
+    with zipfile.ZipFile(sym_zip) as archive:
+        assert not any(n.startswith("logs/") for n in archive.namelist())
+        manifest = archive.read("manifest.txt").decode("utf-8")
+        assert "logs/ (none found)" in manifest
+        assert "no log files found" in manifest
+
+    # max_log_bytes <= 0 emits no log entries.
+    zero_zip = tmp_path / "zero.zip"
+    create_support_bundle(
+        zero_zip,
+        config_path=tmp_path / "missing.toml",
+        cfg=Config(paths=PathsConfig(state_dir=str(custom_state))),
+        gpus=[],
+        log_dir=custom_state,
+        max_log_bytes=0,
+    )
+    with zipfile.ZipFile(zero_zip) as archive:
+        assert not any(n.startswith("logs/") for n in archive.namelist())
+        assert "logs/ (none found)" in archive.read("manifest.txt").decode("utf-8")
 
 
 def test_support_bundle_cli_twice_uses_dated_non_colliding_names(
