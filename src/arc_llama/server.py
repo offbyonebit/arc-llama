@@ -3322,7 +3322,17 @@ def _ollama_to_openai(body: dict[str, Any], *, messages: list[Any], generate: bo
         raise ValueError(f"Unsupported Ollama options: {', '.join(sorted(unknown_options))}")
     payload: dict[str, Any] = {
         "model": body["model"], "messages": _ollama_messages(messages), "stream": body.get("stream", True),
-        **{mapping[key]: value for key, value in options.items() if key in mapping},
+        **{
+            mapping[key]: value
+            for key, value in options.items()
+            if key in mapping
+            and not (
+                key == "num_predict"
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+                and value in (-1, -2)
+            )
+        },
     }
     if body.get("format") is not None:
         fmt = body["format"]
@@ -3876,6 +3886,54 @@ async def _forward(
             if watchdog is not None and hasattr(watchdog, "clear_restart_notice"):
                 watchdog.clear_restart_notice(model.name)
 
+        def _bline_clamped_max_tokens(error_bytes: bytes) -> int | None:
+            try:
+                data = json.loads(error_bytes)
+                msg = (
+                    (data.get("error") or {}).get("message")
+                    if isinstance(data, dict) and isinstance(data.get("error"), dict)
+                    else data.get("detail") if isinstance(data, dict) else ""
+                )
+                text = msg if isinstance(msg, str) else ""
+            except (ValueError, TypeError):
+                text = error_bytes.decode("utf-8", errors="replace")
+            if not text:
+                text = error_bytes.decode("utf-8", errors="replace")
+            m = re.search(
+                r"maximum context length is (\d+) tokens\..*?requested (\d+) output tokens and your prompt contains (\d+) input tokens",
+                text,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if m:
+                max_len, requested, prompt_len = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                room = max_len - prompt_len
+                if room <= 0:
+                    return None
+                raw_cap = body.get("max_tokens")
+                if raw_cap is None:
+                    raw_cap = body.get("max_completion_tokens")
+                cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) else requested
+                return room if room < cap else None
+            m_lim = re.search(
+                r"max_tokens (\d+) is over the server limit of (\d+) tokens",
+                text,
+                re.IGNORECASE,
+            )
+            if m_lim:
+                requested, limit = int(m_lim.group(1)), int(m_lim.group(2))
+                return limit if limit >= 1 and limit < requested else None
+            return None
+
+        def _with_clamped_max_tokens(limit: int) -> dict[str, Any]:
+            updated = dict(body)
+            if "max_tokens" in updated and updated["max_tokens"] is not None:
+                updated["max_tokens"] = limit
+            if "max_completion_tokens" in updated and updated["max_completion_tokens"] is not None:
+                updated["max_completion_tokens"] = limit
+            if "max_tokens" not in updated and "max_completion_tokens" not in updated:
+                updated["max_tokens"] = limit
+            return updated
+
         target_url = f"{srv.plan.backend_url}{target_path}"
         want_stream = streaming_ok and bool(body.get("stream"))
         if model.engine == "bline":
@@ -3907,6 +3965,37 @@ async def _forward(
                 upstream = await asyncio.wait_for(
                     client.send(req, stream=True), first_timeout or None
                 )
+                if model.engine == "bline" and upstream.status_code == 400:
+                    try:
+                        err_bytes = await upstream.aread()
+                    except BaseException:
+                        await upstream.aclose()
+                        raise
+                    clamped = _bline_clamped_max_tokens(err_bytes)
+                    if clamped is not None:
+                        await upstream.aclose()
+                        body = _with_clamped_max_tokens(clamped)
+                        body_bytes = _local_request_body(body, target_path)
+                        req = client.build_request(
+                            "POST",
+                            target_url,
+                            content=body_bytes,
+                            headers=fwd_headers,
+                        )
+                        upstream = await asyncio.wait_for(
+                            client.send(req, stream=True), first_timeout or None
+                        )
+                    else:
+                        resp_headers = _strip_response_headers(dict(upstream.headers))
+                        media = upstream.headers.get("content-type", "application/json")
+                        await upstream.aclose()
+                        await client.aclose()
+                        return Response(
+                            content=err_bytes,
+                            status_code=400,
+                            headers=resp_headers,
+                            media_type=media,
+                        )
             except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
                 _mark_suspect("timeout before first byte")
                 await client.aclose()
@@ -4049,6 +4138,15 @@ async def _forward(
                 r = await asyncio.wait_for(
                     client.post(target_url, content=body_bytes, headers=fwd_headers), first_timeout or None
                 )
+                if model.engine == "bline" and r.status_code == 400:
+                    clamped = _bline_clamped_max_tokens(r.content)
+                    if clamped is not None:
+                        body = _with_clamped_max_tokens(clamped)
+                        body_bytes = _local_request_body(body, target_path)
+                        r = await asyncio.wait_for(
+                            client.post(target_url, content=body_bytes, headers=fwd_headers),
+                            first_timeout or None,
+                        )
         except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
             _mark_suspect("timeout waiting for reply")
             raise HTTPException(
