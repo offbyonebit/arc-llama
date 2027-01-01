@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -180,6 +179,9 @@ BRACKET_THINKING_TEMPLATE = """{%- for message in messages %}{% if message["thin
         (PROSE_NO_TOOLS_TEMPLATE, (False, False)),
         (ELIF_TOOLS_TEMPLATE, (True, False)),
         (BRACKET_THINKING_TEMPLATE, (False, True)),
+        ("{% if messages[0].role == 'system' and tools %}ok{% endif %}", (True, False)),
+        ("{{ tools | tojson }}", (True, False)),
+        ("<|channel|>thought\nreasoning", (False, True)),
         ("", (False, False)),
         (None, (False, False)),
     ],
@@ -188,6 +190,13 @@ def test_detect_template_capabilities_six_families(
     template: str | None, expected: tuple[bool, bool]
 ) -> None:
     assert detect_template_capabilities(template) == expected
+
+
+def test_detect_template_capabilities_linear_on_repeated_braces() -> None:
+    t0 = time.monotonic()
+    assert detect_template_capabilities("{" * 8000) == (False, False)
+    assert detect_template_capabilities("{{" * 4000) == (False, False)
+    assert (time.monotonic() - t0) < 0.25
 
 
 def _write_gguf_with_template(path: Path, template: str | None, arch: str = "qwen2") -> Path:
@@ -253,8 +262,33 @@ def test_read_failure_not_persisted_and_utf8_cap(tmp_path: Path, monkeypatch) ->
     assert cache.get_cached(model_path) is None
     assert not (state_dir / "template-caps.json").exists()
 
-    # Restore readers and verify the failed read was not stuck in _read_gguf_meta_cached.
+    # Transient chat_template field read error must also retry uncached once recovered.
     monkeypatch.undo()
+    field_model = _write_gguf_with_template(tmp_path / "field_err.gguf", QWEN_TEMPLATE)
+    orig_light = gm_mod._read_gguf_light
+    fail_once = True
+
+    class _BadTplReader:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def get_field(self, key: str):
+            field = self._inner.get_field(key)
+            if fail_once and key == "tokenizer.chat_template" and field is not None:
+                return type(
+                    "_BadField",
+                    (),
+                    {"contents": lambda _self: (_ for _ in ()).throw(ValueError("bad tpl"))},
+                )()
+            return field
+
+    monkeypatch.setattr(gm_mod, "_read_gguf_light", lambda p: _BadTplReader(orig_light(p)))
+    assert read_chat_template_checked(field_model) == (False, None)
+    fail_once = False
+    assert read_chat_template_checked(field_model) == (True, QWEN_TEMPLATE)
+    monkeypatch.undo()
+
+    # Restore readers and verify the failed read was not stuck in _read_gguf_meta_cached.
     assert read_chat_template_checked(model_path) == (True, QWEN_TEMPLATE)
     cache._probe_and_record(str(model_path))
     assert cache.get_cached(model_path) == (True, True)
@@ -446,7 +480,19 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
         assert r_models.status_code == 200
         assert elapsed < 0.25, f"/v1/models blocked for {elapsed:.2f}s"
 
-        # /api/show reads template metadata off-loop and records into cache.
+        # Wait briefly for background refresh (before /api/show) to prove schedule_refresh populates caps.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            listing = {m["id"]: m["metadata"] for m in client.get("/v1/models").json()["data"]}
+            if listing["qwen"]["tools_supported"] is True and listing["plain"]["tools_supported"] is False:
+                break
+            time.sleep(0.05)
+        assert listing["qwen"]["tools_supported"] is True
+        assert "tools" in listing["qwen"]["capabilities"]
+        assert "thinking" in listing["qwen"]["capabilities"]
+        assert listing["plain"]["tools_supported"] is False
+
+        # /api/show reads template metadata off-loop and agrees with the cached caps.
         r_show_q = client.post("/api/show", json={"model": "qwen"})
         assert r_show_q.status_code == 200
         assert "tools" in r_show_q.json()["capabilities"]
@@ -456,18 +502,6 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
         assert r_show_p.status_code == 200
         assert "tools" not in r_show_p.json()["capabilities"]
         assert "thinking" not in r_show_p.json()["capabilities"]
-
-        # Wait briefly for background refresh and confirm /v1/models + /v1/agent/info reflect caps.
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            listing = {m["id"]: m["metadata"] for m in client.get("/v1/models").json()["data"]}
-            if listing["qwen"]["tools_supported"] is True and listing["plain"]["tools_supported"] is False:
-                break
-            asyncio.run(asyncio.sleep(0.05))
-        assert listing["qwen"]["tools_supported"] is True
-        assert "tools" in listing["qwen"]["capabilities"]
-        assert "thinking" in listing["qwen"]["capabilities"]
-        assert listing["plain"]["tools_supported"] is False
 
         r_agent = client.get("/v1/agent/info")
         assert r_agent.status_code == 200

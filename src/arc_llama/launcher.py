@@ -1508,6 +1508,7 @@ class LlamaServer:
         headers = (
             {"Authorization": f"Bearer {self.plan.auth_token}"} if self.plan.auth_token else {}
         )
+        proc = self.process
         try:
             async with async_http_client(url, timeout=timeout) as client:
                 resp = await client.get(url, headers=headers)
@@ -1530,7 +1531,7 @@ class LlamaServer:
                 if isinstance(val, bool):
                     parsed[dst] = val
                     break
-        if parsed and self.is_running and self.ready:
+        if parsed and proc is not None and self.process is proc and self.is_running and self.ready:
             self.runtime_caps = parsed
 
     async def astop(self, drain_seconds: float | None = None) -> None:

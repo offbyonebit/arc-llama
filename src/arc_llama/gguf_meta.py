@@ -765,9 +765,10 @@ _TOOLS_TEMPLATE_RE = re.compile(
     r"|\bnamespace\s+functions\b"
     r"|\btool_calls\b"
     r"|\{%-?[^%]*\bfor\s+\w+\s+in\s+tools\b"
-    r"|\{%-?[^%]*\b(?:el)?if\s+(?:not\s+)?tools\b"
+    r"|\{%-?[^%]*\b(?:el)?if\s+\(?\s*(?:not\s+)?tools\b"
+    r"|\{%-?[^%]*\b(?:and|or)\s+\(?\s*(?:not\s+)?tools\b"
     r"|\{%-?[^%]*\btools\s+is\s+(?:not\s+)?(?:defined|none)\b"
-    r"|\{[%{][^%}]*\btools\s*\|\s*length\b",
+    r"|\{[%{][^%{}]*\btools\s*\|\s*(?:length|tojson)\b",
     re.IGNORECASE,
 )
 
@@ -776,7 +777,7 @@ _THINKING_TEMPLATE_RE = re.compile(
     r"|</think>"
     r"|\[THINK\]"
     r"|<\|thought\|>"
-    r"|<\|channel>thought"
+    r"|<\|channel\|?>thought"
     r"|<\|channel\|>analysis"
     r"|\benable_thinking\b"
     r"|\breasoning_effort\b"
@@ -801,6 +802,9 @@ def read_chat_template_checked(path: Path | str) -> tuple[bool, str | None]:
         return False, None
     try:
         meta, tpl_ok = _read_gguf_meta_cached(str(p), stat.st_size, stat.st_mtime_ns)
+        if not tpl_ok:
+            # Retry uncached so transient field-read errors are not stuck in lru_cache.
+            meta, tpl_ok = _read_gguf_meta_raw(p)
     except _GgufReadError:
         return False, None
     if not tpl_ok:

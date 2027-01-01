@@ -18,6 +18,7 @@ from arc_llama.gguf_meta import detect_template_capabilities, read_chat_template
 log = logging.getLogger("arc_llama.template_caps")
 
 _CACHE_FILENAME = "template-caps.json"
+_FAILURE_COOLDOWN_S = 30.0
 
 
 def stat_key(path: str | Path) -> tuple[str, int, int] | None:
@@ -44,6 +45,7 @@ class TemplateCapsCache:
             Path(state_dir).expanduser() / _CACHE_FILENAME if state_dir is not None else None
         )
         self._entries: dict[str, dict[str, Any]] = {}
+        self._failed_until: dict[str, tuple[int, int, float]] = {}
         self._inflight: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -146,6 +148,7 @@ class TemplateCapsCache:
         with self._lock:
             if self._closed:
                 return
+            self._failed_until.pop(resolved, None)
             existing = self._entries.get(resolved)
             if (
                 existing is not None
@@ -163,12 +166,18 @@ class TemplateCapsCache:
             }
             self._save_locked()
 
+    def _mark_failed(self, info: tuple[str, int, int]) -> None:
+        resolved, size, mtime_ns = info
+        with self._lock:
+            self._failed_until[resolved] = (size, mtime_ns, time.monotonic() + _FAILURE_COOLDOWN_S)
+
     def _probe_and_record(self, path_str: str) -> None:
         pre_stat = stat_key(path_str)
         if pre_stat is None:
             return
         ok, template = read_chat_template_checked(path_str)
         if not ok:
+            self._mark_failed(pre_stat)
             return
         caps = detect_template_capabilities(template)
         self.record(path_str, caps, pre_stat=pre_stat)
@@ -182,6 +191,7 @@ class TemplateCapsCache:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        now = time.monotonic()
         for raw in paths:
             if not raw:
                 continue
@@ -194,6 +204,9 @@ class TemplateCapsCache:
                     return
                 entry = self._entries.get(resolved)
                 if entry is not None and entry["size"] == size and entry["mtime_ns"] == mtime_ns:
+                    continue
+                failed = self._failed_until.get(resolved)
+                if failed is not None and failed[0] == size and failed[1] == mtime_ns and now < failed[2]:
                     continue
             if resolved in self._inflight:
                 continue
