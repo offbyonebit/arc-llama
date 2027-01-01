@@ -896,7 +896,9 @@ def test_admin_scan_save_serializes_with_reload_without_blocking_health(
         assert scan_resp.json() == {"found": 1, "added": ["serialized"]}
         assert reload_resp.status_code == 200
         assert reload_resp.json() == {"added": []}
+        from arc_llama.config import load_config
+
         assert [m.name for m in cfg.models] == ["serialized"]
-        assert cfg_path.read_text(encoding="utf-8").count("serialized") >= 1
+        assert [m.name for m in load_config(cfg_path).models] == ["serialized"]
 
     asyncio.run(run())

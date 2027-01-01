@@ -37,7 +37,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -464,7 +464,7 @@ def create_app(
                 raise
         # A new version is for every B-Line model, or two of them would run different ones.
         for model in list(cfg.models):
-            if model.name == entry.id or (model.engine == "bline" and previous != cfg.bline.image):
+            if model.name == entry.id or (model.engine == "bline" and previous != image):
                 try:
                     await app.state.router.rebuild_model(model.name)
                 except StartupFailureError as exc:
@@ -1350,12 +1350,25 @@ def create_app(
             raise HTTPException(status_code=409, detail="B-Line is being installed or removed right now.")
         installer.removing = True
         try:
-            fresh = await asyncio.to_thread(load_config, config_path or default_config_path())
-            if any(model.engine == "bline" for model in fresh.models):  # added from a terminal, maybe
-                raise BLineError("A model still runs on B-Line. Delete it first, or restart Arc Llama if you don't see one.")
-            kept = await asyncio.to_thread(bline_runtime.remove_bline, cfg)
             async with _get_config_lock(request.app):
-                cfg.save(config_path or default_config_path())
+                if any(model.engine == "bline" for model in cfg.models):
+                    raise BLineError("A model still runs on B-Line. Delete it first, or restart Arc Llama if you don't see one.")
+                fresh = await asyncio.to_thread(load_config, config_path or default_config_path())
+                if any(model.engine == "bline" for model in fresh.models):  # added from a terminal, maybe
+                    raise BLineError("A model still runs on B-Line. Delete it first, or restart Arc Llama if you don't see one.")
+                snapshot = copy.deepcopy(cfg)
+            kept = await asyncio.to_thread(bline_runtime.remove_bline, snapshot)
+            async with _get_config_lock(request.app):
+                if any(model.engine == "bline" for model in cfg.models):
+                    raise BLineError("A model still runs on B-Line. Delete it first, or restart Arc Llama if you don't see one.")
+                previous_image = cfg.bline.image
+                if not kept:
+                    cfg.bline.image = snapshot.bline.image
+                try:
+                    cfg.save(config_path or default_config_path())
+                except OSError:
+                    cfg.bline.image = previous_image
+                    raise
         except (BLineError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         finally:
@@ -1904,7 +1917,8 @@ def create_app(
             except OSError as exc:
                 cfg.server.work_mode = previous
                 raise HTTPException(status_code=500, detail="Could not save Work setting") from exc
-        return {"work_mode": cfg.server.work_mode, "experimental": experimental_enabled(cfg)}
+            saved_mode = cfg.server.work_mode
+        return {"work_mode": saved_mode, "experimental": experimental_enabled(cfg)}
 
     @app.get("/admin/harnesses/jobs")
     async def harness_install_jobs(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
@@ -2938,371 +2952,374 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}") from e
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="Body must be a JSON object")
-        model = next((m for m in c.models if m.name == name), None)
-        if model is None:
-            raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
-        valid_kv = {kv.value for kv in KVCacheType}
-        valid_classes = {
-            "default",
-            "moe_a3b",
-            "qwen3_dense",
-            "qwen3_27b_dense",
-            "qwen2_5",
-            "gemma_swa",
-            "phi4",
-            "llama3",
-            "deepseek_r1_distill",
-        }
-        recipe = dict(model.recipe or {})
-        changed: list[str] = []
-        idle_minutes = body.get("idle_unload_minutes", model.idle_unload_minutes)
-        if isinstance(idle_minutes, bool) or not isinstance(idle_minutes, int) or not 0 <= idle_minutes <= 10080:
-            raise HTTPException(status_code=400, detail="idle_unload_minutes must be 0..10080")
-        if "idle_unload_minutes" in body:
-            changed.append("idle_unload_minutes")
-        runtime_binary = body.get("llama_server", model.llama_server)
-        runtime_env = body.get("env", model.env)
-        try:
-            validate_model_runtime(runtime_binary, runtime_env)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if "llama_server" in body:
-            changed.append("llama_server")
-        if "env" in body:
-            changed.append("env")
-        if "ctx" in body:
+        is_preview = body.get("preview") is True
+        async with AsyncExitStack() as edit_lock_stack:
+            if not is_preview:
+                await edit_lock_stack.enter_async_context(_get_config_lock(request.app))
+            model = next((m for m in c.models if m.name == name), None)
+            if model is None:
+                raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
+            valid_kv = {kv.value for kv in KVCacheType}
+            valid_classes = {
+                "default",
+                "moe_a3b",
+                "qwen3_dense",
+                "qwen3_27b_dense",
+                "qwen2_5",
+                "gemma_swa",
+                "phi4",
+                "llama3",
+                "deepseek_r1_distill",
+            }
+            recipe = dict(model.recipe or {})
+            changed: list[str] = []
+            idle_minutes = body.get("idle_unload_minutes", model.idle_unload_minutes)
+            if isinstance(idle_minutes, bool) or not isinstance(idle_minutes, int) or not 0 <= idle_minutes <= 10080:
+                raise HTTPException(status_code=400, detail="idle_unload_minutes must be 0..10080")
+            if "idle_unload_minutes" in body:
+                changed.append("idle_unload_minutes")
+            runtime_binary = body.get("llama_server", model.llama_server)
+            runtime_env = body.get("env", model.env)
             try:
-                ctx = int(body["ctx"])
-            except (TypeError, ValueError, OverflowError):
-                raise HTTPException(status_code=400, detail="ctx must be an integer") from None
-            if not (256 <= ctx <= 1_048_576):
-                raise HTTPException(status_code=400, detail="ctx must be 256..1048576")
-            recipe["ctx"] = ctx
-            changed.append("ctx")
-        for fld in ("cache_type_k", "cache_type_v"):
-            if fld in body:
-                v = str(body[fld])
-                if v not in valid_kv:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"{fld} must be one of {sorted(valid_kv)}",
-                    )
-                recipe[fld] = v
-                changed.append(fld)
-        if "parallel" in body:
-            try:
-                par = int(body["parallel"])
-            except (TypeError, ValueError, OverflowError):
-                raise HTTPException(status_code=400, detail="parallel must be an integer") from None
-            if not (1 <= par <= 32):
-                raise HTTPException(status_code=400, detail="parallel must be 1..32")
-            recipe["parallel"] = par
-            changed.append("parallel")
-        if "reasoning_budget" in body:
-            budget = body["reasoning_budget"]
-            if budget is None or budget == "":
-                recipe.pop("reasoning_budget", None)
-            elif type(budget) is int and -1 <= budget <= 131072:
-                recipe["reasoning_budget"] = budget
-            else:
-                raise HTTPException(status_code=400, detail="reasoning_budget must be an integer from -1 to 131072, or null")
-            changed.append("reasoning_budget")
-        kv_class = model.kv_class
-        if "kv_class" in body:
-            v = str(body["kv_class"])
-            if v not in valid_classes:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"kv_class must be one of {sorted(valid_classes)}",
-                )
-            kv_class = v  # applied with the recipe below, so a later 400 leaves the model untouched
-            changed.append("kv_class")
-        if "spec_type" in body:
-            v = body["spec_type"]
-            if v is None or v == "":
-                recipe.pop("spec_type", None)
-            elif (
-                isinstance(v, str) and len(v) <= 64 and all(ch.isalnum() or ch in "-_," for ch in v)
-            ):
-                # llama.cpp adds speculation strategies faster than arc-llama
-                # releases. Keep this future-compatible while rejecting values
-                # that cannot be one argv atom; commas list several (draft-mtp,ngram-mod).
-                recipe["spec_type"] = v
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail="spec_type must be a short strategy name or null",
-                )
-            changed.append("spec_type")
-        if "spec_draft_name" in body:
-            v = body["spec_draft_name"]
-            if v is None or v == "":
-                recipe.pop("spec_draft_name", None)
-            else:
-                draft_name = str(v)
-                if draft_name == name or c.find_model(draft_name) is None:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="spec_draft_name must name another registered model",
-                    )
-                recipe["spec_draft_name"] = draft_name
-            changed.append("spec_draft_name")
-        if "spec_draft_n_max" in body:
-            v = body["spec_draft_n_max"]
-            if v is None:
-                recipe.pop("spec_draft_n_max", None)
-            else:
+                validate_model_runtime(runtime_binary, runtime_env)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if "llama_server" in body:
+                changed.append("llama_server")
+            if "env" in body:
+                changed.append("env")
+            if "ctx" in body:
                 try:
-                    draft_n = int(v)
+                    ctx = int(body["ctx"])
                 except (TypeError, ValueError, OverflowError):
+                    raise HTTPException(status_code=400, detail="ctx must be an integer") from None
+                if not (256 <= ctx <= 1_048_576):
+                    raise HTTPException(status_code=400, detail="ctx must be 256..1048576")
+                recipe["ctx"] = ctx
+                changed.append("ctx")
+            for fld in ("cache_type_k", "cache_type_v"):
+                if fld in body:
+                    v = str(body[fld])
+                    if v not in valid_kv:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"{fld} must be one of {sorted(valid_kv)}",
+                        )
+                    recipe[fld] = v
+                    changed.append(fld)
+            if "parallel" in body:
+                try:
+                    par = int(body["parallel"])
+                except (TypeError, ValueError, OverflowError):
+                    raise HTTPException(status_code=400, detail="parallel must be an integer") from None
+                if not (1 <= par <= 32):
+                    raise HTTPException(status_code=400, detail="parallel must be 1..32")
+                recipe["parallel"] = par
+                changed.append("parallel")
+            if "reasoning_budget" in body:
+                budget = body["reasoning_budget"]
+                if budget is None or budget == "":
+                    recipe.pop("reasoning_budget", None)
+                elif type(budget) is int and -1 <= budget <= 131072:
+                    recipe["reasoning_budget"] = budget
+                else:
+                    raise HTTPException(status_code=400, detail="reasoning_budget must be an integer from -1 to 131072, or null")
+                changed.append("reasoning_budget")
+            kv_class = model.kv_class
+            if "kv_class" in body:
+                v = str(body["kv_class"])
+                if v not in valid_classes:
                     raise HTTPException(
-                        status_code=400, detail="spec_draft_n_max must be an integer or null"
-                    ) from None
-                if not (1 <= draft_n <= 16):
-                    raise HTTPException(status_code=400, detail="spec_draft_n_max must be 1..16")
-                recipe["spec_draft_n_max"] = draft_n
-            changed.append("spec_draft_n_max")
-        if "spec_draft_p_min" in body:
-            from arc_llama.speculation import confidence_value
+                        status_code=400,
+                        detail=f"kv_class must be one of {sorted(valid_classes)}",
+                    )
+                kv_class = v  # applied with the recipe below, so a later 400 leaves the model untouched
+                changed.append("kv_class")
+            if "spec_type" in body:
+                v = body["spec_type"]
+                if v is None or v == "":
+                    recipe.pop("spec_type", None)
+                elif (
+                    isinstance(v, str) and len(v) <= 64 and all(ch.isalnum() or ch in "-_," for ch in v)
+                ):
+                    # llama.cpp adds speculation strategies faster than arc-llama
+                    # releases. Keep this future-compatible while rejecting values
+                    # that cannot be one argv atom; commas list several (draft-mtp,ngram-mod).
+                    recipe["spec_type"] = v
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="spec_type must be a short strategy name or null",
+                    )
+                changed.append("spec_type")
+            if "spec_draft_name" in body:
+                v = body["spec_draft_name"]
+                if v is None or v == "":
+                    recipe.pop("spec_draft_name", None)
+                else:
+                    draft_name = str(v)
+                    if draft_name == name or c.find_model(draft_name) is None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="spec_draft_name must name another registered model",
+                        )
+                    recipe["spec_draft_name"] = draft_name
+                changed.append("spec_draft_name")
+            if "spec_draft_n_max" in body:
+                v = body["spec_draft_n_max"]
+                if v is None:
+                    recipe.pop("spec_draft_n_max", None)
+                else:
+                    try:
+                        draft_n = int(v)
+                    except (TypeError, ValueError, OverflowError):
+                        raise HTTPException(
+                            status_code=400, detail="spec_draft_n_max must be an integer or null"
+                        ) from None
+                    if not (1 <= draft_n <= 16):
+                        raise HTTPException(status_code=400, detail="spec_draft_n_max must be 1..16")
+                    recipe["spec_draft_n_max"] = draft_n
+                changed.append("spec_draft_n_max")
+            if "spec_draft_p_min" in body:
+                from arc_llama.speculation import confidence_value
 
-            v = body["spec_draft_p_min"]
-            if v is None:
-                recipe.pop("spec_draft_p_min", None)
-            else:
+                v = body["spec_draft_p_min"]
+                if v is None:
+                    recipe.pop("spec_draft_p_min", None)
+                else:
+                    try:
+                        recipe["spec_draft_p_min"] = confidence_value(v)
+                    except ValueError as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
+                changed.append("spec_draft_p_min")
+            if "spec_draft_model" in body:
+                v = body["spec_draft_model"]
+                if v is None:
+                    recipe.pop("spec_draft_model", None)
+                elif isinstance(v, str) and Path(v).suffix.lower() == ".gguf" and Path(v).is_file():
+                    recipe["spec_draft_model"] = v
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="spec_draft_model must be an existing .gguf path or null",
+                    )
+                changed.append("spec_draft_model")
+            if "spec_draft_ngl" in body:
+                v = body["spec_draft_ngl"]
+                if v is None:
+                    recipe.pop("spec_draft_ngl", None)
+                elif isinstance(v, int) and not isinstance(v, bool) and -1 <= v <= 999:
+                    recipe["spec_draft_ngl"] = v
+                else:
+                    raise HTTPException(
+                        status_code=400, detail="spec_draft_ngl must be -1..999 or null"
+                    )
+                changed.append("spec_draft_ngl")
+            if "speculation_result" in body:
+                v = body["speculation_result"]
+                if v is None or v == "":
+                    recipe.pop("speculation_result", None)
+                elif isinstance(v, str):
+                    recipe["speculation_result"] = v[:512]
+                else:
+                    raise HTTPException(
+                        status_code=400, detail="speculation_result must be a string or null"
+                    )
+                changed.append("speculation_result")
+            if "ubatch_size" in body:
                 try:
-                    recipe["spec_draft_p_min"] = confidence_value(v)
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=str(e)) from e
-            changed.append("spec_draft_p_min")
-        if "spec_draft_model" in body:
-            v = body["spec_draft_model"]
-            if v is None:
-                recipe.pop("spec_draft_model", None)
-            elif isinstance(v, str) and Path(v).suffix.lower() == ".gguf" and Path(v).is_file():
-                recipe["spec_draft_model"] = v
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail="spec_draft_model must be an existing .gguf path or null",
-                )
-            changed.append("spec_draft_model")
-        if "spec_draft_ngl" in body:
-            v = body["spec_draft_ngl"]
-            if v is None:
-                recipe.pop("spec_draft_ngl", None)
-            elif isinstance(v, int) and not isinstance(v, bool) and -1 <= v <= 999:
-                recipe["spec_draft_ngl"] = v
-            else:
-                raise HTTPException(
-                    status_code=400, detail="spec_draft_ngl must be -1..999 or null"
-                )
-            changed.append("spec_draft_ngl")
-        if "speculation_result" in body:
-            v = body["speculation_result"]
-            if v is None or v == "":
-                recipe.pop("speculation_result", None)
-            elif isinstance(v, str):
-                recipe["speculation_result"] = v[:512]
-            else:
-                raise HTTPException(
-                    status_code=400, detail="speculation_result must be a string or null"
-                )
-            changed.append("speculation_result")
-        if "ubatch_size" in body:
-            try:
-                ub = int(body["ubatch_size"])
-            except (TypeError, ValueError, OverflowError):
-                raise HTTPException(
-                    status_code=400, detail="ubatch_size must be an integer"
-                ) from None
-            if not (1 <= ub <= 4096):
-                raise HTTPException(status_code=400, detail="ubatch_size must be 1..4096")
-            recipe["ubatch_size"] = ub
-            changed.append("ubatch_size")
-        if "batch_size" in body:
-            try:
-                b = int(body["batch_size"])
-            except (TypeError, ValueError, OverflowError):
-                raise HTTPException(
-                    status_code=400, detail="batch_size must be an integer"
-                ) from None
-            if not (1 <= b <= 8192):
-                raise HTTPException(status_code=400, detail="batch_size must be 1..8192")
-            recipe["batch_size"] = b
-            changed.append("batch_size")
-        if "flash_attn" in body:
-            v = body["flash_attn"]
-            if v is None:
-                recipe.pop("flash_attn", None)
-            elif str(v) in FLASH_ATTN_VALUES:
-                recipe["flash_attn"] = str(v)
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"flash_attn must be one of {list(FLASH_ATTN_VALUES)} or null",
-                )
-            changed.append("flash_attn")
-        if "n_cpu_moe" in body:
-            v = body["n_cpu_moe"]
-            if v is None:
-                recipe.pop("n_cpu_moe", None)
-            else:
-                try:
-                    n = int(v)
+                    ub = int(body["ubatch_size"])
                 except (TypeError, ValueError, OverflowError):
                     raise HTTPException(
-                        status_code=400, detail="n_cpu_moe must be an integer or null"
+                        status_code=400, detail="ubatch_size must be an integer"
                     ) from None
-                if not (0 <= n <= 1024):
+                if not (1 <= ub <= 4096):
+                    raise HTTPException(status_code=400, detail="ubatch_size must be 1..4096")
+                recipe["ubatch_size"] = ub
+                changed.append("ubatch_size")
+            if "batch_size" in body:
+                try:
+                    b = int(body["batch_size"])
+                except (TypeError, ValueError, OverflowError):
                     raise HTTPException(
-                        status_code=400, detail="n_cpu_moe must be 0..1024 (layers)"
+                        status_code=400, detail="batch_size must be an integer"
+                    ) from None
+                if not (1 <= b <= 8192):
+                    raise HTTPException(status_code=400, detail="batch_size must be 1..8192")
+                recipe["batch_size"] = b
+                changed.append("batch_size")
+            if "flash_attn" in body:
+                v = body["flash_attn"]
+                if v is None:
+                    recipe.pop("flash_attn", None)
+                elif str(v) in FLASH_ATTN_VALUES:
+                    recipe["flash_attn"] = str(v)
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"flash_attn must be one of {list(FLASH_ATTN_VALUES)} or null",
                     )
-                if n == 0:
+                changed.append("flash_attn")
+            if "n_cpu_moe" in body:
+                v = body["n_cpu_moe"]
+                if v is None:
                     recipe.pop("n_cpu_moe", None)
                 else:
-                    recipe["n_cpu_moe"] = n
+                    try:
+                        n = int(v)
+                    except (TypeError, ValueError, OverflowError):
+                        raise HTTPException(
+                            status_code=400, detail="n_cpu_moe must be an integer or null"
+                        ) from None
+                    if not (0 <= n <= 1024):
+                        raise HTTPException(
+                            status_code=400, detail="n_cpu_moe must be 0..1024 (layers)"
+                        )
+                    if n == 0:
+                        recipe.pop("n_cpu_moe", None)
+                    else:
+                        recipe["n_cpu_moe"] = n
+                        recipe.pop("override_tensor", None)
+                changed.append("n_cpu_moe")
+            if "override_tensor" in body:
+                v = body["override_tensor"]
+                if v is None:
                     recipe.pop("override_tensor", None)
-            changed.append("n_cpu_moe")
-        if "override_tensor" in body:
-            v = body["override_tensor"]
-            if v is None:
-                recipe.pop("override_tensor", None)
-            else:
-                if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="override_tensor must be a list of strings or null",
-                    )
-                table = weight_tensor_table(model.path)
-                ok, err = validate_override_patterns(table, v)
-                if not ok:
-                    raise HTTPException(status_code=400, detail=err)
-                recipe["override_tensor"] = list(v)
-                recipe.pop("n_cpu_moe", None)
-            changed.append("override_tensor")
-        if "mmproj" in body:
-            v = body["mmproj"]
-            if v is None or v == "":
-                recipe.pop("mmproj", None)
-                recipe.pop("mmproj_offload", None)
-            else:
-                mmproj_path = Path(str(v)).expanduser()
-                if mmproj_path.suffix.lower() != ".gguf" or not mmproj_path.is_file():
-                    raise HTTPException(
-                        status_code=400, detail="mmproj must be the path of an existing .gguf file"
-                    )
-                recipe["mmproj"] = str(mmproj_path)
-            changed.append("mmproj")
-        if body.get("embedding") is True and body.get("reranking") is True:
-            raise HTTPException(
-                status_code=400,
-                detail="A model cannot be both an embedding model and a reranker.",
-            )
-        for flag in ("mmproj_offload", "embedding", "reranking"):
-            if flag in body:
-                v = body[flag]
-                if not isinstance(v, bool):
-                    raise HTTPException(status_code=400, detail=f"{flag} must be a boolean")
-                default = flag == "mmproj_offload"
-                if v == default:
-                    recipe.pop(flag, None)
                 else:
-                    recipe[flag] = v
-                changed.append(flag)
-        if body.get("embedding") is True or body.get("reranking") is True:
-            opposite = "reranking" if body.get("embedding") is True else "embedding"
-            recipe.pop(opposite, None)
-            for key in (
-                "reasoning_budget",
-                "spec_type",
-                "spec_draft_model",
-                "spec_draft_ngl",
-                "spec_draft_n_max",
-                "spec_draft_p_min",
-            ):
-                recipe.pop(key, None)
-            ctx_val = recipe.get("ctx")
-            if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
-                if "ubatch_size" not in body:
-                    recipe["ubatch_size"] = ctx_val
-                if "batch_size" not in body:
-                    recipe["batch_size"] = ctx_val
-        if "tensor_split" in body:
-            v = body["tensor_split"]
-            if v is None or v == []:
-                recipe.pop("tensor_split", None)
-                recipe.pop("split_mode", None)
-                recipe.pop("split_gpus", None)
-            else:
-                if (
-                    not isinstance(v, list)
-                    or not 2 <= len(v) <= 8
-                    or not all(
-                        isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 1e9
-                        for x in v
-                    )
-                    or not any(x > 0 for x in v)
-                ):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="tensor_split must be 2..8 finite non-negative numbers below 1e9, or null",
-                    )
-                recipe["tensor_split"] = [float(x) for x in v]
-            changed.append("tensor_split")
-        if "split_gpus" in body:
-            v = body["split_gpus"]
-            if v is None or v == []:
-                recipe.pop("split_gpus", None)
-            else:
-                known = {g.pci_slot for g in c.gpus}
-                if (
-                    not isinstance(v, list)
-                    or not all(isinstance(x, str) and x in known for x in v)
-                    or len(set(v)) != len(v)
-                    or model.gpu_pci_slot not in v
-                ):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="split_gpus must list distinct configured GPU slots, "
-                        "including the model's own GPU",
-                    )
-                recipe["split_gpus"] = list(v)
-            changed.append("split_gpus")
-        if "split_mode" in body:
-            from arc_llama.recipes import SPLIT_MODES
-
-            v = body["split_mode"]
-            if v is None:
-                recipe.pop("split_mode", None)
-            elif v in SPLIT_MODES:
-                recipe["split_mode"] = v
-            else:
+                    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="override_tensor must be a list of strings or null",
+                        )
+                    table = weight_tensor_table(model.path)
+                    ok, err = validate_override_patterns(table, v)
+                    if not ok:
+                        raise HTTPException(status_code=400, detail=err)
+                    recipe["override_tensor"] = list(v)
+                    recipe.pop("n_cpu_moe", None)
+                changed.append("override_tensor")
+            if "mmproj" in body:
+                v = body["mmproj"]
+                if v is None or v == "":
+                    recipe.pop("mmproj", None)
+                    recipe.pop("mmproj_offload", None)
+                else:
+                    mmproj_path = Path(str(v)).expanduser()
+                    if mmproj_path.suffix.lower() != ".gguf" or not mmproj_path.is_file():
+                        raise HTTPException(
+                            status_code=400, detail="mmproj must be the path of an existing .gguf file"
+                        )
+                    recipe["mmproj"] = str(mmproj_path)
+                changed.append("mmproj")
+            if body.get("embedding") is True and body.get("reranking") is True:
                 raise HTTPException(
-                    status_code=400, detail=f"split_mode must be one of {list(SPLIT_MODES)} or null"
+                    status_code=400,
+                    detail="A model cannot be both an embedding model and a reranker.",
                 )
-            changed.append("split_mode")
-        if not changed:
-            raise HTTPException(status_code=400, detail="no recognised fields to edit")
-        if model.engine == "bline" and set(changed) - {"env", "idle_unload_minutes"}:
-            raise HTTPException(
-                status_code=400,
-                detail="B-Line sets itself up. Only its idle time and environment can be changed here.",
-            )
-        if body.get("preview") is True:
-            # Validate through the same edit path, then estimate a copy without saving or stopping.
-            draft = copy.deepcopy(model)
-            draft.recipe, draft.kv_class = recipe, kv_class
-            cache = getattr(request.app.state, "vram_estimate_cache", None)
-            if cache is None:
-                cache = request.app.state.vram_estimate_cache = {}
-            fit = await asyncio.to_thread(model_vram_fit_info, draft, c.find_gpu(model.gpu_pci_slot), cache, c)
-            if fit and not c.server.single_resident:
-                fit.update(headroom_mb=None, fit=None,
-                           detail="Per-model estimate; available memory depends on co-resident models.")
-            return {"name": name, "preview": True, "vram_estimate": fit}
-        launch_sig = getattr(rt, "launch_signature", None)
-        before_sig = launch_sig(name) if callable(launch_sig) else None
-        async with _get_config_lock(request.app):
+            for flag in ("mmproj_offload", "embedding", "reranking"):
+                if flag in body:
+                    v = body[flag]
+                    if not isinstance(v, bool):
+                        raise HTTPException(status_code=400, detail=f"{flag} must be a boolean")
+                    default = flag == "mmproj_offload"
+                    if v == default:
+                        recipe.pop(flag, None)
+                    else:
+                        recipe[flag] = v
+                    changed.append(flag)
+            if body.get("embedding") is True or body.get("reranking") is True:
+                opposite = "reranking" if body.get("embedding") is True else "embedding"
+                recipe.pop(opposite, None)
+                for key in (
+                    "reasoning_budget",
+                    "spec_type",
+                    "spec_draft_model",
+                    "spec_draft_ngl",
+                    "spec_draft_n_max",
+                    "spec_draft_p_min",
+                ):
+                    recipe.pop(key, None)
+                ctx_val = recipe.get("ctx")
+                if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
+                    if "ubatch_size" not in body:
+                        recipe["ubatch_size"] = ctx_val
+                    if "batch_size" not in body:
+                        recipe["batch_size"] = ctx_val
+            if "tensor_split" in body:
+                v = body["tensor_split"]
+                if v is None or v == []:
+                    recipe.pop("tensor_split", None)
+                    recipe.pop("split_mode", None)
+                    recipe.pop("split_gpus", None)
+                else:
+                    if (
+                        not isinstance(v, list)
+                        or not 2 <= len(v) <= 8
+                        or not all(
+                            isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 1e9
+                            for x in v
+                        )
+                        or not any(x > 0 for x in v)
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="tensor_split must be 2..8 finite non-negative numbers below 1e9, or null",
+                        )
+                    recipe["tensor_split"] = [float(x) for x in v]
+                changed.append("tensor_split")
+            if "split_gpus" in body:
+                v = body["split_gpus"]
+                if v is None or v == []:
+                    recipe.pop("split_gpus", None)
+                else:
+                    known = {g.pci_slot for g in c.gpus}
+                    if (
+                        not isinstance(v, list)
+                        or not all(isinstance(x, str) and x in known for x in v)
+                        or len(set(v)) != len(v)
+                        or model.gpu_pci_slot not in v
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="split_gpus must list distinct configured GPU slots, "
+                            "including the model's own GPU",
+                        )
+                    recipe["split_gpus"] = list(v)
+                changed.append("split_gpus")
+            if "split_mode" in body:
+                from arc_llama.recipes import SPLIT_MODES
+
+                v = body["split_mode"]
+                if v is None:
+                    recipe.pop("split_mode", None)
+                elif v in SPLIT_MODES:
+                    recipe["split_mode"] = v
+                else:
+                    raise HTTPException(
+                        status_code=400, detail=f"split_mode must be one of {list(SPLIT_MODES)} or null"
+                    )
+                changed.append("split_mode")
+            if not changed:
+                raise HTTPException(status_code=400, detail="no recognised fields to edit")
+            if model.engine == "bline" and set(changed) - {"env", "idle_unload_minutes"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail="B-Line sets itself up. Only its idle time and environment can be changed here.",
+                )
+            if is_preview:
+                # Validate through the same edit path, then estimate a copy without saving or stopping.
+                draft = copy.deepcopy(model)
+                draft.recipe, draft.kv_class = recipe, kv_class
+                cache = getattr(request.app.state, "vram_estimate_cache", None)
+                if cache is None:
+                    cache = request.app.state.vram_estimate_cache = {}
+                fit = await asyncio.to_thread(model_vram_fit_info, draft, c.find_gpu(model.gpu_pci_slot), cache, c)
+                if fit and not c.server.single_resident:
+                    fit.update(headroom_mb=None, fit=None,
+                               detail="Per-model estimate; available memory depends on co-resident models.")
+                return {"name": name, "preview": True, "vram_estimate": fit}
+            launch_sig = getattr(rt, "launch_signature", None)
+            before_sig = launch_sig(name) if callable(launch_sig) else None
             previous_recipe, previous_kv_class = model.recipe, model.kv_class
             previous_runtime = model.llama_server, model.env
             previous_idle = model.idle_unload_minutes
@@ -3339,7 +3356,11 @@ def create_app(
                     status_code=500,
                     detail=f"Could not persist config; edit rolled back: {e}",
                 ) from e
-        after_sig = launch_sig(name) if callable(launch_sig) else None
+            after_sig = launch_sig(name) if callable(launch_sig) else None
+            resp_recipe = copy.deepcopy(recipe)
+            resp_runtime = model.llama_server
+            resp_env = dict(model.env)
+            resp_kv_class = model.kv_class
         if before_sig is not None and after_sig is not None and before_sig == after_sig:
             rebuilt, was_running, reloading = False, False, False
         else:
@@ -3353,10 +3374,10 @@ def create_app(
         return {
             "name": name,
             "changed": changed,
-            "recipe": recipe,
-            "llama_server": model.llama_server,
-            "env": model.env,
-            "kv_class": model.kv_class,
+            "recipe": resp_recipe,
+            "llama_server": resp_runtime,
+            "env": resp_env,
+            "kv_class": resp_kv_class,
             "stopped_running_instance": was_running,
             "rebuilt": rebuilt,
             "reloading": reloading,

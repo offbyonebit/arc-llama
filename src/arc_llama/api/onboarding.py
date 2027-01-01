@@ -78,13 +78,14 @@ def register_onboarding_routes(
                             "No Intel GPU was detected. Run arc-llama doctor for driver and device-permission guidance."
                         )
                     async with _config_lock(request.app):
-                        previous = manager.cfg.gpus
-                        manager.cfg.gpus = init_config_from_detection(detected).gpus
-                        try:
-                            manager.cfg.save(config_path)
-                        except OSError:
-                            manager.cfg.gpus = previous
-                            raise
+                        if not manager.cfg.gpus:
+                            previous = manager.cfg.gpus
+                            manager.cfg.gpus = init_config_from_detection(detected).gpus
+                            try:
+                                manager.cfg.save(config_path)
+                            except OSError:
+                                manager.cfg.gpus = previous
+                                raise
                 manager.refresh(force=True)
             elif action == "start":
                 starter = body.get("starter")
