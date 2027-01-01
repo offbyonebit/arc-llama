@@ -60,3 +60,53 @@ def test_h9_clinfo_and_sycl_ls_match_normalized_names_before_arc_fallback(monkey
     _enrich_with_sycl_ls([b580_s, b60_s])
     assert b580_s._index == 1  # type: ignore[attr-defined]
     assert b60_s._index == 0  # type: ignore[attr-defined]
+
+
+async def test_h5_tuner_reads_model_own_ctx(tmp_path, monkeypatch) -> None:
+    import httpx
+
+    import arc_llama.tune as tune_mod
+    from arc_llama.benchmark import BenchmarkResult
+    from arc_llama.config import Config, GPUConfig, ModelConfig, PathsConfig
+    from arc_llama.server_caps import ServerCaps
+
+    model_file = tmp_path / "m.gguf"
+    model_file.write_bytes(b"0" * 16)
+    cfg = Config(paths=PathsConfig(llama_server="/bin/true"))
+    cfg.gpus = [GPUConfig(pci_slot="00:01.0", sycl_index=0, name="B60", vram_mb=24576, backend="vulkan", arch="battlemage")]
+    cfg.models = [
+        ModelConfig(
+            name="m",
+            path=str(model_file),
+            port=18080,
+            gpu_pci_slot="00:01.0",
+            recipe={"ctx": 32768, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
+        )
+    ]
+    seen_ctx: list[int] = []
+
+    def fake_min_offload(_m, _vram, *, ctx, **_kw):
+        seen_ctx.append(ctx)
+        return 0
+
+    async def fake_bench(*_a, **_kw):
+        return BenchmarkResult(model="m", prompt_eval_tok_s=100.0, generation_tok_s=50.0)
+
+    class _NoopClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, *_a, **_kw):
+            return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(tune_mod, "_probe_offload_info", lambda _m, _g: tune_mod._OffloadInfo(n_layers=32, vram_mb=24576))
+    monkeypatch.setattr(tune_mod, "min_moe_offload_layers", fake_min_offload)
+    monkeypatch.setattr(tune_mod, "weight_tensor_table", lambda _p: {})
+    monkeypatch.setattr(tune_mod, "benchmark_model", fake_bench)
+    monkeypatch.setattr("arc_llama.launcher.probe_model_caps", lambda *_a, **_kw: ServerCaps(probed=True))
+    monkeypatch.setattr("arc_llama.http_client.async_http_client", lambda **_kw: _NoopClient())
+    await tune_mod.tune_model("http://127.0.0.1:11437", "m", apply=False, cfg=cfg)
+    assert seen_ctx and all(c == 32768 for c in seen_ctx), seen_ctx
