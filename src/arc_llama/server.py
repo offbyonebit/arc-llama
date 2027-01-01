@@ -3851,6 +3851,23 @@ async def _forward(
         tuner = getattr(request.app.state, "tuner", None)
         if tuner is not None:
             tuner.bump_use(model.name)
+        def _mark_suspect(reason: str) -> None:
+            recipe = model.recipe or {}
+            if (
+                recipe.get("embedding")
+                or recipe.get("reranking")
+                or "embedding" in target_path
+                or "rerank" in target_path
+            ):
+                return
+            srv.suspect_reason = reason
+
+        def _clear_after_success() -> None:
+            srv.first_load_after_runtime_change = False
+            watchdog = getattr(rt, "watchdog", None)
+            if watchdog is not None and hasattr(watchdog, "clear_restart_notice"):
+                watchdog.clear_restart_notice(model.name)
+
         target_url = f"{srv.plan.backend_url}{target_path}"
         want_stream = streaming_ok and bool(body.get("stream"))
         if model.engine == "bline":
@@ -3883,6 +3900,7 @@ async def _forward(
                     client.send(req, stream=True), first_timeout or None
                 )
             except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+                _mark_suspect("timeout before first byte")
                 await client.aclose()
                 raise HTTPException(
                     status_code=504,
@@ -3979,6 +3997,8 @@ async def _forward(
                         # Forward the original bytes immediately, including malformed
                         # or oversized events that the observer ignores.
                         yield chunk
+                    if upstream.status_code < 400:
+                        _clear_after_success()
                     if timings is not None:
                         if observer.generation_tok_s is not None:
                             timings.record_generation_tok_s(model.name, observer.generation_tok_s)
@@ -3988,6 +4008,7 @@ async def _forward(
                                 observer.generation_tok_s_estimated = True
                                 timings.record_generation_tok_s_estimated(model.name, est_rate)
                 except (asyncio.TimeoutError, httpx.HTTPError):
+                    _mark_suspect("stream stalled or disconnected")
                     error = {
                         "error": {
                             "message": "Generation was interrupted. The model stalled or disconnected; retry to continue.",
@@ -3999,6 +4020,8 @@ async def _forward(
                 finally:
                     await _release()
 
+            if upstream.status_code >= 500:
+                _mark_suspect(f"backend returned HTTP {upstream.status_code}")
             streaming_response_started = True
             return _LocalStreamingResponse(
                 body_iter(),
@@ -4018,7 +4041,8 @@ async def _forward(
                 r = await asyncio.wait_for(
                     client.post(target_url, content=body_bytes, headers=fwd_headers), first_timeout or None
                 )
-        except asyncio.TimeoutError as exc:
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            _mark_suspect("timeout waiting for reply")
             raise HTTPException(
                 status_code=504,
                 detail=f"The answer wasn't finished after {first_timeout:g} seconds. Ask for a shorter one, turn on "
@@ -4036,6 +4060,10 @@ async def _forward(
                     timings.record_generation_tok_s(model.name, rate)
             except (ValueError, TypeError, OverflowError):
                 pass
+        if r.status_code >= 500:
+            _mark_suspect(f"backend returned HTTP {r.status_code}")
+        elif r.status_code < 400:
+            _clear_after_success()
         return Response(
             content=r.content,
             status_code=r.status_code,

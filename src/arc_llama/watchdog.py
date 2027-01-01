@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 log = logging.getLogger("arc_llama.watchdog")
 
 
+_RESTARTED_NOTICE = "The model stopped answering, so it was restarted."
+
+
 @dataclass
 class _Health:
     server: LlamaServer
@@ -62,6 +65,11 @@ class ServerWatchdog:
         if state is not None:
             state.pending = False
             state.failures = 0
+            state.error = None
+
+    def clear_restart_notice(self, name: str) -> None:
+        state = self.states.get(name)
+        if state is not None and state.error == _RESTARTED_NOTICE:
             state.error = None
 
     def error(self, name: str) -> str | None:
@@ -106,6 +114,38 @@ class ServerWatchdog:
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
 
+    async def _probe_chat(self, name: str, srv: LlamaServer) -> bool:
+        """Send one tiny chat request to catch a hung or device-lost server whose /health stays ok."""
+        backend_url = getattr(srv.plan, "backend_url", "")
+        if not backend_url:
+            return False
+        auth_token = getattr(srv.plan, "auth_token", None)
+        headers = {"Content-Type": "application/json"}
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+        payload = {
+            "model": name,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+            "stream": False,
+        }
+        from arc_llama.http_client import async_http_client
+
+        try:
+            async with async_http_client(timeout=60.0) as client:
+                response = await client.post(
+                    f"{backend_url}/v1/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
+            if response.status_code >= 500:
+                return False
+            if response.status_code >= 400:
+                return False
+            return bool(response.content)
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return False
+
     async def tick(self) -> None:
         rt = self.router
         if not rt.cfg.server.watchdog or self._busy():
@@ -120,8 +160,13 @@ class ServerWatchdog:
                 continue
             if state.pending and any(n != name for n in rt.running_models()):
                 continue
+            suspect_reason = getattr(srv, "suspect_reason", None)
+            suspect_restart = False
             # The probe can yield to a new request, manual stop or rebuild.
-            healthy = srv.is_running and not state.pending and await self._healthy(srv)
+            if srv.is_running and not state.pending:
+                healthy = await self._healthy(srv)
+            else:
+                healthy = False
             if (
                 self._busy() or rt._servers.get(name) is not srv
                 or self.states.get(name) is not state
@@ -129,12 +174,37 @@ class ServerWatchdog:
                 or (not srv.ready and not state.pending)
             ):
                 continue
+            if healthy and suspect_reason:
+                # Skip suspect probe during the first load after a runtime change (kernels may compile for minutes).
+                correctness = getattr(rt, "correctness", None)
+                if getattr(srv, "first_load_after_runtime_change", False) or (
+                    correctness is not None and correctness.is_pending(name)
+                ):
+                    continue
+                probe_ok = await self._probe_chat(name, srv)
+                if (
+                    self._busy() or rt._servers.get(name) is not srv
+                    or self.states.get(name) is not state
+                    or name in rt._stopping
+                    or (not srv.ready and not state.pending)
+                ):
+                    continue
+                if probe_ok:
+                    srv.suspect_reason = None
+                    state.failures = 0
+                    if state.error != _RESTARTED_NOTICE:
+                        state.error = None
+                    continue
+                healthy = False
+                suspect_restart = True
+                log.warning("watchdog: %s failed live chat probe (%s); restarting", name, suspect_reason)
             if healthy:
                 state.failures = 0
-                state.error = None
+                if state.error != _RESTARTED_NOTICE:
+                    state.error = None
                 continue
             state.failures += 1
-            if srv.is_running and not state.pending and state.failures < 3:
+            if srv.is_running and not state.pending and not suspect_restart and state.failures < 3:
                 continue
             if self.now() < state.next_attempt:
                 continue
@@ -179,9 +249,10 @@ class ServerWatchdog:
                         rt.metrics["loads"] += 1
                         rt.metrics["last_load_at"] = time.time()
                         rt.metrics["last_error"] = None
+                        srv.suspect_reason = None
                         state.pending = False
                         state.failures = 0
-                        state.error = None
+                        state.error = _RESTARTED_NOTICE if suspect_restart else None
                         rt._emit("model_loaded", model=name, reason="watchdog")
                     except Exception as exc:
                         rt.metrics["load_errors"] += 1

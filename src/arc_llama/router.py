@@ -1058,7 +1058,14 @@ class Router:
                 self.timings.record_cold_start(
                     target_model.name, time.monotonic() - load_started_at
                 )
+                changed = await asyncio.to_thread(self.correctness.is_runtime_changed, target_model)
+                target_srv.first_load_after_runtime_change = changed
                 await self.correctness.after_load(target_model, target_srv.plan.backend_url)
+                if (
+                    changed
+                    and self.correctness.records.get(target_model.name, {}).get("status") == "passed"
+                ):
+                    target_srv.first_load_after_runtime_change = False
                 self._emit("model_loaded", model=target_model.name, gpu=target_gpu.pci_slot)
                 if target_model.name in self._idle_unloaded:
                     self._idle_unloaded.discard(target_model.name)
