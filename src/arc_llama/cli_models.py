@@ -19,7 +19,6 @@ from arc_llama.config import (
     Config,
     GPUConfig,
     ModelConfig,
-    _filter_fields,
     read_config_file,
 )
 from arc_llama.gguf_meta import (
@@ -314,10 +313,18 @@ def register_model_commands(
         cfg = Config()
         config_path: Path = ctx.obj["config_path"]
         if config_path.exists():
+            from arc_llama.config import _build_dataclass, _entry_label
+
             raw = read_config_file(config_path)
             cfg = Config(
-                models=[ModelConfig(**_filter_fields(ModelConfig, m)) for m in raw.get("models", [])],
-                gpus=[GPUConfig(**_filter_fields(GPUConfig, g)) for g in raw.get("gpus", [])],
+                models=[
+                    _build_dataclass(ModelConfig, m, _entry_label("models", m, i), config_path)
+                    for i, m in enumerate(raw.get("models", []), start=1)
+                ],
+                gpus=[
+                    _build_dataclass(GPUConfig, g, _entry_label("gpus", g, i), config_path)
+                    for i, g in enumerate(raw.get("gpus", []), start=1)
+                ],
             )
         selected = cfg.find_model(model)
         if selected is None:
