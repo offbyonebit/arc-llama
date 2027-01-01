@@ -32,6 +32,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from arc_llama.arch import Arch, arch_for_device_id, known_vram_mib
 
@@ -448,7 +449,7 @@ def _scan_windows() -> list[DetectedGPU]:
                 vram_bytes, vram_source = vram_entries.pop(0)
                 vram_mb = vram_bytes // (1024 * 1024)
 
-            if vram_mb is None:
+            if not vram_mb:
                 known = known_vram_mib(dev_id)
                 if known is not None:
                     vram_mb = known
@@ -552,6 +553,44 @@ def _parse_sycl_ls_level_zero(text: str) -> list[tuple[int, str]]:
     return entries
 
 
+_GPU_TRADEMARK_RE = re.compile(r"\((?:r|tm)\)", re.IGNORECASE)
+
+
+def _norm_gpu_name(name: str) -> str:
+    """Normalize GPU marketing names by stripping (R)/(TM) and collapsing whitespace."""
+    return " ".join(_GPU_TRADEMARK_RE.sub("", name).lower().split())
+
+
+def _match_gpu_entries(
+    gpus: list[DetectedGPU],
+    entries: list[tuple[Any, str]],
+) -> list[tuple[DetectedGPU, tuple[Any, str]]]:
+    """Match GPUs to enumerated entries in passes: normalized name, device ID, then 'arc'."""
+    unmatched_gpus = list(gpus)
+    remaining = list(entries)
+    matched: list[tuple[DetectedGPU, tuple[Any, str]]] = []
+    passes = (
+        lambda g, n: bool(_norm_gpu_name(g.name)) and _norm_gpu_name(g.name) in _norm_gpu_name(n),
+        lambda g, n: f"0x{g.device_id:04x}" in n.lower(),
+        lambda _g, n: "arc" in n.lower(),
+    )
+    for predicate in passes:
+        still_unmatched: list[DetectedGPU] = []
+        for gpu in unmatched_gpus:
+            found_idx = next(
+                (idx for idx, (_payload, name) in enumerate(remaining) if predicate(gpu, name)),
+                None,
+            )
+            if found_idx is None:
+                still_unmatched.append(gpu)
+            else:
+                matched.append((gpu, remaining.pop(found_idx)))
+        unmatched_gpus = still_unmatched
+        if not unmatched_gpus or not remaining:
+            break
+    return matched
+
+
 def _enrich_with_sycl_ls(gpus: list[DetectedGPU]) -> None:
     """Best-effort: use ``sycl-ls`` to set the real Level Zero ordinal.
 
@@ -572,22 +611,9 @@ def _enrich_with_sycl_ls(gpus: list[DetectedGPU]) -> None:
     if not intel_entries:
         return
 
-    for gpu in gpus:
-        keys = [
-            gpu.name,
-            f"0x{gpu.device_id:04X}",
-            "Arc",
-        ]
-        for k in keys:
-            for pos, (idx, n) in enumerate(intel_entries):
-                if k.lower() in n.lower():
-                    gpu._index = idx  # type: ignore[attr-defined]
-                    gpu.notes.append(f"sycl-ls level_zero:{idx} = {n}")
-                    intel_entries.pop(pos)
-                    break
-            else:
-                continue
-            break
+    for gpu, (idx, n) in _match_gpu_entries(gpus, intel_entries):
+        gpu._index = idx  # type: ignore[attr-defined]
+        gpu.notes.append(f"sycl-ls level_zero:{idx} = {n}")
 
 
 # ---------------------------------------------------------------------------
@@ -932,28 +958,13 @@ def _enrich_with_clinfo(gpus: list[DetectedGPU]) -> None:
     ]
     if not intel_arc_devices:
         return
-    for gpu in gpus:
-        # Match on a meaningful substring of the name. We deliberately keep this
-        # forgiving because Intel marketing names drift across driver versions.
-        keys = [
-            gpu.name,
-            f"0x{gpu.device_id:04X}",
-            "Arc",  # last-resort: assume the first remaining Arc entry is ours
-        ]
-        for k in keys:
-            for i, (n, gmem) in enumerate(intel_arc_devices):
-                if k.lower() in n.lower():
-                    gpu.notes.append(f"OpenCL: {n}")
-                    # A measured sysfs/registry size wins; clinfo replaces only a
-                    # missing or table-assumed one (e.g. 8 GB A770 shares 0x56A0).
-                    if gmem and (gpu.vram_mb is None or _vram_from_table(gpu)):
-                        gpu.vram_mb = gmem // (1024 * 1024)
-                        gpu.notes.append(f"VRAM {gpu.vram_gb} GB from OpenCL global memory size.")
-                    intel_arc_devices.pop(i)
-                    break
-            else:
-                continue
-            break
+    for gpu, (gmem, n) in _match_gpu_entries(gpus, [(g, name) for name, g in intel_arc_devices]):
+        gpu.notes.append(f"OpenCL: {n}")
+        # A measured sysfs/registry size wins; clinfo replaces only a
+        # missing or table-assumed one (e.g. 8 GB A770 shares 0x56A0).
+        if gmem and (gpu.vram_mb is None or _vram_from_table(gpu)):
+            gpu.vram_mb = gmem // (1024 * 1024)
+            gpu.notes.append(f"VRAM {gpu.vram_gb} GB from OpenCL global memory size.")
 
 
 def detect_gpus(enrich: bool = True) -> list[DetectedGPU]:

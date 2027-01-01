@@ -593,6 +593,7 @@ async def tune_model(
     # edit endpoint persists whatever it's sent, so partial diffs would leave
     # a losing candidate's value in force and contaminate later measurements.
     base_state = _restore_edits(original, touched)
+    model_ctx = int((model.recipe or {}).get("ctx") or original.get("ctx") or 8192)
 
     # Seed the sweep from the minimum feasible offload when the recipe's own
     # offload is below it — critically when registration set none and the
@@ -615,7 +616,7 @@ async def tune_model(
                 min_moe_offload_layers,
                 model,
                 seed_vram,
-                ctx=int(base_state.get("ctx", 8192)),
+                ctx=model_ctx,
                 kv_type=KVCacheType(str(base_state.get("cache_type_k", "f16"))),
                 backend=backend,
             )
@@ -758,7 +759,7 @@ async def tune_model(
             kv_winner = KVCacheType(
                 str(best_edits.get("cache_type_k", base_state.get("cache_type_k", "f16")))
             )
-            eff_ctx = wl_ctx if wl_ctx is not None else int(base_state.get("ctx", 8192))
+            eff_ctx = wl_ctx if wl_ctx is not None else model_ctx
             n_min = await asyncio.to_thread(
                 min_moe_offload_layers,
                 model,
@@ -914,7 +915,7 @@ async def tune_model(
             # A candidate only wins if it actually fits:
             # its freed bytes must make _estimate_model_vram_mb <= vram_mb.
             vram_mb = (gpu.vram_mb or 0) if gpu is not None else 0
-            eff_ctx = wl_ctx if wl_ctx is not None else int(base_state.get("ctx", 8192))
+            eff_ctx = wl_ctx if wl_ctx is not None else model_ctx
             kv_winner = KVCacheType(
                 str(best_edits.get("cache_type_k", base_state.get("cache_type_k", "f16")))
             )
@@ -1059,7 +1060,7 @@ async def tune_model(
                                 )
                             )
                         )
-                        eff_ctx = wl_ctx if wl_ctx is not None else int(base_state.get("ctx", 8192))
+                        eff_ctx = wl_ctx if wl_ctx is not None else model_ctx
                         await asyncio.to_thread(
                             _prune_ubatch_stage,
                             stage,
