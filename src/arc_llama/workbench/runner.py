@@ -6,11 +6,19 @@ import asyncio
 import json
 import shutil
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from arc_llama.agent.context import (
+    DEFAULT_CONTEXT_TOKENS,
+    DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    cap_tool_output,
+    format_http_error,
+    trim_conversation_for_context,
+)
 from arc_llama.agent.tools import TOOLS, ToolResult, list_directory, read_file
 from arc_llama.workbench import attempts, files, sandbox, verify
 from arc_llama.workbench.store import WorkOwner, WorkStore
@@ -31,6 +39,7 @@ class WorkManager:
         model_load_seconds: float = 300.0,
         inference_first_response_seconds: float = 600.0,
         inference_stream_idle_seconds: float = 120.0,
+        context_for_model: Callable[[str], int | None] | None = None,
     ):
         self.store = WorkStore(root)
         self.base_url = base_url
@@ -38,6 +47,7 @@ class WorkManager:
         self.model_load_seconds = float(model_load_seconds)
         self.inference_first_response_seconds = float(inference_first_response_seconds)
         self.inference_stream_idle_seconds = float(inference_stream_idle_seconds)
+        self.context_for_model = context_for_model
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self.worker: asyncio.Task[None] | None = None
         self.active: str | None = None
@@ -324,36 +334,15 @@ class WorkManager:
             else d
             for d in definitions
         ]
-        message = await self._chat(job["model"], job["messages"], definitions, 2048)
+        raw_ctx = self.context_for_model(job["model"]) if self.context_for_model else None
+        ctx_tokens = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else DEFAULT_CONTEXT_TOKENS
+        trimmed_messages = trim_conversation_for_context(
+            job["messages"],
+            context_tokens=ctx_tokens,
+            tools=definitions,
+        )
+        message = await self._chat(job["model"], trimmed_messages, definitions, 2048)
         return message
-
-    @staticmethod
-    def _extract_error_text(raw: str, status_code: int) -> str:
-        text = raw.strip()
-        if text:
-            try:
-                data = json.loads(text)
-            except ValueError:
-                if "<html" not in text.lower() and "<!doctype" not in text.lower():
-                    return " ".join(text.split())[:500]
-            else:
-                if isinstance(data, dict):
-                    err = data.get("error")
-                    if isinstance(err, dict):
-                        msg = err.get("message") or err.get("detail")
-                        if isinstance(msg, str) and msg.strip():
-                            return " ".join(msg.split())[:500]
-                    elif isinstance(err, str) and err.strip():
-                        return " ".join(err.split())[:500]
-                    detail = data.get("detail")
-                    if isinstance(detail, str) and detail.strip():
-                        return " ".join(detail.split())[:500]
-                    if detail is not None:
-                        return " ".join(json.dumps(detail, ensure_ascii=False).split())[:500]
-                    msg = data.get("message")
-                    if isinstance(msg, str) and msg.strip():
-                        return " ".join(msg.split())[:500]
-        return f"HTTP {status_code}"
 
     async def _chat(
         self,
@@ -426,12 +415,10 @@ class WorkManager:
                         raw_err = await asyncio.wait_for(response.aread(), timeout=10.0)
                     except (asyncio.TimeoutError, TimeoutError, httpx.HTTPError):
                         raw_err = b""
-                    detail = self._extract_error_text(
-                        raw_err.decode("utf-8", errors="replace"), response.status_code
+                    detail = format_http_error(
+                        response, body_text=raw_err.decode("utf-8", errors="replace")
                     )
-                    raise ValueError(
-                        f"Model request failed (HTTP {response.status_code}): {detail}"
-                    )
+                    raise ValueError(f"Model request failed ({detail})")
 
                 content_type = (response.headers.get("content-type") or "").lower()
                 if "text/event-stream" not in content_type:
@@ -850,7 +837,12 @@ class WorkManager:
         return retry
 
     def _result(self, job: dict[str, Any], call: dict[str, Any], output: str, error: bool) -> None:
-        text = output[:32_000] + ("\n[tool output truncated]" if len(output) > 32_000 else "")
+        text = cap_tool_output(
+            output,
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            hint="Use read_file with start_line/line_count or narrow the command to inspect the omitted part.",
+            keep_tail=(call.get("name") == "run_command"),
+        )
         job["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": text})
         call["state"] = "done"
         self.store.save(
@@ -892,7 +884,12 @@ class WorkManager:
             if target.is_file() and target.stat().st_size > files.MAX_FILE:
                 raise ValueError("File exceeds the Work file size limit")
             if name == "read_file":
-                result = read_file(path, root)
+                result = read_file(
+                    path,
+                    root,
+                    start_line=args.get("start_line"),
+                    line_count=args.get("line_count"),
+                )
             elif name == "list_directory":
                 result = list_directory(path, root)
             elif name == "search_files":

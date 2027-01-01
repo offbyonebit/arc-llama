@@ -1646,12 +1646,16 @@ def create_app(
                     # Upstream models: unknown, so keep sending images as before.
                     local_model, _upstream_match = await _resolve_agent_model(request, model)
                     supports_vision = local_model is None or "vision" in model_capabilities(local_model)
+                    from arc_llama.agent.context import model_context_tokens
+
+                    model_ctx = model_context_tokens(local_model)
                     runner = run_agent(
                         task=prompt,
                         model=model,
                         base_url=base_url,
                         root=root,
                         supports_vision=supports_vision,
+                        context_tokens=model_ctx,
                         auto_confirm=auto_confirm,
                         confirm_callback=confirm_callback,
                         plan_mode=plan_mode,

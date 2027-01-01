@@ -28,6 +28,11 @@ from typing import Any
 import httpx
 
 from arc_llama.agent import landlock
+from arc_llama.agent.context import (
+    DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    cap_tool_output,
+    format_http_error,
+)
 
 GIT_MUTATION_COMMANDS = frozenset(
     {
@@ -201,8 +206,27 @@ class ToolRegistry:
             return ToolResult(f"Error executing {name}: {e}", error=True)
 
         if isinstance(result, ToolResult):
+            if len(result.content) > DEFAULT_MAX_TOOL_OUTPUT_CHARS:
+                capped = cap_tool_output(
+                    result.content,
+                    max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                    hint="Use read_file with start_line/line_count or narrow the command to see the rest.",
+                )
+                return ToolResult(
+                    content=capped,
+                    error=result.error,
+                    checkpoint_id=result.checkpoint_id,
+                    images=result.images,
+                )
             return result
-        return ToolResult(str(result))
+        text = str(result)
+        if len(text) > DEFAULT_MAX_TOOL_OUTPUT_CHARS:
+            text = cap_tool_output(
+                text,
+                max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                hint="Use read_file with start_line/line_count or narrow the command to see the rest.",
+            )
+        return ToolResult(text)
 
 
 # ---------------------------------------------------------------------------
@@ -426,8 +450,143 @@ async def _ensure_checkpoint_async(ctx: ToolContext) -> tuple[str | None, list[s
     return cp.id, cp.skipped_files
 
 
-def read_file(path: str, root: Path) -> ToolResult:
-    """Read the contents of a single file."""
+def _validate_positive_int(value: Any, name: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+def _fit_sliced_lines(
+    lines: list[str],
+    first: int,
+    end: int,
+    total_lines: int,
+    total_chars: int,
+    path: str,
+    line_count: int | None,
+    max_chars: int,
+) -> ToolResult:
+    if max_chars <= 0:
+        return ToolResult("")
+    selected = lines[first - 1 : end]
+    next_hint_count = line_count if line_count is not None else 200
+
+    def _make_footer(shown_end: int, shown_len: int) -> str:
+        omitted = total_chars - shown_len
+        next_line = shown_end + 1
+        if shown_end < total_lines:
+            return (
+                f"[Showing lines {first}-{shown_end} of {total_lines} "
+                f"({omitted} chars omitted). "
+                f"Call read_file(path={path!r}, start_line={next_line}, "
+                f"line_count={next_hint_count}) to read the rest.]"
+            )
+        return (
+            f"[Showing lines {first}-{shown_end} of {total_lines} "
+            f"({omitted} chars omitted).]"
+        )
+
+    first_line_text = selected[0]
+    probe_footer = _make_footer(first, min(len(first_line_text), max_chars))
+    if len(probe_footer) >= max_chars:
+        return ToolResult(probe_footer[:max_chars])
+    avail = max_chars - len(probe_footer) - 1
+    if len(first_line_text) > avail:
+        # Single line exceeds budget: emit partial slice of that line plus footer.
+        def _make_partial_footer(shown_len: int) -> str:
+            omitted = total_chars - shown_len
+            if total_lines > first:
+                return (
+                    f"[Showing lines {first}-{first} of {total_lines} "
+                    f"(partial line; {omitted} chars omitted). "
+                    f"Call read_file(path={path!r}, start_line={first + 1}, "
+                    f"line_count={next_hint_count}) to read the rest.]"
+                )
+            return (
+                f"[Showing lines {first}-{first} of {total_lines} "
+                f"(partial line; {omitted} chars omitted).]"
+            )
+
+        shown_budget = max(0, avail)
+        shown = first_line_text[:shown_budget]
+        footer = ""
+        for _ in range(3):
+            footer = _make_partial_footer(len(shown))
+            if len(footer) >= max_chars:
+                return ToolResult(footer[:max_chars])
+            next_budget = max(0, max_chars - len(footer) - 1)
+            if len(shown) <= next_budget and next_budget == shown_budget:
+                break
+            shown_budget = next_budget
+            shown = first_line_text[:shown_budget]
+        footer = _make_partial_footer(len(shown))
+        if len(shown) + 1 + len(footer) > max_chars:
+            shown = first_line_text[: max(0, max_chars - len(footer) - 1)]
+            footer = _make_partial_footer(len(shown))
+        if len(shown) + 1 + len(footer) > max_chars:
+            return ToolResult(footer[:max_chars])
+        return ToolResult(f"{shown}\n{footer}" if shown else footer[:max_chars])
+
+    kept = 0
+    running = 0
+    for ln in selected:
+        if running + len(ln) > max_chars:
+            break
+        running += len(ln)
+        kept += 1
+    while kept > 1:
+        shown = "".join(selected[:kept])
+        shown_end = first + kept - 1
+        footer = _make_footer(shown_end, len(shown))
+        joiner = "" if shown.endswith("\n") else "\n"
+        candidate = f"{shown}{joiner}{footer}"
+        if len(candidate) <= max_chars:
+            return ToolResult(candidate)
+        overflow = len(candidate) - max_chars
+        avg_line = max(1, running // kept)
+        drop = max(1, (overflow + avg_line - 1) // avg_line)
+        kept = max(1, kept - drop)
+        running = sum(len(ln) for ln in selected[:kept])
+
+    shown = selected[0]
+    footer = _make_footer(first, len(shown))
+    joiner = "" if shown.endswith("\n") else "\n"
+    candidate = f"{shown}{joiner}{footer}"
+    if len(candidate) <= max_chars:
+        return ToolResult(candidate)
+    # Trim a partial slice (e.g. CR-terminated line whose joiner added 1 char) instead of dropping it.
+    partial_budget = max(0, max_chars - len(footer) - 1)
+    if partial_budget > 0:
+        partial = shown[:partial_budget]
+        partial_footer = _make_footer(first, len(partial))
+        partial_cand = f"{partial}\n{partial_footer}"
+        if len(partial_cand) <= max_chars:
+            return ToolResult(partial_cand)
+    return ToolResult(footer[:max_chars])
+
+
+_UNIVERSAL_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+
+
+def read_file(
+    path: str,
+    root: Path,
+    start_line: int | None = None,
+    line_count: int | None = None,
+    *,
+    max_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+) -> ToolResult:
+    """Read the contents (or a 1-based line slice) of a single file."""
+    if start_line is not None:
+        try:
+            start_line = _validate_positive_int(start_line, "start_line")
+        except ValueError as e:
+            return ToolResult(f"Error: {e}", error=True)
+    if line_count is not None:
+        try:
+            line_count = _validate_positive_int(line_count, "line_count")
+        except ValueError as e:
+            return ToolResult(f"Error: {e}", error=True)
     try:
         target = _resolve_path(path, root)
     except ToolError as e:
@@ -440,7 +599,52 @@ def read_file(path: str, root: Path) -> ToolResult:
         text = target.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return ToolResult(f"Error reading {path}: {e}", error=True)
-    return ToolResult(text)
+
+    if start_line is None and line_count is None and len(text) <= max_chars:
+        return ToolResult(text)
+
+    lines = _UNIVERSAL_LINE_RE.findall(text)
+    total_lines = len(lines)
+    total_chars = len(text)
+    if total_lines == 0:
+        if start_line is not None and start_line > 1:
+            return ToolResult(
+                f"Error: start_line {start_line} is past the end of empty file {path}.",
+                error=True,
+            )
+        return ToolResult("")
+
+    first = start_line if start_line is not None else 1
+    if first > total_lines:
+        return ToolResult(
+            f"Error: start_line {first} is past the end of {path} ({total_lines} lines).",
+            error=True,
+        )
+    end = total_lines if line_count is None else min(total_lines, first + line_count - 1)
+    joined = "".join(lines[first - 1 : end])
+
+    if len(joined) <= max_chars:
+        if end < total_lines:
+            omitted = total_chars - len(joined)
+            next_hint_count = line_count if line_count is not None else 200
+            footer = (
+                f"[Showing lines {first}-{end} of {total_lines} "
+                f"({omitted} chars omitted). "
+                f"Call read_file(path={path!r}, start_line={end + 1}, "
+                f"line_count={next_hint_count}) to read the rest.]"
+            )
+            joiner = "" if (not joined or joined.endswith("\n")) else "\n"
+            candidate = f"{joined}{joiner}{footer}"
+            if len(candidate) <= max_chars:
+                return ToolResult(candidate)
+            return _fit_sliced_lines(
+                lines, first, end, total_lines, total_chars, path, line_count, max_chars
+            )
+        return ToolResult(joined)
+
+    return _fit_sliced_lines(
+        lines, first, end, total_lines, total_chars, path, line_count, max_chars
+    )
 
 
 def patch_file_bytes(
@@ -545,17 +749,33 @@ def apply_patch(
 
 @tool(
     name="read_file",
-    description="Read the contents of a single file relative to the project root.",
+    description=(
+        "Read the contents of a single file relative to the project root. "
+        "Large files are truncated; pass start_line and line_count to read a section."
+    ),
     parameters={
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Relative path to the file."},
+            "start_line": {
+                "type": "integer",
+                "description": "Optional 1-based line number to start reading from.",
+            },
+            "line_count": {
+                "type": "integer",
+                "description": "Optional maximum number of lines to read.",
+            },
         },
         "required": ["path"],
     },
 )
 def _read_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    return read_file(arguments.get("path", ""), ctx.root)
+    return read_file(
+        arguments.get("path", ""),
+        ctx.root,
+        start_line=arguments.get("start_line"),
+        line_count=arguments.get("line_count"),
+    )
 
 
 def read_multiple_files(paths: list[str], root: Path) -> ToolResult:
@@ -566,7 +786,13 @@ def read_multiple_files(paths: list[str], root: Path) -> ToolResult:
         header = f"===== {p} ====="
         parts.append(header)
         parts.append(res.content)
-    return ToolResult("\n\n".join(parts))
+    return ToolResult(
+        cap_tool_output(
+            "\n\n".join(parts),
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            hint="Call read_file on individual paths with start_line/line_count to read more.",
+        )
+    )
 
 
 @tool(
@@ -607,7 +833,15 @@ async def read_pdf(path: str, root: Path, client: httpx.AsyncClient) -> ToolResu
         response = await client.post("/admin/parse-pdf", files=files)
         response.raise_for_status()
         data = response.json()
-        return ToolResult(data.get("text", ""))
+        return ToolResult(
+            cap_tool_output(
+                data.get("text", ""),
+                max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                hint="PDF text was truncated to fit context.",
+            )
+        )
+    except httpx.HTTPStatusError as e:
+        return ToolResult(f"Error calling PDF parser: {format_http_error(e.response)}", error=True)
     except httpx.HTTPError as e:
         return ToolResult(f"Error calling PDF parser: {e}", error=True)
     except Exception as e:
@@ -744,7 +978,13 @@ def list_directory(path: str, root: Path) -> ToolResult:
     for entry in entries:
         marker = "D" if entry.is_dir() else "F"
         lines.append(f"{marker} {entry.name}")
-    return ToolResult("\n".join(lines) if lines else "(empty directory)")
+    return ToolResult(
+        cap_tool_output(
+            "\n".join(lines) if lines else "(empty directory)",
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            hint="List a specific subdirectory or narrow with search_files.",
+        )
+    )
 
 
 @tool(
@@ -837,7 +1077,15 @@ def _format_command_result(
             output += "\n[sandbox: commands can only write inside the project folder, temp folders and the user cache folder]"
     if not sandboxed and landlock.status() == "unavailable":
         output += "\n" + landlock.UNAVAILABLE_NOTE
-    return ToolResult(output.strip(), error=returncode != 0)
+    return ToolResult(
+        cap_tool_output(
+            output.strip(),
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            keep_tail=True,
+            hint="Narrow the command (e.g. head/tail/grep or target one test) to see the omitted part.",
+        ),
+        error=returncode != 0,
+    )
 
 
 def _prepare_command_invocation(
@@ -1086,7 +1334,13 @@ def search_files(pattern: str, root: Path, path_glob: str = "*") -> ToolResult:
         return ToolResult(f"Error searching files: {e}", error=True)
     if not matches:
         return ToolResult(f"No matches for '{pattern}'")
-    return ToolResult("\n".join(matches[:200]))
+    return ToolResult(
+        cap_tool_output(
+            "\n".join(matches[:200]),
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            hint="Narrow pattern or path_glob to see fewer matches.",
+        )
+    )
 
 
 @tool(
