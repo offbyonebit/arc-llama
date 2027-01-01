@@ -56,6 +56,8 @@ from arc_llama.platform_checks import (
 from arc_llama.policy import apply_launch_policy
 from arc_llama.server_caps import ServerCaps, probe_server_caps
 
+_DEFAULT_PROBE_SERVER_CAPS = probe_server_caps
+
 log = logging.getLogger("arc_llama.launcher")
 
 
@@ -760,13 +762,20 @@ def build_model_env(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> dict[str
 
 def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
     """Use the same executable and custom environment as this model's launch."""
+    from arc_llama import server_caps
+
+    probe = (
+        probe_server_caps
+        if probe_server_caps is not _DEFAULT_PROBE_SERVER_CAPS
+        else server_caps.probe_server_caps
+    )
     binary = cfg.model_llama_server(model)
     gpu = cfg.find_gpu(model.gpu_pci_slot)
     setvars = model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None)
     if model.env or model.oneapi_setvars:
         env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
-        return probe_server_caps(binary, env=env, oneapi_setvars=setvars)
-    return probe_server_caps(binary, env=None, oneapi_setvars=setvars)
+        return probe(binary, env=env, oneapi_setvars=setvars)
+    return probe(binary, env=None, oneapi_setvars=setvars)
 
 
 def build_plan(
