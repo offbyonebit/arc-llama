@@ -1,7 +1,7 @@
 """Model registry — adding, removing, and (optionally) downloading GGUFs from HF.
 
-The downloader is intentionally a thin shim around `huggingface_hub.hf_hub_download`
-so users who already have models on disk never need network access.
+The downloader uses `huggingface_hub` for pinned metadata and URLs with HTTP
+`Range` resume so users who already have models on disk never need network access.
 
 Discovery (`discover_ggufs` / `register_discovered`) is the plug-and-play
 entrypoint: walk a few directories, infer reasonable recipes from filename
@@ -1242,6 +1242,9 @@ def _download_file_resumable(
     while True:
         current_url = url
         req_headers = dict(base_headers)
+        for key in list(req_headers):
+            if key.lower() == "accept-encoding":
+                del req_headers[key]
         req_headers["Accept-Encoding"] = "identity"
         if existing_size > 0:
             req_headers["Range"] = f"bytes={existing_size}-"
@@ -1251,6 +1254,7 @@ def _download_file_resumable(
                     del req_headers[key]
 
         restart_from_zero = False
+        continue_next_window = False
         for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
             if urlsplit(current_url).scheme.lower() not in {"http", "https"}:
                 raise ValueError(
@@ -1279,10 +1283,13 @@ def _download_file_resumable(
                         continue
 
                     if resp.status_code == 206:
+                        encoding = resp.headers.get("content-encoding", "").strip().lower()
                         content_range = resp.headers.get("content-range", "").strip()
                         match = _CONTENT_RANGE_RE.match(content_range)
                         valid = False
-                        if match is not None and existing_size > 0:
+                        start = end = 0
+                        total: int | None = None
+                        if encoding in {"", "identity"} and match is not None and existing_size > 0:
                             start = int(match.group(1))
                             end = int(match.group(2))
                             raw_total = match.group(3)
@@ -1301,22 +1308,49 @@ def _download_file_resumable(
                                 restarted = True
                                 restart_from_zero = True
                                 break
-                            raise ValueError(f"Invalid Content-Range header: {content_range!r}")
+                            raise ValueError(
+                                f"Invalid partial response (Content-Encoding={encoding!r}, "
+                                f"Content-Range={content_range!r})"
+                            )
+                        expected_slice = end - start + 1
+                        written = 0
                         with dest.open("r+b") as out:
                             out.seek(existing_size)
                             out.truncate(existing_size)
                             for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
                                 if chunk:
                                     out.write(chunk)
+                                    written += len(chunk)
                             out.flush()
+                        if written != expected_slice:
+                            raise RuntimeError(
+                                f"Partial download ended early: received {written} of {expected_slice} bytes"
+                            )
+                        if total is not None and end < total - 1:
+                            existing_size = end + 1
+                            continue_next_window = True
+                            break
                         return dest
 
                     if resp.status_code == 200:
+                        written = 0
                         with dest.open("wb") as out:
                             for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
                                 if chunk:
                                     out.write(chunk)
+                                    written += len(chunk)
                             out.flush()
+                        encoding = resp.headers.get("content-encoding", "").strip().lower()
+                        raw_cl = resp.headers.get("content-length")
+                        if encoding in {"", "identity"} and raw_cl and raw_cl.isdigit():
+                            if written != int(raw_cl):
+                                raise RuntimeError(
+                                    f"Download ended early: received {written} of {raw_cl} bytes"
+                                )
+                        if expected_size is not None and expected_size > 0 and written != expected_size:
+                            raise RuntimeError(
+                                f"Download size mismatch: received {written} of {expected_size} bytes"
+                            )
                         return dest
 
                     if resp.status_code == 416:
@@ -1340,7 +1374,7 @@ def _download_file_resumable(
         else:
             raise RuntimeError(f"Too many redirects while downloading {url}")
 
-        if not restart_from_zero:
+        if not restart_from_zero and not continue_next_window:
             raise RuntimeError(f"Download did not complete for {url}")
 
 
@@ -1428,7 +1462,8 @@ def download_from_hf(
         staged_have = 0
         try:
             if staged_file.is_file() and not staged_file.is_symlink():
-                staged_have = min(file_total, staged_file.stat().st_size)
+                staged_size = staged_file.stat().st_size
+                staged_have = staged_size if staged_size <= file_total else 0
         except OSError:
             staged_have = 0
         planned_bytes += max(0, file_total - staged_have)

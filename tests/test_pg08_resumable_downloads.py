@@ -38,6 +38,35 @@ def test_resumable_download_range_206_and_200_fallback_and_416(tmp_path: Path) -
         def do_GET(self):
             rng = self.headers.get("Range")
             seen_ranges.append(rng)
+            if mode["behavior"] == "206-capped" and rng and rng.startswith("bytes="):
+                start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                end = min(len(payload) - 1, start + 249)
+                body = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if mode["behavior"] == "206-short" and rng and rng.startswith("bytes="):
+                start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                body = payload[start : start + 50]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if mode["behavior"] == "206-gzip" and rng and rng.startswith("bytes="):
+                mode["behavior"] = "200"
+                start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                self.send_response(206)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                self.wfile.write(b"x")
+                return
             if mode["behavior"] == "206" and rng and rng.startswith("bytes="):
                 start = int(rng.split("=", 1)[1].split("-", 1)[0])
                 body = payload[start:]
@@ -72,6 +101,32 @@ def test_resumable_download_range_206_and_200_fallback_and_416(tmp_path: Path) -
         assert seen_ranges[-1] == "bytes=300-"
         assert dest.read_bytes() == payload
         assert hashlib.sha256(dest.read_bytes()).hexdigest() == hashlib.sha256(payload).hexdigest()
+
+        # 1b. Legal capped 206 windows loop until end == total - 1.
+        mode["behavior"] = "206-capped"
+        seen_ranges.clear()
+        dest_cap = tmp_path / "model-206-capped.gguf"
+        dest_cap.write_bytes(payload[:300])
+        _download_file_resumable(f"{base_url}/m.gguf", dest_cap, expected_size=len(payload))
+        assert seen_ranges == ["bytes=300-", "bytes=550-", "bytes=800-"]
+        assert dest_cap.read_bytes() == payload
+
+        # 1c. Truncated 206 body raises RuntimeError without deleting partial file.
+        mode["behavior"] = "206-short"
+        dest_short = tmp_path / "model-206-short.gguf"
+        dest_short.write_bytes(payload[:300])
+        with pytest.raises(RuntimeError, match="ended early"):
+            _download_file_resumable(f"{base_url}/m.gguf", dest_short, expected_size=len(payload))
+        assert dest_short.exists()
+
+        # 1d. 206 with non-identity Content-Encoding restarts cleanly from byte 0.
+        mode["behavior"] = "206-gzip"
+        seen_ranges.clear()
+        dest_gz = tmp_path / "model-206-gzip.gguf"
+        dest_gz.write_bytes(payload[:200])
+        _download_file_resumable(f"{base_url}/m.gguf", dest_gz, expected_size=len(payload))
+        assert seen_ranges == ["bytes=200-", None]
+        assert dest_gz.read_bytes() == payload
 
         # 2. Server ignores Range and replies 200: restart cleanly from byte 0 (no doubling).
         mode["behavior"] = "200"
@@ -193,6 +248,7 @@ async def test_download_manager_persists_resumes_with_missing_space_and_deletes(
         gpus=[GPUConfig("gpu", 0, "battlemage", vram_mb=24576)],
     )
     pinned = "a" * 40
+    rev_key = hashlib.sha256(f"org/repo@{pinned}".encode()).hexdigest()[:16]
     total = 1000
     partial_size = 700
     started = asyncio.Event()
@@ -207,12 +263,16 @@ async def test_download_manager_persists_resumes_with_missing_space_and_deletes(
         seen_stagings.append(staging)
         seen_revisions.append(job.revision)
         staging.mkdir(parents=True, exist_ok=True)
-        inner = staging / ".arc-download-1234567890abcdef"
+        inner = staging / f".arc-download-{rev_key}"
         inner.mkdir(parents=True, exist_ok=True)
         if first_call:
             first_call = False
             (inner / ".arc-revision").write_text(pinned, encoding="utf-8")
             (inner / "model.gguf").write_bytes(b"p" * partial_size)
+            # An unrelated old revision directory must not inflate bytes_done or reduce space check.
+            old_inner = staging / ".arc-download-0000000000000000"
+            old_inner.mkdir(parents=True, exist_ok=True)
+            (old_inner / "old.gguf").write_bytes(b"o" * 500)
             started.set()
             await asyncio.sleep(60)
         assert (inner / "model.gguf").stat().st_size == partial_size
@@ -320,7 +380,9 @@ def test_disk_report_counts_leftovers_without_double_counting_nested(tmp_path: P
     assert len(report["leftovers"]) == 2
 
 
-def test_library_api_loads_interrupted_jobs_and_handles_resume_delete(tmp_path: Path) -> None:
+def test_library_api_loads_interrupted_jobs_and_handles_resume_delete(
+    tmp_path: Path, monkeypatch
+) -> None:
     cfg = Config(
         server=ServerConfig(admin_token="tok"),
         paths=PathsConfig(models_dir=str(tmp_path / "models"), state_dir=str(tmp_path / "state")),
@@ -337,6 +399,13 @@ def test_library_api_loads_interrupted_jobs_and_handles_resume_delete(tmp_path: 
         return seeded, staging_dir
 
     seeded_job, staging = asyncio.run(_seed())
+    free_space = {"bytes": 1000}
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: SimpleNamespace(free=free_space["bytes"], total=50_000))
+
+    async def _hold_download(self, _job):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(DownloadManager, "_download", _hold_download)
 
     app = create_app(cfg, plugins=[])
     headers = {"Authorization": "Bearer tok"}
@@ -355,6 +424,25 @@ def test_library_api_loads_interrupted_jobs_and_handles_resume_delete(tmp_path: 
         assert client.post("/admin/library/jobs/missing/resume", headers=headers).status_code == 404
         assert client.delete("/admin/library/jobs/missing", headers=headers).status_code == 404
 
+        # Rollback guard -> 409.
+        app.state.runtime_rollback_running = True
+        assert client.post(f"/admin/library/jobs/{seeded_job.id}/resume", headers=headers).status_code == 409
+        app.state.runtime_rollback_running = False
+
+        # Missing disk space -> 400.
+        assert client.post(f"/admin/library/jobs/{seeded_job.id}/resume", headers=headers).status_code == 400
+
+        # Resume -> 200, then active DELETE -> 409, then cancel -> DELETE 200.
+        free_space["bytes"] = 20_000
+        r_res = client.post(f"/admin/library/jobs/{seeded_job.id}/resume", headers=headers)
+        assert r_res.status_code == 200
+        assert r_res.json()["status"] in {"queued", "downloading"}
+        assert client.delete(f"/admin/library/jobs/{seeded_job.id}", headers=headers).status_code == 409
+        assert client.post(f"/admin/library/jobs/{seeded_job.id}/cancel", headers=headers).status_code == 200
+
+        # Re-create staging leftover and delete cleanly.
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / "partial.bin").write_bytes(b"x" * 1500)
         r_del = client.delete(f"/admin/library/jobs/{seeded_job.id}", headers=headers)
         assert r_del.status_code == 200
         assert r_del.json()["deleted"] == seeded_job.id

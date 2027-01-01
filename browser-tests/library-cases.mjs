@@ -687,10 +687,16 @@ export async function testInterruptedDownloadResumeAndDelete({ page, origin }) {
     bytes_total: 20 * gb,
     started_at: 10,
   }];
+  let failResume = true;
   await page.route("**/admin/library/jobs", route => route.fulfill({
     status: 200, contentType: "application/json", body: JSON.stringify({ jobs }),
   }));
   await page.route("**/admin/library/jobs/cut-1/resume", route => {
+    if (failResume) {
+      failResume = false;
+      actions.push("resume-fail");
+      return route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ detail: "Not enough disk space" }) });
+    }
     actions.push("resume");
     jobs = [{ ...jobs[0], status: "queued" }];
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(jobs[0]) });
@@ -703,14 +709,18 @@ export async function testInterruptedDownloadResumeAndDelete({ page, origin }) {
     }
     return route.fallback();
   });
+  let diskLeftover = { leftover_mb: 0, leftover_bytes: 512 };
   await page.route("**/admin/library/disk", route => route.fulfill({
     status: 200, contentType: "application/json",
-    body: JSON.stringify({ models_dir: "/models", free_mb: 51200, total_mb: 102400, models: [], leftover_mb: 15360, leftover_bytes: 15 * gb, leftovers: [] }),
+    body: JSON.stringify({ models_dir: "/models", free_mb: 51200, total_mb: 102400, models: [], ...diskLeftover, leftovers: [] }),
   }));
 
   await page.goto(origin);
   await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("Interrupted, 15 of 20 GB"));
   await page.locator("#library-disk-details summary").click();
+  await page.waitForFunction(() => document.querySelector("#library-disk")?.textContent.includes("<1 MB in partial downloads"));
+  diskLeftover = { leftover_mb: 15360, leftover_bytes: 15 * gb };
+  await page.evaluate(() => libraryController.loadDisk());
   await page.waitForFunction(() => document.querySelector("#library-disk")?.textContent.includes("15.0 GB in partial downloads"));
 
   const deleteBtn = page.getByRole("button", { name: "Delete partial download BigModel-Q4_K_M.gguf" });
@@ -719,8 +729,10 @@ export async function testInterruptedDownloadResumeAndDelete({ page, origin }) {
     throw new Error("interrupted row missing Resume or Delete button");
   }
   await resumeBtn.click();
+  await page.waitForFunction(() => document.querySelector("#library-recovery-status")?.textContent.includes("Could not resume download: Not enough disk space"));
+  await page.getByRole("button", { name: "Resume download BigModel-Q4_K_M.gguf" }).click();
   await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("queued"));
-  if (actions[0] !== "resume") throw new Error(`expected resume action, got ${actions}`);
+  if (actions[0] !== "resume-fail" || actions[1] !== "resume") throw new Error(`expected resume-fail then resume, got ${actions}`);
 
   // Switch back to interrupted to exercise Delete as well.
   jobs = [{ id: "cut-1", repo: "org/BigModel-GGUF", file: "BigModel-Q4_K_M.gguf", status: "interrupted", bytes_done: 15 * gb, bytes_total: 20 * gb, started_at: 10 }];
