@@ -95,11 +95,14 @@ def register_model_commands(
                 console.print(f"Saved {len(cfg.gpus)} detected GPU(s) to {config_path}.", markup=False)
                 return
             report = refresh_config_gpus(cfg, gpus)
-            save_or_die(cfg, config_path)
+            if report.has_changes or report.backfilled_device_ids:
+                save_or_die(cfg, config_path)
             print_gpu_table(gpus)
             if report.has_changes:
                 for line in report.summary_lines():
                     console.print(line, markup=False)
+            elif report.backfilled_device_ids:
+                console.print("Configured GPUs match detected hardware (saved PCI device IDs).")
             else:
                 console.print("Configured GPUs already match detected hardware.")
             return

@@ -18,10 +18,18 @@ def normalize_gpu_name(name: str) -> str:
     return " ".join(cleaned.lower().split())
 
 
+def _slot_key(slot: str) -> str:
+    return (slot or "").strip().lower()
+
+
 def _valid_device_id(value: object) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
+
+
+def _arch_value(det: DetectedGPU) -> str:
+    return det.arch.value if hasattr(det.arch, "value") else str(det.arch)
 
 
 def same_gpu(configured: GPUConfig, detected: DetectedGPU) -> bool:
@@ -30,8 +38,7 @@ def same_gpu(configured: GPUConfig, detected: DetectedGPU) -> bool:
     det_did = _valid_device_id(getattr(detected, "device_id", None))
     if cfg_did is not None and det_did is not None:
         return cfg_did == det_did
-    det_arch = detected.arch.value if hasattr(detected.arch, "value") else str(detected.arch)
-    if (configured.arch or "").lower() != det_arch.lower():
+    if (configured.arch or "").lower() != _arch_value(detected).lower():
         return False
     cfg_name = normalize_gpu_name(configured.name)
     det_name = normalize_gpu_name(detected.name)
@@ -48,6 +55,8 @@ class GPUChangeReport:
     moved: list[tuple[GPUConfig, DetectedGPU]] = field(default_factory=list)
     gone: list[GPUConfig] = field(default_factory=list)
     added: list[DetectedGPU] = field(default_factory=list)
+    split_cleared: list[str] = field(default_factory=list)
+    backfilled_device_ids: bool = False
 
     @property
     def has_changes(self) -> bool:
@@ -62,7 +71,7 @@ class GPUChangeReport:
         lines: list[str] = []
         for old, det in self.swapped:
             old_label = old.name or old.arch or "unknown GPU"
-            det_label = det.name or (det.arch.value if hasattr(det.arch, "value") else str(det.arch))
+            det_label = det.name or _arch_value(det)
             lines.append(
                 f"GPU at {old.pci_slot} changed from {old_label} to {det_label}. "
                 "Run `arc-llama gpus --refresh` to update the config without losing model settings."
@@ -86,7 +95,7 @@ class GPUChangeReport:
         lines: list[str] = []
         for old, det in self.swapped:
             lines.append(
-                f"Updated {old.pci_slot}: {old.name or old.arch} -> {det.name or det.arch.value}"
+                f"Updated {old.pci_slot}: {old.name or old.arch} -> {det.name or _arch_value(det)}"
             )
         for old, det in self.moved:
             lines.append(
@@ -95,7 +104,11 @@ class GPUChangeReport:
         for old in self.gone:
             lines.append(f"Removed missing GPU {old.name or old.arch} ({old.pci_slot})")
         for det in self.added:
-            lines.append(f"Added GPU {det.name or det.arch.value} ({det.pci_slot}, disabled)")
+            lines.append(f"Added GPU {det.name or _arch_value(det)} ({det.pci_slot}, disabled)")
+        for model_name in self.split_cleared:
+            lines.append(
+                f"Cleared multi-GPU split settings on {model_name} because a participating GPU was removed."
+            )
         return lines
 
 
@@ -112,25 +125,27 @@ def detect_gpu_changes(
     if not detected:
         return report
 
-    det_by_slot = {g.pci_slot: g for g in detected}
+    det_by_slot = {_slot_key(g.pci_slot): g for g in detected}
     claimed_slots: set[str] = set()
     unmatched_cfg: list[GPUConfig] = []
 
     for old in configured:
-        det = det_by_slot.get(old.pci_slot)
+        det = det_by_slot.get(_slot_key(old.pci_slot))
         if det is not None:
-            claimed_slots.add(det.pci_slot)
+            claimed_slots.add(_slot_key(det.pci_slot))
             if not same_gpu(old, det):
                 report.swapped.append((old, det))
         else:
             unmatched_cfg.append(old)
 
-    remaining_det = [g for g in detected if g.pci_slot not in claimed_slots]
+    remaining_det = [g for g in detected if _slot_key(g.pci_slot) not in claimed_slots]
     used_det_slots: set[str] = set()
 
     for old in unmatched_cfg:
         candidates = [
-            g for g in remaining_det if g.pci_slot not in used_det_slots and same_gpu(old, g)
+            g
+            for g in remaining_det
+            if _slot_key(g.pci_slot) not in used_det_slots and same_gpu(old, g)
         ]
         if candidates:
             # Prefer a candidate with matching VRAM when identical card models exist.
@@ -138,12 +153,12 @@ def detect_gpu_changes(
                 key=lambda g: (0 if (old.vram_mb is not None and g.vram_mb == old.vram_mb) else 1)
             )
             chosen = candidates[0]
-            used_det_slots.add(chosen.pci_slot)
+            used_det_slots.add(_slot_key(chosen.pci_slot))
             report.moved.append((old, chosen))
         else:
             report.gone.append(old)
 
-    report.added = [g for g in remaining_det if g.pci_slot not in used_det_slots]
+    report.added = [g for g in remaining_det if _slot_key(g.pci_slot) not in used_det_slots]
     return report
 
 
@@ -174,35 +189,68 @@ def _pick_primary_gpu(gpus: list[GPUConfig]) -> GPUConfig | None:
     return chosen
 
 
-def _arch_value(det: DetectedGPU) -> str:
-    return det.arch.value if hasattr(det.arch, "value") else str(det.arch)
+def _remap_split_gpus(
+    model: ModelConfig,
+    slot_map: dict[str, str],
+    gone_keys: set[str],
+) -> tuple[bool, bool]:
+    """Remap ``recipe.split_gpus`` using case-insensitive slot keys.
 
-
-def _remap_split_gpus(model: ModelConfig, slot_map: dict[str, str], gone_slots: set[str]) -> bool:
+    Returns ``(changed, cleared_invalid_split)``. If a gone slot collapses the
+    split below two unique GPUs or excludes the reassigned ``model.gpu_pci_slot``,
+    clears ``split_gpus``, ``tensor_split``, and ``split_mode`` so the model
+    remains valid on a single GPU.
+    """
     recipe = model.recipe
-    if not isinstance(recipe, dict) or not recipe.get("split_gpus"):
-        return False
+    if not isinstance(recipe, dict):
+        return False, False
     split_gpus = recipe.get("split_gpus")
-    if not isinstance(split_gpus, list):
-        return False
+    if not isinstance(split_gpus, list) or not split_gpus:
+        return False, False
     changed = False
+    removed_any = False
     updated: list[str] = []
-    for slot in split_gpus:
-        if slot in slot_map:
-            new_slot = slot_map[slot]
-            if new_slot != slot:
-                changed = True
-            updated.append(new_slot)
-        elif slot in gone_slots:
+    seen: set[str] = set()
+    for raw_slot in split_gpus:
+        if not isinstance(raw_slot, str):
             changed = True
+            removed_any = True
+            continue
+        key = _slot_key(raw_slot)
+        if key in slot_map:
+            new_slot = slot_map[key]
+            if new_slot != raw_slot:
+                changed = True
+            target_key = _slot_key(new_slot)
+            if target_key not in seen:
+                seen.add(target_key)
+                updated.append(new_slot)
+            else:
+                changed = True
+        elif key in gone_keys:
+            changed = True
+            removed_any = True
         else:
-            updated.append(slot)
+            if key not in seen:
+                seen.add(key)
+                updated.append(raw_slot)
+            else:
+                changed = True
+    model_slot_key = _slot_key(model.gpu_pci_slot)
+    if removed_any and (len(updated) < 2 or model_slot_key not in seen):
+        recipe.pop("split_gpus", None)
+        recipe.pop("tensor_split", None)
+        recipe.pop("split_mode", None)
+        return True, True
     if changed:
         if updated:
             recipe["split_gpus"] = updated
         else:
             recipe.pop("split_gpus", None)
-    return changed
+            recipe.pop("tensor_split", None)
+            recipe.pop("split_mode", None)
+            return True, True
+    return changed, False
 
 
 def refresh_config_gpus(cfg: Config, detected: list[DetectedGPU]) -> GPUChangeReport:
@@ -214,20 +262,21 @@ def refresh_config_gpus(cfg: Config, detected: list[DetectedGPU]) -> GPUChangeRe
     if not detected:
         return report
 
-    det_by_slot = {g.pci_slot: g for g in detected}
-    swapped_map = {old.pci_slot: det for old, det in report.swapped}
-    moved_map = {old.pci_slot: det for old, det in report.moved}
-    gone_slots = {old.pci_slot for old in report.gone}
+    det_by_slot = {_slot_key(g.pci_slot): g for g in detected}
+    swapped_map = {_slot_key(old.pci_slot): det for old, det in report.swapped}
+    moved_map = {_slot_key(old.pci_slot): det for old, det in report.moved}
+    gone_keys = {_slot_key(old.pci_slot) for old in report.gone}
 
     new_gpus: list[GPUConfig] = []
-    stale_slots: set[str] = set()
+    stale_keys: set[str] = set()
     slot_remap: dict[str, str] = {}
 
     for old in cfg.gpus:
-        if old.pci_slot in gone_slots:
+        old_key = _slot_key(old.pci_slot)
+        if old_key in gone_keys:
             continue
-        if old.pci_slot in swapped_map:
-            det = swapped_map[old.pci_slot]
+        if old_key in swapped_map:
+            det = swapped_map[old_key]
             new_gpus.append(
                 GPUConfig(
                     pci_slot=old.pci_slot,
@@ -241,9 +290,9 @@ def refresh_config_gpus(cfg: Config, detected: list[DetectedGPU]) -> GPUChangeRe
                     device_id=_valid_device_id(getattr(det, "device_id", None)),
                 )
             )
-            stale_slots.add(old.pci_slot)
-        elif old.pci_slot in moved_map:
-            det = moved_map[old.pci_slot]
+            stale_keys.add(old_key)
+        elif old_key in moved_map:
+            det = moved_map[old_key]
             new_gpus.append(
                 GPUConfig(
                     pci_slot=det.pci_slot,
@@ -257,20 +306,26 @@ def refresh_config_gpus(cfg: Config, detected: list[DetectedGPU]) -> GPUChangeRe
                     device_id=_valid_device_id(getattr(det, "device_id", None)),
                 )
             )
-            slot_remap[old.pci_slot] = det.pci_slot
+            slot_remap[old_key] = det.pci_slot
+            # compute_fingerprint includes gpu.pci_slot, so moved cards need a fresh tune.
+            stale_keys.add(old_key)
         else:
-            det = det_by_slot[old.pci_slot]
+            det = det_by_slot[old_key]
+            det_did = _valid_device_id(getattr(det, "device_id", None))
+            if _valid_device_id(old.device_id) is None and det_did is not None:
+                report.backfilled_device_ids = True
             new_gpus.append(
                 GPUConfig(
                     pci_slot=old.pci_slot,
-                    sycl_index=det.sycl_index_hint,
+                    # Preserve user-pinned sycl_index on unchanged slots.
+                    sycl_index=old.sycl_index,
                     arch=_arch_value(det),
                     vram_mb=det.vram_mb,
                     enabled=old.enabled,
                     name=det.name,
                     backend=old.backend,
                     vulkan_index=old.vulkan_index,
-                    device_id=_valid_device_id(getattr(det, "device_id", None)),
+                    device_id=det_did,
                 )
             )
 
@@ -290,23 +345,28 @@ def refresh_config_gpus(cfg: Config, detected: list[DetectedGPU]) -> GPUChangeRe
         )
 
     cfg.gpus = new_gpus
-    primary = _pick_primary_gpu(cfg.gpus)
+    needs_reassign = any(_slot_key(m.gpu_pci_slot) in gone_keys for m in cfg.models)
+    primary = _pick_primary_gpu(cfg.gpus) if needs_reassign else None
 
     for model in cfg.models:
         mark_stale = False
-        orig_slot = model.gpu_pci_slot
-        orig_split = list((model.recipe or {}).get("split_gpus") or [])
-        if orig_slot in stale_slots or any(s in stale_slots for s in orig_split):
+        orig_key = _slot_key(model.gpu_pci_slot)
+        raw_split = (model.recipe or {}).get("split_gpus") if isinstance(model.recipe, dict) else None
+        orig_split_keys = [
+            _slot_key(s) for s in raw_split if isinstance(s, str)
+        ] if isinstance(raw_split, list) else []
+        if orig_key in stale_keys or any(k in stale_keys for k in orig_split_keys):
             mark_stale = True
-        if orig_slot in slot_remap:
-            model.gpu_pci_slot = slot_remap[orig_slot]
-        elif orig_slot in gone_slots and primary is not None:
+        if orig_key in slot_remap:
+            model.gpu_pci_slot = slot_remap[orig_key]
+        elif orig_key in gone_keys and primary is not None:
             model.gpu_pci_slot = primary.pci_slot
             mark_stale = True
-        if _remap_split_gpus(model, slot_remap, gone_slots) and any(
-            s in gone_slots for s in orig_split
-        ):
+        _changed, cleared = _remap_split_gpus(model, slot_remap, gone_keys)
+        if cleared or any(k in gone_keys for k in orig_split_keys):
             mark_stale = True
+        if cleared:
+            report.split_cleared.append(model.name)
         if mark_stale:
             _mark_tune_stale(model)
 

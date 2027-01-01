@@ -61,8 +61,8 @@ def test_normalize_gpu_name_strips_windows_vram_annotation() -> None:
 
 
 def test_init_config_saves_device_id() -> None:
-    cfg = init_config_from_detection([_gpu("0000:03:00.0", 0xE212, Arch.BATTLEMAGE, "Arc Pro B60", 24576)])
-    assert cfg.gpus[0].device_id == 0xE212
+    cfg = init_config_from_detection([_gpu("0000:03:00.0", 0xE211, Arch.BATTLEMAGE, "Arc Pro B60", 24576)])
+    assert cfg.gpus[0].device_id == 0xE211
 
 
 def test_same_slot_swapped_card_preserves_model_settings_and_marks_tune_stale() -> None:
@@ -103,10 +103,10 @@ def test_same_slot_swapped_card_preserves_model_settings_and_marks_tune_stale() 
     assert model.tune_error == ""
 
 
-def test_legacy_config_without_device_id_matches_windows_name_suffix() -> None:
+def test_legacy_config_without_device_id_matches_windows_name_suffix_and_case_insensitive_slot() -> None:
     legacy = GPUConfig(
-        pci_slot="0000:03:00.0",
-        sycl_index=0,
+        pci_slot="0000:0A:00.0",
+        sycl_index=2,
         arch=Arch.BATTLEMAGE.value,
         vram_mb=24576,
         enabled=True,
@@ -115,18 +115,20 @@ def test_legacy_config_without_device_id_matches_windows_name_suffix() -> None:
         vulkan_index=2,
         device_id=None,
     )
-    det = _gpu("0000:03:00.0", 0xE212, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576)
+    det = _gpu("0000:0a:00.0", 0xE211, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
     report = detect_gpu_changes([legacy], [det])
     assert not report.has_changes
 
-    cfg = Config(gpus=[legacy], models=[_tuned_model("m", "0000:03:00.0")])
-    refresh_config_gpus(cfg, [det])
-    assert cfg.gpus[0].device_id == 0xE212
+    cfg = Config(gpus=[legacy], models=[_tuned_model("m", "0000:0A:00.0")])
+    refresh_report = refresh_config_gpus(cfg, [det])
+    assert refresh_report.backfilled_device_ids is True
+    assert cfg.gpus[0].device_id == 0xE211
     assert cfg.gpus[0].vulkan_index == 2
+    assert cfg.gpus[0].sycl_index == 2  # preserves pinned index on unchanged slot
     assert cfg.models[0].tune_state == "tuned"
 
 
-def test_moved_card_new_slot_updates_model_slot_and_preserves_settings() -> None:
+def test_moved_card_new_slot_updates_model_slot_preserves_settings_and_marks_tune_stale() -> None:
     old = GPUConfig(
         pci_slot="0000:03:00.0",
         sycl_index=0,
@@ -136,12 +138,12 @@ def test_moved_card_new_slot_updates_model_slot_and_preserves_settings() -> None
         name="Intel Arc Pro B60",
         backend=Backend.SYCL.value,
         vulkan_index=1,
-        device_id=0xE212,
+        device_id=0xE211,
     )
     model = _tuned_model("b60-model", "0000:03:00.0")
-    model.recipe["split_gpus"] = ["0000:03:00.0"]
+    model.recipe["split_gpus"] = ["0000:03:00.0", "0000:03:00.0"]
     cfg = Config(gpus=[old], models=[model])
-    moved = _gpu("0000:07:00.0", 0xE212, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
+    moved = _gpu("0000:07:00.0", 0xE211, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
 
     report = refresh_config_gpus(cfg, [moved])
     assert len(report.moved) == 1
@@ -152,32 +154,68 @@ def test_moved_card_new_slot_updates_model_slot_and_preserves_settings() -> None
     assert model.recipe["split_gpus"] == ["0000:07:00.0"]
     assert model.recipe["ctx"] == 32768
     assert model.recipe["extra_flags"] == ["--foo"]
-    assert model.tune_state == "tuned"
+    assert model.tune_state == "untuned"
 
 
-def test_added_card_appended_disabled_and_models_untouched() -> None:
+def test_split_gpus_collapses_cleanly_when_partner_gone_and_handles_non_list() -> None:
+    g1 = GPUConfig("0000:03:00.0", 0, Arch.BATTLEMAGE.value, 24576, True, "Intel Arc Pro B60", device_id=0xE211)
+    g2 = GPUConfig("0000:08:00.0", 1, Arch.BATTLEMAGE.value, 12288, True, "Intel Arc B580", device_id=0xE20B)
+    split_model = _tuned_model("split", "0000:03:00.0")
+    split_model.recipe["split_gpus"] = ["0000:03:00.0", "0000:08:00.0"]
+    split_model.recipe["tensor_split"] = [2.0, 1.0]
+    split_model.recipe["split_mode"] = "layer"
+    weird_model = _tuned_model("weird", "0000:03:00.0")
+    weird_model.recipe["split_gpus"] = "not-a-list"
+    cfg = Config(gpus=[g1, g2], models=[split_model, weird_model])
+
+    det1 = _gpu("0000:03:00.0", 0xE211, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
+    report = refresh_config_gpus(cfg, [det1])
+    assert report.split_cleared == ["split"]
+    assert "split_gpus" not in split_model.recipe
+    assert "tensor_split" not in split_model.recipe
+    assert "split_mode" not in split_model.recipe
+    assert split_model.tune_state == "untuned"
+    assert weird_model.recipe["ctx"] == 32768
+
+
+def test_added_card_appended_disabled_and_all_disabled_stays_disabled_without_reassign() -> None:
     existing = GPUConfig(
         pci_slot="0000:03:00.0",
         sycl_index=0,
         arch=Arch.BATTLEMAGE.value,
         vram_mb=24576,
-        enabled=True,
+        enabled=False,
         name="Intel Arc Pro B60",
-        device_id=0xE212,
+        device_id=0xE211,
     )
     model = _tuned_model("m1", "0000:03:00.0")
     cfg = Config(gpus=[existing], models=[model])
-    det1 = _gpu("0000:03:00.0", 0xE212, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
+    det1 = _gpu("0000:03:00.0", 0xE211, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
     det2 = _gpu("0000:08:00.0", 0xE20B, Arch.BATTLEMAGE, "Intel Arc B580", 12288, index=1)
 
     report = refresh_config_gpus(cfg, [det1, det2])
     assert len(report.added) == 1
     assert not report.has_warnings
     assert [g.pci_slot for g in cfg.gpus] == ["0000:03:00.0", "0000:08:00.0"]
+    assert cfg.gpus[0].enabled is False
     assert cfg.gpus[1].enabled is False
     assert cfg.gpus[1].device_id == 0xE20B
     assert model.gpu_pci_slot == "0000:03:00.0"
     assert model.tune_state == "tuned"
+
+
+def test_two_cards_swapping_slots_and_string_device_id() -> None:
+    a = GPUConfig("0000:03:00.0", 0, Arch.ALCHEMIST.value, 16384, True, "Intel Arc A770", device_id="0x56A0")  # type: ignore[arg-type]
+    b = GPUConfig("0000:08:00.0", 1, Arch.BATTLEMAGE.value, 12288, True, "Intel Arc B580", device_id=0xE20B)
+    cfg = Config(gpus=[a, b], models=[_tuned_model("m1", "0000:03:00.0"), _tuned_model("m2", "0000:08:00.0")])
+    det_b = _gpu("0000:03:00.0", 0xE20B, Arch.BATTLEMAGE, "Intel Arc B580", 12288, index=0)
+    det_a = _gpu("0000:08:00.0", 0x56A0, Arch.ALCHEMIST, "Intel Arc A770", 16384, index=1)
+
+    report = refresh_config_gpus(cfg, [det_b, det_a])
+    assert len(report.swapped) == 2
+    assert cfg.gpus[0].device_id == 0xE20B
+    assert cfg.gpus[1].device_id == 0x56A0
+    assert all(m.tune_state == "untuned" for m in cfg.models)
 
 
 def test_gone_card_reassigns_models_to_new_primary_gpu() -> None:
@@ -192,7 +230,7 @@ def test_gone_card_reassigns_models_to_new_primary_gpu() -> None:
     )
     model = _tuned_model("m1", "0000:03:00.0")
     cfg = Config(gpus=[old], models=[model])
-    new = _gpu("0000:09:00.0", 0xE212, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
+    new = _gpu("0000:09:00.0", 0xE211, Arch.BATTLEMAGE, "Intel Arc Pro B60", 24576, index=0)
 
     report = refresh_config_gpus(cfg, [new])
     assert len(report.gone) == 1
@@ -212,7 +250,7 @@ def test_empty_detection_leaves_config_untouched() -> None:
         vram_mb=24576,
         enabled=True,
         name="Intel Arc Pro B60",
-        device_id=0xE212,
+        device_id=0xE211,
     )
     model = _tuned_model("m1", "0000:03:00.0")
     cfg = Config(gpus=[existing], models=[model])
