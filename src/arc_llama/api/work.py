@@ -22,6 +22,9 @@ async def ensure_work(app: FastAPI) -> WorkManager:
             Path(cfg.paths.state_dir).expanduser() / "work",
             own_url(cfg.server),
             cfg.server.admin_token,
+            model_load_seconds=cfg.server.model_load_seconds,
+            inference_first_response_seconds=cfg.server.inference_first_response_seconds,
+            inference_stream_idle_seconds=cfg.server.inference_stream_idle_seconds,
         )
         try:
             await manager.start()

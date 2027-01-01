@@ -22,10 +22,22 @@ MAX_REPAIRS = 2
 
 
 class WorkManager:
-    def __init__(self, root: Path, base_url: str, token: str | None = None):
+    def __init__(
+        self,
+        root: Path,
+        base_url: str,
+        token: str | None = None,
+        *,
+        model_load_seconds: float = 300.0,
+        inference_first_response_seconds: float = 600.0,
+        inference_stream_idle_seconds: float = 120.0,
+    ):
         self.store = WorkStore(root)
         self.base_url = base_url
         self.token = token
+        self.model_load_seconds = float(model_load_seconds)
+        self.inference_first_response_seconds = float(inference_first_response_seconds)
+        self.inference_stream_idle_seconds = float(inference_stream_idle_seconds)
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self.worker: asyncio.Task[None] | None = None
         self.active: str | None = None
@@ -315,6 +327,34 @@ class WorkManager:
         message = await self._chat(job["model"], job["messages"], definitions, 2048)
         return message
 
+    @staticmethod
+    def _extract_error_text(raw: str, status_code: int) -> str:
+        text = raw.strip()
+        if text:
+            try:
+                data = json.loads(text)
+            except ValueError:
+                if "<html" not in text.lower() and "<!doctype" not in text.lower():
+                    return " ".join(text.split())[:500]
+            else:
+                if isinstance(data, dict):
+                    err = data.get("error")
+                    if isinstance(err, dict):
+                        msg = err.get("message") or err.get("detail")
+                        if isinstance(msg, str) and msg.strip():
+                            return " ".join(msg.split())[:500]
+                    elif isinstance(err, str) and err.strip():
+                        return " ".join(err.split())[:500]
+                    detail = data.get("detail")
+                    if isinstance(detail, str) and detail.strip():
+                        return " ".join(detail.split())[:500]
+                    if detail is not None:
+                        return " ".join(json.dumps(detail, ensure_ascii=False).split())[:500]
+                    msg = data.get("message")
+                    if isinstance(msg, str) and msg.strip():
+                        return " ".join(msg.split())[:500]
+        return f"HTTP {status_code}"
+
     async def _chat(
         self,
         model: str,
@@ -323,6 +363,30 @@ class WorkManager:
         max_tokens: int = 2048,
         temperature: float = 0.2,
     ) -> dict[str, Any]:
+        from arc_llama.http_client import async_http_client
+
+        first_timeout = (
+            None
+            if (self.model_load_seconds <= 0 or self.inference_first_response_seconds <= 0)
+            else self.model_load_seconds + self.inference_first_response_seconds
+        )
+        idle_timeout = (
+            None if self.inference_stream_idle_seconds <= 0 else self.inference_stream_idle_seconds
+        )
+        first_deadline = None if first_timeout is None else time.monotonic() + first_timeout
+
+        def _remaining_first() -> float | None:
+            if first_deadline is None:
+                return None
+            return max(0.0, first_deadline - time.monotonic())
+
+        def _first_timeout_error() -> ValueError:
+            assert first_timeout is not None
+            return ValueError(
+                f"Model timed out waiting for the first response after {first_timeout:.0f}s "
+                "(model_load_seconds + inference_first_response_seconds)."
+            )
+
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         # Queued recovery can begin just before the HTTP listener is ready.
         transport = httpx.AsyncHTTPTransport(retries=3)
@@ -331,15 +395,206 @@ class WorkManager:
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
+            "stream": True,
         }
         if tools:
             body["tools"] = tools
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(120, connect=5), headers=headers, transport=transport
+
+        timeout_cfg = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+        async with async_http_client(
+            self.base_url, timeout=timeout_cfg, headers=headers, transport=transport
         ) as client:
-            response = await client.post(self.base_url + "/v1/chat/completions", json=body)
-            response.raise_for_status()
-            return response.json()["choices"][0]["message"]
+            stream_cm = client.stream("POST", self.base_url + "/v1/chat/completions", json=body)
+            entered = False
+            try:
+                rem = _remaining_first()
+                try:
+                    if rem is None:
+                        response = await stream_cm.__aenter__()
+                    else:
+                        response = await asyncio.wait_for(stream_cm.__aenter__(), timeout=rem)
+                    entered = True
+                except (asyncio.TimeoutError, TimeoutError) as exc:
+                    raise _first_timeout_error() from exc
+                except httpx.TimeoutException as exc:
+                    raise ValueError(
+                        "Model request timed out while connecting or sending."
+                    ) from exc
+
+                if response.status_code >= 400:
+                    try:
+                        raw_err = await asyncio.wait_for(response.aread(), timeout=10.0)
+                    except (asyncio.TimeoutError, TimeoutError, httpx.HTTPError):
+                        raw_err = b""
+                    detail = self._extract_error_text(
+                        raw_err.decode("utf-8", errors="replace"), response.status_code
+                    )
+                    raise ValueError(
+                        f"Model request failed (HTTP {response.status_code}): {detail}"
+                    )
+
+                content_type = (response.headers.get("content-type") or "").lower()
+                if "text/event-stream" not in content_type:
+                    rem = _remaining_first()
+                    try:
+                        if rem is None:
+                            raw_body = await response.aread()
+                        else:
+                            raw_body = await asyncio.wait_for(response.aread(), timeout=rem)
+                    except (asyncio.TimeoutError, TimeoutError) as exc:
+                        raise _first_timeout_error() from exc
+                    try:
+                        data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                        message = data["choices"][0]["message"]
+                    except (ValueError, KeyError, IndexError, TypeError) as exc:
+                        raise ValueError("Invalid JSON model response.") from exc
+                    if not isinstance(message, dict):
+                        raise ValueError("Invalid model response message.")
+                    return message
+
+                role = "assistant"
+                content_parts: list[str] = []
+                tool_calls_by_index: dict[int, dict[str, Any]] = {}
+                finish_reason: str | None = None
+                done = False
+                received_first_piece = False
+                data_lines: list[str] = []
+
+                def _process_event(payload: str) -> bool:
+                    nonlocal role, finish_reason, done, received_first_piece
+                    trimmed = payload.strip()
+                    if not trimmed:
+                        return False
+                    if trimmed == "[DONE]":
+                        done = True
+                        return True
+                    try:
+                        chunk = json.loads(trimmed)
+                    except ValueError as exc:
+                        raise ValueError("Model returned invalid JSON in stream.") from exc
+                    if not isinstance(chunk, dict):
+                        return False
+                    if chunk.get("error") is not None:
+                        err = chunk["error"]
+                        if isinstance(err, dict):
+                            msg = str(err.get("message") or err.get("detail") or err)
+                        else:
+                            msg = str(err)
+                        raise ValueError(f"Model stream error: {' '.join(msg.split())[:500]}")
+                    choices = chunk.get("choices")
+                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        return False
+                    choice = choices[0]
+                    fr = choice.get("finish_reason")
+                    if isinstance(fr, str) and fr:
+                        finish_reason = fr
+                        received_first_piece = True
+                    delta = choice.get("delta")
+                    if not isinstance(delta, dict):
+                        delta = choice.get("message")
+                    if not isinstance(delta, dict):
+                        return False
+                    d_role = delta.get("role")
+                    if isinstance(d_role, str) and d_role:
+                        role = d_role
+                    d_content = delta.get("content")
+                    if isinstance(d_content, str) and d_content:
+                        content_parts.append(d_content)
+                        received_first_piece = True
+                    d_reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(d_reasoning, str) and d_reasoning:
+                        received_first_piece = True
+                    d_calls = delta.get("tool_calls")
+                    if isinstance(d_calls, list):
+                        for tc in d_calls:
+                            if not isinstance(tc, dict):
+                                continue
+                            raw_idx = tc.get("index")
+                            idx = (
+                                raw_idx
+                                if type(raw_idx) is int and raw_idx >= 0
+                                else len(tool_calls_by_index)
+                            )
+                            entry = tool_calls_by_index.setdefault(
+                                idx,
+                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            tc_id = tc.get("id")
+                            if isinstance(tc_id, str) and tc_id:
+                                entry["id"] = tc_id
+                            tc_type = tc.get("type")
+                            if isinstance(tc_type, str) and tc_type:
+                                entry["type"] = tc_type
+                            fn = tc.get("function")
+                            if isinstance(fn, dict):
+                                fn_name = fn.get("name")
+                                if isinstance(fn_name, str) and fn_name:
+                                    entry["function"]["name"] += fn_name
+                                fn_args = fn.get("arguments")
+                                if isinstance(fn_args, str):
+                                    entry["function"]["arguments"] += fn_args
+                                elif isinstance(fn_args, dict):
+                                    entry["function"]["arguments"] = json.dumps(fn_args)
+                            received_first_piece = True
+                    return False
+
+                lines = response.aiter_lines()
+                while True:
+                    step_timeout = idle_timeout if received_first_piece else _remaining_first()
+                    try:
+                        if step_timeout is None:
+                            line = await anext(lines)
+                        else:
+                            line = await asyncio.wait_for(anext(lines), timeout=step_timeout)
+                    except StopAsyncIteration:
+                        if data_lines:
+                            _process_event("\n".join(data_lines))
+                            data_lines.clear()
+                        break
+                    except (asyncio.TimeoutError, TimeoutError) as exc:
+                        if not received_first_piece:
+                            raise _first_timeout_error() from exc
+                        assert idle_timeout is not None
+                        raise ValueError(
+                            f"Model stopped sending mid-response after {idle_timeout:.0f}s of silence "
+                            "(server.inference_stream_idle_seconds)."
+                        ) from exc
+
+                    if line == "":
+                        if data_lines:
+                            should_stop = _process_event("\n".join(data_lines))
+                            data_lines.clear()
+                            if should_stop:
+                                break
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        part = line[5:]
+                        if part.startswith(" "):
+                            part = part[1:]
+                        data_lines.append(part)
+
+                if not done and finish_reason is None:
+                    raise ValueError(
+                        "Model stream ended unexpectedly before completing the response."
+                    )
+                if finish_reason == "length":
+                    raise ValueError(
+                        "Model reply hit the token limit before completing the response."
+                    )
+                result: dict[str, Any] = {
+                    "role": role,
+                    "content": "".join(content_parts),
+                }
+                if tool_calls_by_index:
+                    result["tool_calls"] = [
+                        tool_calls_by_index[i] for i in sorted(tool_calls_by_index)
+                    ]
+                return result
+            finally:
+                if entered:
+                    await stream_cm.__aexit__(None, None, None)
 
     async def ask(self, job: dict[str, Any], system: str, user: str, max_tokens: int = 1500) -> str:
         """One tool-free question in a fresh context, so a reviewer never inherits the agent's reasoning."""
