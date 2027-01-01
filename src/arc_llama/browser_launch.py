@@ -27,7 +27,10 @@ def probe_local_port(port: int, timeout: float = 1.5) -> str:
     try:
         with sync_http_client(url, timeout=timeout) as client:
             resp = client.get(url)
-    except httpx.ConnectError:
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        # On Windows, a TCP connect to a closed loopback port can take ~2s
+        # before WSAECONNREFUSED arrives, exceeding timeout=1.5. A listening
+        # but hung server completes the handshake and raises ReadTimeout.
         return "free"
     except httpx.HTTPError:
         return "other"

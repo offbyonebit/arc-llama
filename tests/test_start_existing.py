@@ -20,6 +20,7 @@ from arc_llama.cli import cli
         (lambda _req: httpx.Response(503, json={"status": "error"}), "other"),
         (lambda _req: httpx.Response(200, json={"status": "ok"}), "other"),  # plain llama.cpp
         (lambda _req: httpx.Response(200, json=[]), "other"),
+        (lambda _req: (_ for _ in ()).throw(httpx.ConnectTimeout("connect timeout")), "free"),
         (lambda _req: (_ for _ in ()).throw(httpx.ReadTimeout("timeout")), "other"),
         (lambda _req: httpx.Response(404, text="not found"), "other"),
         (lambda _req: httpx.Response(200, text="not json"), "other"),
@@ -95,3 +96,12 @@ def test_start_leaves_existing_tokenless_config_untouched(
     assert result.exit_code == 0, result.output
     assert "http://127.0.0.1:11455/" in result.output
     assert cfg_path.read_text(encoding="utf-8") == original
+
+
+def test_probe_local_port_reports_closed_socket_free() -> None:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    assert probe_local_port(port) == "free"
