@@ -797,7 +797,7 @@ async function saveCurrentChat({ strict = false, state = compactionState, messag
   const chatDoc = {
     id: currentChatId,
     title,
-    model: selectedModel,
+    ...(selectedModel ? { model: selectedModel } : {}),
     messages: serializedMessages,
     compaction: state,
     thinking_enabled: thinkingEnabled,

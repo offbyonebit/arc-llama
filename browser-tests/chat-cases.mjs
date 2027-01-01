@@ -2045,7 +2045,7 @@ export async function testChatHistoryShowsAllAndRestoresModel({ page, origin }) 
 
   // Fresh browser (empty localStorage), open with default model qwen.
   await openChat(page, origin, { model: "qwen" });
-  await page.evaluate(() => localStorage.removeItem("arc-llama-chats"));
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("arc-llama-chats") || "[]").length === 50);
 
   await page.click("#history-toggle");
   await page.waitForFunction(() => document.querySelectorAll("#h-list .h-card").length === 50);
@@ -2055,12 +2055,20 @@ export async function testChatHistoryShowsAllAndRestoresModel({ page, origin }) 
 
   await page.click(".h-show-older");
   await page.waitForFunction(() => document.querySelectorAll("#h-list .h-card").length === 100);
+  const focusAfterFirst = await page.evaluate(() => document.activeElement?.getAttribute("data-id"));
+  if (focusAfterFirst !== "chat-051") {
+    throw new Error(`Expected focus on chat-051 after first Show older click, got ${JSON.stringify(focusAfterFirst)}`);
+  }
   if ((await page.locator(".h-show-older").textContent()) !== "Show older (20 more)") {
     throw new Error(`Unexpected second Show older label: ${await page.locator(".h-show-older").textContent()}`);
   }
 
   await page.click(".h-show-older");
   await page.waitForFunction(() => document.querySelectorAll("#h-list .h-card").length === 120);
+  const focusAfterSecond = await page.evaluate(() => document.activeElement?.getAttribute("data-id"));
+  if (focusAfterSecond !== "chat-101") {
+    throw new Error(`Expected focus on chat-101 after second Show older click, got ${JSON.stringify(focusAfterSecond)}`);
+  }
   if ((await page.locator(".h-show-older").count()) !== 0) {
     throw new Error("Show older button should disappear once all 120 chats are visible");
   }
@@ -2069,8 +2077,8 @@ export async function testChatHistoryShowsAllAndRestoresModel({ page, origin }) 
     throw new Error(`Oldest chat card did not display saved model gemma: ${JSON.stringify(oldestMeta)}`);
   }
   const storedCount1 = await page.evaluate(() => JSON.parse(localStorage.getItem("arc-llama-chats") || "[]").length);
-  if (storedCount1 > 50) {
-    throw new Error(`localStorage exceeded 50 chats cap: ${storedCount1}`);
+  if (storedCount1 !== 50) {
+    throw new Error(`Expected localStorage cap of 50 chats, got ${storedCount1}`);
   }
 
   // Opening chat-120 in a fresh browser switches to its saved model (gemma) and loads its prompt.
@@ -2085,8 +2093,8 @@ export async function testChatHistoryShowsAllAndRestoresModel({ page, origin }) 
     throw new Error(`PUT did not persist model gemma: ${JSON.stringify(puts)}`);
   }
   const storedCount2 = await page.evaluate(() => JSON.parse(localStorage.getItem("arc-llama-chats") || "[]").length);
-  if (storedCount2 > 50) {
-    throw new Error(`localStorage exceeded 50 chats cap after send: ${storedCount2}`);
+  if (storedCount2 !== 50) {
+    throw new Error(`Expected localStorage cap of 50 chats after send, got ${storedCount2}`);
   }
 
   await page.click("#history-toggle");

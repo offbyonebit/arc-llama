@@ -449,8 +449,11 @@
         more.className = "h-show-older";
         more.textContent = `Show older (${remaining} more)`;
         more.addEventListener("click", () => {
+          const prevCount = chats.length;
           visibleLimit += PAGE_SIZE;
           renderHistoryPanel();
+          const nextFocus = ctx.hList.querySelectorAll(".h-card")[prevCount] || ctx.hList.querySelector(".h-show-older");
+          nextFocus?.focus();
         });
         ctx.hList.appendChild(more);
       }
@@ -677,6 +680,7 @@
         ctx.hFolder.value = saved;
       } else {
         ctx.hFolder.value = ALL_FOLDERS;
+        if (currentFolder !== ALL_FOLDERS) visibleLimit = PAGE_SIZE;
         currentFolder = ALL_FOLDERS;
       }
 
@@ -713,6 +717,7 @@
       } else if (!folders.some(f => f.name === folder)) {
         pendingFolders.add(folder);
       }
+      if (currentFolder !== folder) visibleLimit = PAGE_SIZE;
       currentFolder = folder;
       populateFolderSelects();
       if (ctx.hFolder) ctx.hFolder.value = folder;

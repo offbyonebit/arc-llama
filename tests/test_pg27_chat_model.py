@@ -67,6 +67,14 @@ def test_chat_store_persists_model_and_handles_legacy(tmp_path: Path):
     with pytest.raises(ValueError, match="model must be a string"):
         Chat.from_dict({"id": "bad", "title": "Bad", "messages": [], "model": 123})
 
+    null_model = Chat.from_dict({"id": "null-m", "title": "Null", "messages": [], "model": None})
+    assert null_model.model == ""
+
+    matches = store.search("Model chat")
+    assert len(matches) == 1
+    assert matches[0][0].model == "gemma-27b"
+    assert matches[0][0].summary()["model"] == "gemma-27b"
+
 
 def test_server_chat_endpoints_persist_and_validate_model(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(server_mod, "Router", FakeRouter)
@@ -90,6 +98,13 @@ def test_server_chat_endpoints_persist_and_validate_model(tmp_path: Path, monkey
         assert patched.status_code == 200
         assert patched.json()["model"] == "gemma"
 
+        # model: None preserves existing model on PATCH and PUT.
+        assert client.patch("/v1/chats/c-model", json={"model": None}).json()["model"] == "gemma"
+        assert (
+            client.put("/v1/chats/c-model", json={"title": "Hello", "model": None}).json()["model"]
+            == "gemma"
+        )
+
         updated = client.put(
             "/v1/chats/c-model",
             json={"title": "Hello", "model": "mistral", "messages": []},
@@ -97,6 +112,11 @@ def test_server_chat_endpoints_persist_and_validate_model(tmp_path: Path, monkey
         assert updated.status_code == 200
         assert updated.json()["model"] == "mistral"
         assert client.get("/v1/chats").json()["data"][0]["model"] == "mistral"
+
+        # Explicit empty string clears the stored model.
+        cleared = client.patch("/v1/chats/c-model", json={"model": ""})
+        assert cleared.status_code == 200
+        assert cleared.json()["model"] == ""
 
         # Non-string model values are rejected with HTTP 400.
         assert client.post("/v1/chats", json={"id": "bad", "model": 42}).status_code == 400
