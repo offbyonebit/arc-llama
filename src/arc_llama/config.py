@@ -202,6 +202,8 @@ class UpstreamConfig:
     """Base URL of the upstream, e.g. 'http://127.0.0.1:11435' or 'http://192.168.1.50:8080'."""
     name: str = ""
     """Short label for the UI (e.g. 'ollama', 'proxy'). Default: hostname from url."""
+    api_key: str = ""
+    """Optional Bearer API key sent on model listing and proxied requests."""
 
     @property
     def label(self) -> str:
@@ -646,6 +648,9 @@ class Config:
         }
         if self.bline != BLineConfig():
             d["bline"] = asdict(self.bline)
+        for upstream in d["upstreams"]:
+            if not upstream.get("api_key"):
+                upstream.pop("api_key", None)
         for model in d["models"]:
             if model.get("engine") == "llama_cpp":
                 model.pop("engine", None)
