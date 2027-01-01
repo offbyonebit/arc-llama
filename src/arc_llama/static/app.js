@@ -1101,7 +1101,13 @@ async function scanModels() {
   setScanStatus("Scanning your folders for models. This may take a moment.", { busy: true, showProgress: true });
   try {
     const response = await fetch("/admin/scan", { method: "POST", headers: authHeaders() });
-    if (!response.ok) throw new Error(`Scan failed (${response.status})`);
+    if (!response.ok) {
+      const payload = typeof response.json === "function" ? await response.json().catch(() => null) : null;
+      const detail = typeof payload?.detail === "string" && payload.detail.trim()
+        ? payload.detail.trim()
+        : `HTTP ${response.status}`;
+      throw new Error(detail);
+    }
     const result = await response.json();
     const added = result.added?.length || 0;
     setScanStatus(added ? `Scan finished: found ${result.found}, added ${added} model${added === 1 ? "" : "s"}.` : "Scan finished: no new models found.");

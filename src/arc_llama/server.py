@@ -38,6 +38,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -478,6 +479,8 @@ def create_app(
         app.state.upstream_mgr = UpstreamManager(cfg.upstreams)
         app.state.cfg = cfg
         app.state.compatibility_checks = CompatibilityChecks()
+        app.state.model_file_cache = _ModelFileInfoCache()
+        app.state.scan_lock = asyncio.Lock()
         app.state.started_at = time.time()
         # Exclusive GPU arbitration for plugin tasks (vision, ...). Built
         # after the router — it delegates all llama-server process
@@ -929,14 +932,20 @@ def create_app(
         rt: Router = request.app.state.router
         mgr: UpstreamManager = request.app.state.upstream_mgr
         data = []
+        file_cache = _get_model_file_cache(request.app)
         # Local models
         for m in rt.all_models():
             srv = rt._servers.get(m.name)
-            try:
-                created = int(os.path.getmtime(m.path))
-            except OSError:
-                created = 0
-            caps, tools_supported = _effective_model_caps(request.app, m)
+            file_info = file_cache.get_cached(m.path)
+            if file_info is None:
+                file_info = await asyncio.to_thread(file_cache.get, m.path)
+            created = file_info.mtime
+            caps, tools_supported = _effective_model_caps(
+                request.app,
+                m,
+                pre_stat=file_info.stat_key,
+                file_exists=file_info.exists,
+            )
             data.append(
                 {
                     "id": m.name,
@@ -946,14 +955,19 @@ def create_app(
                     "metadata": {
                         "display_name": m.display_name,
                         "path": m.path,
-                        "missing": not os.path.exists(m.path),
+                        "missing": not file_info.exists,
                         "model_file_mb": getattr(m, "model_file_mb", None),
                         "gpu_pci_slot": m.gpu_pci_slot,
                         "loaded": bool(srv and srv.is_running and srv.ready),
                         "aliases": list(m.aliases),
                         "capabilities": caps,
                         "tools_supported": tools_supported,
-                        "thinking_mode": _effective_thinking_mode(request.app, m),
+                        "thinking_mode": _effective_thinking_mode(
+                            request.app,
+                            m,
+                            pre_stat=file_info.stat_key,
+                            file_exists=file_info.exists,
+                        ),
                         "ctx": (m.recipe or {}).get("ctx"),
                     },
                 }
@@ -2446,6 +2460,7 @@ def create_app(
         from arc_llama.model_library import file_readiness
 
         identities: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[str, str] | None] = {}
+        file_cache = _get_model_file_cache(request.app)
         models = []
         for m in rt.all_models():
             runtime_key = (c.model_llama_server(m), tuple(sorted(m.env.items())))
@@ -2456,9 +2471,12 @@ def create_app(
             r = m.recipe or {}
             running = bool(srv and srv.is_running)
             loaded = bool(srv and srv.is_running and srv.ready)
+            file_info = file_cache.get_cached(m.path, include_size=True)
+            if file_info is None:
+                file_info = await asyncio.to_thread(file_cache.get, m.path, include_size=True)
             model_file_mb = (
-                (gguf_total_bytes(m.path) + 1_048_575) // 1_048_576
-                if Path(m.path).exists()
+                (file_info.size_bytes + 1_048_575) // 1_048_576
+                if file_info.exists and file_info.size_bytes is not None
                 else None
             )
             fit_info = await asyncio.to_thread(
@@ -2507,7 +2525,12 @@ def create_app(
                     "idle_unload_minutes": m.idle_unload_minutes,
                     "aliases": list(m.aliases),
                     "capabilities": model_capabilities(m),
-                    "thinking_mode": _effective_thinking_mode(request.app, m),
+                    "thinking_mode": _effective_thinking_mode(
+                        request.app,
+                        m,
+                        pre_stat=file_info.stat_key,
+                        file_exists=file_info.exists,
+                    ),
                     "mmproj": r.get("mmproj"),
                     "tensor_split": r.get("tensor_split"),
                     "tune_state": m.tune_state,
@@ -3349,6 +3372,7 @@ def create_app(
                     e for e in fresh.disk_base["models"] if e["name"] in names
                 )
             request.app.state.router._build_servers()  # type: ignore[attr-defined]
+            _get_model_file_cache(request.app).invalidate()
         if fresh.bline != c.bline:  # updated or removed from a terminal; the next start takes it
             c.bline = fresh.bline
             if c.disk_base is not None and fresh.disk_base is not None:
@@ -3367,21 +3391,35 @@ def create_app(
 
         c: Config = request.app.state.cfg
         rt: Router = request.app.state.router
-        # scan_paths may have been edited since startup; walk what the file says now.
-        c.refresh_paths_from_disk(config_path or default_config_path())
-        try:
+        target_cfg_path = config_path or default_config_path()
+
+        def _scan_work() -> tuple[list[Any], list[Any]]:
+            # scan_paths may have been edited since startup; walk what the file says now.
+            c.refresh_paths_from_disk(target_cfg_path)
             found = discover_ggufs(c)
             added = register_discovered(c, found)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-        if added:
+            return found, added
+
+        async with _get_scan_lock(request.app):
             try:
-                c.save(config_path or default_config_path())
-            except OSError as e:
-                log.warning("scan: persist failed: %s", e)
-            # Rebuild the router's server map so new entries are immediately
-            # visible to /admin/load. We don't disturb running servers.
-            rt._build_servers()  # type: ignore[attr-defined]
+                found, added = await asyncio.to_thread(_scan_work)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            if added:
+                try:
+                    await asyncio.to_thread(c.save, target_cfg_path)
+                except OSError as e:
+                    added_ids = {id(m) for m in added}
+                    c.models[:] = [m for m in c.models if id(m) not in added_ids]
+                    log.warning("scan: persist failed: %s", e)
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"Found {len(added)} new model(s), but could not save config: {e}",
+                    ) from e
+                # Rebuild the router's server map so new entries are immediately
+                # visible to /admin/load. We don't disturb running servers.
+                rt._build_servers()  # type: ignore[attr-defined]
+                _get_model_file_cache(request.app).invalidate()
         return {
             "found": len(found),
             "added": [m.name for m in added],
@@ -4164,7 +4202,139 @@ def model_capabilities(
     return caps
 
 
-def _effective_model_caps(app: Any, model: Any) -> tuple[list[str], bool | None]:
+@dataclass(frozen=True)
+class _ModelFileInfo:
+    exists: bool
+    mtime: int
+    size_bytes: int | None
+    stat_key: tuple[str, int, int] | None
+
+
+def _probe_model_file(path: str, *, include_size: bool = False) -> _ModelFileInfo:
+    if not path:
+        return _ModelFileInfo(exists=False, mtime=0, size_bytes=None, stat_key=None)
+    try:
+        resolved = Path(path).expanduser().resolve()
+        st = resolved.stat()
+    except OSError:
+        return _ModelFileInfo(exists=False, mtime=0, size_bytes=None, stat_key=None)
+    stat_info = (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+    size_bytes: int | None = None
+    if include_size:
+        try:
+            size_bytes = gguf_total_bytes(path)
+        except OSError:
+            size_bytes = None
+    return _ModelFileInfo(
+        exists=True,
+        mtime=int(st.st_mtime),
+        size_bytes=size_bytes,
+        stat_key=stat_info,
+    )
+
+
+class _ModelFileInfoCache:
+    """Short-lived thread-safe cache for model file existence, mtime, and shard size."""
+
+    def __init__(self, ttl_seconds: float = 5.0) -> None:
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[float, _ModelFileInfo]] = {}
+
+    def get_cached(self, path: str, *, include_size: bool = False) -> _ModelFileInfo | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(path)
+            if entry is None:
+                return None
+            expires_at, info = entry
+            if now >= expires_at:
+                return None
+            if include_size and info.exists and info.size_bytes is None:
+                return None
+            return info
+
+    def get(self, path: str, *, include_size: bool = False) -> _ModelFileInfo:
+        cached = self.get_cached(path, include_size=include_size)
+        if cached is not None:
+            return cached
+        info = _probe_model_file(path, include_size=include_size)
+        now = time.monotonic()
+        with self._lock:
+            if not include_size and info.exists and info.size_bytes is None:
+                existing = self._entries.get(path)
+                if (
+                    existing is not None
+                    and now < existing[0]
+                    and existing[1].stat_key == info.stat_key
+                    and existing[1].size_bytes is not None
+                ):
+                    info = _ModelFileInfo(
+                        exists=info.exists,
+                        mtime=info.mtime,
+                        size_bytes=existing[1].size_bytes,
+                        stat_key=info.stat_key,
+                    )
+            self._entries[path] = (now + self._ttl, info)
+        return info
+
+    def invalidate(self, path: str | None = None) -> None:
+        with self._lock:
+            if path is None:
+                self._entries.clear()
+            else:
+                self._entries.pop(path, None)
+
+
+def _get_model_file_cache(app: Any) -> _ModelFileInfoCache:
+    cache: _ModelFileInfoCache | None = getattr(app.state, "model_file_cache", None)
+    if cache is None:
+        cache = _ModelFileInfoCache()
+        app.state.model_file_cache = cache
+    return cache
+
+
+def _get_scan_lock(app: Any) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(app.state, "scan_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.scan_lock = lock
+    return lock
+
+
+def _call_template_cache_get(fn: Any, path: str, pre_stat: tuple[str, int, int] | None) -> Any:
+    if pre_stat is None:
+        return fn(path)
+    try:
+        return fn(path, pre_stat=pre_stat)
+    except TypeError as exc:
+        if "pre_stat" in str(exc):
+            return fn(path)
+        raise
+
+
+def _call_template_cache_schedule(
+    cache: Any, path: str, pre_stat: tuple[str, int, int] | None
+) -> None:
+    if pre_stat is None:
+        cache.schedule_refresh([path])
+        return
+    try:
+        cache.schedule_refresh([path], pre_stats={str(path): pre_stat})
+    except TypeError as exc:
+        if "pre_stats" in str(exc):
+            cache.schedule_refresh([path])
+        else:
+            raise
+
+
+def _effective_model_caps(
+    app: Any,
+    model: Any,
+    *,
+    pre_stat: tuple[str, int, int] | None = None,
+    file_exists: bool = True,
+) -> tuple[list[str], bool | None]:
     """Return ``(capabilities, tools_supported)`` without blocking on disk/GGUF reads."""
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("embedding") or recipe.get("reranking"):
@@ -4181,12 +4351,16 @@ def _effective_model_caps(app: Any, model: Any) -> tuple[list[str], bool | None]
     if not isinstance(rt_caps, dict):
         rt_caps = None
     cache = getattr(app.state, "template_caps", None)
-    tpl_caps = cache.get_cached(model.path) if cache is not None and hasattr(cache, "get_cached") else None
-    if tpl_caps is None and (
+    tpl_caps = (
+        _call_template_cache_get(cache.get_cached, model.path, pre_stat)
+        if file_exists and cache is not None and hasattr(cache, "get_cached")
+        else None
+    )
+    if file_exists and tpl_caps is None and (
         rt_caps is None or "tools" not in rt_caps or "thinking" not in rt_caps
     ):
         if cache is not None and hasattr(cache, "schedule_refresh"):
-            cache.schedule_refresh([model.path])
+            _call_template_cache_schedule(cache, model.path, pre_stat)
     caps = model_capabilities(model, runtime_caps=rt_caps, template_caps=tpl_caps)
     if "tools" in caps:
         tools_supported: bool | None = True
@@ -4199,19 +4373,27 @@ def _effective_model_caps(app: Any, model: Any) -> tuple[list[str], bool | None]
     return caps, tools_supported
 
 
-def _effective_thinking_mode(app: Any, model: Any) -> str | None:
+def _effective_thinking_mode(
+    app: Any,
+    model: Any,
+    *,
+    pre_stat: tuple[str, int, int] | None = None,
+    file_exists: bool = True,
+) -> str | None:
     """Return cached ``thinking_mode`` without blocking on disk/GGUF reads."""
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("embedding") or recipe.get("reranking"):
         return "none"
     if getattr(model, "engine", "llama_cpp") != "llama_cpp":
         return None
+    if not file_exists:
+        return None
     cache = getattr(app.state, "template_caps", None)
     if cache is None or not hasattr(cache, "get_cached_thinking_mode"):
         return None
-    mode = cache.get_cached_thinking_mode(model.path)
+    mode = _call_template_cache_get(cache.get_cached_thinking_mode, model.path, pre_stat)
     if mode is None and hasattr(cache, "schedule_refresh"):
-        cache.schedule_refresh([model.path])
+        _call_template_cache_schedule(cache, model.path, pre_stat)
     return mode
 
 
