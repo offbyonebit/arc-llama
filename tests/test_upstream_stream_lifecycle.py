@@ -129,9 +129,11 @@ def test_upstream_stream_closes_both_when_upstream_dies(app):
     so closure has to happen in the generator's finally."""
     _Manager.stream_factory = staticmethod(lambda: _Stream(fail_after=1))
     with TestClient(app) as c:
-        with pytest.raises(httpx.ReadError):
-            with _post(c) as r:
-                b"".join(r.iter_bytes())
+        with _post(c) as r:
+            body = b"".join(r.iter_bytes())
+    assert b"chunk0" in body
+    assert b"upstream_interrupted" in body
+    assert b'"error"' in body
     assert _mgr(app).last_stream.closed, "upstream response leaked on mid-stream failure"
     assert _mgr(app).last_client.closed, "httpx client leaked on mid-stream failure"
 
@@ -163,9 +165,10 @@ def test_upstream_non_streaming_closes_both_when_read_fails(app):
 
     _Manager.stream_factory = staticmethod(lambda: _BadRead())
     with TestClient(app) as c:
-        with pytest.raises(httpx.ReadError):
-            c.post(
-                "/v1/chat/completions",
-                json={"model": "llama3.1", "messages": [{"role": "user", "content": "hi"}]},
-            )
+        r = c.post(
+            "/v1/chat/completions",
+            json={"model": "llama3.1", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 502
+    assert _mgr(app).last_stream.closed, "upstream response leaked when aread() failed"
     assert _mgr(app).last_client.closed, "httpx client leaked when aread() failed"

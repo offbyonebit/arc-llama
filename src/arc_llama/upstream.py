@@ -30,6 +30,7 @@ class UpstreamModel:
     upstream_url: str
     metadata: dict[str, Any] = field(default_factory=dict)
     api_key: str = field(default="", repr=False)
+    offline: bool = False
 
 
 class UpstreamManager:
@@ -40,6 +41,8 @@ class UpstreamManager:
         self._cache: dict[str, list[UpstreamModel]] = {}
         self._last_fetch: dict[str, float] = {}  # last good one, for the status page
         self._last_try: dict[str, float] = {}
+        self._offline: set[str] = set()
+        self._last_error: dict[str, str] = {}
         self._tries: dict[str, asyncio.Task[None]] = {}
         self._lock = asyncio.Lock()
 
@@ -103,7 +106,15 @@ class UpstreamManager:
                 r.raise_for_status()
                 data = r.json()
         except Exception as e:
-            log.warning("upstream %s (%s) fetch failed: %s", upstream.label, upstream.url, e)
+            err = str(e)
+            if upstream.api_key:
+                err = err.replace(upstream.api_key, "[REDACTED]")
+            log.warning("upstream %s (%s) fetch failed: %s", upstream.label, upstream.url, err)
+            async with self._lock:
+                self._offline.add(upstream.label)
+                self._last_error[upstream.label] = err
+                for model in self._cache.get(upstream.label, []):
+                    model.offline = True
             # Don't overwrite existing cache on transient failure
             return
 
@@ -122,12 +133,15 @@ class UpstreamManager:
                     upstream_url=upstream.url,
                     metadata=m.get("metadata") or {},
                     api_key=upstream.api_key,
+                    offline=False,
                 )
             )
 
         async with self._lock:
             self._cache[upstream.label] = parsed
             self._last_fetch[upstream.label] = time.monotonic()
+            self._offline.discard(upstream.label)
+            self._last_error.pop(upstream.label, None)
             log.debug("upstream %s refreshed: %d models", upstream.label, len(parsed))
 
     def find_model(self, model_id: str) -> UpstreamModel | None:
@@ -169,7 +183,7 @@ class UpstreamManager:
         if api_key and not any(k.lower() == "authorization" for k in fwd_headers):
             fwd_headers["Authorization"] = f"Bearer {api_key}"
 
-        client = async_http_client(target_url, timeout=None)
+        client = async_http_client(target_url, timeout=httpx.Timeout(None, connect=10.0))
         try:
             req = client.build_request("POST", target_url, content=body, headers=fwd_headers)
             if streaming_ok:
@@ -185,6 +199,7 @@ class UpstreamManager:
         result: list[dict[str, Any]] = []
         for u in self._upstreams:
             models = self._cache.get(u.label, [])
+            is_offline = u.label in self._offline
             result.append(
                 {
                     "name": u.name,
@@ -192,6 +207,8 @@ class UpstreamManager:
                     "model_count": len(models),
                     "last_fetch": self._last_fetch.get(u.label),
                     "has_api_key": bool(u.api_key),
+                    "online": not is_offline,
+                    "offline": is_offline,
                 }
             )
         return result
