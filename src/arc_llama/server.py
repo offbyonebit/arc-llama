@@ -3851,18 +3851,26 @@ async def _forward(
         tuner = getattr(request.app.state, "tuner", None)
         if tuner is not None:
             tuner.bump_use(model.name)
-        def _mark_suspect(reason: str) -> None:
+        def _is_non_chat() -> bool:
             recipe = model.recipe or {}
-            if (
+            extra = [str(flag).split("=", 1)[0] for flag in (recipe.get("extra_flags") or ())]
+            return bool(
                 recipe.get("embedding")
                 or recipe.get("reranking")
+                or any(f in ("--embedding", "--embeddings", "--reranking", "--rerank") for f in extra)
                 or "embedding" in target_path
                 or "rerank" in target_path
-            ):
+            )
+
+        def _mark_suspect(reason: str) -> None:
+            if _is_non_chat():
                 return
             srv.suspect_reason = reason
 
         def _clear_after_success() -> None:
+            if _is_non_chat():
+                return
+            srv.suspect_reason = None
             srv.first_load_after_runtime_change = False
             watchdog = getattr(rt, "watchdog", None)
             if watchdog is not None and hasattr(watchdog, "clear_restart_notice"):

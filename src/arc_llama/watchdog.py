@@ -141,7 +141,12 @@ class ServerWatchdog:
             if response.status_code >= 500:
                 return False
             if response.status_code >= 400:
-                return False
+                log.warning(
+                    "watchdog: live chat probe for %s answered HTTP %d; not restarting",
+                    name,
+                    response.status_code,
+                )
+                return True
             return bool(response.content)
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
@@ -180,6 +185,9 @@ class ServerWatchdog:
                 if getattr(srv, "first_load_after_runtime_change", False) or (
                     correctness is not None and correctness.is_pending(name)
                 ):
+                    state.failures = 0
+                    continue
+                if self.now() < state.next_attempt:
                     continue
                 probe_ok = await self._probe_chat(name, srv)
                 if (
@@ -190,7 +198,8 @@ class ServerWatchdog:
                 ):
                     continue
                 if probe_ok:
-                    srv.suspect_reason = None
+                    if getattr(srv, "suspect_reason", None) == suspect_reason:
+                        srv.suspect_reason = None
                     state.failures = 0
                     if state.error != _RESTARTED_NOTICE:
                         state.error = None

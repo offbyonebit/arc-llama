@@ -507,3 +507,113 @@ def test_forward_marks_suspect_for_chat_failures_and_skips_embed_rerank_and_canc
     assert r4.status_code == 200
     assert srv.first_load_after_runtime_change is False  # type: ignore[attr-defined]
     assert app.state.router.cleared == ["qwen"]
+
+    # 7. Transient 500 followed by 200 chat clears suspect_reason.
+    client_app, srv, _app = _make_app_for_forward(monkeypatch)
+    srv.suspect_reason = "backend returned HTTP 500"
+    with patch("arc_llama.http_client.async_http_client", lambda **_kw: _OkClient()):
+        with client_app as tc:
+            r5 = tc.post("/v1/chat/completions", json={"model": "qwen", "stream": False, "messages": []})
+    assert r5.status_code == 200
+    assert srv.suspect_reason is None
+
+
+@pytest.mark.asyncio
+async def test_bline_and_disabled_self_check_not_suppressed_after_runtime_change(tmp_path) -> None:
+    from arc_llama.config import PathsConfig, ServerConfig
+    from arc_llama.runtime_correctness import _save, mark_runtime_changed
+
+    # B-Line models are not marked pending and still get suspect-probed.
+    cfg = Config(paths=PathsConfig(state_dir=str(tmp_path / "s1")), server=ServerConfig(watchdog=True))
+    cfg.models = [ModelConfig(name="bl", engine="bline", path="/tmp/bl", port=19002, gpu_pci_slot="0")]
+    mark_runtime_changed(cfg)
+    rt = Router(cfg)
+    srv = _FakeServer("bl")
+    srv.suspect_reason = "backend returned HTTP 500"
+    rt._servers = {"bl": srv}  # type: ignore[dict-item]
+    assert rt.correctness.is_pending("bl") is False
+    assert rt.correctness.is_runtime_changed(cfg.models[0]) is False
+
+    # Disabled runtime_self_check never suppresses suspect probing even if pending=True on disk.
+    cfg2 = Config(
+        paths=PathsConfig(state_dir=str(tmp_path / "s2")),
+        server=ServerConfig(watchdog=True, runtime_self_check=False),
+    )
+    cfg2.models = [ModelConfig(name="qwen", path="/tmp/q.gguf", port=19003, gpu_pci_slot="0")]
+    _save(cfg2, {"qwen": {"pending": True, "status": "pending"}})
+    rt2 = Router(cfg2)
+    srv2 = _FakeServer("qwen")
+    srv2.suspect_reason = "backend returned HTTP 500"
+    rt2._servers = {"qwen": srv2}  # type: ignore[dict-item]
+    assert rt2.correctness.is_pending("qwen") is False
+
+    class _FailClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def get(self, url: str, headers=None):
+            return httpx.Response(200, json={"status": "ok"})
+
+        async def post(self, url: str, json=None, headers=None):
+            return httpx.Response(500, json={"error": "ErrorDeviceLost"})
+
+    with patch("arc_llama.http_client.async_http_client", lambda **_kw: _FailClient()):
+        await rt.watchdog.tick()
+        await rt2.watchdog.tick()
+    assert srv.stops == 1
+    assert srv2.stops == 1
+
+
+@pytest.mark.asyncio
+async def test_is_runtime_changed_does_not_mutate_shared_records(tmp_path) -> None:
+    from arc_llama.config import PathsConfig
+    from arc_llama.runtime_correctness import RuntimeCorrectness, _save
+
+    cfg = Config(paths=PathsConfig(state_dir=str(tmp_path / "s3")))
+    cfg.models = [ModelConfig(name="a", path="/tmp/a.gguf", port=19004, gpu_pci_slot="0")]
+    _save(cfg, {"a": {"pending": True, "status": "pending"}, "b": {"pending": True, "status": "pending"}})
+    rc = RuntimeCorrectness(cfg)
+    rc.records["b"] = {"pending": False, "status": "passed"}
+    assert rc.is_runtime_changed(cfg.models[0]) is True
+    assert rc.records["b"] == {"pending": False, "status": "passed"}
+
+
+@pytest.mark.asyncio
+async def test_probe_4xx_does_not_restart_and_backoff_skips_probe() -> None:
+    rt, srv = _make_router("qwen")
+    srv.suspect_reason = "backend returned HTTP 500"
+    now = [1000.0]
+    rt.watchdog.now = lambda: now[0]
+    posts = 0
+
+    class _Client404:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def get(self, url: str, headers=None):
+            return httpx.Response(200, json={"status": "ok"})
+
+        async def post(self, url: str, json=None, headers=None):
+            nonlocal posts
+            posts += 1
+            return httpx.Response(404, json={"error": "not found"})
+
+    with patch("arc_llama.http_client.async_http_client", lambda **_kw: _Client404()):
+        await rt.watchdog.tick()
+    assert posts == 1
+    assert srv.stops == 0
+    assert srv.suspect_reason is None
+
+    # During next_attempt backoff, suspect probe is skipped.
+    srv.suspect_reason = "timeout"
+    rt.watchdog.states["qwen"].next_attempt = now[0] + 60
+    with patch("arc_llama.http_client.async_http_client", lambda **_kw: _Client404()):
+        await rt.watchdog.tick()
+    assert posts == 1
+    assert srv.stops == 0

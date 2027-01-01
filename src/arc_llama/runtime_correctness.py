@@ -50,10 +50,16 @@ def _save(cfg: Config, records: dict[str, dict[str, Any]]) -> None:
         log.warning("Could not save runtime correctness checks", exc_info=True)
 
 
+def _checkable_model(model: ModelConfig) -> bool:
+    recipe = model.recipe or {}
+    return model.engine == "llama_cpp" and not recipe.get("embedding") and not recipe.get("reranking")
+
+
 def mark_runtime_changed(cfg: Config) -> None:
     records = read_checks(cfg)
     for model in cfg.models:
-        records[model.name] = {**records.get(model.name, {}), "pending": True, "status": "pending"}
+        if _checkable_model(model):
+            records[model.name] = {**records.get(model.name, {}), "pending": True, "status": "pending"}
     _save(cfg, records)
 
 
@@ -93,13 +99,21 @@ class RuntimeCorrectness:
         self.initial = {m.name: fingerprint(cfg, m) for m in cfg.models} if cfg.server.runtime_self_check else {}
 
     def is_pending(self, name: str) -> bool:
+        if not self.cfg.server.runtime_self_check:
+            return False
+        model = next((m for m in self.cfg.models if m.name == name), None)
+        if model is None or not _checkable_model(model):
+            return False
         return name in self.active or bool(self.records.get(name, {}).get("pending"))
 
     def is_runtime_changed(self, model: ModelConfig) -> bool:
-        self.records.update(read_checks(self.cfg))
-        if self.is_pending(model.name):
+        if not self.cfg.server.runtime_self_check or not _checkable_model(model):
+            return False
+        # Keep disk reads local: router calls this in a worker thread, so never mutate self.records here.
+        disk_records = read_checks(self.cfg)
+        if model.name in self.active or bool(disk_records.get(model.name, {}).get("pending")):
             return True
-        previous = self.records.get(model.name, {})
+        previous = disk_records.get(model.name) or self.records.get(model.name, {})
         old = previous.get("fingerprint") or self.initial.get(model.name)
         if old is None:
             return False
