@@ -449,7 +449,7 @@ def _scan_windows() -> list[DetectedGPU]:
                 vram_bytes, vram_source = vram_entries.pop(0)
                 vram_mb = vram_bytes // (1024 * 1024)
 
-            if vram_mb is None:
+            if not vram_mb:
                 known = known_vram_mib(dev_id)
                 if known is not None:
                     vram_mb = known

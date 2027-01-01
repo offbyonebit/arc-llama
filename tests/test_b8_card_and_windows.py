@@ -243,3 +243,30 @@ def test_m7_resident_lock_contention_real_and_simulated_msvcrt(tmp_path, monkeyp
     assert win_exc.value.errno == errno.EBUSY
     launcher_mod._release_lock_file(fh)
     assert calls == [(2, 1), (2, 1), (0, 1)]
+
+
+def test_l7_windows_zero_vram_falls_back_to_known_table(monkeypatch) -> None:
+    import arc_llama.detect as detect_mod
+
+    monkeypatch.setattr(
+        detect_mod,
+        "_winreg_display_class_entries",
+        lambda: [
+            {
+                "DriverDesc": "Intel(R) Arc(TM) B580 Graphics",
+                "MatchingDeviceId": "PCI\\VEN_8086&DEV_E20B",
+                "DriverVersion": "32.0.101.8860",
+                "HardwareInformation.qwMemorySize": 0,
+                "HardwareInformation.qwMemorySize_type": detect_mod._REG_QWORD,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        detect_mod,
+        "_enum_pci_locations",
+        lambda: [{"pci_slot": "0000:03:00.0", "device_id": 0xE20B, "bus": 3, "dev": 0, "func": 0}],
+    )
+    gpus = detect_mod._scan_windows()
+    assert len(gpus) == 1
+    assert gpus[0].vram_mb == 12288
+    assert any("device-ID fallback table" in n for n in gpus[0].notes)
