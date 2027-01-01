@@ -323,3 +323,142 @@ def test_capability_rejections_and_ollama_api_embed(monkeypatch) -> None:
             r_str = client.post("/api/embed", json={"model": "emb", "input": "single"})
             assert r_str.status_code == 200
             assert r_str.json()["model"] == "emb"
+
+            # Invalid dimensions rejected even when input is empty.
+            assert client.post("/api/embed", json={"model": "emb", "input": [], "dimensions": -1}).status_code == 400
+
+
+def test_api_embed_empty_input_warms_upstream_and_empty_error_fallback(monkeypatch) -> None:
+    import arc_llama.server as server_mod
+
+    class _FakeServer:
+        plan = type("_P", (), {"backend_url": "http://127.0.0.1:18080", "auth_token": None})()
+        is_running = True
+        ready = True
+        first_load_after_runtime_change = False
+
+    class _FakeRouter:
+        def __init__(self, cfg, **_kw) -> None:
+            self.cfg = cfg
+            self._servers = {"emb": _FakeServer()}
+            self.inflight = 0
+            self.model_inflight: dict[str, int] = {}
+            self.last_activity = 0.0
+            self.resources = None
+
+        def all_models(self):
+            return list(self.cfg.models)
+
+        def running_models(self):
+            return ["emb"]
+
+        async def ensure_active(self, name: str, *, acquire: bool = False):
+            return self.cfg.models[0], self._servers["emb"]
+
+        def release_model(self, _name: str) -> None:
+            pass
+
+        async def shutdown(self) -> None:
+            pass
+
+    class _ColdUpstream:
+        def __init__(self, *_a, **_kw) -> None:
+            self._warmed = False
+
+        async def models(self):
+            self._warmed = True
+            return []
+
+        async def refresh(self):
+            self._warmed = True
+
+        def find_model(self, name: str):
+            return object() if self._warmed and name == "chat" else None
+
+        async def close(self) -> None:
+            pass
+
+    class _EmptyErrClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, *_a, **_kw):
+            return httpx.Response(502, json={"error": ""})
+
+    cfg = _base_cfg()
+    cfg.models = [
+        ModelConfig("emb", "/m/e.gguf", 18080, "0000:03:00.0", recipe={"embedding": True, "ctx": 2048}),
+        ModelConfig("chat-local", "/m/c.gguf", 18081, "0000:03:00.0", recipe={"ctx": 8192}),
+    ]
+    monkeypatch.setattr(server_mod, "Router", _FakeRouter)
+    monkeypatch.setattr(server_mod, "UpstreamManager", _ColdUpstream)
+    app = create_app(cfg, plugins=[])
+
+    with patch("arc_llama.http_client.async_http_client", lambda **_kw: _EmptyErrClient()):
+        with TestClient(app) as client:
+            # 'chat' is a substring of local 'chat-local', but upstream owns exact 'chat' after warming.
+            r_up = client.post("/api/embed", json={"model": "chat", "input": []})
+            assert r_up.status_code == 200
+            assert r_up.json() == {"model": "chat", "embeddings": []}
+
+            # Empty error string falls back to non-empty body/status message.
+            r_err = client.post("/api/embed", json={"model": "emb", "input": "boom"})
+            assert r_err.status_code == 502
+            assert r_err.json()["error"].strip() != ""
+
+
+def test_add_and_edit_enforce_role_exclusivity_and_clear_chat_fields(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import arc_llama.server as server_mod
+    try:
+        from tests.test_server import FakeRouterWithRebuild, FakeUpstreamManager
+    except ModuleNotFoundError:
+        from test_server import FakeRouterWithRebuild, FakeUpstreamManager
+
+    gguf_path = _write_gguf(tmp_path / "plain.gguf", "qwen2")
+    cfg_add = _base_cfg()
+    with pytest.raises(ValueError, match="both an embedding model and a reranker"):
+        add_local_model(
+            cfg_add,
+            name="dual",
+            path=str(gguf_path),
+            gpu_pci_slot="0000:03:00.0",
+            recipe_overrides={"embedding": True, "reranking": True},
+        )
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(server_mod, "Router", FakeRouterWithRebuild)
+    monkeypatch.setattr(server_mod, "UpstreamManager", FakeUpstreamManager)
+    cfg = _base_cfg()
+    cfg.models = [
+        ModelConfig(
+            "m1",
+            str(gguf_path),
+            18080,
+            "0000:03:00.0",
+            recipe={"ctx": 4096, "ubatch_size": 512, "batch_size": 1024, "reasoning_budget": 256, "spec_type": "draft-mtp"},
+        )
+    ]
+    app = create_app(cfg, config_path=tmp_path / "config.toml", plugins=[])
+    with TestClient(app) as client:
+        assert client.post("/admin/models/m1/edit", json={"embedding": True, "reranking": True}).status_code == 400
+        ok_emb = client.post("/admin/models/m1/edit", json={"embedding": True})
+        assert ok_emb.status_code == 200
+        r = ok_emb.json()["recipe"]
+        assert r["embedding"] is True
+        assert "reranking" not in r
+        assert "reasoning_budget" not in r
+        assert "spec_type" not in r
+        assert r["ubatch_size"] == 4096
+        assert r["batch_size"] == 4096
+
+        ok_rr = client.post("/admin/models/m1/edit", json={"reranking": True})
+        assert ok_rr.status_code == 200
+        r2 = ok_rr.json()["recipe"]
+        assert r2["reranking"] is True
+        assert "embedding" not in r2
+

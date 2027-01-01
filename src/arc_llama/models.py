@@ -66,15 +66,12 @@ def _apply_non_chat_recipe(
     ov = overrides or {}
     if role == "reranking":
         recipe_dict["reranking"] = True
-        if "embedding" not in ov:
-            recipe_dict.pop("embedding", None)
+        recipe_dict.pop("embedding", None)
     elif role == "embedding":
         recipe_dict["embedding"] = True
-        if "reranking" not in ov:
-            recipe_dict.pop("reranking", None)
+        recipe_dict.pop("reranking", None)
     for key in _NON_CHAT_STRIP_KEYS:
-        if key not in ov:
-            recipe_dict.pop(key, None)
+        recipe_dict.pop(key, None)
     ctx_val = recipe_dict.get("ctx")
     if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
         if "ubatch_size" not in ov:
@@ -349,6 +346,8 @@ def add_local_model(
     )
     recipe_dict: dict[str, Any] = recipe_to_dict(recipe)
     ov = recipe_overrides or {}
+    if ov.get("embedding") and ov.get("reranking"):
+        raise ValueError("A model cannot be both an embedding model and a reranker.")
     if ov.get("reranking"):
         role = "reranking"
     elif ov.get("embedding"):

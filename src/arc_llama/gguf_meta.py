@@ -665,7 +665,7 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
         if pooling_field is not None:
             try:
                 raw_pool = pooling_field.contents()
-                if not isinstance(raw_pool, bool):
+                if not isinstance(raw_pool, bool) and type(raw_pool).__name__ != "bool_":
                     meta["pooling_type"] = int(raw_pool)
             except (TypeError, ValueError):
                 pass

@@ -1105,24 +1105,38 @@ def create_app(
                 {"error": "Ollama embed requests require a string or string array input"},
                 status_code=400,
             )
-        if input_val == []:
-            rt = request.app.state.router
-            local = _find_local_exact(rt, model_name) or rt.cfg.find_model(model_name)
-            if local is not None:
-                try:
-                    _check_local_capabilities(rt, model_name, {"model": model_name, "input": []}, "/v1/embeddings")
-                except HTTPException as exc:
-                    return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
-            else:
-                upstream_match = request.app.state.upstream_mgr.find_model(model_name)
-                if upstream_match is None:
-                    return JSONResponse({"error": f"Unknown model: {model_name!r}"}, status_code=404)
-            return JSONResponse({"model": model_name, "embeddings": []})
-        payload: dict[str, Any] = {"model": model_name, "input": input_val}
         dimensions = body.get("dimensions")
         if dimensions is not None:
             if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
                 return JSONResponse({"error": "dimensions must be a positive integer"}, status_code=400)
+        if input_val == []:
+            rt = request.app.state.router
+            mgr = request.app.state.upstream_mgr
+            local = _find_local_exact(rt, model_name)
+            if local is None:
+                try:
+                    await mgr.models()
+                except Exception:
+                    pass
+                upstream_match = mgr.find_model(model_name)
+                if upstream_match is None and rt.cfg.upstreams and rt.cfg.find_model(model_name) is None:
+                    try:
+                        await mgr.refresh()
+                    except Exception:
+                        pass
+                    upstream_match = mgr.find_model(model_name)
+                if upstream_match is None:
+                    local = rt.cfg.find_model(model_name)
+                    if local is None:
+                        return JSONResponse({"error": f"Unknown model: {model_name!r}"}, status_code=404)
+            if local is not None:
+                try:
+                    _check_local_capabilities(rt, local.name, {"model": model_name, "input": []}, "/v1/embeddings")
+                except HTTPException as exc:
+                    return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
+            return JSONResponse({"model": model_name, "embeddings": []})
+        payload: dict[str, Any] = {"model": model_name, "input": input_val}
+        if dimensions is not None:
             payload["dimensions"] = dimensions
         request._body = json.dumps(payload).encode("utf-8")  # type: ignore[attr-defined]
         try:
@@ -1130,10 +1144,14 @@ def create_app(
         except HTTPException as exc:
             return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
         if hasattr(response, "body_iterator"):
-            chunks = [
-                chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
-                async for chunk in response.body_iterator
-            ]
+            chunks: list[bytes] = []
+            try:
+                async for chunk in response.body_iterator:
+                    chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
+            finally:
+                aclose = getattr(response.body_iterator, "aclose", None)
+                if callable(aclose):
+                    await aclose()
             raw_bytes = b"".join(chunks)
         else:
             raw_bytes = bytes(getattr(response, "body", b"") or b"")
@@ -1144,13 +1162,15 @@ def create_app(
         if response.status_code >= 400:
             err = data.get("error") if isinstance(data, dict) else None
             if isinstance(err, dict):
-                msg = str(err.get("message") or raw_bytes.decode("utf-8", errors="replace"))
+                msg = str(err.get("message") or "").strip()
             elif isinstance(err, str):
-                msg = err
+                msg = err.strip()
             elif isinstance(data, dict) and data.get("detail"):
-                msg = str(data["detail"])
+                msg = str(data["detail"]).strip()
             else:
-                msg = raw_bytes.decode("utf-8", errors="replace") or f"Upstream error ({response.status_code})"
+                msg = ""
+            if not msg:
+                msg = raw_bytes.decode("utf-8", errors="replace").strip() or f"Upstream error ({response.status_code})"
             return JSONResponse({"error": msg}, status_code=response.status_code)
         rows = data.get("data") if isinstance(data, dict) else None
         if not isinstance(rows, list):
@@ -3056,6 +3076,11 @@ def create_app(
                     )
                 recipe["mmproj"] = str(mmproj_path)
             changed.append("mmproj")
+        if body.get("embedding") is True and body.get("reranking") is True:
+            raise HTTPException(
+                status_code=400,
+                detail="A model cannot be both an embedding model and a reranker.",
+            )
         for flag in ("mmproj_offload", "embedding", "reranking"):
             if flag in body:
                 v = body[flag]
@@ -3067,6 +3092,24 @@ def create_app(
                 else:
                     recipe[flag] = v
                 changed.append(flag)
+        if body.get("embedding") is True or body.get("reranking") is True:
+            opposite = "reranking" if body.get("embedding") is True else "embedding"
+            recipe.pop(opposite, None)
+            for key in (
+                "reasoning_budget",
+                "spec_type",
+                "spec_draft_model",
+                "spec_draft_ngl",
+                "spec_draft_n_max",
+                "spec_draft_p_min",
+            ):
+                recipe.pop(key, None)
+            ctx_val = recipe.get("ctx")
+            if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
+                if "ubatch_size" not in body:
+                    recipe["ubatch_size"] = ctx_val
+                if "batch_size" not in body:
+                    recipe["batch_size"] = ctx_val
         if "tensor_split" in body:
             v = body["tensor_split"]
             if v is None or v == []:
