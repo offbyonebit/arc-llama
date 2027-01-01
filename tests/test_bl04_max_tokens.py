@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 import httpx
@@ -302,4 +301,41 @@ def test_ollama_num_predict_negative_one_and_two_omitted(monkeypatch) -> None:
         )
         assert r3.status_code == 200
         assert seen[0]["max_tokens"] == 256
-    assert asyncio.iscoroutinefunction(server_mod._forward)
+
+
+def test_bline_null_max_tokens_with_default_cap_clamps_once(monkeypatch) -> None:
+    seen: list[dict] = []
+
+    class _DefaultCapClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, _url: str, *, content: bytes = b"", headers=None):
+            del headers
+            payload = json.loads(content)
+            seen.append(payload)
+            effective = payload.get("max_tokens")
+            if effective is None:
+                # Mirror B-Line applying a default output cap when max_tokens is null/omitted.
+                effective = 32000
+            code, obj = _bline_check(
+                {**payload, "max_tokens": effective},
+                prompt_len=60000,
+                max_model_len=64000,
+            )
+            return httpx.Response(code, json=obj)
+
+    monkeypatch.setattr("arc_llama.http_client.async_http_client", lambda **_kw: _DefaultCapClient())
+    with _make_bline_app(monkeypatch) as tc:
+        r = tc.post(
+            "/v1/chat/completions",
+            json={"model": "qwen4", "max_tokens": None, "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 200
+        assert seen[0]["max_tokens"] is None
+        assert seen[1]["max_tokens"] == 4000
+        assert tc.app.state.router.inflight == 0  # type: ignore[attr-defined]
+        assert tc.app.state.router._servers["qwen4"].suspect_reason is None  # type: ignore[attr-defined]

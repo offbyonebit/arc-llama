@@ -3926,11 +3926,13 @@ async def _forward(
 
         def _with_clamped_max_tokens(limit: int) -> dict[str, Any]:
             updated = dict(body)
-            if "max_tokens" in updated and updated["max_tokens"] is not None:
-                updated["max_tokens"] = limit
-            if "max_completion_tokens" in updated and updated["max_completion_tokens"] is not None:
-                updated["max_completion_tokens"] = limit
-            if "max_tokens" not in updated and "max_completion_tokens" not in updated:
+            changed = False
+            for key in ("max_tokens", "max_completion_tokens"):
+                val = updated.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val > limit:
+                    updated[key] = limit
+                    changed = True
+            if not changed and updated.get("max_tokens") is None and updated.get("max_completion_tokens") is None:
                 updated["max_tokens"] = limit
             return updated
 
@@ -3967,7 +3969,7 @@ async def _forward(
                 )
                 if model.engine == "bline" and upstream.status_code == 400:
                     try:
-                        err_bytes = await upstream.aread()
+                        err_bytes = await asyncio.wait_for(upstream.aread(), first_timeout or None)
                     except BaseException:
                         await upstream.aclose()
                         raise
