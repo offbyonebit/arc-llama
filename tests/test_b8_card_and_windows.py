@@ -165,3 +165,33 @@ def test_h8_forced_stop_uses_minimum_wait_floors(monkeypatch) -> None:
     srv_w.stop(drain_seconds=0.0)
     assert run_timeouts == [10.0]
     assert waits == [0.0, 5.0]
+
+
+def test_m6_build_plan_probes_per_model_oneapi_setvars(monkeypatch) -> None:
+    from arc_llama.config import Config, GPUConfig, ModelConfig, PathsConfig
+    from arc_llama.launcher import build_plan
+    from arc_llama.server_caps import ServerCaps
+
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        "arc_llama.launcher.probe_server_caps",
+        lambda _path, **kw: seen.append(kw) or ServerCaps(probed=True),
+    )
+    cfg = Config(
+        paths=PathsConfig(
+            llama_server="/bin/llama-server",
+            oneapi_setvars="/opt/global/setvars.sh",
+        )
+    )
+    model = ModelConfig(
+        name="m",
+        path="/m.gguf",
+        port=18080,
+        gpu_pci_slot="00:00.0",
+        oneapi_setvars="/opt/model-only/setvars.sh",
+    )
+    gpu = GPUConfig(pci_slot="00:00.0", sycl_index=0, arch="battlemage")
+    build_plan(cfg, model, gpu)
+    assert len(seen) == 1
+    assert seen[0]["oneapi_setvars"] == "/opt/model-only/setvars.sh"
+    assert isinstance(seen[0]["env"], dict)
