@@ -46,12 +46,28 @@ _ASSIGNMENT = re.compile(
     r"(?i)\b(admin_token|hf_token|token|password|secret|api[_-]?key)(\s*[=:]\s*)\S+"
 )
 _CHAT_LOG_LINE = re.compile(
-    r'(?i)"(?:messages|prompt|content|reasoning_content|role)"\s*:'
+    r'(?i)"(?:messages|prompt|content|reasoning_content|role|text|input)"\s*:'
     r"|\b(?:request|response)\s*:\s*[\{\[]"
-    r"|\bslot\s+update_slots\b.*\b(?:prompt|tokens?|text)\s*[:=]"
-    r"|\bprompt\s+eval\b.*\b(?:text|prompt)\s*[:=]"
-    r"|^\s*(?:user|assistant)\s*:\s*\S"
+    r"|^\s*(?:user|assistant|system|developer|tool)\s*:\s*\S"
 )
+_SLOT_UPDATE_RE = re.compile(r"(?i)\bslot\s+update_slots\b")
+_SLOT_DUMP_RE = re.compile(
+    r"(?i)\b(?:prompt|text)\s*[:=](?!\s*\d+(?:\s+tokens?)?(?:\s*[|,\]}]|\s*$))"
+)
+_PROMPT_EVAL_RE = re.compile(r"(?i)\bprompt\s+eval\b")
+_PROMPT_EVAL_DUMP_RE = re.compile(r"""(?i)\b(?:text|prompt)\s*[:=]|:\s*["']""")
+
+
+def _is_chat_log_line(line: str) -> bool:
+    if _CHAT_LOG_LINE.search(line):
+        return True
+    slot_match = _SLOT_UPDATE_RE.search(line)
+    if slot_match and _SLOT_DUMP_RE.search(line, slot_match.end()):
+        return True
+    eval_match = _PROMPT_EVAL_RE.search(line)
+    if eval_match and _PROMPT_EVAL_DUMP_RE.search(line, eval_match.end()):
+        return True
+    return False
 
 
 def redact(text: str) -> str:
@@ -70,7 +86,7 @@ def redact(text: str) -> str:
 def clean_log_text(text: str) -> str:
     """Redact credentials/paths and omit verbose chat prompt or reply lines from logs."""
     cleaned_lines = [
-        "[chat content omitted]" if _CHAT_LOG_LINE.search(line) else line
+        "[chat content omitted]" if _is_chat_log_line(line) else line
         for line in text.splitlines()
     ]
     return redact("\n".join(cleaned_lines))

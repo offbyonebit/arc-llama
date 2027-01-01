@@ -146,6 +146,8 @@ def _plugin_text() -> str:
 
 
 def _read_log_tail(path: Path, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
     with path.open("rb") as f:
         f.seek(0, 2)
         size = f.tell()
@@ -154,7 +156,7 @@ def _read_log_tail(path: Path, max_bytes: int) -> str:
             f.seek(size - max_bytes)
         else:
             f.seek(0)
-        raw = f.read()
+        raw = f.read(max_bytes)
     text = raw.decode("utf-8", errors="replace")
     if truncated:
         if "\n" in text:
@@ -163,21 +165,33 @@ def _read_log_tail(path: Path, max_bytes: int) -> str:
     return text
 
 
+def _redact_json_value(value: Any, redact_fn: Any) -> Any:
+    if isinstance(value, str):
+        return redact_fn(value)
+    if isinstance(value, list):
+        return [_redact_json_value(item, redact_fn) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _redact_json_value(v, redact_fn) for k, v in value.items()}
+    return value
+
+
 def _collect_logs(
     log_dir: Path | None,
     *,
     max_model_logs: int,
     max_log_bytes: int,
+    include_default_autostart: bool = False,
 ) -> list[tuple[str, str]]:
+    from arc_llama.config import default_state_dir
     from arc_llama.issue_report import clean_log_text
 
     if log_dir is None:
         return []
     base = Path(log_dir).expanduser()
     try:
-        all_logs = [p for p in base.glob("*.log") if p.is_file()]
+        all_logs = [p for p in base.glob("*.log") if p.is_file() and not p.is_symlink()]
     except OSError:
-        return []
+        all_logs = []
     startup_logs = [p for p in all_logs if p.name.lower() == "startup.log"]
     model_logs = [p for p in all_logs if p.name.lower() != "startup.log"]
 
@@ -187,15 +201,42 @@ def _collect_logs(
         except OSError:
             return 0.0
 
+    autostart_dirs = [base / "autostart"]
+    if include_default_autostart:
+        try:
+            default_auto = default_state_dir() / "autostart"
+            if default_auto.resolve() != (base / "autostart").resolve():
+                autostart_dirs.append(default_auto)
+        except OSError:
+            pass
+    autostart_logs: list[Path] = []
+    for auto_dir in autostart_dirs:
+        try:
+            autostart_logs.extend(
+                p for p in auto_dir.glob("*.log") if p.is_file() and not p.is_symlink()
+            )
+        except OSError:
+            continue
+
     selected = sorted(model_logs, key=_mtime, reverse=True)[: max(0, max_model_logs)]
-    selected.extend(startup_logs[:1])
+    selected.extend(sorted(startup_logs, key=_mtime, reverse=True)[:1])
+    selected.extend(sorted(autostart_logs, key=_mtime, reverse=True)[:1])
     collected: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
     for log_path in selected:
+        if log_path.name in seen_names:
+            continue
         try:
             tail = _read_log_tail(log_path, max_log_bytes)
         except OSError:
             continue
-        collected.append((log_path.name, clean_log_text(tail) + "\n"))
+        seen_names.add(log_path.name)
+        entry_name = (
+            f"autostart/{log_path.name}"
+            if log_path.parent.name.lower() == "autostart"
+            else log_path.name
+        )
+        collected.append((entry_name, clean_log_text(tail) + "\n"))
     return collected
 
 
@@ -224,6 +265,7 @@ def create_support_bundle(
         except (OSError, ValueError) as exc:
             # Text that doesn't parse can't be redacted safely, so leave it out.
             config_text = f"# config.toml left out, could not read it: {_safe_text(str(exc))}\n"
+    explicit_log_dir = log_dir is not None
     effective_log_dir = log_dir
     if effective_log_dir is None and cfg is not None and cfg.paths.state_dir:
         effective_log_dir = Path(cfg.paths.state_dir)
@@ -231,14 +273,17 @@ def create_support_bundle(
         effective_log_dir,
         max_model_logs=max_model_logs,
         max_log_bytes=max_log_bytes,
+        include_default_autostart=not explicit_log_dir,
     )
     contents = ["config.toml (redacted)", "hardware.txt", "models.txt", "plugins.txt"]
     if doctor_report is not None:
         contents.append("doctor.json (redacted)")
     if logs:
         contents.append("logs/ (redacted tails: " + ", ".join(name for name, _ in logs) + ")")
+        log_note = "logs are included as redacted tails with prompt/answer lines omitted"
     else:
         contents.append("logs/ (none found)")
+        log_note = "no log files found"
     manifest = (
         "\n".join(
             (
@@ -246,14 +291,14 @@ def create_support_bundle(
                 f"python={sys.version.split()[0]}",
                 f"platform={platform.platform()}",
                 "contents=" + ", ".join(contents),
-                "logs are included as redacted tails with prompt/answer lines omitted",
+                log_note,
                 "model files, environment dumps, and credentials are excluded",
             )
         )
         + "\n"
     )
     doctor_text = (
-        redact(json.dumps(doctor_report, indent=2, ensure_ascii=False)) + "\n"
+        json.dumps(_redact_json_value(doctor_report, redact), indent=2, ensure_ascii=False) + "\n"
         if doctor_report is not None
         else None
     )

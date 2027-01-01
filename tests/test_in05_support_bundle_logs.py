@@ -60,10 +60,25 @@ def test_support_bundle_includes_newest_logs_startup_log_doctor_and_scrubs_secre
 
     startup_log = state_dir / "startup.log"
     startup_log.write_text("starting on /users/tester/app\nstartup complete\n", encoding="utf-8")
+    autostart_dir = state_dir / "autostart"
+    autostart_dir.mkdir()
+    win_startup = autostart_dir / "ArcLlama-0123456789abcdef.log"
+    win_startup.write_text(
+        "autostart launched /users/tester/bin\n"
+        "token=autostart-secret\n"
+        "ready on port 11437\n",
+        encoding="utf-8",
+    )
 
     cfg = Config(paths=PathsConfig(state_dir=str(state_dir)))
     output = tmp_path / "bundle.zip"
-    doctor = {"schema_version": 1, "checks": [{"name": "config", "status": "ok", "message": "ok"}]}
+    doctor = {
+        "schema_version": 1,
+        "checks": [
+            {"name": "config", "status": "ok", "message": "ok"},
+            {"name": "cfg_key", "status": "fail", "message": "api_key=[REDACTED] and password: leak"},
+        ],
+    }
 
     create_support_bundle(
         output,
@@ -80,12 +95,14 @@ def test_support_bundle_includes_newest_logs_startup_log_doctor_and_scrubs_secre
         assert "logs/model2.log" in names
         assert "logs/model1.log" not in names
         assert "logs/startup.log" in names
+        assert "logs/autostart/ArcLlama-0123456789abcdef.log" in names
         assert "doctor.json" in names
 
         manifest = archive.read("manifest.txt").decode("utf-8")
         assert "logs/" in manifest
         assert "model4.log" in manifest
         assert "startup.log" in manifest
+        assert "autostart/ArcLlama-0123456789abcdef.log" in manifest
         assert "doctor.json" in manifest
 
         m4 = archive.read("logs/model4.log").decode("utf-8")
@@ -105,15 +122,43 @@ def test_support_bundle_includes_newest_logs_startup_log_doctor_and_scrubs_secre
         ):
             assert leak not in m4
 
+        auto = archive.read("logs/autostart/ArcLlama-0123456789abcdef.log").decode("utf-8")
+        assert "autostart-secret" not in auto
+        assert "/users/tester" not in auto
+        assert "ready on port 11437" in auto
+
         doc = json.loads(archive.read("doctor.json").decode("utf-8"))
         assert doc["schema_version"] == 1
+        assert "leak" not in doc["checks"][1]["message"]
+        assert "[REDACTED]" in doc["checks"][1]["message"]
+
+
+def test_clean_log_text_runs_linearly_on_long_lines_and_keeps_numeric_slot_counts() -> None:
+    import time
+
+    from arc_llama.issue_report import clean_log_text
+
+    long_slot = "slot update_slots " * 7000 + "x"
+    long_eval = "prompt eval " * 10000 + "x"
+    t0 = time.monotonic()
+    clean_log_text(long_slot)
+    clean_log_text(long_eval)
+    assert time.monotonic() - t0 < 1.0
+
+    sample = (
+        "slot update_slots: id 0 | task 0 | cached prompt: 42 tokens\n"
+        "slot update_slots: id 0 | prompt: secret user question\n"
+    )
+    cleaned = clean_log_text(sample)
+    assert "cached prompt: 42 tokens" in cleaned
+    assert "secret user question" not in cleaned
 
 
 def test_support_bundle_truncates_oversized_log_to_tail(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     big_log = state_dir / "huge.log"
-    big_log.write_text(("old diagnostic line\n" * 50) + "FINAL ERROR LINE\n", encoding="utf-8")
+    big_log.write_text(("old café line\n" * 50) + "FINAL ERROR LINE\n", encoding="utf-8")
     cfg = Config(paths=PathsConfig(state_dir=str(state_dir)))
     output = tmp_path / "tail.zip"
 
@@ -135,7 +180,14 @@ def test_support_bundle_truncates_oversized_log_to_tail(tmp_path: Path) -> None:
 def test_support_bundle_cli_twice_uses_dated_non_colliding_names(
     tmp_path: Path, monkeypatch
 ) -> None:
+    import datetime as dt_mod
+
     import arc_llama.cli as cli_mod
+
+    class _FrozenDT(dt_mod.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 1, 12, 0, 0, tzinfo=tz or dt_mod.timezone.utc)
 
     config_path = tmp_path / "config.toml"
     state_dir = tmp_path / "state"
@@ -144,6 +196,7 @@ def test_support_bundle_cli_twice_uses_dated_non_colliding_names(
     cfg.save(config_path)
     (state_dir / "demo.log").write_text("demo log ready\n", encoding="utf-8")
 
+    monkeypatch.setattr(dt_mod, "datetime", _FrozenDT)
     monkeypatch.setattr(cli_mod, "detect_gpus", lambda **_: [])
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
@@ -153,8 +206,12 @@ def test_support_bundle_cli_twice_uses_dated_non_colliding_names(
     assert r1.exit_code == 0, r1.output
     assert r2.exit_code == 0, r2.output
     zips = sorted(tmp_path.glob("arc-llama-support-bundle-*.zip"))
-    assert len(zips) == 2
-    assert zips[0].name != zips[1].name
+    assert {p.name for p in zips} == {
+        "arc-llama-support-bundle-20270101-120000.zip",
+        "arc-llama-support-bundle-20270101-120000-2.zip",
+    }
+    assert "arc-llama-support-bundle-20270101-120000.zip" in r1.output.replace("\n", "")
+    assert "arc-llama-support-bundle-20270101-120000-2.zip" in r2.output.replace("\n", "")
     with zipfile.ZipFile(zips[0]) as archive:
         assert "doctor.json" in archive.namelist()
         assert "logs/demo.log" in archive.namelist()
