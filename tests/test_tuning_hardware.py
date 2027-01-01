@@ -289,29 +289,42 @@ async def test_measure_generation_summary_uses_depth_prompt_and_disables_cache(p
         transport=httpx.MockTransport(handler), base_url="http://t"
     ) as client:
         summary = await _measure_generation_summary(
-            client, "m", gen_tokens=16, repeats=1, prompt_tokens=prompt_tokens
+            client, "m", gen_tokens=16, repeats=2, prompt_tokens=prompt_tokens
         )
     expected = (
         _varied_prompt(prompt_tokens, seed=prompt_tokens) + _PROSE_LEAD
         if prompt_tokens > 0
         else "Hello"
     )
-    assert len(seen) == 1
-    assert seen[0]["prompt"] == expected
-    assert seen[0]["cache_prompt"] is False
+    assert len(seen) == 2
+    assert all(req["prompt"] == expected and req["cache_prompt"] is False for req in seen)
     assert summary.tok_s == 42.0
 
 
-async def test_tune_model_passes_gen_prompt_tokens_to_benchmark(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("ctx", "workload_ctx", "expected_gen_pt"),
+    [
+        (16384, None, 1024),
+        (131072, "very_long", 1024),
+        (1024, None, 800),
+        (128, None, 0),
+    ],
+)
+async def test_tune_model_bounds_gen_prompt_tokens_to_prompt_and_ctx(
+    tmp_path, monkeypatch, ctx: int, workload_ctx: str | None, expected_gen_pt: int
+) -> None:
     import httpx
 
     import arc_llama.tune as tune_mod
-    from arc_llama.config import Config, GPUConfig, ModelConfig, PathsConfig
+    from arc_llama.config import Config, GPUConfig, ModelConfig, PathsConfig, WorkloadConfig
     from arc_llama.server_caps import ServerCaps
 
     model_file = tmp_path / "m.gguf"
     model_file.write_bytes(b"0" * 16)
-    cfg = Config(paths=PathsConfig(llama_server="/bin/true"))
+    cfg = Config(
+        paths=PathsConfig(llama_server="/bin/true"),
+        workload=WorkloadConfig(context_length=workload_ctx) if workload_ctx else WorkloadConfig(),
+    )
     cfg.gpus = [GPUConfig(pci_slot="00:01.0", sycl_index=0, name="B60", vram_mb=24576, backend="vulkan", arch="battlemage")]
     cfg.models = [
         ModelConfig(
@@ -319,7 +332,7 @@ async def test_tune_model_passes_gen_prompt_tokens_to_benchmark(tmp_path, monkey
             path=str(model_file),
             port=18080,
             gpu_pci_slot="00:01.0",
-            recipe={"ctx": 16384, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
+            recipe={"ctx": ctx, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
         )
     ]
     seen_calls: list[dict] = []
@@ -342,6 +355,6 @@ async def test_tune_model_passes_gen_prompt_tokens_to_benchmark(tmp_path, monkey
     monkeypatch.setattr(tune_mod, "benchmark_model", fake_bench)
     monkeypatch.setattr("arc_llama.launcher.probe_model_caps", lambda *_a, **_kw: ServerCaps(probed=True))
     monkeypatch.setattr("arc_llama.http_client.async_http_client", lambda **_kw: _NoopClient())
-    await tune_mod.tune_model("http://127.0.0.1:11437", "m", prompt_tokens=1024, apply=False, cfg=cfg)
+    await tune_mod.tune_model("http://127.0.0.1:11437", "m", prompt_tokens=1024, gen_tokens=128, apply=False, cfg=cfg)
     assert seen_calls
-    assert all(c["gen_prompt_tokens"] == c["prompt_tokens"] == 1024 for c in seen_calls)
+    assert all(c["gen_prompt_tokens"] == expected_gen_pt for c in seen_calls)

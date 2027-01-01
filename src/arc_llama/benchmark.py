@@ -479,6 +479,7 @@ async def benchmark_model(
         model_name: Registered model name
         prompt_tokens: Approximate prompt length to benchmark
         gen_tokens: Number of tokens to generate
+        gen_prompt_tokens: Varied prompt length preceding generation (0 uses "Hello")
         load: Whether to preload the model via /admin/load
         cfg: Optional pre-loaded Config (used to read GPU info for VRAM)
     """
