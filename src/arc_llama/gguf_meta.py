@@ -577,6 +577,30 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
     arch_field = reader.get_field(gguf.Keys.General.ARCHITECTURE)
     if arch_field is not None:
         meta["architecture"] = str(arch_field.contents())
+    size_label_field = reader.get_field("general.size_label")
+    if size_label_field is not None:
+        try:
+            label = str(size_label_field.contents()).strip()
+            if label:
+                meta["size_label"] = label
+        except Exception:
+            pass
+    file_type_field = reader.get_field("general.file_type")
+    if file_type_field is not None:
+        try:
+            raw_ft = file_type_field.contents()
+            if not isinstance(raw_ft, bool):
+                ft = gguf.LlamaFileType(int(raw_ft))
+                if ft != gguf.LlamaFileType.GUESSED:
+                    ft_name = ft.name
+                    for prefix in ("MOSTLY_", "ALL_"):
+                        if ft_name.startswith(prefix):
+                            ft_name = ft_name[len(prefix):]
+                            break
+                    if ft_name:
+                        meta["quantization_level"] = ft_name
+        except (TypeError, ValueError, AttributeError):
+            pass
 
     arch = meta.get("architecture", "")
     if arch:
