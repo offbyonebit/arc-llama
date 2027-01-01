@@ -18,6 +18,9 @@ def test_stream_requests_include_usage_non_stream_omits(generate: bool) -> None:
     streamed = _ollama_to_openai({"model": "demo", "stream": True}, messages=msgs, **kwargs)
     assert streamed["stream_options"] == {"include_usage": True}
 
+    default_stream = _ollama_to_openai({"model": "demo"}, messages=msgs, **kwargs)
+    assert default_stream["stream_options"] == {"include_usage": True}
+
     plain = _ollama_to_openai({"model": "demo", "stream": False}, messages=msgs, **kwargs)
     assert "stream_options" not in plain
 
@@ -97,7 +100,14 @@ def test_non_stream_and_stream_emit_nanosecond_timings_and_counts() -> None:
     payload = {
         "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 900, "completion_tokens": 120},
-        "timings": {"prompt_ms": 1500.0, "predicted_ms": 4000.0, "load_ms": 250.0, "prompt_n": 1, "predicted_n": 2},
+        "timings": {
+            "prompt_ms": 1500.0,
+            "predicted_ms": 4000.0,
+            "load_ms": 250.0,
+            "total_ms": 6000.0,
+            "prompt_n": 1,
+            "predicted_n": 2,
+        },
     }
     resp = _openai_response_as_ollama(Response(json.dumps(payload).encode()), "demo", generate=False)
     body = json.loads(resp.body)
@@ -106,13 +116,16 @@ def test_non_stream_and_stream_emit_nanosecond_timings_and_counts() -> None:
     assert body["load_duration"] == 250_000_000
     assert body["prompt_eval_duration"] == 1_500_000_000
     assert body["eval_duration"] == 4_000_000_000
-    assert body["total_duration"] == 5_750_000_000
+    assert body["total_duration"] == 6_000_000_000
 
     async def source():
-        yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        yield (
+            b'data: {"choices":[{"delta":{"content":"hi"}}],'
+            b'"timings":{"load_ms":250.0,"prompt_ms":500.5}}\n\n'
+        )
         yield (
             b'data: {"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":120},'
-            b'"timings":{"prompt_ms":500.5,"predicted_ms":2000.0}}\n\n'
+            b'"timings":{"predicted_ms":2000.0}}\n\n'
         )
         yield b"data: [DONE]\n\n"
 
@@ -126,16 +139,19 @@ def test_non_stream_and_stream_emit_nanosecond_timings_and_counts() -> None:
     assert final["done"] is True
     assert final["prompt_eval_count"] == 900
     assert final["eval_count"] == 120
-    assert final["load_duration"] == 0
+    assert final["load_duration"] == 250_000_000
     assert final["prompt_eval_duration"] == 500_500_000
     assert final["eval_duration"] == 2_000_000_000
-    assert final["total_duration"] == 2_500_500_000
+    assert final["total_duration"] == 2_750_500_000
 
 
 def test_timings_fallback_counts_and_invalid_values_ignored() -> None:
     assert _ollama_timings({"timings": {"prompt_n": 42, "predicted_n": 13}}) == {
         "prompt_eval_count": 42,
         "eval_count": 13,
+    }
+    assert _ollama_timings({"usage": {"timings": {"prompt_ms": 10.0}}}) == {
+        "prompt_eval_duration": 10_000_000,
     }
     assert (
         _ollama_timings(
@@ -152,3 +168,4 @@ def test_timings_fallback_counts_and_invalid_values_ignored() -> None:
         )
         == {}
     )
+    assert _ollama_timings({"timings": {"prompt_ms": 1e305, "predicted_ms": 10**400}}) == {}

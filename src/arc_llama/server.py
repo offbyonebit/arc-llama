@@ -3412,40 +3412,54 @@ def _ollama_usage(obj: dict[str, Any]) -> dict[str, int]:
 def _ollama_timings(obj: dict[str, Any]) -> dict[str, int]:
     timings = obj.get("timings")
     if not isinstance(timings, dict):
+        usage = obj.get("usage")
+        timings = usage.get("timings") if isinstance(usage, dict) else None
+    if not isinstance(timings, dict):
         return {}
 
-    def _ms(key: str) -> float | None:
+    def _ns(key: str) -> int | None:
         val = timings.get(key)
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             return None
-        num = float(val)
-        return num if math.isfinite(num) and num >= 0 else None
+        try:
+            num = float(val)
+            scaled = num * 1_000_000
+        except OverflowError:
+            return None
+        if not (math.isfinite(num) and num >= 0 and math.isfinite(scaled)):
+            return None
+        return int(round(scaled))
 
     out: dict[str, int] = {}
-    prompt_ms = _ms("prompt_ms")
-    predicted_ms = _ms("predicted_ms")
-    load_ms = _ms("load_ms")
-    total_ms = _ms("total_ms")
-    if prompt_ms is not None:
-        out["prompt_eval_duration"] = int(round(prompt_ms * 1_000_000))
-    if predicted_ms is not None:
-        out["eval_duration"] = int(round(predicted_ms * 1_000_000))
-    if load_ms is not None:
-        out["load_duration"] = int(round(load_ms * 1_000_000))
-    elif "prompt_eval_duration" in out or "eval_duration" in out:
+    for source, dest in (
+        ("prompt_ms", "prompt_eval_duration"),
+        ("predicted_ms", "eval_duration"),
+        ("load_ms", "load_duration"),
+        ("total_ms", "total_duration"),
+    ):
+        ns = _ns(source)
+        if ns is not None:
+            out[dest] = ns
+    for source, dest in (("prompt_n", "prompt_eval_count"), ("predicted_n", "eval_count")):
+        val = timings.get(source)
+        if type(val) is int and val >= 0:
+            out[dest] = val
+    return out
+
+
+def _finalize_ollama_timings(raw: dict[str, int]) -> dict[str, int]:
+    if not raw:
+        return {}
+    out = dict(raw)
+    has_duration = any(k in out for k in ("load_duration", "prompt_eval_duration", "eval_duration"))
+    if "load_duration" not in out and ("prompt_eval_duration" in out or "eval_duration" in out):
         out["load_duration"] = 0
-    if total_ms is not None:
-        out["total_duration"] = int(round(total_ms * 1_000_000))
-    elif out:
+    if "total_duration" not in out and has_duration:
         out["total_duration"] = (
             out.get("load_duration", 0)
             + out.get("prompt_eval_duration", 0)
             + out.get("eval_duration", 0)
         )
-    for source, dest in (("prompt_n", "prompt_eval_count"), ("predicted_n", "eval_count")):
-        val = timings.get(source)
-        if type(val) is int and val >= 0:
-            out[dest] = val
     return out
 
 
@@ -3551,7 +3565,7 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
                     packet = {**envelope(), "message": {"role": "assistant", "content": "",
                               "tool_calls": _ollama_tool_calls([calls[i] for i in sorted(calls)])}}
                     yield (json.dumps(packet) + "\n").encode()
-                final = {**envelope(True), **message_result({}), **timings, **usage,
+                final = {**envelope(True), **message_result({}), **_finalize_ollama_timings(timings), **usage,
                          "done_reason": "stop" if finish == "tool_calls" else finish}
                 yield (json.dumps(final) + "\n").encode()
             except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError) as exc:
@@ -3564,7 +3578,7 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
         obj = json.loads(bytes(response.body))
         choice = obj["choices"][0]
         message = choice.get("message") or {"content": choice.get("text", "")}
-        result = {**envelope(True), **message_result(message), **_ollama_timings(obj), **_ollama_usage(obj),
+        result = {**envelope(True), **message_result(message), **_finalize_ollama_timings(_ollama_timings(obj)), **_ollama_usage(obj),
                   "done_reason": "stop" if choice.get("finish_reason") == "tool_calls" else choice.get("finish_reason")}
         if message.get("tool_calls"):
             if generate:
