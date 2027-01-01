@@ -144,7 +144,13 @@ def test_h8_forced_stop_uses_minimum_wait_floors(monkeypatch) -> None:
     # POSIX: drain_seconds=0 still waits >= 5.0s after SIGKILL.
     waits.clear()
     monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", False)
-    monkeypatch.setattr(launcher_mod.os, "killpg", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        launcher_mod.signal,
+        "SIGKILL",
+        getattr(launcher_mod.signal, "SIGKILL", 9),
+        raising=False,
+    )
+    monkeypatch.setattr(launcher_mod.os, "killpg", lambda *_a, **_kw: None, raising=False)
     srv = launcher_mod.LlamaServer(plan, "m")
     srv.process = _FakeProc()  # type: ignore[assignment]
     srv.stop(drain_seconds=0.0)
