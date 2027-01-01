@@ -915,52 +915,61 @@ def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
 
 
 async def _kill_and_reap_async(proc: asyncio.subprocess.Process) -> None:
-    if sys.platform == "win32":
-        await asyncio.to_thread(_kill_process_tree, proc.pid)
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        deadline = time.monotonic() + 0.3
-        if proc.returncode is None:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=remaining)
-            except (asyncio.TimeoutError, TimeoutError):
-                pass
-        group_alive = True
-        while True:
-            try:
-                os.killpg(proc.pid, 0)
-            except (ProcessLookupError, PermissionError, OSError):
-                group_alive = False
-                break
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(0.02)
-        if group_alive:
-            _force_kill_process_tree(proc.pid)
+    group_alive = sys.platform != "win32"
     try:
-        await asyncio.wait_for(proc.communicate(), timeout=2.0)
-    except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
         if sys.platform == "win32":
+            await asyncio.to_thread(_kill_process_tree, proc.pid)
             if proc.returncode is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
         else:
-            _force_kill_process_tree(proc.pid)
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                group_alive = False
+            if group_alive:
+                deadline = time.monotonic() + 0.3
+                if proc.returncode is None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=remaining)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        pass
+                while True:
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except ProcessLookupError:
+                        group_alive = False
+                        break
+                    except (PermissionError, OSError):
+                        group_alive = False
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(0.02)
+                if group_alive:
+                    _force_kill_process_tree(proc.pid)
         try:
-            await asyncio.wait_for(proc.wait(), timeout=1.0)
+            await asyncio.wait_for(proc.communicate(), timeout=2.0)
         except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
-            pass
+            if sys.platform == "win32":
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+            elif group_alive:
+                _force_kill_process_tree(proc.pid)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
+                pass
+    except asyncio.CancelledError:
+        if sys.platform != "win32" and group_alive:
+            _force_kill_process_tree(proc.pid)
+        raise
     finally:
         transport = getattr(proc, "_transport", None)
         if transport is not None:

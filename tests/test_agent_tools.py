@@ -588,6 +588,8 @@ async def test_run_command_cancel_escalates_sigkill_for_sigterm_ignoring_child(
     tmp_root: Path, monkeypatch
 ) -> None:
     import asyncio
+    import shlex
+    import signal
     import time
 
     from arc_llama.agent.tools import TOOLS, ToolContext
@@ -609,10 +611,13 @@ async def test_run_command_cancel_escalates_sigkill_for_sigterm_ignoring_child(
     monkeypatch.setattr(asyncio, "create_subprocess_shell", track_shell)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", track_exec)
     pid_file = tmp_root / "child.pid"
-    cmd = (
-        f'sh -c \'trap "" TERM; exec "{sys.executable}" -c "import time; time.sleep(30)"\' & '
-        f'echo $! > "{pid_file}.tmp" && mv "{pid_file}.tmp" "{pid_file}"; wait'
+    tmp_pid = f"{pid_file}.tmp"
+    inner = (
+        f'trap "" TERM; '
+        f"echo $$ > {shlex.quote(tmp_pid)} && mv {shlex.quote(tmp_pid)} {shlex.quote(str(pid_file))}; "
+        f'exec {shlex.quote(sys.executable)} -c "import time; time.sleep(30)"'
     )
+    cmd = f"sh -c {shlex.quote(inner)} & wait"
     task = asyncio.create_task(
         TOOLS.execute("run_command", {"command": cmd}, ToolContext(root=tmp_root, client=None))  # type: ignore[arg-type]
     )
@@ -621,13 +626,22 @@ async def test_run_command_cancel_escalates_sigkill_for_sigterm_ignoring_child(
         await asyncio.sleep(0.05)
     assert pid_file.exists()
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and _pid_alive_real(child_pid, real_kill):
-        await asyncio.sleep(0.05)
-    assert not _pid_alive_real(child_pid, real_kill), f"SIGTERM-ignoring child {child_pid} survived cancel"
+    try:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and _pid_alive_real(child_pid, real_kill):
+            await asyncio.sleep(0.05)
+        assert not _pid_alive_real(child_pid, real_kill), (
+            f"SIGTERM-ignoring child {child_pid} survived cancel"
+        )
+    finally:
+        if _pid_alive_real(child_pid, real_kill):
+            try:
+                real_kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def test_run_command_handles_non_utf8_output(tmp_root: Path) -> None:
