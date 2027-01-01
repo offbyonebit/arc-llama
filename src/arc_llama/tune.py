@@ -681,11 +681,14 @@ async def tune_model(
             )
             return res, None, "aborted before measurement"
         try:
+            # Cap decode prompt to prompt_tokens and leave room for _PROSE_LEAD (~30 tokens) + reply + slack.
+            gen_pt = max(0, min(pt, prompt_tokens, model_ctx - gen_tokens - 96))
             res = await benchmark_model(
                 server_url,
                 model_name,
                 prompt_tokens=pt,
                 gen_tokens=gen_tokens,
+                gen_prompt_tokens=gen_pt,
                 load=True,
                 cfg=cfg,
             )

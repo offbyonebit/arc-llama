@@ -407,16 +407,25 @@ async def _measure_generation_summary(
     model: str,
     gen_tokens: int,
     repeats: int = REPEAT_GENERATION,
+    *,
+    prompt_tokens: int = 0,
 ) -> MeasurementSummary:
-    prompt = "Hello"
+    prompt = _varied_prompt(prompt_tokens, seed=prompt_tokens) + _PROSE_LEAD if prompt_tokens > 0 else "Hello"
     rates: list[float] = []
     elapsed: list[float] = []
     counts: list[int] = []
     for _ in range(repeats):
         # Use the raw completions endpoint: ignore_eos past a chat template's
         # EOS can produce output that /v1/chat/completions refuses to parse.
+        # cache_prompt=False ensures repeated runs do not time a cached prompt as fresh.
         wall, obj = await _complete(
-            client, model, prompt, max_tokens=gen_tokens, ignore_eos=True, is_chat=False
+            client,
+            model,
+            prompt,
+            max_tokens=gen_tokens,
+            ignore_eos=True,
+            cache_prompt=False,
+            is_chat=False,
         )
         t = obj.get("timings") or {}
         exact_tokens = _measured_tokens(obj, "predicted_n", "completion_tokens", gen_tokens)
@@ -459,6 +468,7 @@ async def benchmark_model(
     *,
     prompt_tokens: int = DEFAULT_PROMPT_TOKENS,
     gen_tokens: int = DEFAULT_GEN_TOKENS,
+    gen_prompt_tokens: int = 0,
     load: bool = True,
     cfg: Config | None = None,
 ) -> BenchmarkResult:
@@ -469,6 +479,7 @@ async def benchmark_model(
         model_name: Registered model name
         prompt_tokens: Approximate prompt length to benchmark
         gen_tokens: Number of tokens to generate
+        gen_prompt_tokens: Varied prompt length preceding generation (0 uses "Hello")
         load: Whether to preload the model via /admin/load
         cfg: Optional pre-loaded Config (used to read GPU info for VRAM)
     """
@@ -539,7 +550,9 @@ async def benchmark_model(
 
         # Generation
         log.info("benchmarking generation (%d tokens) ...", gen_tokens)
-        generation_summary = await _measure_generation_summary(client, model_name, gen_tokens)
+        generation_summary = await _measure_generation_summary(
+            client, model_name, gen_tokens, prompt_tokens=gen_prompt_tokens
+        )
         result.generation_tok_s = generation_summary.tok_s
         result.generation_ms = generation_summary.elapsed_ms
         result.measured_gen_tokens = generation_summary.token_count
