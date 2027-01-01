@@ -86,3 +86,46 @@ def test_m24_cli_reports_config_error_as_clean_line(tmp_path: Path) -> None:
     assert "broken" in result.output
     assert "path" in result.output
     assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("bad_actions", [None, 123, "bad"])
+def test_m21_bad_plugin_actions_do_not_break_catalog_or_health(bad_actions: object) -> None:
+    from arc_llama.plugins import build_catalog, plugin_health, plugin_info
+
+    class _BadPlugin:
+        name = "bad-plugin"
+
+        def info(self) -> dict[str, object]:
+            return {"version": "1.0", "ui": {"actions": bad_actions}}
+
+    class _GoodPlugin:
+        name = "good-plugin"
+
+        def info(self) -> dict[str, object]:
+            return {
+                "version": "2.0",
+                "ui": {"actions": [{"id": "open", "label": "Open", "placement": "plugins"}]},
+            }
+
+    class _EP:
+        def __init__(self, plugin: object) -> None:
+            self.name = plugin.name  # type: ignore[attr-defined]
+            self._plugin = plugin
+
+        def load(self) -> object:
+            return self._plugin
+
+    bad = _BadPlugin()
+    good = _GoodPlugin()
+
+    info = plugin_info(bad)
+    assert info["ui"]["actions"] == []
+
+    catalog = build_catalog([bad, good])
+    by_name = {item["name"]: item for item in catalog}
+    assert set(by_name) == {"bad-plugin", "good-plugin"}
+    assert by_name["bad-plugin"]["ui"]["actions"] == []
+    assert by_name["good-plugin"]["ui"]["actions"][0]["id"] == "open"
+
+    health = plugin_health([_EP(bad), _EP(good)])
+    assert {item["name"] for item in health} == {"bad-plugin", "good-plugin"}

@@ -67,34 +67,36 @@ def _validated_ui(data: Any) -> dict[str, Any]:
     result = deepcopy(data)
     actions: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw in data.get("actions", []):
-        if not isinstance(raw, dict):
-            continue
-        action_id = raw.get("id")
-        label = raw.get("label")
-        if not isinstance(action_id, str) or not action_id or action_id in seen:
-            continue
-        if not isinstance(label, str) or not label:
-            continue
-        placement = raw.get("placement", "plugins")
-        if placement not in _UI_PLACEMENTS:
-            placement = "plugins"
-        action = {"id": action_id, "label": label, "placement": placement}
-        for key in ("icon", "route", "method", "description"):
-            if isinstance(raw.get(key), str) and raw[key]:
-                action[key] = raw[key]
-        composer = raw.get("composer")
-        if isinstance(composer, dict):
-            mode = composer.get("mode")
-            if mode in _COMPOSER_MODES:
-                composer_meta: dict[str, str] = {"mode": mode}
-                for key in ("placeholder", "result"):
-                    value = composer.get(key)
-                    if isinstance(value, str) and value:
-                        composer_meta[key] = value
-                action["composer"] = composer_meta
-        seen.add(action_id)
-        actions.append(action)
+    raw_actions = data.get("actions")
+    if isinstance(raw_actions, list):
+        for raw in raw_actions:
+            if not isinstance(raw, dict):
+                continue
+            action_id = raw.get("id")
+            label = raw.get("label")
+            if not isinstance(action_id, str) or not action_id or action_id in seen:
+                continue
+            if not isinstance(label, str) or not label:
+                continue
+            placement = raw.get("placement", "plugins")
+            if placement not in _UI_PLACEMENTS:
+                placement = "plugins"
+            action = {"id": action_id, "label": label, "placement": placement}
+            for key in ("icon", "route", "method", "description"):
+                if isinstance(raw.get(key), str) and raw[key]:
+                    action[key] = raw[key]
+            composer = raw.get("composer")
+            if isinstance(composer, dict):
+                mode = composer.get("mode")
+                if mode in _COMPOSER_MODES:
+                    composer_meta: dict[str, str] = {"mode": mode}
+                    for key in ("placeholder", "result"):
+                        value = composer.get(key)
+                        if isinstance(value, str) and value:
+                            composer_meta[key] = value
+                    action["composer"] = composer_meta
+            seen.add(action_id)
+            actions.append(action)
     if "actions" in data:
         result["actions"] = actions
     if "pages" in data:
