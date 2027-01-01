@@ -2660,6 +2660,11 @@ def create_app(
                 text = await asyncio.to_thread(_extract_pdf, content)
             except Exception as e:
                 raise HTTPException(status_code=422, detail=f"Could not parse PDF: {e}") from e
+            if not text.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail="This PDF is pictures only. Attach the pages as images.",
+                )
             return {"filename": file.filename, "text": text}
 
     reload_tasks: set[asyncio.Task[None]] = set()

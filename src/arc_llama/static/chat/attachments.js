@@ -45,10 +45,14 @@
         const icon = a.processing ? '<span class="spinner"></span>'
                      : a.error ? '<span>!</span>'
                      : `<span class="attachment-icon">${ICON_CLIP}</span>`;
+        const errorHtml = a.error ? `<span class="attachment-error">${ctx.escapeHtml(a.error)}</span>` : "";
         chip.innerHTML = `
-          ${icon}
-          <span class="filename" title="${ctx.escapeHtml(a.file.name)}">${ctx.escapeHtml(a.file.name)}</span>
-          <button class="remove" aria-label="Remove attachment">${ICON_CLOSE}</button>
+          <div class="attachment-chip-row">
+            ${icon}
+            <span class="filename" title="${ctx.escapeHtml(a.file.name)}">${ctx.escapeHtml(a.file.name)}</span>
+            <button class="remove" aria-label="Remove attachment">${ICON_CLOSE}</button>
+          </div>
+          ${errorHtml}
         `;
         chip.querySelector(".remove").addEventListener("click", () => removeAttachment(a.id));
         ctx.attachmentStrip.appendChild(chip);
@@ -123,6 +127,7 @@
           const data = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
           a.text = data.text || "";
+          if (!a.text.trim()) throw new Error("This document has no readable text.");
         } else if (isPdfFile(a.file)) {
           const form = new FormData();
           form.append("file", a.file);
@@ -134,6 +139,7 @@
           const data = await r.json().catch(() => ({}));
           if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
           a.text = data.text || "";
+          if (!a.text.trim()) throw new Error("This PDF is pictures only. Attach the pages as images.");
         } else if (isTextFile(a.file)) {
           a.text = await new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -141,6 +147,7 @@
             reader.onerror = () => reject(new Error("Could not read file"));
             reader.readAsText(a.file);
           });
+          if (!a.text.trim()) throw new Error("This file has no readable text.");
         } else {
           throw new Error("Unsupported file type");
         }
@@ -168,18 +175,26 @@
       for (const a of attachments) {
         if (a.error || a.processing) continue;
         if (a.image) { parts.push(`[Image: ${a.file.name}]`); continue; }
-        if (!a.text) continue;
+        if (!a.text || !a.text.trim()) continue;
         parts.push(`[Attachment: ${a.file.name}]\n${a.text.trim()}`);
       }
       return parts.join("\n\n");
     }
 
     function hasReadyAttachments() {
-      return attachments.some(a => !a.processing && !a.error && (a.text || a.image));
+      return attachments.some(a => !a.processing && !a.error && (a.image || Boolean(a.text && a.text.trim())));
     }
 
     function hasProcessingAttachments() {
       return attachments.some(a => a.processing);
+    }
+
+    function hasFailedAttachments() {
+      return attachments.some(a => !a.processing && Boolean(a.error));
+    }
+
+    function getFailedAttachments() {
+      return attachments.filter(a => !a.processing && Boolean(a.error));
     }
     let started = false;
     function start() {
@@ -200,6 +215,6 @@
           ctx.inputWrap?.addEventListener("dragleave", (e) => { e.preventDefault(); e.stopPropagation(); ctx.inputWrap.style.borderColor = ""; });
           ctx.inputWrap?.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); ctx.inputWrap.style.borderColor = ""; for (const file of Array.from(e.dataTransfer?.files || [])) addAttachment(file); });
     }
-    return { getItems: () => attachments.slice(), isTextFile, isPdfFile, generateAttachmentId, renderAttachments, addAttachment, isImageFile, processAttachment, removeAttachment, clearAttachments, buildAttachmentText, hasReadyAttachments, hasProcessingAttachments, start };
+    return { getItems: () => attachments.slice(), isTextFile, isPdfFile, generateAttachmentId, renderAttachments, addAttachment, isImageFile, processAttachment, removeAttachment, clearAttachments, buildAttachmentText, hasReadyAttachments, hasProcessingAttachments, hasFailedAttachments, getFailedAttachments, start };
   };
 })(window);
