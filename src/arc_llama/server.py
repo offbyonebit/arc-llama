@@ -969,6 +969,7 @@ def create_app(
                         **u.metadata,
                         "upstream": u.upstream_name,
                         "upstream_model": u.id,
+                        "offline": bool(getattr(u, "offline", False)),
                     },
                 }
             )
@@ -3811,16 +3812,33 @@ async def _forward(
             if upstream_model.id != model_query
             else body_bytes
         )
+        policy = request.app.state.cfg.server
+        first_timeout = policy.inference_first_response_seconds
+        idle_timeout = policy.inference_stream_idle_seconds
+        first_deadline = time.monotonic() + first_timeout if first_timeout else None
+        upstream_label = upstream_model.upstream_name or upstream_model.upstream_url
         try:
-            upstream_client, upstream_resp = await mgr.proxy(
-                upstream_model,
-                target_path,
-                forward_bytes,
-                {"Content-Type": "application/json"},
-                streaming_ok=streaming_ok,
+            upstream_client, upstream_resp = await asyncio.wait_for(
+                mgr.proxy(
+                    upstream_model,
+                    target_path,
+                    forward_bytes,
+                    {"Content-Type": "application/json"},
+                    streaming_ok=streaming_ok,
+                ),
+                first_timeout or None,
             )
+        except (asyncio.TimeoutError, httpx.TimeoutException) as e:
+            raise HTTPException(
+                status_code=504,
+                detail=f"Upstream server {upstream_label!r} did not respond in time.",
+            ) from e
         except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Upstream error: {e}") from e
+            err = str(e)
+            api_key = getattr(upstream_model, "api_key", "")
+            if api_key:
+                err = err.replace(api_key, "[REDACTED]")
+            raise HTTPException(status_code=502, detail=f"Upstream error: {err}") from e
         want_stream = streaming_ok and bool(body.get("stream"))
         if want_stream:
             released = False
@@ -3849,8 +3867,32 @@ async def _forward(
 
             async def upstream_body_iter():
                 try:
-                    async for chunk in _iter_sse_body(upstream_resp):
+                    iterator = _iter_sse_body(upstream_resp).__aiter__()
+                    first = True
+                    while True:
+                        if first:
+                            timeout = (
+                                max(0.001, first_deadline - time.monotonic())
+                                if first_deadline is not None
+                                else None
+                            )
+                        else:
+                            timeout = idle_timeout or None
+                        try:
+                            chunk = await asyncio.wait_for(iterator.__anext__(), timeout)
+                        except StopAsyncIteration:
+                            break
+                        first = False
                         yield chunk
+                except (asyncio.TimeoutError, httpx.HTTPError):
+                    error = {
+                        "error": {
+                            "message": "Upstream response was interrupted or timed out. Retry to continue.",
+                            "type": "server_error",
+                            "code": "upstream_interrupted",
+                        }
+                    }
+                    yield ("data: " + json.dumps(error) + "\n\n").encode()
                 finally:
                     await close_upstream()
 
@@ -3862,7 +3904,17 @@ async def _forward(
                 background=BackgroundTask(close_upstream),
             )
         try:
-            content = await upstream_resp.aread()
+            content = await asyncio.wait_for(upstream_resp.aread(), first_timeout or None)
+        except (asyncio.TimeoutError, httpx.TimeoutException) as e:
+            raise HTTPException(
+                status_code=504,
+                detail=f"Upstream server {upstream_label!r} did not finish responding in time.",
+            ) from e
+        except httpx.HTTPError as e:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Upstream server {upstream_label!r} disconnected before finishing.",
+            ) from e
         finally:
             try:
                 await upstream_resp.aclose()
