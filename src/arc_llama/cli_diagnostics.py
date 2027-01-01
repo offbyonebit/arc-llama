@@ -692,29 +692,48 @@ def register_diagnostic_commands(
         "--output",
         type=click.Path(path_type=Path, dir_okay=False),
         default=None,
-        help="Output zip path (default: ./arc-llama-support-bundle.zip).",
+        help="Output zip path (default: ./arc-llama-support-bundle-<timestamp>.zip).",
     )
     @click.pass_context
     def support_bundle_cmd(ctx: click.Context, output: Path | None) -> None:
         """Write a redacted diagnostic bundle for troubleshooting."""
+        from datetime import datetime, timezone
+
         from arc_llama.support_bundle import create_support_bundle
 
         config_path: Path = ctx.obj["config_path"]
+        doctor_report: dict[str, Any] | None = None
+        cfg: Config | None = None
+        gpus: list[Any] = []
         try:
-            cfg = load_config(config_path) if config_path.exists() else None
+            with console.capture(), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                report, gpus, cfg = collect_doctor(ctx)
+            doctor_report = _doctor_json(report, gpus, cfg)
         except Exception:
-            cfg = None
-        try:
-            gpus = detect_gpus(enrich=True)
-        except Exception:
-            gpus = []
-        destination = output or Path.cwd() / "arc-llama-support-bundle.zip"
+            try:
+                cfg = load_config(config_path) if config_path.exists() else None
+            except Exception:
+                cfg = None
+            try:
+                gpus = detect_gpus(enrich=True)
+            except Exception:
+                gpus = []
+        if output is not None:
+            destination = output
+        else:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            destination = Path.cwd() / f"arc-llama-support-bundle-{stamp}.zip"
+            suffix = 2
+            while destination.exists():
+                destination = Path.cwd() / f"arc-llama-support-bundle-{stamp}-{suffix}.zip"
+                suffix += 1
         try:
             bundle = create_support_bundle(
                 destination,
                 config_path=config_path,
                 cfg=cfg,
                 gpus=gpus,
+                doctor_report=doctor_report,
             )
         except FileExistsError as exc:
             raise click.ClickException(f"Output already exists: {destination}") from exc

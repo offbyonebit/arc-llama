@@ -145,14 +145,125 @@ def _plugin_text() -> str:
     return "\n".join(lines)
 
 
+def _read_log_tail(path: Path, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    with path.open("rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        truncated = size > max_bytes
+        if truncated:
+            f.seek(size - max_bytes)
+        else:
+            f.seek(0)
+        raw = f.read(max_bytes)
+    text = raw.decode("utf-8", errors="replace")
+    if truncated:
+        if "\n" in text:
+            text = text.split("\n", 1)[1]
+        text = f"[truncated to last {max_bytes} bytes]\n{text}"
+    return text
+
+
+def _redact_json_value(value: Any, redact_fn: Any) -> Any:
+    if isinstance(value, str):
+        return redact_fn(value)
+    if isinstance(value, list):
+        return [_redact_json_value(item, redact_fn) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _redact_json_value(v, redact_fn) for k, v in value.items()}
+    return value
+
+
+def _collect_logs(
+    log_dir: Path | None,
+    *,
+    max_model_logs: int,
+    max_log_bytes: int,
+    include_default_autostart: bool = False,
+) -> list[tuple[str, str]]:
+    from arc_llama.config import default_state_dir
+    from arc_llama.issue_report import clean_log_text
+
+    if max_log_bytes <= 0:
+        return []
+    model_logs: list[Path] = []
+    startup_logs: list[Path] = []
+    autostart_dirs: list[Path] = []
+    if log_dir is not None:
+        base = Path(log_dir).expanduser()
+        try:
+            all_logs = [p for p in base.glob("*.log") if p.is_file() and not p.is_symlink()]
+        except OSError:
+            all_logs = []
+        startup_logs = [p for p in all_logs if p.name.lower() == "startup.log"]
+        model_logs = [p for p in all_logs if p.name.lower() != "startup.log"]
+        autostart_dirs.append(base / "autostart")
+
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    if include_default_autostart:
+        try:
+            default_auto = default_state_dir() / "autostart"
+            resolved_existing = {d.resolve() for d in autostart_dirs}
+            if default_auto.resolve() not in resolved_existing:
+                autostart_dirs.append(default_auto)
+        except OSError:
+            pass
+    autostart_logs: list[Path] = []
+    for auto_dir in autostart_dirs:
+        try:
+            if auto_dir.is_symlink() or not auto_dir.is_dir():
+                continue
+            autostart_logs.extend(
+                p for p in auto_dir.glob("*.log") if p.is_file() and not p.is_symlink()
+            )
+        except OSError:
+            continue
+
+    selected: list[tuple[str, Path]] = [
+        (p.name, p)
+        for p in sorted(model_logs, key=_mtime, reverse=True)[: max(0, max_model_logs)]
+    ]
+    selected.extend((p.name, p) for p in sorted(startup_logs, key=_mtime, reverse=True)[:1])
+    selected.extend(
+        (f"autostart/{p.name}", p)
+        for p in sorted(autostart_logs, key=_mtime, reverse=True)[:1]
+    )
+    collected: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for entry_name, log_path in selected:
+        if entry_name in seen_names:
+            continue
+        try:
+            tail = _read_log_tail(log_path, max_log_bytes)
+        except OSError:
+            continue
+        seen_names.add(entry_name)
+        collected.append((entry_name, clean_log_text(tail) + "\n"))
+    return collected
+
+
 def create_support_bundle(
     output: Path,
     *,
     config_path: Path,
     cfg: Config | None,
     gpus: list[DetectedGPU],
+    doctor_report: dict[str, Any] | None = None,
+    log_dir: Path | None = None,
+    max_model_logs: int = 3,
+    max_log_bytes: int = 128 * 1024,
 ) -> Path:
-    """Write a diagnostic zip without model files, secrets, or environment dumps."""
+    """Write a diagnostic zip with redacted config, metadata, log tails, and doctor report."""
+    import json
+
+    from arc_llama.issue_report import redact
+
     output = output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     config_text = "config file not found\n"
@@ -162,17 +273,42 @@ def create_support_bundle(
         except (OSError, ValueError) as exc:
             # Text that doesn't parse can't be redacted safely, so leave it out.
             config_text = f"# config.toml left out, could not read it: {_safe_text(str(exc))}\n"
+    explicit_log_dir = log_dir is not None
+    effective_log_dir = log_dir
+    if effective_log_dir is None and cfg is not None and cfg.paths.state_dir:
+        effective_log_dir = Path(cfg.paths.state_dir)
+    logs = _collect_logs(
+        effective_log_dir,
+        max_model_logs=max_model_logs,
+        max_log_bytes=max_log_bytes,
+        include_default_autostart=not explicit_log_dir,
+    )
+    contents = ["config.toml (redacted)", "hardware.txt", "models.txt", "plugins.txt"]
+    if doctor_report is not None:
+        contents.append("doctor.json (redacted)")
+    if logs:
+        contents.append("logs/ (redacted tails: " + ", ".join(name for name, _ in logs) + ")")
+        log_note = "logs are included as redacted tails with prompt/answer lines omitted"
+    else:
+        contents.append("logs/ (none found)")
+        log_note = "no log files found"
     manifest = (
         "\n".join(
             (
                 f"arc-llama={__version__}",
                 f"python={sys.version.split()[0]}",
                 f"platform={platform.platform()}",
-                "contents=config.toml (redacted), hardware.txt, models.txt, plugins.txt",
-                "model files, environment variables, and credentials are excluded",
+                "contents=" + ", ".join(contents),
+                log_note,
+                "model files, environment dumps, and credentials are excluded",
             )
         )
         + "\n"
+    )
+    doctor_text = (
+        json.dumps(_redact_json_value(doctor_report, redact), indent=2, ensure_ascii=False) + "\n"
+        if doctor_report is not None
+        else None
     )
     with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("manifest.txt", manifest)
@@ -180,4 +316,8 @@ def create_support_bundle(
         archive.writestr("hardware.txt", _gpu_text(gpus) + "\n")
         archive.writestr("models.txt", _model_text(cfg) + "\n")
         archive.writestr("plugins.txt", _plugin_text() + "\n")
+        if doctor_text is not None:
+            archive.writestr("doctor.json", doctor_text)
+        for name, body in logs:
+            archive.writestr(f"logs/{name}", body)
     return output
