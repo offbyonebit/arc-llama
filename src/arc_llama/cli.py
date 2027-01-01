@@ -1364,7 +1364,7 @@ def serve(
         if guided:
             # `start` already printed the address; the browser offers the
             # download, so CLI registration hints would contradict it.
-            if cfg.gpus:
+            if any(g.enabled for g in cfg.gpus):
                 console.print(
                     "[yellow]No models yet — open the address above and choose "
                     "[bold]Download and start[/bold].[/yellow]"

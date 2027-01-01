@@ -50,11 +50,20 @@ def _patch_doctor_no_gpu(monkeypatch, tmp_path: Path, *, lspci_path: str | None)
 
 
 def test_doctor_reports_missing_lspci_and_no_config_hint(tmp_path, monkeypatch):
+    import json
+
     cfg_path = _patch_doctor_no_gpu(monkeypatch, tmp_path, lspci_path=None)
+    lspci_mock = Mock(return_value="")
+    monkeypatch.setattr(diagnostics, "lspci_intel_gpus", lspci_mock)
     result = CliRunner().invoke(cli, ["-c", cfg_path, "doctor"], terminal_width=200)
     assert "lspci is not installed" in result.output
     assert "lspci shows no Intel display devices either." not in result.output
     assert "no config loaded (run arc-llama init or arc-llama start first)" in result.output
+    lspci_mock.assert_not_called()
+
+    json_result = CliRunner().invoke(cli, ["-c", cfg_path, "doctor", "--json"])
+    checks = {c["name"]: c for c in json.loads(json_result.output)["checks"]}
+    assert checks["llama_server"]["message"] == "No config loaded"
 
 
 def test_doctor_reports_empty_lspci_output_when_present(tmp_path, monkeypatch):
@@ -64,31 +73,37 @@ def test_doctor_reports_empty_lspci_output_when_present(tmp_path, monkeypatch):
     assert "lspci is not installed" not in result.output
 
 
-def test_guided_start_without_gpu_does_not_say_download_and_start(tmp_path, monkeypatch):
-    cfg = Config()
-    cfg.paths.state_dir = str(tmp_path / "state")
-    cfg.paths.models_dir = str(tmp_path / "models")
-    cfg.paths.skills_dir = str(tmp_path / "skills")
-    cfg.gpus = []
-    cfg.models = []
-    cfg_path = tmp_path / "config.toml"
-    cfg.save(cfg_path)
-    monkeypatch.delenv("ARC_LLAMA_ADMIN_TOKEN", raising=False)
-    monkeypatch.setattr("arc_llama.cli.detect_gpus", lambda **_: [])
-    monkeypatch.setattr("arc_llama.browser_launch.probe_local_port", lambda _port: "free")
-    monkeypatch.setattr(
-        "arc_llama.server.create_app",
-        lambda *a, **kw: SimpleNamespace(state=SimpleNamespace(router=None)),
-    )
-    monkeypatch.setattr("arc_llama.browser_launch.serve_in_browser", Mock())
-    monkeypatch.setattr("uvicorn.run", Mock())
-    with patch("signal.signal"), patch("atexit.register"):
-        result = CliRunner().invoke(
-            cli, ["--config", str(cfg_path), "start", "--no-open"], terminal_width=200
+def test_guided_start_without_enabled_gpu_does_not_say_download_and_start(tmp_path, monkeypatch):
+    from arc_llama.config import GPUConfig
+
+    for gpus in (
+        [],
+        [GPUConfig("0000:03:00.0", 0, "battlemage", vram_mb=24576, enabled=False)],
+    ):
+        cfg = Config()
+        cfg.paths.state_dir = str(tmp_path / "state")
+        cfg.paths.models_dir = str(tmp_path / "models")
+        cfg.paths.skills_dir = str(tmp_path / "skills")
+        cfg.gpus = gpus
+        cfg.models = []
+        cfg_path = tmp_path / "config.toml"
+        cfg.save(cfg_path)
+        monkeypatch.delenv("ARC_LLAMA_ADMIN_TOKEN", raising=False)
+        monkeypatch.setattr("arc_llama.cli.detect_gpus", lambda **_: [])
+        monkeypatch.setattr("arc_llama.browser_launch.probe_local_port", lambda _port: "free")
+        monkeypatch.setattr(
+            "arc_llama.server.create_app",
+            lambda *a, **kw: SimpleNamespace(state=SimpleNamespace(router=None)),
         )
-    assert result.exit_code == 0, result.output
-    assert "No Intel GPU detected yet" in result.output
-    assert "Download and start" not in result.output
+        monkeypatch.setattr("arc_llama.browser_launch.serve_in_browser", Mock())
+        monkeypatch.setattr("uvicorn.run", Mock())
+        with patch("signal.signal"), patch("atexit.register"):
+            result = CliRunner().invoke(
+                cli, ["--config", str(cfg_path), "start", "--no-open"], terminal_width=200
+            )
+        assert result.exit_code == 0, result.output
+        assert "No Intel GPU detected yet" in result.output
+        assert "Download and start" not in result.output
 
 
 def test_docs_cover_windows_venv_uninstall_and_container_link():
@@ -97,11 +112,16 @@ def test_docs_cover_windows_venv_uninstall_and_container_link():
     gpu_setup = (REPO_ROOT / "docs" / "gpu-setup.md").read_text(encoding="utf-8")
 
     assert r".\.venv\Scripts\pip" in readme
+    assert '<a name="uninstalling"></a>' in readme
     assert r".\.venv\Scripts\pip" in usage
     assert "## Uninstalling" in usage
+    assert "pipx uninstall arc-llama" in usage
     assert "~/.config/arc-llama" in usage
     assert "%APPDATA%\\arc-llama" in usage
     assert "~/.local/state/arc-llama" in usage
     assert "%LOCALAPPDATA%\\arc-llama" in usage
+    assert "~/.local/share/arc-llama/models" in usage
+    assert "%LOCALAPPDATA%\\arc-llama\\models" in usage
+    assert "move or spare `models`" in usage
     assert "as in the README" not in gpu_setup
     assert "[Container](container.md)" in gpu_setup

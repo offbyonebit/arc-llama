@@ -310,18 +310,19 @@ def register_diagnostic_commands(
                 )
             else:
                 report.add("gpus", False, "no Intel GPUs via sysfs", severity="fail")
-            if shutil.which("lspci") is None:
-                console.print(
-                    "    lspci is not installed (install pciutils to double-check PCI devices)."
-                )
-            else:
-                raw = lspci_intel_gpus()
-                if raw:
-                    console.print("\n  raw lspci output for Intel display devices:")
-                    for line in raw.splitlines():
-                        console.print(f"    {line}")
+            if not is_windows():
+                if shutil.which("lspci") is None:
+                    console.print(
+                        "    lspci is not installed (install pciutils to double-check PCI devices)."
+                    )
                 else:
-                    console.print("    lspci shows no Intel display devices either.")
+                    raw = lspci_intel_gpus()
+                    if raw:
+                        console.print("\n  raw lspci output for Intel display devices:")
+                        for line in raw.splitlines():
+                            console.print(f"    {line}")
+                    else:
+                        console.print("    lspci shows no Intel display devices either.")
 
         # External tools
         console.print("\n  external tools:")

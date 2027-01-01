@@ -410,6 +410,6 @@ on Linux and Windows are still required before shipping this feature.
 3. *(Optional)* Delete leftover configuration, data, runtimes and downloaded models:
    - **Config:** `~/.config/arc-llama` on Linux (`$XDG_CONFIG_HOME/arc-llama`), or `%APPDATA%\arc-llama` on Windows.
    - **State (chats, Work jobs, harnesses, installed runtimes, caches):** `~/.local/state/arc-llama` on Linux (`$XDG_STATE_HOME/arc-llama`), or `%LOCALAPPDATA%\arc-llama` on Windows.
-   - **Models:** the folder configured as `paths.models_dir` (keep this if you want to reuse your `.gguf` files later).
+   - **Models:** the folder configured as `paths.models_dir` (defaults: `~/.local/share/arc-llama/models` on Linux, `%LOCALAPPDATA%\arc-llama\models` on Windows). Keep this folder if you want to reuse your `.gguf` files later. On Windows, the default `models` folder sits **inside** `%LOCALAPPDATA%\arc-llama`, so move or spare `models` before deleting the state folder.
 
 Uninstalling the package leaves these folders intact so upgrading or reinstalling keeps your settings and chats.
