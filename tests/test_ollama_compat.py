@@ -265,7 +265,7 @@ def test_client_lifetime_and_load_options_are_accepted_without_forwarding(ollama
     assert response.status_code == 200
     assert wire.calls == [('/v1/chat/completions', {
         'model': 'demo', 'stream': False, 'messages': [{'role': 'user', 'content': 'hi'}],
-        'temperature': 0.2, 'max_tokens': 42,
+        'temperature': 0.2, 'max_tokens': 42, 'reasoning_effort': 'high',
     })]
 
 

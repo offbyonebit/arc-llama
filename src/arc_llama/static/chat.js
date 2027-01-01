@@ -26,7 +26,9 @@ const modelSelect = $("#model-select");
 const modelStatus = $("#model-status");
 const statusText = $("#status-text");
 const input = $("#message-input");
+const thinkControl = $("#think-control");
 const thinkToggle = $("#think-toggle");
+const thinkLabel = $("#think-label");
 let thinkingEnabled = true;
 let savingThinking = false;
 const sendButton = $("#send-button");
@@ -751,6 +753,7 @@ async function fetchModels() {
       m.ctx = m.ctx ?? m.metadata?.ctx;
       m.capabilities = m.metadata?.capabilities || [];
       m.loaded = !!m.metadata?.loaded;
+      m.thinkingMode = m.metadata?.thinking_mode ?? null;
     }
     models = local;
     renderModelPicker();
@@ -804,6 +807,7 @@ function renderModelPicker() {
     modelSelect.appendChild(opt);
     selectedModel = null;
     updateStatus("unavailable");
+    syncThinkControl();
     return;
   }
   for (const m of models) {
@@ -821,6 +825,7 @@ function renderModelPicker() {
     modelSelect.value = selectedModel;
   }
   if (selectedModel) sessionStorage.setItem("arc-llama-selected-model", selectedModel);
+  syncThinkControl();
   openSettingsFromLink();
 }
 
@@ -900,6 +905,7 @@ async function fetchStatus() {
         if (Object.hasOwn(s, "parallel")) m.parallel = s.parallel;
         if (Object.hasOwn(s, "idle_unload_minutes")) m.idle_unload_minutes = s.idle_unload_minutes;
         if (Object.hasOwn(s, "reasoning_budget")) m.reasoning_budget = s.reasoning_budget;
+        if (Object.hasOwn(s, "thinking_mode")) m.thinkingMode = s.thinking_mode ?? null;
         m.cache_type_v  = s.cache_type_v  ?? m.cache_type_v;
         m.kv_class      = s.kv_class      ?? m.kv_class;
         m.vram_estimate = s.vram_estimate || null;
@@ -919,6 +925,7 @@ async function fetchStatus() {
       return m;
     });
     updatePickerStatus();
+    syncThinkControl();
     window.dispatchEvent(new Event("arc-paper-models"));
     if (settingsPanel.classList.contains("open")) renderSettingsPanel({ poll: true });
   } catch (e) {
@@ -927,6 +934,7 @@ async function fetchStatus() {
 }
 
 function updatePickerStatus() {
+  syncThinkControl();
   refreshBudget();
   syncDeviceWarningNotice();
   const m = models.find(m => m.id === selectedModel);
@@ -967,6 +975,7 @@ modelSelect.addEventListener("change", () => {
   sessionStorage.setItem("arc-llama-selected-model", selectedModel);
   loadingModel = null;
   updatePickerStatus();
+  syncThinkControl();
   if (settingsPanel.classList.contains("open")) renderSettingsPanel();
   refreshBudget();
 });
@@ -1168,20 +1177,43 @@ function budgetPayload(entries) {
   return { model: selectedModel, messages, max_tokens: presetFor(selectedModel).max_tokens, ...thinkingOptions() };
 }
 
+function currentThinkingMode() {
+  return models.find(m => m.id === selectedModel)?.thinkingMode ?? null;
+}
+
+function syncThinkControl() {
+  const mode = currentThinkingMode();
+  const isEffortLow = mode === "effort_low";
+  if (thinkControl) {
+    thinkControl.hidden = mode === "none";
+    thinkControl.title = isEffortLow
+      ? "This model cannot turn thinking completely off. Check Think less to request low reasoning effort."
+      : "Thinking models only. Off asks supported models for a direct answer.";
+  }
+  if (thinkLabel) thinkLabel.textContent = isEffortLow ? "Think less" : "Think";
+  if (thinkToggle) thinkToggle.checked = isEffortLow ? !thinkingEnabled : thinkingEnabled;
+}
+
 function thinkingOptions() {
-  return thinkingEnabled ? {} : { chat_template_kwargs: { enable_thinking: false } };
+  if (thinkingEnabled) return {};
+  const mode = currentThinkingMode();
+  if (mode === "none") return {};
+  if (mode === "effort_low") return { reasoning_effort: "low" };
+  if (mode === "effort_none") return { reasoning_effort: "none" };
+  return { chat_template_kwargs: { enable_thinking: false }, reasoning_effort: "none" };
 }
 
 function setThinkingEnabled(value) {
   thinkingEnabled = value !== false;
-  if (thinkToggle) thinkToggle.checked = thinkingEnabled;
+  syncThinkControl();
   refreshBudget();
 }
 
 thinkToggle?.addEventListener("change", async () => {
   const previous = thinkingEnabled;
-  if (!allowChatChange()) { thinkToggle.checked = previous; return; }
-  setThinkingEnabled(thinkToggle.checked);
+  if (!allowChatChange()) { syncThinkControl(); return; }
+  const nextEnabled = currentThinkingMode() === "effort_low" ? !thinkToggle.checked : thinkToggle.checked;
+  setThinkingEnabled(nextEnabled);
   if (!currentChatId) return; // The first send persists the new chat's choice.
   savingThinking = true;
   thinkToggle.disabled = true;
@@ -1891,6 +1923,7 @@ function switchModel(modelId) {
   selectedModel = m.id;
   modelSelect.value = m.id;
   updatePickerStatus();
+  syncThinkControl();
   if (settingsPanel.classList.contains("open")) renderSettingsPanel();
   ensureModelLoaded().catch((e) => {
     if (e.structured) showStartupFailure(e.structured, { onRetry: () => switchModel(m.id), retryLabel: "Retry load" });

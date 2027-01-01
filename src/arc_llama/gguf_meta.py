@@ -781,12 +781,32 @@ _THINKING_TEMPLATE_RE = re.compile(
     r"|<\|channel\|>analysis"
     r"|\benable_thinking\b"
     r"|\breasoning_effort\b"
+    r"|\breasoning_strength\b"
     r"|\breasoning_content\b"
     r"|\bmessage\.thinking\b"
     r"|\bmessage\[['\"]thinking['\"]\]"
     r"|\bthinking_budget\b",
     re.IGNORECASE,
 )
+
+_ENABLE_THINKING_RE = re.compile(r"\benable_thinking\b", re.IGNORECASE)
+_REASONING_EFFORT_RE = re.compile(r"\breasoning_(?:effort|strength)\b", re.IGNORECASE)
+_EFFORT_ALIAS_RE = re.compile(
+    r"\{%-?\s*set\s+([a-z_][a-z0-9_]*)\s*=\s*reasoning_(?:effort|strength)\b",
+    re.IGNORECASE,
+)
+
+
+def _var_allows_none(text: str, var_name: str) -> bool:
+    escaped = re.escape(var_name)
+    pattern = re.compile(
+        rf"\b{escaped}\b\s*(?:==|!=)\s*['\"]none['\"]"
+        rf"|['\"]none['\"]\s*(?:==|!=)\s*\b{escaped}\b"
+        rf"|\b{escaped}\b\s*\|\s*default\(\s*['\"]none['\"]"
+        rf"|\b{escaped}\b\s+in\s*[\[\(][^\]\)%{{}}]{{0,80}}['\"]none['\"]",
+        re.IGNORECASE,
+    )
+    return bool(pattern.search(text))
 
 
 def read_chat_template_checked(path: Path | str) -> tuple[bool, str | None]:
@@ -830,6 +850,23 @@ def detect_template_capabilities(template: str | None) -> tuple[bool, bool]:
         return False, False
     bounded = _truncate_utf8_bytes(template)
     return bool(_TOOLS_TEMPLATE_RE.search(bounded)), bool(_THINKING_TEMPLATE_RE.search(bounded))
+
+
+def detect_thinking_mode(template: str | None) -> str:
+    """Classify how a Jinja chat template controls thinking/reasoning."""
+    if not isinstance(template, str) or not template.strip():
+        return "none"
+    bounded = _truncate_utf8_bytes(template)
+    if _ENABLE_THINKING_RE.search(bounded):
+        return "enable_thinking"
+    if _REASONING_EFFORT_RE.search(bounded):
+        effort_vars = {"reasoning_effort", "reasoning_strength"}
+        for match in _EFFORT_ALIAS_RE.finditer(bounded):
+            effort_vars.add(match.group(1).lower())
+        if any(_var_allows_none(bounded, var) for var in effort_vars):
+            return "effort_none"
+        return "effort_low"
+    return "none"
 
 
 # Gated-delta-net hybrids: KV only on full-attention layers, plus f32 recurrent state.
