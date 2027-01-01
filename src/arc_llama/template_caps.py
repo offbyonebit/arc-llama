@@ -13,12 +13,17 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from arc_llama.gguf_meta import detect_template_capabilities, read_chat_template_checked
+from arc_llama.gguf_meta import (
+    detect_template_capabilities,
+    detect_thinking_mode,
+    read_chat_template_checked,
+)
 
 log = logging.getLogger("arc_llama.template_caps")
 
 _CACHE_FILENAME = "template-caps.json"
 _FAILURE_COOLDOWN_S = 30.0
+_VALID_THINKING_MODES = frozenset({"enable_thinking", "effort_none", "effort_low", "none"})
 
 
 def stat_key(path: str | Path) -> tuple[str, int, int] | None:
@@ -34,10 +39,11 @@ _stat_key = stat_key
 
 
 class TemplateCapsCache:
-    """Cache ``(supports_tools, supports_thinking)`` keyed by resolved path, size, and mtime_ns.
+    """Cache ``(supports_tools, supports_thinking)`` and ``thinking_mode`` by file stat.
 
-    ``get_cached()`` never reads GGUF files so HTTP list endpoints stay fast and non-blocking.
-    Unseen or stale entries are probed off the event loop via ``schedule_refresh()``.
+    ``get_cached()`` and ``get_cached_thinking_mode()`` never read GGUF files so HTTP list
+    endpoints stay fast and non-blocking. Unseen, stale, or legacy entries are probed off
+    the event loop via ``schedule_refresh()``.
     """
 
     def __init__(self, state_dir: Path | None) -> None:
@@ -68,6 +74,7 @@ class TemplateCapsCache:
             mtime_ns = entry.get("mtime_ns")
             tools = entry.get("tools")
             thinking = entry.get("thinking")
+            thinking_mode = entry.get("thinking_mode")
             if (
                 isinstance(size, int)
                 and not isinstance(size, bool)
@@ -76,12 +83,15 @@ class TemplateCapsCache:
                 and isinstance(tools, bool)
                 and isinstance(thinking, bool)
             ):
-                self._entries[key] = {
+                loaded: dict[str, Any] = {
                     "size": size,
                     "mtime_ns": mtime_ns,
                     "tools": tools,
                     "thinking": thinking,
                 }
+                if isinstance(thinking_mode, str) and thinking_mode in _VALID_THINKING_MODES:
+                    loaded["thinking_mode"] = thinking_mode
+                self._entries[key] = loaded
 
     def _save_locked(self) -> None:
         if self._path is None:
@@ -132,38 +142,65 @@ class TemplateCapsCache:
                 return None
             return bool(entry["tools"]), bool(entry["thinking"])
 
+    def get_cached_thinking_mode(self, path: str | Path) -> str | None:
+        """Return cached ``thinking_mode`` when file stat matches and mode is populated."""
+        info = stat_key(path)
+        if info is None:
+            return None
+        resolved, size, mtime_ns = info
+        with self._lock:
+            entry = self._entries.get(resolved)
+            if entry is None:
+                return None
+            if entry["size"] != size or entry["mtime_ns"] != mtime_ns:
+                return None
+            mode = entry.get("thinking_mode")
+            return mode if isinstance(mode, str) and mode in _VALID_THINKING_MODES else None
+
     def record(
         self,
         path: str | Path,
         caps: tuple[bool, bool],
         *,
         pre_stat: tuple[str, int, int] | None = None,
+        thinking_mode: str | None = None,
     ) -> None:
-        """Store ``(tools, thinking)`` for ``path`` using its pre-read or current stat signature."""
+        """Store ``(tools, thinking)`` (and optional ``thinking_mode``) for ``path``."""
         info = pre_stat if pre_stat is not None else stat_key(path)
         if info is None:
             return
         resolved, size, mtime_ns = info
         tools, thinking = bool(caps[0]), bool(caps[1])
+        valid_mode = (
+            thinking_mode
+            if isinstance(thinking_mode, str) and thinking_mode in _VALID_THINKING_MODES
+            else None
+        )
         with self._lock:
             if self._closed:
                 return
             self._failed_until.pop(resolved, None)
             existing = self._entries.get(resolved)
             if (
-                existing is not None
+                valid_mode is None
+                and existing is not None
                 and existing["size"] == size
                 and existing["mtime_ns"] == mtime_ns
-                and existing["tools"] == tools
-                and existing["thinking"] == thinking
             ):
-                return
-            self._entries[resolved] = {
+                existing_mode = existing.get("thinking_mode")
+                if isinstance(existing_mode, str) and existing_mode in _VALID_THINKING_MODES:
+                    valid_mode = existing_mode
+            new_entry: dict[str, Any] = {
                 "size": size,
                 "mtime_ns": mtime_ns,
                 "tools": tools,
                 "thinking": thinking,
             }
+            if valid_mode is not None:
+                new_entry["thinking_mode"] = valid_mode
+            if existing == new_entry:
+                return
+            self._entries[resolved] = new_entry
             self._save_locked()
 
     def _mark_failed(self, info: tuple[str, int, int]) -> None:
@@ -180,10 +217,11 @@ class TemplateCapsCache:
             self._mark_failed(pre_stat)
             return
         caps = detect_template_capabilities(template)
-        self.record(path_str, caps, pre_stat=pre_stat)
+        thinking_mode = detect_thinking_mode(template)
+        self.record(path_str, caps, pre_stat=pre_stat, thinking_mode=thinking_mode)
 
     def schedule_refresh(self, paths: Iterable[str | Path]) -> None:
-        """Schedule background template inspection for uncached or stale GGUF files."""
+        """Schedule background template inspection for uncached, stale, or legacy GGUF files."""
         with self._lock:
             if self._closed:
                 return
@@ -203,7 +241,13 @@ class TemplateCapsCache:
                 if self._closed:
                     return
                 entry = self._entries.get(resolved)
-                if entry is not None and entry["size"] == size and entry["mtime_ns"] == mtime_ns:
+                if (
+                    entry is not None
+                    and entry["size"] == size
+                    and entry["mtime_ns"] == mtime_ns
+                    and isinstance(entry.get("thinking_mode"), str)
+                    and entry["thinking_mode"] in _VALID_THINKING_MODES
+                ):
                     continue
                 failed = self._failed_until.get(resolved)
                 if failed is not None and failed[0] == size and failed[1] == mtime_ns and now < failed[2]:

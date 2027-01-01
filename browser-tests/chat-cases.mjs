@@ -1193,3 +1193,117 @@ export async function testChatHidesEmbeddingAndRerankerModels({ page, origin }) 
   if (options.includes("nomic-embed")) throw new Error("embedding model leaked into chat picker: " + JSON.stringify(options));
   if (options.includes("bge-rerank")) throw new Error("reranker model leaked into chat picker: " + JSON.stringify(options));
 }
+
+export async function testThinkSwitchAdaptsToModel({ page, origin }) {
+  const models = [
+    { id: "qwen", object: "model", owned_by: "arc-llama", created: 1, metadata: { display_name: "Qwen", loaded: true, ctx: 8192, thinking_mode: "enable_thinking" } },
+    { id: "effort-none", object: "model", owned_by: "arc-llama", created: 2, metadata: { display_name: "Effort None", loaded: true, ctx: 8192, thinking_mode: "effort_none" } },
+    { id: "gpt-oss", object: "model", owned_by: "arc-llama", created: 3, metadata: { display_name: "GPT-OSS", loaded: true, ctx: 8192, thinking_mode: "effort_low" } },
+    { id: "plain", object: "model", owned_by: "arc-llama", created: 4, metadata: { display_name: "Plain", loaded: true, ctx: 8192, thinking_mode: "none" } },
+  ];
+  const adminModels = models.map((m) => ({
+    name: m.id,
+    display_name: m.metadata.display_name,
+    path: `/models/${m.id}.gguf`,
+    model_file_mb: 4000,
+    gpu_pci_slot: "0000:03:00.0",
+    port: 18080,
+    loaded: true,
+    ctx: 8192,
+    kv_class: "default",
+    aliases: [],
+    thinking_mode: m.metadata.thinking_mode,
+  }));
+  const requests = [];
+  const budgets = [];
+  let chat = { id: "think-mode-chat", title: "Think mode chat", folder: "default", created_at: 1, updated_at: 1, messages: [], thinking_enabled: true };
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+
+  await page.route("**/v1/models", (route) => route.fulfill(json({ object: "list", data: models })));
+  await page.route("**/admin/status", (route) => route.fulfill(json({ ...ADMIN_STATUS, models: adminModels })));
+  await page.route("**/v1/chats", (route) => {
+    if (route.request().method() === "GET") return route.fulfill(json({ object: "list", data: [chat] }));
+    chat = { ...chat, ...route.request().postDataJSON() };
+    return route.fulfill(json(chat));
+  });
+  await page.route("**/v1/chats/think-mode-chat", (route) => {
+    if (["PATCH", "PUT"].includes(route.request().method())) {
+      chat = { ...chat, ...route.request().postDataJSON() };
+    }
+    return route.fulfill(json(chat));
+  });
+  await page.route("**/v1/chat/completions", (route) => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: ASSISTANT_REPLY });
+  });
+  await page.route("**/v1/chat/budget", (route) => {
+    budgets.push(route.request().postDataJSON());
+    return route.fulfill(json({ prompt_tokens: 5, reserved_tokens: 1024, total_tokens: 1029, context_tokens: 8192, exact: true }));
+  });
+
+  await openChat(page, origin, { model: "qwen" });
+  const control = page.locator("#think-control");
+  const toggle = page.locator("#think-toggle");
+  const label = page.locator("#think-label");
+
+  // 1. enable_thinking: Think visible & checked -> unchecking sends both fields.
+  if (!(await control.isVisible())) throw new Error("Think control should be visible for enable_thinking");
+  if ((await label.textContent()) !== "Think") throw new Error("Expected Think label for enable_thinking");
+  if (!(await toggle.isChecked())) throw new Error("Think should default checked");
+  await toggle.uncheck();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
+  await page.fill("#message-input", "qwen direct");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".message.assistant .turn-action").length > 0 && document.querySelectorAll(".message.assistant").length === 1 && !document.querySelector("#send-button").classList.contains("stop"));
+  if (requests[0]?.chat_template_kwargs?.enable_thinking !== false || requests[0]?.reasoning_effort !== "none") {
+    throw new Error(`unexpected enable_thinking off payload: ${JSON.stringify(requests[0])}`);
+  }
+  if (!budgets.some((b) => b.model === "qwen" && b.chat_template_kwargs?.enable_thinking === false && b.reasoning_effort === "none")) {
+    throw new Error(`budget missing enable_thinking/reasoning_effort for qwen: ${JSON.stringify(budgets)}`);
+  }
+
+  // 2. effort_none: Think visible & still off -> sends reasoning_effort: "none" only.
+  await choosePaperModel(page, "effort-none");
+  await page.waitForFunction(() => document.getElementById("model-select")?.value === "effort-none");
+  if (!(await control.isVisible())) throw new Error("Think control should be visible for effort_none");
+  if ((await label.textContent()) !== "Think") throw new Error("Expected Think label for effort_none");
+  await page.fill("#message-input", "effort none direct");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".message.assistant .turn-action").length > 0 && document.querySelectorAll(".message.assistant").length === 2 && !document.querySelector("#send-button").classList.contains("stop"));
+  if (requests[1]?.reasoning_effort !== "none" || "chat_template_kwargs" in requests[1]) {
+    throw new Error(`unexpected effort_none payload: ${JSON.stringify(requests[1])}`);
+  }
+
+  // 3. effort_low: label becomes "Think less" (checked because thinkingEnabled is already false),
+  // unchecking restores default thinkingEnabled=true, checking sets false and sends reasoning_effort: "low".
+  await choosePaperModel(page, "gpt-oss");
+  await page.waitForFunction(() => document.getElementById("think-label")?.textContent === "Think less");
+  if (!(await control.isVisible())) throw new Error("Think less control should be visible for effort_low");
+  if (!(await toggle.isChecked())) throw new Error("Think less should reflect persisted thinkingEnabled=false");
+  await toggle.uncheck();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
+  if (chat.thinking_enabled !== true) throw new Error("Unchecking Think less did not restore thinking_enabled=true");
+  await toggle.check();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
+  if (chat.thinking_enabled !== false) throw new Error("Checking Think less did not persist thinking_enabled=false");
+  await page.fill("#message-input", "gpt oss low");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".message.assistant .turn-action").length > 0 && document.querySelectorAll(".message.assistant").length === 3 && !document.querySelector("#send-button").classList.contains("stop"));
+  if (requests[2]?.reasoning_effort !== "low" || "chat_template_kwargs" in requests[2]) {
+    throw new Error(`unexpected effort_low payload: ${JSON.stringify(requests[2])}`);
+  }
+  if (!budgets.some((b) => b.model === "gpt-oss" && b.reasoning_effort === "low" && !("chat_template_kwargs" in b))) {
+    throw new Error(`budget missing reasoning_effort=low for gpt-oss: ${JSON.stringify(budgets)}`);
+  }
+
+  // 4. none: control hidden and sends neither field.
+  await choosePaperModel(page, "plain");
+  await page.waitForFunction(() => document.getElementById("think-control")?.hidden === true);
+  if (await control.isVisible()) throw new Error("Think control must be hidden for non-thinking model");
+  await page.fill("#message-input", "plain prompt");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".message.assistant .turn-action").length > 0 && document.querySelectorAll(".message.assistant").length === 4 && !document.querySelector("#send-button").classList.contains("stop"));
+  if ("chat_template_kwargs" in requests[3] || "reasoning_effort" in requests[3]) {
+    throw new Error(`plain model must omit thinking fields: ${JSON.stringify(requests[3])}`);
+  }
+}

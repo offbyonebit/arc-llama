@@ -222,11 +222,22 @@ fixes the crash, a later Arc Llama release lifts the block: upgrade with
 
 ## Thinking models
 
-The **Think** checkbox beside the chat composer remembers its choice per chat.
-It defaults on, preserving the model's configured behavior. Off asks compatible
-thinking templates for a direct answer using `enable_thinking: false`; templates
-that do not support this setting can ignore it. Work mode and model recipes are
-unaffected.
+The **Think** checkbox beside the chat composer adapts to the selected model's
+chat template and remembers its choice per chat. It defaults on, preserving the
+model's configured behavior:
+
+- Templates with `enable_thinking`: **Think** unchecked sends both
+  `enable_thinking: false` and `reasoning_effort: "none"`.
+- Templates with `reasoning_effort` or `reasoning_strength` that support
+  `"none"`: **Think** unchecked sends `reasoning_effort: "none"`.
+- Templates with `reasoning_effort` or `reasoning_strength` without `"none"`
+  (such as gpt-oss and Muse Glimmer): the switch is labeled **Think less**
+  (unchecked by default); checking it sends `reasoning_effort: "low"`.
+- Models without thinking controls in their template hide the switch.
+
+Ollama `/api/chat` and `/api/generate` requests also translate `think`
+(`true`, `false`, or an effort level such as `"low"` or `"none"`) the same
+way. Work mode and model recipes are unaffected.
 
 After a runtime update, rollback or a model's runtime/backend change, its next
 load runs two short greedy correctness prompts for chat models. Embedding and

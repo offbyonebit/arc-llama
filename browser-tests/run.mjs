@@ -47,6 +47,7 @@ import {
   testWebpConvertedToJpegOrPng,
   testUnreadableAttachmentsBlockedAndVisible,
   testChatHidesEmbeddingAndRerankerModels,
+  testThinkSwitchAdaptsToModel,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -335,6 +336,7 @@ const TESTS = [
   ["c10-switch-models-and-chat", testSwitchModelsAndChat],
   ["c10-setting-sticks-after-reload", testSettingSticksAfterReload],
   ["c10-chat-engine-error-clear-message", testChatEngineErrorClearMessage],
+  ["think-switch-adapts-to-model", testThinkSwitchAdaptsToModel],
 ];
 
 // ---------------------------------------------------------------------------

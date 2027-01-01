@@ -79,13 +79,16 @@ async def _native_budget(
                 ctx = _positive(props.json().get("default_generation_settings", {}).get("n_ctx"))
                 if ctx is None:
                     raise ValueError("runtime did not report per-slot context")
+                template_payload: dict[str, Any] = {
+                    k: body[k]
+                    for k in ("messages", "tools", "tool_choice", "chat_template_kwargs")
+                    if k in body
+                }
+                if isinstance(body.get("reasoning_effort"), str):
+                    template_payload["reasoning_effort"] = body["reasoning_effort"]
                 formatted = await client.post(
                     url + "/apply-template",
-                    json={
-                        k: body[k]
-                        for k in ("messages", "tools", "tool_choice", "chat_template_kwargs")
-                        if k in body
-                    },
+                    json=template_payload,
                 )
                 formatted.raise_for_status()
                 prompt = formatted.json().get("prompt")
