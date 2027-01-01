@@ -15,39 +15,156 @@ from fastapi.testclient import TestClient
 
 from arc_llama.arch import Arch
 from arc_llama.config import Config, GPUConfig, ModelConfig, PathsConfig, ServerConfig
-from arc_llama.gguf_meta import detect_template_capabilities, read_chat_template
+from arc_llama.gguf_meta import (
+    _MAX_CHAT_TEMPLATE_BYTES,
+    detect_template_capabilities,
+    read_chat_template,
+    read_chat_template_checked,
+)
 from arc_llama.launcher import LaunchPlan, LlamaServer
 from arc_llama.server import create_app, model_capabilities
-from arc_llama.template_caps import TemplateCapsCache
+from arc_llama.template_caps import TemplateCapsCache, stat_key
 
-# Representative templates copied from the six families named in MD08.
+# Representative multi-line templates modelled on the six families named in MD08.
 QWEN_TEMPLATE = """{%- if tools %}
-{{- '<|im_start|>system\\n# Tools\\n<tools>' }}
-{%- for tool in tools %}{{ tool | tojson }}{%- endfor %}
-{{- '</tools><|im_end|>\\n' }}
+    {{- '<|im_start|>system\\n' }}
+    {%- if messages[0].role == 'system' %}
+        {{- messages[0].content + '\\n\\n' }}
+    {%- endif %}
+    {{- '# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n<tools>' }}
+    {%- for tool in tools %}
+        {{- '\\n' + (tool | tojson) }}
+    {%- endfor %}
+    {{- '\\n</tools><|im_end|>\\n' }}
 {%- endif %}
-{%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n{%- endif %}"""
-
-GEMMA4_TEMPLATE = """{%- for tool in tools %}declaration:{{ tool.name }}{%- endfor %}
-{%- if enable_thinking %}<|channel>thought\\n{%- endif %}"""
-
-GEMMA2_TEMPLATE = """{{ bos_token }}{% for message in messages %}<start_of_turn>{{ message['role'] }}
-{{ message['content'] }}<end_of_turn>{% endfor %}"""
-
-GPT_OSS_TEMPLATE = """namespace functions { {% for tool in tools %}type {{ tool.name }};{% endfor %} }
-{%- if reasoning_effort %}<|channel|>analysis{%- endif %}"""
-
-LLAMA3_TEMPLATE = """{%- if builtin_tools or tools %}
-<|python_tag|>
-{%- for tool in tools %}{{ tool.name }}{%- endfor %}
+{%- for message in messages %}
+    {%- if message.role == 'assistant' %}
+        {{- '<|im_start|>assistant\\n' }}
+        {%- if message.reasoning_content %}
+            {{- '<think>\\n' + message.reasoning_content + '\\n</think>\\n\\n' }}
+        {%- endif %}
+        {{- message.content or '' }}
+        {%- for tool_call in message.tool_calls or [] %}
+            {{- '\\n<tool_call>\\n' + (tool_call.function | tojson) + '\\n</tool_call>' }}
+        {%- endfor %}
+        {{- '<|im_end|>\\n' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\\n\\n</think>\\n\\n' }}
+    {%- endif %}
 {%- endif %}"""
 
-MISTRAL_TEMPLATE = """{%- if messages[0]['role'] == 'system' %}{% endif %}
-[AVAILABLE_TOOLS] {{ tools }} [/AVAILABLE_TOOLS]
-{%- if message['tool_calls'] %}[TOOL_CALLS] {{ message['tool_calls'] }}{%- endif %}"""
+GEMMA4_TEMPLATE = """{{- bos_token }}
+{%- if enable_thinking is defined and enable_thinking %}
+    {{- '<|turn>system\\n<|think|>\\n<turn|>\\n' }}
+{%- endif %}
+{%- if tools %}
+    {%- for tool in tools %}
+        {{- '<|tool>declaration:' + tool['function']['name'] + '{description:' + tool['function']['description'] + '}<tool|>' }}
+    {%- endfor %}
+{%- endif %}
+{%- for message in messages %}
+    {{- '<|turn>' + message['role'] + '\\n' }}
+    {%- if message['thinking'] %}
+        {{- '<|channel>thought\\n' + message['thinking'] + '<channel|>' }}
+    {%- endif %}
+    {{- message['content'] or '' + '<turn|>\\n' }}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|turn>model\\n' }}
+{%- endif %}"""
+
+GEMMA2_TEMPLATE = """{{ bos_token }}{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}
+{% for message in messages %}
+    {% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('Conversation roles must alternate') }}{% endif %}
+    {% set role = 'model' if message['role'] == 'assistant' else message['role'] %}
+    <start_of_turn>{{ role }}
+{{ message['content'] | trim }}<end_of_turn>
+{% endfor %}
+{% if add_generation_prompt %}<start_of_turn>model
+{% endif %}"""
+
+GPT_OSS_TEMPLATE = """{{- '<|start|>system<|message|>You are a helpful assistant.\\n' }}
+{%- if reasoning_effort is defined %}
+    {{- 'Reasoning: ' + reasoning_effort + '\\n' }}
+{%- endif %}
+{%- if tools %}
+    {{- '# Tools\\n\\n## functions\\nnamespace functions {\\n' }}
+    {%- for tool in tools %}
+        {{- 'type ' + tool.name + ' = (_: any) => any;\\n' }}
+    {%- endfor %}
+    {{- '} // namespace functions\\n' }}
+{%- endif %}
+{{- '<|end|>' }}
+{%- for message in messages %}
+    {{- '<|start|>' + message.role }}
+    {%- if message.thinking %}
+        {{- '<|channel|>analysis<|message|>' + message.thinking + '<|end|><|start|>assistant' }}
+    {%- endif %}
+    {{- '<|channel|>final<|message|>' + (message.content or '') + '<|end|>' }}
+{%- endfor %}"""
+
+LLAMA3_TEMPLATE = """{{- bos_token }}
+{%- if custom_tools is defined %}
+    {%- set tools = custom_tools %}
+{%- endif %}
+{%- if not date_string is defined %}{%- set date_string = '26 Jul 2024' %}{%- endif %}
+{{- '<|start_header_id|>system<|end_header_id|>\\n\\nCutting Knowledge Date: December 2023\\nToday Date: ' + date_string + '\\n' }}
+{%- if builtin_tools or tools %}
+    {{- 'Environment: ipython\\n' }}
+{%- endif %}
+{{- '<|eot_id|>' }}
+{%- for message in messages %}
+    {{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' }}
+    {%- if message.tool_calls %}
+        {{- '<|python_tag|>' + (message.tool_calls[0].function | tojson) }}
+    {%- else %}
+        {{- message['content'] | trim }}
+    {%- endif %}
+    {{- '<|eot_id|>' }}
+{%- endfor %}"""
+
+MISTRAL_TEMPLATE = """{{- bos_token }}
+{%- if messages[0]['role'] == 'system' %}
+    {%- set system_message = messages[0]['content'] %}
+    {%- set loop_messages = messages[1:] %}
+{%- else %}
+    {%- set loop_messages = messages %}
+{%- endif %}
+{%- if tools is defined and tools %}
+    {{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' }}
+{%- endif %}
+{%- for message in loop_messages %}
+    {%- if message['role'] == 'user' %}
+        {{- '[INST]' + message['content'] + '[/INST]' }}
+    {%- elif message['role'] == 'assistant' %}
+        {%- if message['tool_calls'] %}
+            {{- '[TOOL_CALLS]' + (message['tool_calls'] | tojson) }}
+        {%- else %}
+            {{- message['content'] + eos_token }}
+        {%- endif %}
+    {%- elif message['role'] == 'tool' %}
+        {{- '[TOOL_RESULTS]' + message['content'] + '[/TOOL_RESULTS]' }}
+    {%- endif %}
+{%- endfor %}"""
 
 PLAIN_CHATML = """{% for message in messages %}<|im_start|>{{ message.role }}
-{{ message.content }}<|im_end|>{% endfor %}"""
+{{ message.content }}<|im_end|>
+{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+{% endif %}"""
+
+PROSE_NO_TOOLS_TEMPLATE = """{% for message in messages %}
+<|im_start|>{{ message.role }}
+If tools are unavailable, answer directly. Notice: declaration: plain text example.
+{{ message.content }}<|im_end|>
+{% endfor %}"""
+
+ELIF_TOOLS_TEMPLATE = """{%- if messages[0].role == 'system' %}system{%- elif tools %}{% for t in tools %}{{ t.name }}{% endfor %}{%- endif %}"""
+
+BRACKET_THINKING_TEMPLATE = """{%- for message in messages %}{% if message["thinking"] %}{{ message["thinking"] }}{% endif %}{{ message['content'] }}{% endfor %}"""
 
 
 @pytest.mark.parametrize(
@@ -60,6 +177,9 @@ PLAIN_CHATML = """{% for message in messages %}<|im_start|>{{ message.role }}
         (LLAMA3_TEMPLATE, (True, False)),
         (MISTRAL_TEMPLATE, (True, False)),
         (PLAIN_CHATML, (False, False)),
+        (PROSE_NO_TOOLS_TEMPLATE, (False, False)),
+        (ELIF_TOOLS_TEMPLATE, (True, False)),
+        (BRACKET_THINKING_TEMPLATE, (False, True)),
         ("", (False, False)),
         (None, (False, False)),
     ],
@@ -94,6 +214,8 @@ def test_read_chat_template_and_cache_persistence_and_invalidation(tmp_path: Pat
 
     assert read_chat_template(model_path) == QWEN_TEMPLATE
     assert read_chat_template(plain_path) is None
+    assert read_chat_template_checked(model_path) == (True, QWEN_TEMPLATE)
+    assert read_chat_template_checked(plain_path) == (True, None)
 
     cache = TemplateCapsCache(state_dir)
     assert cache.get_cached(model_path) is None
@@ -113,6 +235,58 @@ def test_read_chat_template_and_cache_persistence_and_invalidation(tmp_path: Pat
     assert reloaded.get_cached(model_path) is None
 
 
+def test_read_failure_not_persisted_and_utf8_cap(tmp_path: Path, monkeypatch) -> None:
+    import arc_llama.gguf_meta as gm_mod
+
+    state_dir = tmp_path / "state"
+    model_path = _write_gguf_with_template(tmp_path / "transient.gguf", QWEN_TEMPLATE)
+    cache = TemplateCapsCache(state_dir)
+
+    # Transient reader error must return (False, None), avoid permanent caching, and not persist.
+    def _boom(_p):
+        raise OSError("transient read error")
+
+    monkeypatch.setattr(gm_mod, "_read_gguf_light", _boom)
+    monkeypatch.setattr(gm_mod, "_gguf_reader", _boom)
+    assert read_chat_template_checked(model_path) == (False, None)
+    cache._probe_and_record(str(model_path))
+    assert cache.get_cached(model_path) is None
+    assert not (state_dir / "template-caps.json").exists()
+
+    # Restore readers and verify the failed read was not stuck in _read_gguf_meta_cached.
+    monkeypatch.undo()
+    assert read_chat_template_checked(model_path) == (True, QWEN_TEMPLATE)
+    cache._probe_and_record(str(model_path))
+    assert cache.get_cached(model_path) == (True, True)
+
+    # UTF-8 byte cap keeps valid encoding without exceeding _MAX_CHAT_TEMPLATE_BYTES.
+    huge_tpl = ("é" * (_MAX_CHAT_TEMPLATE_BYTES // 2 + 100)) + "{% if tools %}{% endif %}"
+    truncated = gm_mod._truncate_utf8_bytes(huge_tpl)
+    assert len(truncated.encode("utf-8")) <= _MAX_CHAT_TEMPLATE_BYTES
+    assert detect_template_capabilities(huge_tpl) == (False, False)
+
+
+def test_toctou_uses_pre_read_stat_key(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    state_dir = tmp_path / "state"
+    model_path = _write_gguf_with_template(tmp_path / "swap.gguf", QWEN_TEMPLATE)
+    cache = TemplateCapsCache(state_dir)
+    old_stat = stat_key(model_path)
+    assert old_stat is not None
+
+    def _swap_during_read(p):
+        _write_gguf_with_template(Path(p), PLAIN_CHATML)
+        st = Path(p).stat()
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        return True, QWEN_TEMPLATE
+
+    monkeypatch.setattr("arc_llama.template_caps.read_chat_template_checked", _swap_during_read)
+    cache._probe_and_record(str(model_path))
+    # New file stat must not inherit the old file's template capabilities.
+    assert cache.get_cached(model_path) is None
+
+
 async def test_probe_runtime_caps_reads_props_and_clears_on_stop() -> None:
     plan = LaunchPlan(
         argv=["llama-server"],
@@ -121,6 +295,27 @@ async def test_probe_runtime_caps_reads_props_and_clears_on_stop() -> None:
         auth_token="tok",
     )
     srv = LlamaServer(plan, name="test-srv")
+    class _FakeProc:
+        pid = 12345
+
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def poll(self):
+            return 0 if self.stopped else None
+
+        def terminate(self) -> None:
+            self.stopped = True
+
+        def kill(self) -> None:
+            self.stopped = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.stopped = True
+            return 0
+
+    srv.process = _FakeProc()  # type: ignore[assignment]
+    srv.ready = True
     assert srv.runtime_caps is None
 
     seen_auth: list[str] = []
@@ -152,7 +347,26 @@ async def test_probe_runtime_caps_reads_props_and_clears_on_stop() -> None:
         "completion",
         "thinking",
     ]
-    srv.stop()
+    with patch("arc_llama.launcher.os.killpg", side_effect=lambda *_a: srv.process.terminate()):  # type: ignore[union-attr]
+        srv.stop()
+    assert srv.runtime_caps is None
+
+    # A late /props response arriving after stop() must not repopulate runtime_caps.
+    class _LatePropsClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def get(self, url: str, headers=None):
+            return httpx.Response(
+                200,
+                json={"chat_template_caps": {"supports_tools": True, "supports_thinking": True}},
+            )
+
+    with patch("arc_llama.http_client.async_http_client", lambda *_a, **_kw: _LatePropsClient()):
+        await srv.probe_runtime_caps(timeout=0.5)
     assert srv.runtime_caps is None
 
 
@@ -161,18 +375,19 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
 ) -> None:
     import arc_llama.gguf_meta as gm_mod
     import arc_llama.server as server_mod
+    from arc_llama.upstream import UpstreamModel
 
     qwen_path = _write_gguf_with_template(tmp_path / "qwen.gguf", QWEN_TEMPLATE)
     plain_path = _write_gguf_with_template(tmp_path / "plain.gguf", PLAIN_CHATML, arch="llama")
     state_dir = tmp_path / "state"
 
-    orig_read = gm_mod.read_chat_template
+    orig_read = gm_mod.read_chat_template_checked
 
     def slow_read(path):
         time.sleep(0.35)
         return orig_read(path)
 
-    monkeypatch.setattr("arc_llama.template_caps.read_chat_template", slow_read)
+    monkeypatch.setattr("arc_llama.template_caps.read_chat_template_checked", slow_read)
 
     class _FakeRouter:
         def __init__(self, cfg, **_kw) -> None:
@@ -192,7 +407,20 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
             pass
 
         async def models(self):
-            return []
+            return [
+                UpstreamModel(
+                    id="partial-upstream",
+                    upstream_name="up",
+                    upstream_url="http://up.test",
+                    metadata={"capabilities": ["chat"]},
+                ),
+                UpstreamModel(
+                    id="no-tools-upstream",
+                    upstream_name="up",
+                    upstream_url="http://up.test",
+                    metadata={"capabilities": ["chat"], "tools_supported": False},
+                ),
+            ]
 
         async def close(self) -> None:
             pass
@@ -243,7 +471,8 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
 
         r_agent = client.get("/v1/agent/info")
         assert r_agent.status_code == 200
-        assert r_agent.json()["no_tools_models"] == ["plain"]
+        # Only upstreams with explicit tools_supported=False are warned on.
+        assert r_agent.json()["no_tools_models"] == ["no-tools-upstream", "plain"]
 
         # Loaded server's runtime_caps overrides template cache in /api/show and /v1/models.
         fake_srv = type(
@@ -257,3 +486,19 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
         assert "thinking" not in r_override.json()["capabilities"]
         listing2 = {m["id"]: m["metadata"] for m in client.get("/v1/models").json()["data"]}
         assert listing2["qwen"]["tools_supported"] is False
+
+        # Partial runtime_caps (only tools) still falls back to scheduling template refresh for thinking.
+        app.state.router._servers["qwen"] = type(
+            "_SrvPartial", (), {"is_running": True, "ready": True, "runtime_caps": {"tools": True}}
+        )()
+        scheduled: list[str] = []
+        orig_get_cached = app.state.template_caps.get_cached
+        orig_schedule = app.state.template_caps.schedule_refresh
+        monkeypatch.setattr(app.state.template_caps, "get_cached", lambda _p: None)
+        monkeypatch.setattr(
+            app.state.template_caps, "schedule_refresh", lambda paths: scheduled.extend(paths)
+        )
+        client.get("/v1/models")
+        assert str(qwen_path) in scheduled
+        monkeypatch.setattr(app.state.template_caps, "get_cached", orig_get_cached)
+        monkeypatch.setattr(app.state.template_caps, "schedule_refresh", orig_schedule)

@@ -1530,7 +1530,7 @@ class LlamaServer:
                 if isinstance(val, bool):
                     parsed[dst] = val
                     break
-        if parsed:
+        if parsed and self.is_running and self.ready:
             self.runtime_caps = parsed
 
     async def astop(self, drain_seconds: float | None = None) -> None:

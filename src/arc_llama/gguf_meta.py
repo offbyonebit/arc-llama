@@ -216,13 +216,14 @@ def _read_gguf_light(path: Path | str) -> _LightGGUF:
                 if n < 0 or pos + n > size:
                     raise ValueError(f"GGUF header declares {n} bytes at offset {pos}, past the end of the file")
 
-            def read_string() -> str:
+            def read_string(max_bytes: int | None = None) -> str:
                 nonlocal pos
                 need(8)
                 length = u64.unpack_from(m, pos)[0]
                 pos += 8
                 need(length)
-                text = bytes(m[pos : pos + length]).decode("utf-8", errors="replace")
+                take = length if max_bytes is None else min(length, max_bytes)
+                text = bytes(m[pos : pos + take]).decode("utf-8", errors="ignore" if take < length else "replace")
                 pos += length
                 return text
 
@@ -234,7 +235,7 @@ def _read_gguf_light(path: Path | str) -> _LightGGUF:
                 need(length)
                 pos += length
 
-            def read_value(kind: int, depth: int = 0) -> Any:
+            def read_value(kind: int, depth: int = 0, *, max_str_bytes: int | None = None) -> Any:
                 nonlocal pos
                 fmt = _GGUF_SCALAR_FORMATS.get(kind)
                 if fmt is not None:
@@ -244,7 +245,7 @@ def _read_gguf_light(path: Path | str) -> _LightGGUF:
                     pos += width
                     return value
                 if kind == 8:
-                    return read_string()
+                    return read_string(max_bytes=max_str_bytes)
                 if kind != 9:
                     raise ValueError(f"unknown GGUF metadata type {kind}")
                 if depth > 4:
@@ -277,7 +278,8 @@ def _read_gguf_light(path: Path | str) -> _LightGGUF:
                 need(4)
                 kind = u32.unpack_from(m, pos)[0]
                 pos += 4
-                value = read_value(kind)
+                str_cap = _MAX_CHAT_TEMPLATE_BYTES if kind == 8 and key == "tokenizer.chat_template" else None
+                value = read_value(kind, max_str_bytes=str_cap)
                 if value is not None:
                     fields[key] = value
 
@@ -538,6 +540,20 @@ def _integer_metadata_value(value: Any) -> int | list[int] | None:
         return None
 
 
+_MAX_CHAT_TEMPLATE_BYTES = 256 * 1024
+
+
+class _GgufReadError(Exception):
+    """Raised internally when a GGUF file cannot be read."""
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int = _MAX_CHAT_TEMPLATE_BYTES) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def read_gguf_meta(path: Path | str) -> dict[str, Any]:
     """Reuse small metadata records while the model file remains unchanged."""
     try:
@@ -545,13 +561,17 @@ def read_gguf_meta(path: Path | str) -> dict[str, Any]:
         stat = p.stat()
     except OSError:
         return {}
-    return deepcopy(_read_gguf_meta_cached(str(p), stat.st_size, stat.st_mtime_ns))
+    try:
+        meta, _tpl_ok = _read_gguf_meta_cached(str(p), stat.st_size, stat.st_mtime_ns)
+    except _GgufReadError:
+        return {}
+    return deepcopy(meta)
 
 
 @lru_cache(maxsize=128)
-def _read_gguf_meta_cached(path: str, file_size: int, mtime_ns: int) -> dict[str, Any]:
+def _read_gguf_meta_cached(path: str, file_size: int, mtime_ns: int) -> tuple[dict[str, Any], bool]:
     del file_size, mtime_ns  # Stat values participate in cache invalidation.
-    return _read_gguf_meta(path)
+    return _read_gguf_meta_raw(path)
 
 
 def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
@@ -559,9 +579,18 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
 
     Returns empty dict if the file can't be read.
     """
+    try:
+        meta, _tpl_ok = _read_gguf_meta_raw(path)
+    except _GgufReadError:
+        return {}
+    return meta
+
+
+def _read_gguf_meta_raw(path: Path | str) -> tuple[dict[str, Any], bool]:
+    """Read GGUF metadata and return ``(meta, chat_template_ok)``; raise on read failure."""
     p = Path(path)
     if not p.exists():
-        return {}
+        raise _GgufReadError(f"GGUF file not found: {p}")
     reader: Any
     try:
         reader = _read_gguf_light(p)
@@ -571,9 +600,10 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
             reader = _gguf_reader(p)
         except Exception as exc:
             log.debug("gguf read failed for %s: %s", p, exc)
-            return {}
+            raise _GgufReadError(f"GGUF read failed for {p}: {exc}") from exc
 
     meta: dict[str, Any] = {}
+    tpl_ok = True
     split_count = reader.get_field("split.count")
     if split_count is not None:
         try:
@@ -612,9 +642,9 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
         try:
             raw_tpl = chat_tpl_field.contents()
             if isinstance(raw_tpl, str) and raw_tpl:
-                meta["chat_template"] = raw_tpl[:_MAX_CHAT_TEMPLATE_BYTES]
+                meta["chat_template"] = _truncate_utf8_bytes(raw_tpl)
         except Exception:
-            pass
+            tpl_ok = False
 
     arch = meta.get("architecture", "")
     if arch:
@@ -678,7 +708,7 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
             except (TypeError, ValueError):
                 pass
 
-    return meta
+    return meta, tpl_ok
 
 
 _EMBEDDING_ARCHS = frozenset(
@@ -721,25 +751,23 @@ def detect_model_role(path: Path | str) -> str:
     return "chat"
 
 
-_MAX_CHAT_TEMPLATE_BYTES = 256 * 1024
-
 _TOOLS_TEMPLATE_RE = re.compile(
     r"\[AVAILABLE_TOOLS\]"
     r"|\[TOOL_CALLS\]"
     r"|\[TOOL_RESULTS\]"
     r"|<tool_call>"
     r"|<tools>"
-    r"|<\|tool_call>"
+    r"|<\|tool_call"
+    r"|<\|tool\|?>declaration:"
     r"|<\|python_tag\|>"
     r"|\bbuiltin_tools\b"
     r"|\bcustom_tools\b"
     r"|\bnamespace\s+functions\b"
-    r"|\bdeclaration:"
     r"|\btool_calls\b"
-    r"|\bfor\s+\w+\s+in\s+tools\b"
-    r"|\bif\s+(?:not\s+)?tools\b"
-    r"|\btools\s+is\s+(?:not\s+)?(?:defined|none)\b"
-    r"|\btools\s*\|\s*length\b",
+    r"|\{%-?[^%]*\bfor\s+\w+\s+in\s+tools\b"
+    r"|\{%-?[^%]*\b(?:el)?if\s+(?:not\s+)?tools\b"
+    r"|\{%-?[^%]*\btools\s+is\s+(?:not\s+)?(?:defined|none)\b"
+    r"|\{[%{][^%}]*\btools\s*\|\s*length\b",
     re.IGNORECASE,
 )
 
@@ -754,9 +782,33 @@ _THINKING_TEMPLATE_RE = re.compile(
     r"|\breasoning_effort\b"
     r"|\breasoning_content\b"
     r"|\bmessage\.thinking\b"
+    r"|\bmessage\[['\"]thinking['\"]\]"
     r"|\bthinking_budget\b",
     re.IGNORECASE,
 )
+
+
+def read_chat_template_checked(path: Path | str) -> tuple[bool, str | None]:
+    """Read ``tokenizer.chat_template``, returning ``(ok, template_or_none)``.
+
+    ``ok`` is ``False`` when the GGUF file or its template field could not be read,
+    so callers do not persist transient read errors as missing template support.
+    """
+    try:
+        p = Path(path).resolve()
+        stat = p.stat()
+    except OSError:
+        return False, None
+    try:
+        meta, tpl_ok = _read_gguf_meta_cached(str(p), stat.st_size, stat.st_mtime_ns)
+    except _GgufReadError:
+        return False, None
+    if not tpl_ok:
+        return False, None
+    tpl = meta.get("chat_template")
+    if isinstance(tpl, str) and tpl:
+        return True, _truncate_utf8_bytes(tpl)
+    return True, None
 
 
 def read_chat_template(path: Path | str) -> str | None:
@@ -764,7 +816,7 @@ def read_chat_template(path: Path | str) -> str | None:
     meta = read_gguf_meta(path)
     tpl = meta.get("chat_template")
     if isinstance(tpl, str) and tpl:
-        return tpl[:_MAX_CHAT_TEMPLATE_BYTES]
+        return _truncate_utf8_bytes(tpl)
     return None
 
 
@@ -772,7 +824,7 @@ def detect_template_capabilities(template: str | None) -> tuple[bool, bool]:
     """Infer ``(supports_tools, supports_thinking)`` from a Jinja chat template."""
     if not isinstance(template, str) or not template.strip():
         return False, False
-    bounded = template[:_MAX_CHAT_TEMPLATE_BYTES]
+    bounded = _truncate_utf8_bytes(template)
     return bool(_TOOLS_TEMPLATE_RE.search(bounded)), bool(_THINKING_TEMPLATE_RE.search(bounded))
 
 

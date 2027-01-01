@@ -264,6 +264,11 @@
     // Starting on a model that is not in memory makes the server swap models, which is slow
     // and evicts whatever else is loaded. Default to a loaded model; say so when it isn't.
     async function preferLoadedModel() {
+      const target = $("#work-model");
+      if (target && !target.options.length) {
+        modelNote();
+        return;
+      }
       if (Date.now() - loadedAt > 15000) {
         loadedAt = Date.now();
         try {
@@ -273,14 +278,20 @@
             const list = data.data || [];
             loadedIds = new Set(list.filter((m) => m.metadata && m.metadata.loaded).map((m) => m.id));
             loadedKnown = true;
+            const seenIds = new Set();
             for (const m of list) {
-              if (m.metadata && m.metadata.tools_supported === false) noToolsIds.add(m.id);
-              else if (m.metadata && m.metadata.tools_supported === true) noToolsIds.delete(m.id);
+              seenIds.add(m.id);
+              if (m.metadata && Object.prototype.hasOwnProperty.call(m.metadata, "tools_supported")) {
+                if (m.metadata.tools_supported === false) noToolsIds.add(m.id);
+                else noToolsIds.delete(m.id);
+              }
+            }
+            for (const id of Array.from(noToolsIds)) {
+              if (!seenIds.has(id)) noToolsIds.delete(id);
             }
           }
         } catch (_) { /* keep the previous answer */ }
       }
-      const target = $("#work-model");
       if (!modelPicked && !recall(MODEL_KEY) && loadedKnown && loadedIds.size && !loadedIds.has(target.value)) {
         const loaded = Array.from(target.options).find((o) => loadedIds.has(o.value));
         if (loaded) target.value = loaded.value;
@@ -1693,7 +1704,7 @@
       const source = $("#model-select");
       if (source) {
         new MutationObserver(syncModels).observe(source, { childList: true });
-        source.addEventListener("change", () => { syncModels(); const t = $("#work-model"); if (source.value) t.value = source.value; });
+        source.addEventListener("change", () => { syncModels(); const t = $("#work-model"); if (source.value) t.value = source.value; modelNote(); });
       }
       task.addEventListener("keydown", (e) => {
         const open = !$("#work-commands").hidden && menuItems.length;
@@ -1730,7 +1741,10 @@
     async function harnessInstalled(name) {
       try {
         const r = await ctx.request("/v1/agent/info");
-        if (r.ok) info = await r.json();
+        if (r.ok) {
+          info = await r.json();
+          if (Array.isArray(info.no_tools_models)) noToolsIds = new Set(info.no_tools_models);
+        }
       } catch (_) { return; }
       renderHarnessOptions();
       if (info.harnesses.find((h) => h.id === name)?.available) {

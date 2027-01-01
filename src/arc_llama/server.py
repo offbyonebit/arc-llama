@@ -550,10 +550,9 @@ def create_app(
 
         if any(m.engine == "bline" for m in cfg.models):
             await app.state.router.clear_leftovers()
-        from arc_llama.config import default_state_dir
         from arc_llama.template_caps import TemplateCapsCache
 
-        template_caps = TemplateCapsCache(state_dir or default_state_dir())
+        template_caps = TemplateCapsCache(state_dir)
         app.state.template_caps = template_caps
         template_caps.schedule_refresh(
             m.path
@@ -1930,8 +1929,7 @@ def create_app(
             if tools_supported is False:
                 no_tools.add(m.name)
         for entry_id, u in _upstream_entry_ids(request.app.state.router, upstream_models):
-            u_caps = u.metadata.get("capabilities")
-            if isinstance(u_caps, list) and u_caps and "tools" not in u_caps:
+            if u.metadata.get("tools_supported") is False:
                 no_tools.add(entry_id)
         return {
             "experimental": experimental,
@@ -3408,8 +3406,10 @@ def _ollama_model_info(
     runtime_caps: dict[str, bool] | None = None,
     template_caps_cache: Any = None,
 ) -> dict[str, Any]:
-    from arc_llama.gguf_meta import detect_template_capabilities
+    from arc_llama.gguf_meta import detect_template_capabilities, read_chat_template_checked
+    from arc_llama.template_caps import stat_key as template_stat_key
 
+    pre_stat = template_stat_key(model.path) if template_caps_cache is not None else None
     meta = read_gguf_meta(model.path)
     details: dict[str, Any] = {"format": "gguf"}
     model_info = {}
@@ -3433,9 +3433,14 @@ def _ollama_model_info(
     tpl_caps: tuple[bool, bool] | None = None
     recipe = getattr(model, "recipe", None) or {}
     if getattr(model, "engine", "llama_cpp") == "llama_cpp" and not recipe.get("embedding") and not recipe.get("reranking"):
-        tpl_caps = detect_template_capabilities(meta.get("chat_template"))
-        if template_caps_cache is not None and hasattr(template_caps_cache, "record"):
-            template_caps_cache.record(model.path, tpl_caps)
+        if "chat_template" in meta:
+            tpl_caps = detect_template_capabilities(meta.get("chat_template"))
+        else:
+            ok, checked_tpl = read_chat_template_checked(model.path)
+            if ok:
+                tpl_caps = detect_template_capabilities(checked_tpl)
+        if tpl_caps is not None and template_caps_cache is not None and hasattr(template_caps_cache, "record"):
+            template_caps_cache.record(model.path, tpl_caps, pre_stat=pre_stat)
     caps = model_capabilities(model, runtime_caps=runtime_caps, template_caps=tpl_caps)
     result: dict[str, Any] = {
         "details": details, "model_info": model_info,
@@ -4050,7 +4055,9 @@ def _effective_model_caps(app: Any, model: Any) -> tuple[list[str], bool | None]
         rt_caps = None
     cache = getattr(app.state, "template_caps", None)
     tpl_caps = cache.get_cached(model.path) if cache is not None and hasattr(cache, "get_cached") else None
-    if tpl_caps is None and (rt_caps is None or "tools" not in rt_caps):
+    if tpl_caps is None and (
+        rt_caps is None or "tools" not in rt_caps or "thinking" not in rt_caps
+    ):
         if cache is not None and hasattr(cache, "schedule_refresh"):
             cache.schedule_refresh([model.path])
     caps = model_capabilities(model, runtime_caps=rt_caps, template_caps=tpl_caps)

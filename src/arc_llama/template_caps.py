@@ -8,24 +8,28 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from arc_llama.gguf_meta import detect_template_capabilities, read_chat_template
+from arc_llama.gguf_meta import detect_template_capabilities, read_chat_template_checked
 
 log = logging.getLogger("arc_llama.template_caps")
 
 _CACHE_FILENAME = "template-caps.json"
 
 
-def _stat_key(path: Path) -> tuple[str, int, int] | None:
+def stat_key(path: str | Path) -> tuple[str, int, int] | None:
     try:
-        resolved = path.expanduser().resolve()
+        resolved = Path(path).expanduser().resolve()
         st = resolved.stat()
         return str(resolved), int(st.st_size), int(st.st_mtime_ns)
     except OSError:
         return None
+
+
+_stat_key = stat_key
 
 
 class TemplateCapsCache:
@@ -35,8 +39,10 @@ class TemplateCapsCache:
     Unseen or stale entries are probed off the event loop via ``schedule_refresh()``.
     """
 
-    def __init__(self, state_dir: Path) -> None:
-        self._path = Path(state_dir).expanduser() / _CACHE_FILENAME
+    def __init__(self, state_dir: Path | None) -> None:
+        self._path: Path | None = (
+            Path(state_dir).expanduser() / _CACHE_FILENAME if state_dir is not None else None
+        )
         self._entries: dict[str, dict[str, Any]] = {}
         self._inflight: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -45,6 +51,8 @@ class TemplateCapsCache:
         self._load()
 
     def _load(self) -> None:
+        if self._path is None:
+            return
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
@@ -74,6 +82,8 @@ class TemplateCapsCache:
                 }
 
     def _save_locked(self) -> None:
+        if self._path is None:
+            return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             data = json.dumps(self._entries, indent=2, sort_keys=True).encode("utf-8")
@@ -85,7 +95,18 @@ class TemplateCapsCache:
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp_name, self._path)
+                if os.name == "nt":
+                    deadline = time.monotonic() + 0.5
+                    while True:
+                        try:
+                            os.replace(tmp_name, self._path)
+                            break
+                        except PermissionError:
+                            if time.monotonic() > deadline:
+                                raise
+                            time.sleep(0.01)
+                else:
+                    os.replace(tmp_name, self._path)
             except Exception:
                 try:
                     os.unlink(tmp_name)
@@ -97,7 +118,7 @@ class TemplateCapsCache:
 
     def get_cached(self, path: str | Path) -> tuple[bool, bool] | None:
         """Return cached ``(tools, thinking)`` when the file stat still matches, else ``None``."""
-        info = _stat_key(Path(path))
+        info = stat_key(path)
         if info is None:
             return None
         resolved, size, mtime_ns = info
@@ -109,14 +130,22 @@ class TemplateCapsCache:
                 return None
             return bool(entry["tools"]), bool(entry["thinking"])
 
-    def record(self, path: str | Path, caps: tuple[bool, bool]) -> None:
-        """Store ``(tools, thinking)`` for ``path`` using its current stat signature."""
-        info = _stat_key(Path(path))
+    def record(
+        self,
+        path: str | Path,
+        caps: tuple[bool, bool],
+        *,
+        pre_stat: tuple[str, int, int] | None = None,
+    ) -> None:
+        """Store ``(tools, thinking)`` for ``path`` using its pre-read or current stat signature."""
+        info = pre_stat if pre_stat is not None else stat_key(path)
         if info is None:
             return
         resolved, size, mtime_ns = info
         tools, thinking = bool(caps[0]), bool(caps[1])
         with self._lock:
+            if self._closed:
+                return
             existing = self._entries.get(resolved)
             if (
                 existing is not None
@@ -134,16 +163,21 @@ class TemplateCapsCache:
             }
             self._save_locked()
 
-    def _probe_one(self, path_str: str) -> tuple[bool, bool] | None:
-        if _stat_key(Path(path_str)) is None:
-            return None
-        template = read_chat_template(path_str)
-        return detect_template_capabilities(template)
+    def _probe_and_record(self, path_str: str) -> None:
+        pre_stat = stat_key(path_str)
+        if pre_stat is None:
+            return
+        ok, template = read_chat_template_checked(path_str)
+        if not ok:
+            return
+        caps = detect_template_capabilities(template)
+        self.record(path_str, caps, pre_stat=pre_stat)
 
     def schedule_refresh(self, paths: Iterable[str | Path]) -> None:
         """Schedule background template inspection for uncached or stale GGUF files."""
-        if self._closed:
-            return
+        with self._lock:
+            if self._closed:
+                return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -151,11 +185,13 @@ class TemplateCapsCache:
         for raw in paths:
             if not raw:
                 continue
-            info = _stat_key(Path(raw))
+            info = stat_key(raw)
             if info is None:
                 continue
             resolved, size, mtime_ns = info
             with self._lock:
+                if self._closed:
+                    return
                 entry = self._entries.get(resolved)
                 if entry is not None and entry["size"] == size and entry["mtime_ns"] == mtime_ns:
                     continue
@@ -165,9 +201,7 @@ class TemplateCapsCache:
 
             async def _worker(target: str = resolved) -> None:
                 try:
-                    caps = await asyncio.to_thread(self._probe_one, target)
-                    if caps is not None and not self._closed:
-                        self.record(target, caps)
+                    await asyncio.to_thread(self._probe_and_record, target)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -181,7 +215,8 @@ class TemplateCapsCache:
 
     async def aclose(self) -> None:
         """Cancel and await any pending background template probes."""
-        self._closed = True
+        with self._lock:
+            self._closed = True
         pending = list(self._tasks)
         for task in pending:
             task.cancel()
