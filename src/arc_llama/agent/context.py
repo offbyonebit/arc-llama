@@ -16,6 +16,19 @@ def _clean_text(value: str, limit: int = 500) -> str:
     return " ".join(_CONTROL_RE.sub(" ", value).split())[:limit]
 
 
+def model_context_tokens(model: Any) -> int | None:
+    """Return per-slot context tokens (``ctx // parallel``) for a configured model, or None."""
+    if model is None:
+        return None
+    recipe = getattr(model, "recipe", None) or {}
+    ctx = recipe.get("ctx")
+    if type(ctx) is not int or ctx <= 0:
+        return None
+    parallel = recipe.get("parallel")
+    slots = parallel if type(parallel) is int and parallel > 0 else 1
+    return max(1, ctx // slots)
+
+
 def format_http_error(response: Any, *, body_text: str | None = None) -> str:
     """Return a concise ``HTTP <code>: <reason>`` string using the server's own error text."""
     status = getattr(response, "status_code", None)
@@ -43,16 +56,18 @@ def format_http_error(response: Any, *, body_text: str | None = None) -> str:
             if isinstance(data, dict):
                 err = data.get("error")
                 if isinstance(err, dict):
-                    msg = err.get("message") or err.get("detail")
-                    if isinstance(msg, str) and msg.strip():
-                        detail = _clean_text(msg)
+                    for candidate in (err.get("message"), err.get("detail")):
+                        if isinstance(candidate, str) and candidate.strip():
+                            detail = _clean_text(candidate)
+                            break
                 elif isinstance(err, str) and err.strip():
                     detail = _clean_text(err)
                 if not detail:
                     raw_detail = data.get("detail")
-                    if isinstance(raw_detail, str) and raw_detail.strip():
-                        detail = _clean_text(raw_detail)
-                    elif raw_detail is not None:
+                    if isinstance(raw_detail, str):
+                        if raw_detail.strip():
+                            detail = _clean_text(raw_detail)
+                    elif raw_detail is not None and raw_detail != [] and raw_detail != {}:
                         detail = _clean_text(json.dumps(raw_detail, ensure_ascii=False))
                 if not detail:
                     msg = data.get("message")
@@ -200,6 +215,11 @@ def prompt_token_budget(context_tokens: int) -> int:
     return max(max(512, ctx // 2), ctx - reserve)
 
 
+_PRIOR_TOOL_OMITTED_RE = re.compile(
+    r"\n*\[\.\.\. (\d+) chars omitted from earlier tool result \.\.\.\]$"
+)
+
+
 def _shorten_tool_content(content: str, limit: int = 240) -> str:
     if len(content) <= limit:
         return content
@@ -207,12 +227,62 @@ def _shorten_tool_content(content: str, limit: int = 240) -> str:
     first = lines[0] if lines else ""
     if first.startswith("<tool_result ") and len(lines) > 1:
         header = first
-        preview = lines[1][: max(40, limit - len(header) - 96)]
-        omitted = len(content) - len(header) - len(preview)
-        return f"{header}\n{preview}\n[... {omitted} chars omitted from earlier tool result ...]\n</tool_result>"
-    preview = content[: max(40, limit - 64)]
-    omitted = len(content) - len(preview)
-    return f"{preview}\n[... {omitted} chars omitted from earlier tool result ...]"
+        closing = "</tool_result>"
+        rest = content[len(header) :]
+        if rest.startswith("\n"):
+            rest = rest[1:]
+        has_closing = rest.rstrip().endswith(closing)
+        body = rest.rstrip()[: -len(closing)] if has_closing else rest
+        body = body.rstrip("\n")
+        prior = 0
+        prior_match = _PRIOR_TOOL_OMITTED_RE.search(body)
+        if prior_match:
+            prior = int(prior_match.group(1))
+            body = body[: prior_match.start()]
+        suffix = f"\n{closing}" if has_closing else ""
+        preview_budget = max(0, limit - len(header) - 1 - len(suffix) - 60)
+        preview = body[:preview_budget]
+        marker = ""
+        for _ in range(3):
+            omitted = prior + max(0, len(body) - len(preview))
+            marker = f"\n[... {omitted} chars omitted from earlier tool result ...]"
+            next_budget = max(0, limit - len(header) - 1 - len(marker) - len(suffix))
+            if len(preview) <= next_budget and next_budget == preview_budget:
+                break
+            preview_budget = next_budget
+            preview = body[:preview_budget]
+        omitted = prior + max(0, len(body) - len(preview))
+        marker = f"\n[... {omitted} chars omitted from earlier tool result ...]"
+        if not preview:
+            marker = marker.lstrip("\n")
+        out = f"{header}\n{preview}{marker}{suffix}"
+        if len(out) <= limit:
+            return out
+        # Fallback if limit is smaller than the wrapper + marker itself.
+        return f"{header}\n{marker.lstrip()}{suffix}"
+
+    prior = 0
+    base = content
+    prior_match = _PRIOR_TOOL_OMITTED_RE.search(content)
+    if prior_match:
+        prior = int(prior_match.group(1))
+        base = content[: prior_match.start()]
+    preview_budget = max(0, limit - 60)
+    preview = base[:preview_budget]
+    marker = ""
+    for _ in range(3):
+        omitted = prior + max(0, len(base) - len(preview))
+        marker = f"\n[... {omitted} chars omitted from earlier tool result ...]"
+        next_budget = max(0, limit - len(marker))
+        if len(preview) <= next_budget and next_budget == preview_budget:
+            break
+        preview_budget = next_budget
+        preview = base[:preview_budget]
+    omitted = prior + max(0, len(base) - len(preview))
+    marker = f"\n[... {omitted} chars omitted from earlier tool result ...]"
+    if len(marker) >= limit:
+        return marker.lstrip("\n")
+    return f"{preview}{marker}"
 
 
 def _shorten_assistant_prose(content: str, limit: int = 300) -> str:
@@ -378,6 +448,9 @@ def trim_conversation_for_context(
             break
 
     protected: set[int] = set(range(leading_system_end))
+    for i in range(n):
+        if result[i].get("role") == "system":
+            protected.add(i)
     if first_user_idx is not None:
         protected.add(first_user_idx)
     if latest_user_idx is not None:
@@ -467,7 +540,8 @@ def trim_conversation_for_context(
             folded_omitted + dropped_groups,
         )
 
-    # Phase 4 (last resort): shrink tool outputs inside the remaining recent tail, oldest first.
+    # Phase 4 (last resort): shrink tool outputs, images, assistant prose, and large
+    # tool-call arguments inside the remaining recent tail, then drop oldest tail groups.
     if estimate_messages_tokens(result, tools) <= budget:
         return result
     for limit in (1200, 240, 120):
@@ -479,10 +553,118 @@ def trim_conversation_for_context(
                     if estimate_messages_tokens(result, tools) <= budget:
                         return result
         for i, msg in enumerate(result):
-            if i == len(result) - 1:
+            if i == len(result) - 1 and not _is_image_tool_followup(msg):
                 continue
             if _replace_images_with_text(msg):
                 if estimate_messages_tokens(result, tools) <= budget:
                     return result
+
+    for prose_limit, arg_limit in ((300, 1200), (120, 300)):
+        for i, msg in enumerate(result):
+            if msg.get("role") != "assistant":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                shortened = _shorten_assistant_prose(content, limit=prose_limit)
+                if shortened != content:
+                    result[i]["content"] = shortened
+                    if estimate_messages_tokens(result, tools) <= budget:
+                        return result
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict):
+                        continue
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str) and len(raw_args) > arg_limit:
+                        replacement = json.dumps(
+                            {
+                                "_omitted": (
+                                    f"{len(raw_args)} chars of tool arguments omitted "
+                                    "to stay within context window"
+                                )
+                            }
+                        )
+                        if len(replacement) < len(raw_args):
+                            fn["arguments"] = replacement
+                            if estimate_messages_tokens(result, tools) <= budget:
+                                return result
+
+    # Last-last resort: drop oldest remaining step groups from the tail, keeping the last group.
+    tail_n = len(result)
+    tail_lead_end = 0
+    while tail_lead_end < tail_n and result[tail_lead_end].get("role") == "system":
+        tail_lead_end += 1
+    tail_first_user: int | None = None
+    for i in range(tail_lead_end, tail_n):
+        if result[i].get("role") == "user":
+            tail_first_user = i
+            break
+    tail_latest_user: int | None = None
+    for i in range(tail_n - 1, tail_lead_end - 1, -1):
+        if result[i].get("role") == "user" and not _is_image_tool_followup(result[i]):
+            tail_latest_user = i
+            break
+    tail_body_start = (tail_first_user + 1) if tail_first_user is not None else tail_lead_end
+    tail_groups: list[list[int]] = []
+    t_idx = tail_body_start
+    while t_idx < tail_n:
+        if result[t_idx].get("role") == "assistant":
+            grp = [t_idx]
+            t_idx += 1
+            while t_idx < tail_n and (
+                result[t_idx].get("role") == "tool" or _is_image_tool_followup(result[t_idx])
+            ):
+                grp.append(t_idx)
+                t_idx += 1
+            tail_groups.append(grp)
+        else:
+            tail_groups.append([t_idx])
+            t_idx += 1
+    tail_protected: set[int] = set(range(tail_lead_end))
+    for i in range(tail_n):
+        if result[i].get("role") == "system":
+            tail_protected.add(i)
+    if tail_first_user is not None:
+        tail_protected.add(tail_first_user)
+    if tail_latest_user is not None:
+        tail_protected.add(tail_latest_user)
+    if tail_groups:
+        tail_protected.update(tail_groups[-1])
+
+    tail_dropped: set[int] = set()
+    tail_dropped_groups = 0
+    tail_folded = 0
+    for grp in tail_groups:
+        if any(i in tail_protected for i in grp):
+            continue
+        tail_dropped.update(grp)
+        bridge_count = _is_omitted_bridge(result[grp[0]]) if len(grp) == 1 else 0
+        if bridge_count > 0:
+            tail_folded += bridge_count
+        else:
+            tail_dropped_groups += 1
+        candidate = _build_phase3_candidate(
+            result,
+            tail_n,
+            tail_dropped,
+            tail_first_user,
+            tail_lead_end,
+            tail_folded + tail_dropped_groups,
+        )
+        if estimate_messages_tokens(candidate, tools) <= budget:
+            return candidate
+    if tail_folded + tail_dropped_groups > 0:
+        result = _build_phase3_candidate(
+            result,
+            tail_n,
+            tail_dropped,
+            tail_first_user,
+            tail_lead_end,
+            tail_folded + tail_dropped_groups,
+        )
 
     return result

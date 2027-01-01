@@ -81,8 +81,8 @@ class InteractiveAgent:
 
         self.conversation: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": USER_INSTRUCTIONS},
         ]
+        self._instructions_pending = True
         self._client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -187,7 +187,11 @@ class InteractiveAgent:
                 {"role": "system", "content": f"Approved plan:\n{plan_content}"},
             )
 
-        self.conversation.append({"role": "user", "content": user_text})
+        if self._instructions_pending:
+            self.conversation.append({"role": "user", "content": f"{USER_INSTRUCTIONS}{user_text}"})
+            self._instructions_pending = False
+        else:
+            self.conversation.append({"role": "user", "content": user_text})
         yield {
             "type": "status",
             "message": f"Running agent for model '{self.model}' in {self.root}",

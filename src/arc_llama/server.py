@@ -1646,8 +1646,9 @@ def create_app(
                     # Upstream models: unknown, so keep sending images as before.
                     local_model, _upstream_match = await _resolve_agent_model(request, model)
                     supports_vision = local_model is None or "vision" in model_capabilities(local_model)
-                    raw_ctx = (local_model.recipe or {}).get("ctx") if local_model is not None else None
-                    model_ctx = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else None
+                    from arc_llama.agent.context import model_context_tokens
+
+                    model_ctx = model_context_tokens(local_model)
                     runner = run_agent(
                         task=prompt,
                         model=model,

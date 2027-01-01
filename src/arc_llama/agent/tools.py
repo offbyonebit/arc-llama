@@ -554,7 +554,18 @@ def _fit_sliced_lines(
     candidate = f"{shown}{joiner}{footer}"
     if len(candidate) <= max_chars:
         return ToolResult(candidate)
+    # Trim a partial slice (e.g. CR-terminated line whose joiner added 1 char) instead of dropping it.
+    partial_budget = max(0, max_chars - len(footer) - 1)
+    if partial_budget > 0:
+        partial = shown[:partial_budget]
+        partial_footer = _make_footer(first, len(partial))
+        partial_cand = f"{partial}\n{partial_footer}"
+        if len(partial_cand) <= max_chars:
+            return ToolResult(partial_cand)
     return ToolResult(footer[:max_chars])
+
+
+_UNIVERSAL_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 
 
 def read_file(
@@ -592,7 +603,7 @@ def read_file(
     if start_line is None and line_count is None and len(text) <= max_chars:
         return ToolResult(text)
 
-    lines = text.splitlines(keepends=True)
+    lines = _UNIVERSAL_LINE_RE.findall(text)
     total_lines = len(lines)
     total_chars = len(text)
     if total_lines == 0:

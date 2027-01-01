@@ -11,7 +11,7 @@ from pathlib import Path
 import click
 from rich.console import Console
 
-from arc_llama.agent.context import DEFAULT_CONTEXT_TOKENS
+from arc_llama.agent.context import DEFAULT_CONTEXT_TOKENS, model_context_tokens
 from arc_llama.config import Config, load_config
 from arc_llama.network_info import own_url
 
@@ -168,9 +168,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         async def plan_callback(plan_text: str) -> bool:
             return await _prompt_yes_no("Approve plan? [y/n] ")
 
-        model_cfg = cfg.find_model(model)
-        raw_ctx = (model_cfg.recipe or {}).get("ctx") if model_cfg is not None else None
-        model_ctx = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else None
+        model_ctx = model_context_tokens(cfg.find_model(model))
 
         async def run() -> None:
             async with _agent_tool_context(cfg, profile):
@@ -290,9 +288,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         session_chat = chat_store.create(str(uuid.uuid4()), "CLI session", folder=folder)
         run_id = str(uuid.uuid4())
 
-        model_cfg = cfg.find_model(model)
-        raw_ctx = (model_cfg.recipe or {}).get("ctx") if model_cfg is not None else None
-        model_ctx = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else None
+        model_ctx = model_context_tokens(cfg.find_model(model))
 
         agent = InteractiveAgent(
             model=model,
@@ -400,10 +396,9 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
                             continue
                         if command.startswith("model "):
                             agent.model = command[6:].strip() or agent.model
-                            switched = cfg.find_model(agent.model)
-                            sw_ctx = (switched.recipe or {}).get("ctx") if switched is not None else None
+                            sw_ctx = model_context_tokens(cfg.find_model(agent.model))
                             agent.context_tokens = (
-                                sw_ctx if type(sw_ctx) is int and sw_ctx > 0 else DEFAULT_CONTEXT_TOKENS
+                                sw_ctx if sw_ctx is not None else DEFAULT_CONTEXT_TOKENS
                             )
                             console.print(f"[dim]model = {agent.model}[/dim]")
                             continue

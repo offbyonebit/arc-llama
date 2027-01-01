@@ -234,12 +234,15 @@ def test_read_file_truncates_large_file_with_continuation_and_single_huge_line(t
 
 
 def test_command_output_keeps_head_and_tail_with_omitted_counts(tmp_path: Path):
-    cmd = (
-        f'"{sys.executable}" -c '
-        '"print(\'HEAD_MARKER\'); '
-        '[print(f\'row {i} \' + \'z\'*60) for i in range(600)]; '
-        'print(\'TAIL_MARKER\')"'
+    script = tmp_path / "emit.py"
+    script.write_text(
+        "print('HEAD_MARKER')\n"
+        "for i in range(600):\n"
+        "    print(f'row {i} ' + 'z' * 60)\n"
+        "print('TAIL_MARKER')\n",
+        encoding="utf-8",
     )
+    cmd = f'"{sys.executable}" emit.py'
     res_sync = run_command(cmd, tmp_path)
     assert not res_sync.error
     assert len(res_sync.content) <= DEFAULT_MAX_TOOL_OUTPUT_CHARS
@@ -517,9 +520,7 @@ def test_thirty_big_outputs_fit_16k_for_all_three_agents(tmp_path: Path):
 
         model = body.get("model", "")
         msgs = body.get("messages", [])
-        # InteractiveAgent.__init__ seeds USER_INSTRUCTIONS as a separate user message
-        # before chat() appends the first user message; check everything after that pair.
-        _assert_no_consecutive_users(msgs[2:] if model == "interactive" else msgs)
+        _assert_no_consecutive_users(msgs)
         _assert_tool_pairing(msgs)
         est = estimate_messages_tokens(msgs, body.get("tools"))
         max_seen_tokens[model] = max(max_seen_tokens[model], est)
@@ -620,7 +621,7 @@ def test_thirty_big_outputs_fit_16k_for_all_three_agents(tmp_path: Path):
                     }
                 )
                 job = await mgr.create_job(ws["id"], "Inspect big.log 30 times")
-                for _ in range(400):
+                for _ in range(1500):
                     cur = mgr.store.get("job", job["id"])
                     if cur["state"] in ("completed", "failed", "paused", "interrupted"):
                         return cur
@@ -707,6 +708,7 @@ def test_run_agent_tightens_when_budget_exceeds_ceiling(tmp_path: Path):
         (400, {"detail": "Context length exceeded for qwen"}, "application/json", "HTTP 400: Context length exceeded for qwen"),
         (400, {"error": {"message": "n_ctx is too small for this prompt"}}, "application/json", "HTTP 400: n_ctx is too small for this prompt"),
         (503, "upstream gateway overloaded", "text/plain", "HTTP 503: upstream gateway overloaded"),
+        (502, "<html><body>gateway down</body></html>", "text/html", "HTTP 502 Bad Gateway"),
         (502, "", "text/plain", "HTTP 502 Bad Gateway"),
     ],
 )
@@ -776,7 +778,7 @@ def test_ensure_work_reads_dynamic_model_context(tmp_path: Path):
                 path="/tmp/m1.gguf",
                 port=18081,
                 gpu_pci_slot="0000:03:00.0",
-                recipe={"ctx": 32_768},
+                recipe={"ctx": 32_768, "parallel": 2},
             )
         ],
     )
@@ -786,7 +788,7 @@ def test_ensure_work_reads_dynamic_model_context(tmp_path: Path):
         mgr = await ensure_work(app)
         try:
             assert mgr.context_for_model is not None
-            assert mgr.context_for_model("m1") == 32_768
+            assert mgr.context_for_model("m1") == 16_384
             assert mgr.context_for_model("missing") is None
             # Config reload updates reported context dynamically.
             app.state.cfg = Config(
@@ -798,7 +800,7 @@ def test_ensure_work_reads_dynamic_model_context(tmp_path: Path):
                         path="/tmp/m1.gguf",
                         port=18081,
                         gpu_pci_slot="0000:03:00.0",
-                        recipe={"ctx": 8_192},
+                        recipe={"ctx": 8_192, "parallel": 1},
                     )
                 ],
             )
@@ -818,3 +820,196 @@ def test_cap_tool_output_edge_cases():
     plain = cap_tool_output("C" * 500, max_chars=200)
     assert len(plain) <= 200
     assert "Truncated:" in plain
+
+
+def test_model_context_tokens_respects_parallel():
+    from arc_llama.agent.context import model_context_tokens
+
+    assert model_context_tokens(None) is None
+    for recipe, expected in [
+        ({}, None),
+        ({"ctx": 0}, None),
+        ({"ctx": True}, None),
+        ({"ctx": 16_384}, 16_384),
+        ({"ctx": 16_384, "parallel": 2}, 8_192),
+        ({"ctx": 32_768, "parallel": 4}, 8_192),
+        ({"ctx": 16_384, "parallel": 0}, 16_384),
+        ({"ctx": 16_384, "parallel": False}, 16_384),
+        ({"ctx": 16_384, "parallel": -2}, 16_384),
+    ]:
+        m = ModelConfig(
+            name="m",
+            path="/tmp/m.gguf",
+            port=18081,
+            gpu_pci_slot="0000:03:00.0",
+            recipe=recipe,
+        )
+        assert model_context_tokens(m) == expected
+
+
+def test_interactive_agent_preserves_first_task_across_turns_and_trims(tmp_path: Path):
+    seen_msgs: list[list[dict[str, Any]]] = []
+    step = {"turn": 0}
+
+    def handler(h: BaseHTTPRequestHandler, path: str, body: dict[str, Any]) -> None:
+        msgs = body.get("messages", [])
+        seen_msgs.append(msgs)
+        _assert_no_consecutive_users(msgs)
+        _assert_tool_pairing(msgs)
+        if step["turn"] in (0, 2):
+            _send_json(
+                h,
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": f"TURN_{step['turn']} " + ("R" * 10_000),
+                            }
+                        }
+                    ]
+                },
+            )
+        else:
+            _send_json(
+                h,
+                200,
+                {"choices": [{"message": {"role": "assistant", "content": "FINAL"}}]},
+            )
+        step["turn"] += 1
+
+    with _LoopbackServer(handler) as srv:
+        async def run() -> None:
+            agent = InteractiveAgent(
+                model="m",
+                base_url=srv.url,
+                root=tmp_path,
+                auto_confirm=True,
+                context_tokens=4096,
+            )
+            try:
+                _ = [e async for e in agent.chat("FIRST_TASK_SENTINEL")]
+                _ = [e async for e in agent.chat("SECOND_QUESTION " + ("Q" * 8000))]
+            finally:
+                await agent.close()
+
+        asyncio.run(run())
+        assert "FIRST_TASK_SENTINEL" in seen_msgs[0][1]["content"]
+        assert "FIRST_TASK_SENTINEL" in seen_msgs[-1][1]["content"]
+        assert "SECOND_QUESTION" in seen_msgs[-1][-1]["content"]
+
+
+def test_phase4_compacts_large_tool_call_args_and_final_image_followup():
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "TASK"},
+    ]
+    for i in range(5):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "writing " + ("p" * 200),
+                "tool_calls": [
+                    {
+                        "id": f"w-{i}",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": f"f{i}.py", "content": "X" * 14_000}),
+                        },
+                    }
+                ],
+            }
+        )
+        messages.append({"role": "tool", "tool_call_id": f"w-{i}", "content": f"Wrote f{i}.py"})
+
+    budget = prompt_token_budget(16_384)
+    trimmed = trim_conversation_for_context(
+        messages, context_tokens=16_384, keep_recent_steps=4
+    )
+    assert estimate_messages_tokens(trimmed) <= budget
+    _assert_tool_pairing(trimmed)
+    _assert_no_consecutive_users(trimmed)
+    for msg in trimmed:
+        for tc in msg.get("tool_calls") or []:
+            parsed = json.loads(tc["function"]["arguments"])
+            assert isinstance(parsed, dict)
+
+    # Final message as an image tool follow-up is stripped if still over budget.
+    img_msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Read page"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "img-1", "type": "function", "function": {"name": "read_pdf", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "img-1", "content": "rendered"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Image from read_pdf"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            ],
+        },
+    ]
+    trimmed_img = trim_conversation_for_context(img_msgs, context_tokens=1024, target_tokens=200)
+    assert "image_url" not in json.dumps(trimmed_img)
+
+
+def test_shorten_tool_content_repeated_trims_keep_true_omitted_counts():
+    import re
+
+    from arc_llama.agent.context import _shorten_tool_content
+
+    # Plain text repeated trims accumulate true omitted count and stay <= limit.
+    plain_orig = "P" * 15_000
+    s1 = _shorten_tool_content(plain_orig, limit=1200)
+    assert len(s1) <= 1200
+    m1 = int(re.search(r"(\d+) chars omitted", s1).group(1))  # type: ignore[union-attr]
+    s2 = _shorten_tool_content(s1, limit=240)
+    assert len(s2) <= 240
+    m2 = int(re.search(r"(\d+) chars omitted", s2).group(1))  # type: ignore[union-attr]
+    assert m2 > m1 and m2 >= 14_700
+
+    # XML <tool_result> repeated trims stay accurate and <= limit (never reset to ~70).
+    xml_body = "X" * 1500
+    xml_orig = f'<tool_result name="read_file">\n{xml_body}\n</tool_result>'
+    x1 = _shorten_tool_content(xml_orig, limit=120)
+    assert len(x1) <= 120
+    xm1 = int(re.search(r"(\d+) chars omitted", x1).group(1))  # type: ignore[union-attr]
+    assert xm1 == len(xml_body) - x1.count("X")
+    x2 = _shorten_tool_content(x1, limit=120)
+    assert len(x2) <= 120
+    xm2 = int(re.search(r"(\d+) chars omitted", x2).group(1))  # type: ignore[union-attr]
+    assert xm2 == xm1
+
+
+def test_format_http_error_edge_cases():
+    assert format_http_error(httpx.Response(400, json={"detail": ""})) == "HTTP 400 Bad Request"
+    assert format_http_error(httpx.Response(400, json={"detail": "   "})) == "HTTP 400 Bad Request"
+    assert format_http_error(httpx.Response(400, json={"detail": []})) == "HTTP 400 Bad Request"
+    assert format_http_error(httpx.Response(400, json={"detail": {}})) == "HTTP 400 Bad Request"
+    assert (
+        format_http_error(httpx.Response(400, json={"error": {"message": "   ", "detail": "real"}}))
+        == "HTTP 400: real"
+    )
+
+
+def test_read_file_universal_newlines_and_cr_boundary(tmp_path: Path):
+    uni = tmp_path / "uni.txt"
+    uni.write_text("alpha\u2028beta\x0cgamma\nNEEDLE here\n", encoding="utf-8")
+    hit = search_files("NEEDLE", tmp_path, "uni.txt")
+    assert hit.content.startswith("uni.txt:2:")
+    sliced = read_file("uni.txt", tmp_path, start_line=2, line_count=1)
+    assert sliced.content == "NEEDLE here\n"
+
+    # CR-terminated single line hitting exact boundary keeps partial text rather than dropping it.
+    cr = tmp_path / "cr.txt"
+    cr.write_bytes(b"A" * 200 + b"\r" + b"B" * 200)
+    res = read_file("cr.txt", tmp_path, max_chars=260)
+    assert len(res.content) <= 260
+    assert "A" in res.content
