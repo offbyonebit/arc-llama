@@ -1169,4 +1169,27 @@ export async function testUnreadableAttachmentsBlockedAndVisible({ page, origin 
   }
 }
 
-
+export async function testChatHidesEmbeddingAndRerankerModels({ page, origin }) {
+  await page.route("**/v1/models", route =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        object: "list",
+        data: [
+          { id: "chat-qwen", object: "model", owned_by: "arc-llama", metadata: { loaded: true, ctx: 8192, capabilities: ["chat", "completion"] } },
+          { id: "nomic-embed", object: "model", owned_by: "arc-llama", metadata: { ctx: 2048, capabilities: ["embedding"] } },
+          { id: "bge-rerank", object: "model", owned_by: "arc-llama", metadata: { ctx: 2048, capabilities: ["rerank"] } },
+          { id: "upstream-plain", object: "model", owned_by: "upstream:lan", metadata: {} },
+        ],
+      }),
+    })
+  );
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => document.querySelectorAll("#model-select option").length > 0, null, { timeout: 5000 });
+  const options = await page.$$eval("#model-select option", els => els.map(e => e.value).filter(Boolean));
+  if (!options.includes("chat-qwen")) throw new Error("expected chat-qwen in picker: " + JSON.stringify(options));
+  if (!options.includes("upstream-plain")) throw new Error("expected upstream-plain in picker: " + JSON.stringify(options));
+  if (options.includes("nomic-embed")) throw new Error("embedding model leaked into chat picker: " + JSON.stringify(options));
+  if (options.includes("bge-rerank")) throw new Error("reranker model leaked into chat picker: " + JSON.stringify(options));
+}

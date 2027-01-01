@@ -27,6 +27,7 @@ from arc_llama.config import (
     ModelConfig,
 )
 from arc_llama.gguf_meta import (
+    detect_model_role,
     gguf_shards,
     gguf_total_bytes,
     gguf_weight_bytes,
@@ -44,6 +45,56 @@ from arc_llama.gguf_meta import (
 from arc_llama.recipes import default_recipe, recipe_to_dict
 
 log = logging.getLogger("arc_llama.models")
+
+_NON_CHAT_STRIP_KEYS = (
+    "reasoning_budget",
+    "spec_type",
+    "spec_draft_model",
+    "spec_draft_ngl",
+    "spec_draft_n_max",
+    "spec_draft_p_min",
+)
+
+
+def _apply_non_chat_recipe(
+    recipe_dict: dict[str, Any],
+    role: str,
+    *,
+    overrides: dict[str, Any] | None = None,
+) -> None:
+    """Configure an embedding or reranking recipe with full-context batching and no thinking/drafting."""
+    ov = overrides or {}
+    if role == "reranking":
+        recipe_dict["reranking"] = True
+        recipe_dict.pop("embedding", None)
+    elif role == "embedding":
+        recipe_dict["embedding"] = True
+        recipe_dict.pop("reranking", None)
+    for key in _NON_CHAT_STRIP_KEYS:
+        recipe_dict.pop(key, None)
+    ctx_val = recipe_dict.get("ctx")
+    if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
+        if "ubatch_size" not in ov:
+            recipe_dict["ubatch_size"] = ctx_val
+        if "batch_size" not in ov:
+            recipe_dict["batch_size"] = ctx_val
+
+
+def _sync_non_chat_batch(
+    recipe_dict: dict[str, Any],
+    *,
+    overrides: dict[str, Any] | None = None,
+) -> None:
+    """Keep -ub and -b equal to ctx after _fit_new_recipe adjusts ctx."""
+    if not (recipe_dict.get("embedding") or recipe_dict.get("reranking")):
+        return
+    ov = overrides or {}
+    ctx_val = recipe_dict.get("ctx")
+    if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
+        if "ubatch_size" not in ov:
+            recipe_dict["ubatch_size"] = ctx_val
+        if "batch_size" not in ov:
+            recipe_dict["batch_size"] = ctx_val
 
 
 def _make_kv_sizer(path: Path) -> Callable[[int, int, int], int | None]:
@@ -294,29 +345,51 @@ def add_local_model(
         kv_f16_at_ctx=_make_kv_sizer(p),
     )
     recipe_dict: dict[str, Any] = recipe_to_dict(recipe)
-    mmproj = find_mmproj(p)
-    if mmproj is not None:
-        recipe_dict["mmproj"] = str(mmproj)
-        log.info("model %s: pairing vision projector %s", name, mmproj.name)
-    # Auto-enable draft-mtp for models that actually carry MTP heads.
-    # Measured B60/Qwen3.6-27B-MTP: draft-mtp n_max 1–4 ≈ +20% gen vs none;
-    # n_max 5–6 regresses. Pin n_max=3 (llama default / mid of the good band).
-    if has_mtp_heads(p):
-        recipe_dict.update(auto_mtp_recipe(p, backend.value, name))
+    ov = recipe_overrides or {}
+    if ov.get("embedding") and ov.get("reranking"):
+        raise ValueError("A model cannot be both an embedding model and a reranker.")
+    if ov.get("reranking"):
+        role = "reranking"
+    elif ov.get("embedding"):
+        role = "embedding"
+    elif ov.get("reranking") is False and ov.get("embedding") is False:
+        role = "chat"
     else:
-        draft = find_draft_model(p)
-        if draft is not None:
-            recipe_dict["spec_type"] = "draft-mtp"
-            recipe_dict["spec_draft_model"] = str(draft)
-            recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
-            recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
-            log.info(
-                "model %s: found sidecar draft %s; auto-enabling draft-mtp "
-                "with --spec-draft-model (spec_draft_n_max=%d)",
-                name,
-                draft.name,
-                DEFAULT_SPEC_DRAFT_N_MAX,
-            )
+        detected_role = detect_model_role(p)
+        if detected_role == "reranking" and ov.get("reranking") is False:
+            role = "chat"
+        elif detected_role == "embedding" and ov.get("embedding") is False:
+            role = "chat"
+        else:
+            role = detected_role
+    is_non_chat = role in ("embedding", "reranking")
+    if is_non_chat:
+        _apply_non_chat_recipe(recipe_dict, role, overrides=ov)
+        log.info("model %s: detected role=%s", name, role)
+    else:
+        mmproj = find_mmproj(p)
+        if mmproj is not None:
+            recipe_dict["mmproj"] = str(mmproj)
+            log.info("model %s: pairing vision projector %s", name, mmproj.name)
+        # Auto-enable draft-mtp for models that actually carry MTP heads.
+        # Measured B60/Qwen3.6-27B-MTP: draft-mtp n_max 1–4 ≈ +20% gen vs none;
+        # n_max 5–6 regresses. Pin n_max=3 (llama default / mid of the good band).
+        if has_mtp_heads(p):
+            recipe_dict.update(auto_mtp_recipe(p, backend.value, name))
+        else:
+            draft = find_draft_model(p)
+            if draft is not None:
+                recipe_dict["spec_type"] = "draft-mtp"
+                recipe_dict["spec_draft_model"] = str(draft)
+                recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
+                recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
+                log.info(
+                    "model %s: found sidecar draft %s; auto-enabling draft-mtp "
+                    "with --spec-draft-model (spec_draft_n_max=%d)",
+                    name,
+                    draft.name,
+                    DEFAULT_SPEC_DRAFT_N_MAX,
+                )
     # Suggest MoE expert offload when the estimated footprint needs it.
     if is_moe(p):
         _apply_moe_offload_and_ctx(
@@ -331,9 +404,12 @@ def add_local_model(
         )
     if recipe_overrides:
         recipe_dict.update(recipe_overrides)
-    flags = recipe_dict.get("extra_flags") or []
-    if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
-        recipe_dict.setdefault("reasoning_budget", 256)
+    if is_non_chat:
+        _apply_non_chat_recipe(recipe_dict, role, overrides=ov)
+    else:
+        flags = recipe_dict.get("extra_flags") or []
+        if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
+            recipe_dict.setdefault("reasoning_budget", 256)
     mc = ModelConfig(
         name=name,
         path=str(p),
@@ -344,8 +420,9 @@ def add_local_model(
         recipe=recipe_dict,
         aliases=aliases or [p.name],
     )
-    if "ctx" not in (recipe_overrides or {}):
+    if "ctx" not in ov:
         _fit_new_recipe(cfg, mc, gpu)
+    _sync_non_chat_batch(mc.recipe, overrides=ov)
     cfg.models.append(mc)
     return mc
 
@@ -863,30 +940,35 @@ def register_discovered(
             kv_f16_at_ctx=_make_kv_sizer(rp),
         )
         recipe_dict: dict[str, Any] = recipe_to_dict(recipe)
-        flags = recipe_dict.get("extra_flags") or []
-        if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
-            recipe_dict.setdefault("reasoning_budget", 256)
-        mmproj = find_mmproj(rp)
-        if mmproj is not None:
-            recipe_dict["mmproj"] = str(mmproj)
-            log.info("discovered %s: pairing vision projector %s", rp.name, mmproj.name)
-        # Auto-enable draft-mtp for discovered models that carry MTP heads.
-        # n_max=3 pinned from B60 measurements (see bench_results/SUMMARY.md).
-        if has_mtp_heads(rp):
-            recipe_dict.update(auto_mtp_recipe(rp, backend.value, rp.name))
+        role = detect_model_role(rp)
+        if role in ("embedding", "reranking"):
+            _apply_non_chat_recipe(recipe_dict, role)
+            log.info("discovered %s: detected role=%s", rp.name, role)
         else:
-            draft = find_draft_model(rp)
-            if draft is not None:
-                recipe_dict["spec_type"] = "draft-mtp"
-                recipe_dict["spec_draft_model"] = str(draft)
-                recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
-                recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
-                log.info(
-                    "discovered %s: sidecar draft %s; auto-enabling draft-mtp n_max=%d",
-                    rp.name,
-                    draft.name,
-                    DEFAULT_SPEC_DRAFT_N_MAX,
-                )
+            flags = recipe_dict.get("extra_flags") or []
+            if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
+                recipe_dict.setdefault("reasoning_budget", 256)
+            mmproj = find_mmproj(rp)
+            if mmproj is not None:
+                recipe_dict["mmproj"] = str(mmproj)
+                log.info("discovered %s: pairing vision projector %s", rp.name, mmproj.name)
+            # Auto-enable draft-mtp for discovered models that carry MTP heads.
+            # n_max=3 pinned from B60 measurements (see bench_results/SUMMARY.md).
+            if has_mtp_heads(rp):
+                recipe_dict.update(auto_mtp_recipe(rp, backend.value, rp.name))
+            else:
+                draft = find_draft_model(rp)
+                if draft is not None:
+                    recipe_dict["spec_type"] = "draft-mtp"
+                    recipe_dict["spec_draft_model"] = str(draft)
+                    recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
+                    recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
+                    log.info(
+                        "discovered %s: sidecar draft %s; auto-enabling draft-mtp n_max=%d",
+                        rp.name,
+                        draft.name,
+                        DEFAULT_SPEC_DRAFT_N_MAX,
+                    )
         # Suggest MoE expert offload when the estimated footprint needs it.
         if is_moe(rp):
             _apply_moe_offload_and_ctx(
@@ -898,6 +980,8 @@ def register_discovered(
                 trained_ctx=trained_ctx,
                 label=f"discovered {rp.name}",
             )
+        if role in ("embedding", "reranking"):
+            _apply_non_chat_recipe(recipe_dict, role)
         name = short_name_from_path(rp, used_names)
         used_names.add(name)
         port = port_start
@@ -915,6 +999,7 @@ def register_discovered(
             aliases=[rp.name],
         )
         _fit_new_recipe(cfg, mc, gpu)
+        _sync_non_chat_batch(mc.recipe)
         cfg.models.append(mc)
         added.append(mc)
         existing_paths.add(rp)

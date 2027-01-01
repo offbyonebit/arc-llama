@@ -46,6 +46,7 @@ import {
   testLargePhotoResizedAndBudgetDropsImageData,
   testWebpConvertedToJpegOrPng,
   testUnreadableAttachmentsBlockedAndVisible,
+  testChatHidesEmbeddingAndRerankerModels,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -319,6 +320,7 @@ const TESTS = [
   ["system-work-setting", testSystemWorkSetting],
   ["system-agents-off-without-experimental", testSystemAgentsOffWithoutExperimental],
   ["unreadable-attachments-blocked-and-visible", testUnreadableAttachmentsBlockedAndVisible],
+  ["chat-hides-embedding-and-reranker-models", testChatHidesEmbeddingAndRerankerModels],
 ];
 
 // ---------------------------------------------------------------------------

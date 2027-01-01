@@ -330,6 +330,12 @@ def _meta_from_fields(fields: dict[str, Any]) -> dict[str, Any]:
                             break
                     except (TypeError, ValueError):
                         continue
+        pool_val = fields.get(f"{arch}.pooling_type")
+        if pool_val is not None and not isinstance(pool_val, bool):
+            try:
+                meta["pooling_type"] = int(pool_val)
+            except (TypeError, ValueError):
+                pass
     return meta
 
 
@@ -655,8 +661,56 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
                 continue
             if metadata_value is not None:
                 meta[suffix] = metadata_value
+        pooling_field = reader.get_field(f"{arch}.pooling_type")
+        if pooling_field is not None:
+            try:
+                raw_pool = pooling_field.contents()
+                if not isinstance(raw_pool, bool) and type(raw_pool).__name__ != "bool_":
+                    meta["pooling_type"] = int(raw_pool)
+            except (TypeError, ValueError):
+                pass
 
     return meta
+
+
+_EMBEDDING_ARCHS = frozenset(
+    {
+        "bert",
+        "nomic-bert",
+        "nomic-bert-moe",
+        "neo-bert",
+        "jina-bert-v2",
+        "jina-bert-v3",
+        "roberta",
+        "xlmr",
+        "modern-bert",
+        "eurobert",
+    }
+)
+_RERANK_STEM_RE = re.compile(r"(?:^|[-_.\s])rerank(?:er|ing)?(?=$|[-_.\s])", re.IGNORECASE)
+_EMBED_STEM_RE = re.compile(
+    r"(?:^|[-_.\s])(?:embed(?:ding|dings)?|bge-m3|e5-(?:small|base|large)|minilm)(?=$|[-_.\s])",
+    re.IGNORECASE,
+)
+
+
+def detect_model_role(path: Path | str) -> str:
+    """Classify a GGUF file as ``'reranking'``, ``'embedding'``, or ``'chat'``."""
+    p = Path(path)
+    meta = read_gguf_meta(p)
+    stem = p.stem
+    pooling = meta.get("pooling_type")
+    if isinstance(pooling, int) and not isinstance(pooling, bool):
+        if pooling == 4:
+            return "reranking"
+        if pooling in (1, 2, 3):
+            return "reranking" if _RERANK_STEM_RE.search(stem) else "embedding"
+    arch = str(meta.get("architecture") or "").strip().lower()
+    if _RERANK_STEM_RE.search(stem):
+        return "reranking"
+    if arch in _EMBEDDING_ARCHS or _EMBED_STEM_RE.search(stem):
+        return "embedding"
+    return "chat"
 
 
 # Gated-delta-net hybrids: KV only on full-attention layers, plus f32 recurrent state.
