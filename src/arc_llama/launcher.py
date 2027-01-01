@@ -760,7 +760,9 @@ def build_model_env(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> dict[str
     return env
 
 
-def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
+def probe_model_caps(
+    cfg: Config, model: ModelConfig, *, env: dict[str, str] | None = None
+) -> ServerCaps:
     """Use the same executable and custom environment as this model's launch."""
     from arc_llama import server_caps
 
@@ -770,10 +772,11 @@ def probe_model_caps(cfg: Config, model: ModelConfig) -> ServerCaps:
         else server_caps.probe_server_caps
     )
     binary = cfg.model_llama_server(model)
-    gpu = cfg.find_gpu(model.gpu_pci_slot)
     setvars = model.oneapi_setvars or getattr(cfg.paths, "oneapi_setvars", None)
     if model.env or model.oneapi_setvars:
-        env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
+        if env is None:
+            gpu = cfg.find_gpu(model.gpu_pci_slot)
+            env = build_model_env(cfg, model, gpu) if gpu else {**os.environ, **model.env}
         return probe(binary, env=env, oneapi_setvars=setvars)
     return probe(binary, env=None, oneapi_setvars=setvars)
 
@@ -850,7 +853,7 @@ def build_plan(
         model_name=model.name,
     )
 
-    caps = probe_model_caps(cfg, model)
+    caps = probe_model_caps(cfg, model, env=env)
     if recipe.spec_draft_p_min is not None and caps.probed and not caps.supports_draft_confidence:
         log.warning("[%s] runtime has no confidence flag; omitting typed confidence", model.name)
         recipe.spec_draft_p_min = None

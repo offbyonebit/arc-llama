@@ -485,7 +485,9 @@ async def test_aborted_sweep_leaves_untuned(cfg: Config, monkeypatch: pytest.Mon
     assert cfg.models[0].tune_error == ""
 
 
-async def test_deferred_restore_waits_for_inflight_to_drop(cfg: Config) -> None:
+async def test_deferred_restore_waits_for_inflight_to_drop(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An aborted sweep must not POST the restore while a request is in flight."""
     router = FakeRouter(cfg)
     router.last_activity = -1000.0
@@ -504,7 +506,7 @@ async def test_deferred_restore_waits_for_inflight_to_drop(cfg: Config) -> None:
         restore_done.set()
         return None
 
-    tune_mod._apply_edits = fake_apply_edits
+    monkeypatch.setattr(tune_mod, "_apply_edits", fake_apply_edits)
 
     async def fake_tune_model(*args, **kwargs):
         on_deferred_restore = kwargs.get("on_deferred_restore")
@@ -535,7 +537,7 @@ async def test_deferred_restore_waits_for_inflight_to_drop(cfg: Config) -> None:
         await drop_task
         return TuneReport(model="m", target="balanced", aborted=True)
 
-    tune_mod.tune_model = fake_tune_model
+    monkeypatch.setattr(tune_mod, "tune_model", fake_tune_model)
 
     router.inflight = 1
     tick_task = asyncio.create_task(tuner._run_sweep(cfg.models[0]))
@@ -715,7 +717,9 @@ async def test_stop_terminates_the_loop_on_every_python(cfg: Config) -> None:
         await asyncio.gather(stopper, task, return_exceptions=True)
 
 
-async def test_deferred_restore_does_not_consume_abort_signal(cfg: Config) -> None:
+async def test_deferred_restore_does_not_consume_abort_signal(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The drain loop used to clear the shared _abort_event each lap, eating
     signals that belong to the outer loop and to abort_sweep() callers: an
     abort posted while a restore was draining silently vanished."""
@@ -730,7 +734,7 @@ async def test_deferred_restore_does_not_consume_abort_signal(cfg: Config) -> No
         applied.append(dict(edits))
         return None
 
-    tune_mod._apply_edits = fake_apply_edits
+    monkeypatch.setattr(tune_mod, "_apply_edits", fake_apply_edits)
 
     router.inflight = 1
 
@@ -749,7 +753,7 @@ async def test_deferred_restore_does_not_consume_abort_signal(cfg: Config) -> No
         restore = kwargs.get("on_deferred_restore")
         return TuneReport(model="m", target="balanced", aborted=True)
 
-    tune_mod.tune_model = fake_tune_model
+    monkeypatch.setattr(tune_mod, "tune_model", fake_tune_model)
     await tuner._run_sweep(cfg.models[0])
     assert restore is not None
 
