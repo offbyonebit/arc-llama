@@ -41,9 +41,16 @@ MIN_LOG_LINES = 5
 
 _BEARER = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
 _HF_TOKEN = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
-_ARC_KEY = re.compile(r"\b(?:sk|arc)[-_][A-Za-z0-9_-]{20,}\b")
+_ARC_KEY = re.compile(r"\b(?:sk[-_]|arc[-_](?!llama(?:$|[-_])))[A-Za-z0-9_-]{20,}\b")
 _ASSIGNMENT = re.compile(
     r"(?i)\b(admin_token|hf_token|token|password|secret|api[_-]?key)(\s*[=:]\s*)\S+"
+)
+_CHAT_LOG_LINE = re.compile(
+    r'(?i)"(?:messages|prompt|content|reasoning_content|role)"\s*:'
+    r"|\b(?:request|response)\s*:\s*[\{\[]"
+    r"|\bslot\s+update_slots\b.*\b(?:prompt|tokens?|text)\s*[:=]"
+    r"|\bprompt\s+eval\b.*\b(?:text|prompt)\s*[:=]"
+    r"|^\s*(?:user|assistant)\s*:\s*\S"
 )
 
 
@@ -58,6 +65,15 @@ def redact(text: str) -> str:
     text = _HF_TOKEN.sub("[REDACTED]", text)
     text = _ARC_KEY.sub("[REDACTED]", text)
     return _ASSIGNMENT.sub(r"\1\2[REDACTED]", text)
+
+
+def clean_log_text(text: str) -> str:
+    """Redact credentials/paths and omit verbose chat prompt or reply lines from logs."""
+    cleaned_lines = [
+        "[chat content omitted]" if _CHAT_LOG_LINE.search(line) else line
+        for line in text.splitlines()
+    ]
+    return redact("\n".join(cleaned_lines))
 
 
 @dataclass

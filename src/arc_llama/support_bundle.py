@@ -145,14 +145,76 @@ def _plugin_text() -> str:
     return "\n".join(lines)
 
 
+def _read_log_tail(path: Path, max_bytes: int) -> str:
+    with path.open("rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        truncated = size > max_bytes
+        if truncated:
+            f.seek(size - max_bytes)
+        else:
+            f.seek(0)
+        raw = f.read()
+    text = raw.decode("utf-8", errors="replace")
+    if truncated:
+        if "\n" in text:
+            text = text.split("\n", 1)[1]
+        text = f"[truncated to last {max_bytes} bytes]\n{text}"
+    return text
+
+
+def _collect_logs(
+    log_dir: Path | None,
+    *,
+    max_model_logs: int,
+    max_log_bytes: int,
+) -> list[tuple[str, str]]:
+    from arc_llama.issue_report import clean_log_text
+
+    if log_dir is None:
+        return []
+    base = Path(log_dir).expanduser()
+    try:
+        all_logs = [p for p in base.glob("*.log") if p.is_file()]
+    except OSError:
+        return []
+    startup_logs = [p for p in all_logs if p.name.lower() == "startup.log"]
+    model_logs = [p for p in all_logs if p.name.lower() != "startup.log"]
+
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    selected = sorted(model_logs, key=_mtime, reverse=True)[: max(0, max_model_logs)]
+    selected.extend(startup_logs[:1])
+    collected: list[tuple[str, str]] = []
+    for log_path in selected:
+        try:
+            tail = _read_log_tail(log_path, max_log_bytes)
+        except OSError:
+            continue
+        collected.append((log_path.name, clean_log_text(tail) + "\n"))
+    return collected
+
+
 def create_support_bundle(
     output: Path,
     *,
     config_path: Path,
     cfg: Config | None,
     gpus: list[DetectedGPU],
+    doctor_report: dict[str, Any] | None = None,
+    log_dir: Path | None = None,
+    max_model_logs: int = 3,
+    max_log_bytes: int = 128 * 1024,
 ) -> Path:
-    """Write a diagnostic zip without model files, secrets, or environment dumps."""
+    """Write a diagnostic zip with redacted config, metadata, log tails, and doctor report."""
+    import json
+
+    from arc_llama.issue_report import redact
+
     output = output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     config_text = "config file not found\n"
@@ -162,17 +224,38 @@ def create_support_bundle(
         except (OSError, ValueError) as exc:
             # Text that doesn't parse can't be redacted safely, so leave it out.
             config_text = f"# config.toml left out, could not read it: {_safe_text(str(exc))}\n"
+    effective_log_dir = log_dir
+    if effective_log_dir is None and cfg is not None and cfg.paths.state_dir:
+        effective_log_dir = Path(cfg.paths.state_dir)
+    logs = _collect_logs(
+        effective_log_dir,
+        max_model_logs=max_model_logs,
+        max_log_bytes=max_log_bytes,
+    )
+    contents = ["config.toml (redacted)", "hardware.txt", "models.txt", "plugins.txt"]
+    if doctor_report is not None:
+        contents.append("doctor.json (redacted)")
+    if logs:
+        contents.append("logs/ (redacted tails: " + ", ".join(name for name, _ in logs) + ")")
+    else:
+        contents.append("logs/ (none found)")
     manifest = (
         "\n".join(
             (
                 f"arc-llama={__version__}",
                 f"python={sys.version.split()[0]}",
                 f"platform={platform.platform()}",
-                "contents=config.toml (redacted), hardware.txt, models.txt, plugins.txt",
-                "model files, environment variables, and credentials are excluded",
+                "contents=" + ", ".join(contents),
+                "logs are included as redacted tails with prompt/answer lines omitted",
+                "model files, environment dumps, and credentials are excluded",
             )
         )
         + "\n"
+    )
+    doctor_text = (
+        redact(json.dumps(doctor_report, indent=2, ensure_ascii=False)) + "\n"
+        if doctor_report is not None
+        else None
     )
     with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("manifest.txt", manifest)
@@ -180,4 +263,8 @@ def create_support_bundle(
         archive.writestr("hardware.txt", _gpu_text(gpus) + "\n")
         archive.writestr("models.txt", _model_text(cfg) + "\n")
         archive.writestr("plugins.txt", _plugin_text() + "\n")
+        if doctor_text is not None:
+            archive.writestr("doctor.json", doctor_text)
+        for name, body in logs:
+            archive.writestr(f"logs/{name}", body)
     return output
