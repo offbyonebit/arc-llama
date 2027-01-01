@@ -293,7 +293,7 @@ def test_admin_scan_save_failure_returns_503_rolls_back_and_retries(
                 failed = await client.post("/admin/scan", headers=AUTH)
                 assert failed.status_code == 503
                 detail = failed.json()["detail"]
-                assert "could not save config" in detail.lower()
+                assert "Found 1 new model(s), but could not save config" in detail
                 assert "read-only filesystem" in detail
                 assert cfg.models == []
                 assert (await client.get("/v1/models", headers=AUTH)).json()["data"] == []
@@ -454,6 +454,7 @@ def test_scan_models_ui_displays_server_detail_on_503():
 
 def test_probe_model_file_expands_tilde_for_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     model_file = tmp_path / "home-model.gguf"
     model_file.write_bytes(b"GGUF" + b"\x00" * 1020)
     info = server_mod._probe_model_file("~/home-model.gguf", include_size=True)
@@ -690,3 +691,140 @@ def test_scan_models_ui_falls_back_to_http_status_on_non_json_error():
     result = json.loads(completed.stdout)
     assert result["status"].startswith("Scan failed: HTTP 502")
     assert result["disabled"] is False
+
+
+def test_admin_scan_preserves_concurrent_paths_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from arc_llama.config import load_config
+
+    cfg_path, cfg, app = _make_app(tmp_path, monkeypatch)
+    extra = str(tmp_path / "extra-models")
+    disk_cfg = load_config(cfg_path)
+    disk_cfg.paths.scan_paths.append(extra)
+    disk_cfg.save(cfg_path)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def paused_discover(_c: Config) -> list[Path]:
+        entered.set()
+        release.wait(2.0)
+        return []
+
+    monkeypatch.setattr(models_mod, "discover_ggufs", paused_discover)
+    monkeypatch.setattr(models_mod, "register_discovered", lambda _c, _f: [])
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app):
+            await _wait_started(app)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                scan_task = asyncio.create_task(client.post("/admin/scan", headers=AUTH))
+                assert await asyncio.to_thread(entered.wait, 2.0)
+                # Simulate /admin/runtime/rollback updating paths.llama_server concurrently.
+                cfg.paths.llama_server = "/rolled-back/llama-server"
+                release.set()
+                resp = await scan_task
+
+        assert resp.status_code == 200
+        assert cfg.paths.llama_server == "/rolled-back/llama-server"
+        assert cfg.paths.scan_paths == [extra]
+
+    asyncio.run(run())
+
+
+def test_admin_scan_reconciles_concurrent_registration_collisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    dup_file = tmp_path / "dup.gguf"
+    dup_file.write_bytes(b"GGUF")
+    unique_file = tmp_path / "shared-name.gguf"
+    unique_file.write_bytes(b"GGUF")
+    other_file = tmp_path / "other.gguf"
+    other_file.write_bytes(b"GGUF")
+
+    cfg_path, cfg, app = _make_app(tmp_path, monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def paused_discover(_c: Config) -> list[Path]:
+        entered.set()
+        release.wait(2.0)
+        return [dup_file, unique_file]
+
+    def fake_register(c: Config, _found: list[Path]) -> list[ModelConfig]:
+        added = [
+            ModelConfig(
+                name="dup",
+                path=str(dup_file),
+                port=18080,
+                gpu_pci_slot=GPU.pci_slot,
+                recipe={"ctx": 4096},
+            ),
+            ModelConfig(
+                name="shared-name",
+                path=str(unique_file),
+                port=18081,
+                gpu_pci_slot=GPU.pci_slot,
+                recipe={"ctx": 4096},
+            ),
+        ]
+        c.models.extend(added)
+        return added
+
+    monkeypatch.setattr(models_mod, "discover_ggufs", paused_discover)
+    monkeypatch.setattr(models_mod, "register_discovered", fake_register)
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app):
+            await _wait_started(app)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                scan_task = asyncio.create_task(client.post("/admin/scan", headers=AUTH))
+                assert await asyncio.to_thread(entered.wait, 2.0)
+                # Concurrently register (1) same file via ~/dup.gguf under a different name
+                # and (2) a different file colliding on name "shared-name" and port 18081.
+                concurrent_dup = ModelConfig(
+                    name="dup-tilde",
+                    path="~/dup.gguf",
+                    port=18095,
+                    gpu_pci_slot=GPU.pci_slot,
+                    recipe={"ctx": 4096},
+                )
+                concurrent_clash = ModelConfig(
+                    name="shared-name",
+                    path=str(other_file),
+                    port=18081,
+                    gpu_pci_slot=GPU.pci_slot,
+                    recipe={"ctx": 4096},
+                )
+                cfg.models.extend([concurrent_dup, concurrent_clash])
+                await asyncio.to_thread(cfg.save, cfg_path)
+                release.set()
+                resp = await scan_task
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["found"] == 2
+        assert len(body["added"]) == 1
+        new_name = body["added"][0]
+        assert new_name != "shared-name"
+        assert new_name not in ("dup", "dup-tilde")
+
+        by_name = {m.name: m for m in cfg.models}
+        assert set(by_name) == {"dup-tilde", "shared-name", new_name}
+        assert by_name["shared-name"].path == str(other_file)
+        assert by_name["shared-name"].port == 18081
+        assert by_name[new_name].path == str(unique_file)
+        assert by_name[new_name].port != 18081
+        assert len({m.port for m in cfg.models}) == 3
+
+        on_disk = cfg_path.read_text(encoding="utf-8")
+        assert "dup-tilde" in on_disk
+        assert str(other_file) in on_disk
+        assert new_name in on_disk
+
+    asyncio.run(run())

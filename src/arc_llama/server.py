@@ -3387,7 +3387,18 @@ def create_app(
         restarts see the same registry. New models become loadable via
         `/admin/load/{name}` immediately — the router rebuilds its server map.
         """
-        from arc_llama.models import discover_ggufs, register_discovered
+        from dataclasses import fields as dataclass_fields
+
+        from arc_llama.config import PathsConfig
+        from arc_llama.models import discover_ggufs, register_discovered, short_name_from_path
+
+        def _norm_model_path(path: str) -> str:
+            if not path:
+                return ""
+            try:
+                return os.path.normcase(str(Path(path).expanduser().resolve()))
+            except OSError:
+                return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
 
         c: Config = request.app.state.cfg
         rt: Router = request.app.state.router
@@ -3395,66 +3406,135 @@ def create_app(
 
         async with _get_scan_lock(request.app):
             staged = copy.deepcopy(c)
+            before_paths = copy.deepcopy(c.paths)
+            before_model_raw = {m.path for m in c.models}
 
-            def _scan_work() -> tuple[list[Any], list[Any], bool]:
+            def _discover_work() -> tuple[list[Any], list[tuple[str, Any]], str, dict[str, str]]:
                 # scan_paths may have been edited since startup; walk what the file says now.
                 staged.refresh_paths_from_disk(target_cfg_path)
                 found = discover_ggufs(staged)
                 added = register_discovered(staged, found)
-                saved = False
-                if added:
-                    staged.save(target_cfg_path)
-                    saved = True
-                return found, added, saved
+                resolved_cfg = str(target_cfg_path.resolve())
+                resolved_map = {p: _norm_model_path(p) for p in before_model_raw if p}
+                resolved_added = [(_norm_model_path(m.path), m) for m in added]
+                return found, resolved_added, resolved_cfg, resolved_map
 
             try:
-                found, added, saved = await asyncio.to_thread(_scan_work)
+                found, resolved_added, resolved_cfg, resolved_map = await asyncio.to_thread(
+                    _discover_work
+                )
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            except OSError as e:
-                log.warning("scan: persist failed: %s", e)
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"Found new model(s), but could not save config: {e}",
-                ) from e
 
-            # Commit staged paths and newly persisted models atomically on the event loop
-            # so readers never see uncommitted entries and concurrent DELETEs are preserved.
-            c.paths = staged.paths
-            if c.disk_base is not None and staged.disk_base is not None and "paths" in staged.disk_base:
-                c.disk_base["paths"] = copy.deepcopy(staged.disk_base["paths"])
-            if saved:
-                existing_names = {m.name for m in c.models}
-                existing_paths = {m.path for m in c.models}
-                added_now = [
-                    m for m in added if m.name not in existing_names and m.path not in existing_paths
-                ]
-                if added_now:
-                    c.models.extend(added_now)
-                    if c.disk_base is None and staged.disk_base is not None:
-                        c.disk_base, c.disk_path = copy.deepcopy(staged.disk_base), staged.disk_path
-                    elif c.disk_base is not None and staged.disk_base is not None:
-                        added_names = {m.name for m in added_now}
-                        base_models = c.disk_base.setdefault("models", [])
-                        base_names = {
-                            e.get("name") for e in base_models if isinstance(e, dict)
-                        }
-                        base_models.extend(
-                            copy.deepcopy(e)
-                            for e in staged.disk_base.get("models", [])
-                            if isinstance(e, dict)
-                            and e.get("name") in added_names
-                            and e.get("name") not in base_names
+            # Merge only disk-adopted PathsConfig fields that were not concurrently changed in memory.
+            live_disk_base = c.disk_base
+            staged_disk_base = staged.disk_base
+            same_disk_file = (
+                live_disk_base is not None
+                and c.disk_path == resolved_cfg
+                and staged_disk_base is not None
+            )
+            staged_paths_base = (
+                staged_disk_base.get("paths")
+                if same_disk_file and staged_disk_base is not None
+                else None
+            )
+            for f in dataclass_fields(PathsConfig):
+                before_val = getattr(before_paths, f.name)
+                staged_val = getattr(staged.paths, f.name)
+                live_val = getattr(c.paths, f.name)
+                if staged_val != before_val and live_val == before_val:
+                    setattr(c.paths, f.name, copy.deepcopy(staged_val))
+                    if (
+                        same_disk_file
+                        and live_disk_base is not None
+                        and isinstance(staged_paths_base, dict)
+                        and f.name in staged_paths_base
+                    ):
+                        live_disk_base.setdefault("paths", {})[f.name] = copy.deepcopy(
+                            staged_paths_base[f.name]
                         )
-                    # Rebuild the router's server map so new entries are immediately
-                    # visible to /admin/load. We don't disturb running servers.
-                    rt._build_servers()  # type: ignore[attr-defined]
-                    _get_model_file_cache(request.app).invalidate()
-                added = added_now
-        return {
-            "found": len(found),
-            "added": [m.name for m in added],
-        }
+
+            if not resolved_added:
+                return {"found": len(found), "added": []}
+
+            for _attempt in range(3):
+                new_raw_paths = {m.path for m in c.models if m.path and m.path not in resolved_map}
+                if new_raw_paths:
+                    extra_map = await asyncio.to_thread(
+                        lambda ps: {p: _norm_model_path(p) for p in ps}, new_raw_paths
+                    )
+                    resolved_map.update(extra_map)
+                existing_names = {m.name for m in c.models}
+                existing_ports = {m.port for m in c.models}
+                existing_paths = {resolved_map[m.path] for m in c.models if m.path}
+
+                added_now: list[Any] = []
+                for norm_p, model in resolved_added:
+                    if norm_p and norm_p in existing_paths:
+                        continue
+                    candidate = copy.deepcopy(model)
+                    if candidate.name in existing_names:
+                        candidate.name = short_name_from_path(Path(candidate.path), existing_names)
+                    while candidate.port in existing_ports:
+                        candidate.port += 1
+                    existing_names.add(candidate.name)
+                    existing_ports.add(candidate.port)
+                    if norm_p:
+                        existing_paths.add(norm_p)
+                    added_now.append(candidate)
+
+                if not added_now:
+                    return {"found": len(found), "added": []}
+
+                save_copy = copy.deepcopy(c)
+                save_copy.models.extend(added_now)
+                try:
+                    await asyncio.to_thread(save_copy.save, target_cfg_path)
+                except OSError as e:
+                    log.warning("scan: persist failed: %s", e)
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"Found {len(added_now)} new model(s), but could not save config: {e}",
+                    ) from e
+
+                live_names = {m.name for m in c.models}
+                live_ports = {m.port for m in c.models}
+                if any(m.name in live_names or m.port in live_ports for m in added_now):
+                    continue
+
+                c.models.extend(added_now)
+                save_disk_base = save_copy.disk_base
+                if c.disk_base is None and save_disk_base is not None:
+                    c.disk_base, c.disk_path = copy.deepcopy(save_disk_base), save_copy.disk_path
+                elif (
+                    c.disk_base is not None
+                    and save_disk_base is not None
+                    and c.disk_path == save_copy.disk_path
+                ):
+                    added_names = {m.name for m in added_now}
+                    base_models = c.disk_base.setdefault("models", [])
+                    base_names = {e.get("name") for e in base_models if isinstance(e, dict)}
+                    base_models.extend(
+                        copy.deepcopy(e)
+                        for e in save_disk_base.get("models", [])
+                        if isinstance(e, dict)
+                        and e.get("name") in added_names
+                        and e.get("name") not in base_names
+                    )
+                # Rebuild the router's server map so new entries are immediately
+                # visible to /admin/load. We don't disturb running servers.
+                rt._build_servers()  # type: ignore[attr-defined]
+                _get_model_file_cache(request.app).invalidate()
+                return {
+                    "found": len(found),
+                    "added": [m.name for m in added_now],
+                }
+
+            raise HTTPException(
+                status_code=409,
+                detail="Config changed while saving scan results; try scanning again.",
+            )
 
     register_library_routes(
         app,
