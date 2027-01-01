@@ -1007,6 +1007,51 @@ def default_stop_grace() -> float:
         return STOP_GRACE_DEFAULT_SECONDS
 
 
+def _load_msvcrt() -> Any:
+    try:
+        import msvcrt
+
+        return msvcrt
+    except ImportError:
+        return None
+
+
+def _acquire_resident_lock(lock_path: Path) -> Any:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_path, "a+b")
+    msvcrt_mod = _load_msvcrt() if _IS_WINDOWS else None
+    try:
+        if msvcrt_mod is not None:
+            if lock_file.tell() == 0:
+                lock_file.write(b"0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt_mod.locking(lock_file.fileno(), msvcrt_mod.LK_NBLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock_file.close()
+        raise OSError(
+            errno.EBUSY,
+            "another arc-llama process already owns the single-resident "
+            f"llama-server lock ({lock_path})",
+        ) from exc
+    return lock_file
+
+
+def _release_lock_file(lock_file: Any) -> None:
+    msvcrt_mod = _load_msvcrt() if _IS_WINDOWS else None
+    try:
+        if msvcrt_mod is not None:
+            with contextlib.suppress(OSError):
+                lock_file.seek(0)
+                msvcrt_mod.locking(lock_file.fileno(), msvcrt_mod.LK_UNLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
+
+
 class LlamaServer:
     """One llama-server subprocess. Lifecycle: start → wait_ready → stop."""
 
@@ -1058,22 +1103,14 @@ class LlamaServer:
             log_file = open(log_path, "ab")
             stdout = log_file
             stderr = subprocess.STDOUT
-        if self.plan.resident_lock_path is not None and fcntl is not None:
+        if self.plan.resident_lock_path is not None and (_IS_WINDOWS or fcntl is not None):
             lock_path = self.plan.resident_lock_path
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock_file = open(lock_path, "a+", encoding="utf-8")
             try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                lock_file.close()
+                self._resident_lock = _acquire_resident_lock(lock_path)
+            except OSError:
                 if log_file is not None:
                     log_file.close()
-                raise OSError(
-                    errno.EBUSY,
-                    "another arc-llama process already owns the single-resident "
-                    f"llama-server lock ({lock_path})",
-                ) from exc
-            self._resident_lock = lock_file
+                raise
         log.info("[%s] starting: %s", self.name, " ".join(self.plan.argv))
         popen_kwargs: dict[str, Any] = {}
         if _IS_WINDOWS:
@@ -1116,14 +1153,15 @@ class LlamaServer:
         if not self.plan.container or self.is_running:
             return
         lock_path = self.plan.resident_lock_path
-        assert lock_path is not None and fcntl is not None  # B-Line is Linux only and always has a lock
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "a+", encoding="utf-8") as lock_file:
-            try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return  # another Arc Llama is running a model, maybe this one
+        assert lock_path is not None and (_IS_WINDOWS or fcntl is not None)
+        try:
+            lock_file = _acquire_resident_lock(lock_path)
+        except OSError:
+            return  # another Arc Llama is running a model, maybe this one
+        try:
             self._stop_our_container(default_stop_grace())
+        finally:
+            _release_lock_file(lock_file)
 
     def _stop_our_container(self, grace: float) -> bool:
         return stop_container(self.plan.container, urlsplit(self.plan.backend_url).port or 0, grace)
@@ -1137,11 +1175,7 @@ class LlamaServer:
         lock_file = self._resident_lock
         self._resident_lock = None
         if lock_file is not None:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            finally:
-                lock_file.close()
+            _release_lock_file(lock_file)
 
     async def wait_ready(self, timeout: float = DEFAULT_HEALTH_TIMEOUT) -> bool:
         pressure_seen = asyncio.Event()

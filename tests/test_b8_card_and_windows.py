@@ -195,3 +195,51 @@ def test_m6_build_plan_probes_per_model_oneapi_setvars(monkeypatch) -> None:
     assert len(seen) == 1
     assert seen[0]["oneapi_setvars"] == "/opt/model-only/setvars.sh"
     assert isinstance(seen[0]["env"], dict)
+
+
+def test_m7_resident_lock_contention_real_and_simulated_msvcrt(tmp_path, monkeypatch) -> None:
+    import errno
+
+    import pytest
+
+    import arc_llama.launcher as launcher_mod
+
+    lock_path = tmp_path / "resident.lock"
+    first = launcher_mod._acquire_resident_lock(lock_path)
+    try:
+        with pytest.raises(OSError) as exc_info:
+            launcher_mod._acquire_resident_lock(lock_path)
+        assert exc_info.value.errno == errno.EBUSY
+    finally:
+        launcher_mod._release_lock_file(first)
+    second = launcher_mod._acquire_resident_lock(lock_path)
+    launcher_mod._release_lock_file(second)
+
+    # Simulated Windows msvcrt path: plain OSError becomes EBUSY, release calls LK_UNLCK.
+    calls: list[tuple[int, int]] = []
+    held = [False]
+
+    class _FakeMsvcrt:
+        LK_NBLCK = 2
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(_fd: int, mode: int, nbytes: int) -> None:
+            calls.append((mode, nbytes))
+            if mode == 2:
+                if held[0]:
+                    raise OSError("Windows lock violation")
+                held[0] = True
+            elif mode == 0:
+                held[0] = False
+
+    monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
+    monkeypatch.setitem(sys.modules, "msvcrt", _FakeMsvcrt)
+    win_lock = tmp_path / "win-resident.lock"
+    fh = launcher_mod._acquire_resident_lock(win_lock)
+    assert win_lock.read_bytes() == b"0"
+    with pytest.raises(OSError) as win_exc:
+        launcher_mod._acquire_resident_lock(win_lock)
+    assert win_exc.value.errno == errno.EBUSY
+    launcher_mod._release_lock_file(fh)
+    assert calls == [(2, 1), (2, 1), (0, 1)]
