@@ -172,3 +172,47 @@ def test_m12_scan_weight_tensors_invalidates_on_split_shard_changes(
     shard2.write_bytes(b"s2-large")
     os.utime(shard2, (1700000005, 1700000005))
     assert gguf_meta.scan_weight_tensors(shard1) == (700, {0: 100, 1: 600})
+
+
+def test_l8_discover_ggufs_handles_uppercase_extension_and_skips_uppercase_splits(
+    tmp_path: Path,
+) -> None:
+    from arc_llama.config import Config, GPUConfig, PathsConfig
+    from arc_llama.models import discover_ggufs, is_auxiliary_gguf, register_discovered
+
+    single_upper = tmp_path / "MyModel.GGUF"
+    single_upper.write_bytes(b"GGUF")
+    split_upper_ext = tmp_path / "BadSplit-00001-of-00002.GGUF"
+    split_upper_ext.write_bytes(b"GGUF")
+    split_upper_ext_2 = tmp_path / "BadSplit-00002-of-00002.GGUF"
+    split_upper_ext_2.write_bytes(b"GGUF")
+    split_good = tmp_path / "Qwen3-8B-00001-of-00002.gguf"
+    split_good.write_bytes(b"GGUF")
+    split_good_2 = tmp_path / "Qwen3-8B-00002-of-00002.gguf"
+    split_good_2.write_bytes(b"GGUF")
+    aux_upper = tmp_path / "mmproj-F16.GGUF"
+    aux_upper.write_bytes(b"GGUF")
+
+    assert is_auxiliary_gguf(aux_upper.name) is True
+
+    cfg = Config(
+        paths=PathsConfig(models_dir=str(tmp_path)),
+        gpus=[
+            GPUConfig(
+                pci_slot="0000:03:00.0",
+                sycl_index=0,
+                arch="battlemage",
+                vram_mb=24576,
+                enabled=True,
+            )
+        ],
+    )
+    found = discover_ggufs(cfg)
+    found_names = {p.name for p in found}
+    assert found_names == {"MyModel.GGUF", "Qwen3-8B-00001-of-00002.gguf"}
+
+    added = register_discovered(cfg, found)
+    assert {Path(m.path).name for m in added} == {
+        "MyModel.GGUF",
+        "Qwen3-8B-00001-of-00002.gguf",
+    }

@@ -876,7 +876,10 @@ def _walk_for_ggufs(
                             skipped_dirs.append(e)
                         continue
                     stack.append((e, depth + 1))
-                elif e.is_file() and name.endswith(".gguf"):
+                elif e.is_file() and name.lower().endswith(".gguf"):
+                    # llama.cpp's split loader requires a lowercase .gguf suffix.
+                    if split_info(name) is not None and not name.endswith(".gguf"):
+                        continue
                     out.append(e.resolve())
             except OSError:
                 continue
