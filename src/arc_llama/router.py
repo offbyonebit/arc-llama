@@ -1112,15 +1112,33 @@ class Router:
                 self._loading_futures.pop(target_model.name, None)
                 self._load_stopped.discard(target_model.name)
 
+    def _eviction_targets(self, target: ModelConfig, target_gpu: GPUConfig) -> set[str]:
+        """Return names of running servers that ``_evict_for`` will stop for *target*."""
+        single = self.cfg.server.single_resident
+        target_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, target) or [target_gpu]}
+        targets: set[str] = set()
+        for name, srv in self._servers.items():
+            if name == target.name or not srv.is_running:
+                continue
+            other_model = next((m for m in self.cfg.models if m.name == name), None)
+            if other_model is None:
+                # Unregistered server: no in-flight accounting exists for it.
+                targets.add(name)
+                continue
+            other_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, other_model) or []} or {
+                other_model.gpu_pci_slot
+            }
+            if single or (other_slots & target_slots):
+                targets.add(name)
+        return targets
+
     def _check_vram_fit(self, target: ModelConfig, target_gpu: GPUConfig) -> None:
         """Refuse to load *target* if its estimated VRAM won't fit on target_gpu.
 
-        In multi-resident mode this also accounts for other loaded models that
-        share the same GPU. In single-resident mode, other loaded models are
-        guaranteed to be evicted before the target starts, so they must not be
-        counted against the target's admission check. Counting them here
-        rejects valid model switches before ``_evict_for`` gets a chance to
-        unload the incumbent.
+        Any running server that ``_evict_for`` will stop (single-resident mode,
+        overlapping GPU/split slots, or unregistered servers) is excluded via
+        ``_eviction_targets`` so valid model switches are not rejected before
+        eviction runs.
         """
         if not target_gpu.vram_mb:
             return
@@ -1137,11 +1155,10 @@ class Router:
                 target.name,
             )
             return
+        evicted = self._eviction_targets(target, target_gpu)
         used_mb = target_mb
         for name, srv in self._servers.items():
-            if name == target.name or not srv.is_running:
-                continue
-            if self.cfg.server.single_resident:
+            if name == target.name or not srv.is_running or name in evicted:
                 continue
             other = next((m for m in self.cfg.models if m.name == name), None)
             if other is None or other.gpu_pci_slot != target_gpu.pci_slot:
@@ -1199,16 +1216,17 @@ class Router:
         refuses the switch and preserves active responses. Explicit
         interruption policies stop the incumbent after the deadline.
         """
-        single = self.cfg.server.single_resident
         policy = self.cfg.server.switch_interrupt_policy
         drain = self.cfg.server.switch_drain_seconds if drain_seconds is None else drain_seconds
-        target_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, target) or [target_gpu]}
+        to_evict = self._eviction_targets(target, target_gpu)
         for name, srv in self._servers.items():
             if name == target.name:
                 continue
             if not srv.is_running:
                 if srv.ready or getattr(srv, "process", None) is not None:
                     await srv.astop()  # release ownership retained until exit
+                continue
+            if name not in to_evict:
                 continue
             other_model = next((m for m in self.cfg.models if m.name == name), None)
             if other_model is None:
@@ -1219,17 +1237,13 @@ class Router:
                 finally:
                     self._stopping.discard(name)
                 continue
-            other_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, other_model) or []} or {
-                other_model.gpu_pci_slot
-            }
-            if single or (other_slots & target_slots):
-                still = await self._stop_draining(name, srv, target, drain, policy)
-                if still is None:
-                    continue
-                # still > 0: the drain expired busy and the policy said
-                # reject_new — the incumbent stays up and this switch fails
-                # with an error the caller can act on.
-                raise still
+            still = await self._stop_draining(name, srv, target, drain, policy)
+            if still is None:
+                continue
+            # still > 0: the drain expired busy and the policy said
+            # reject_new — the incumbent stays up and this switch fails
+            # with an error the caller can act on.
+            raise still
 
     async def _stop_draining(
         self,
