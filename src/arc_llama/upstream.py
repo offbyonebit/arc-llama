@@ -134,7 +134,7 @@ class UpstreamManager:
         if "@" in model_id:
             base_id, server_label = model_id.rsplit("@", 1)
             for u in self._upstreams:
-                if u.name == server_label or u.label == server_label:
+                if server_label and u.label == server_label:
                     for m in self._cache.get(u.label, []):
                         if m.id == base_id:
                             return m

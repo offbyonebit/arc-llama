@@ -954,15 +954,11 @@ def create_app(
                         }
                     )
         # Upstream models
-        seen_ids = _local_model_names(rt)
         try:
             upstream_models = await mgr.models()
         except Exception:
             upstream_models = []
-        for u in upstream_models:
-            server_label = u.upstream_name or u.upstream_url
-            entry_id = f"{u.id}@{server_label}" if u.id in seen_ids else u.id
-            seen_ids.add(entry_id)
+        for entry_id, u in _upstream_entry_ids(rt, upstream_models):
             data.append(
                 {
                     "id": entry_id,
@@ -970,9 +966,9 @@ def create_app(
                     "owned_by": f"upstream:{u.upstream_name}",
                     "created": 0,
                     "metadata": {
+                        **u.metadata,
                         "upstream": u.upstream_name,
                         "upstream_model": u.id,
-                        **u.metadata,
                     },
                 }
             )
@@ -1250,26 +1246,13 @@ def create_app(
         if work_type == "documents":
             if harness != "builtin":
                 raise HTTPException(status_code=400, detail="Documents work uses the built-in agent")
-            doc_model = _find_local_exact(request.app.state.router, model)
-            has_vision = doc_model is not None and "vision" in model_capabilities(doc_model)
-            if doc_model is None:
-                try:
-                    upstream = await request.app.state.upstream_mgr.models()
-                except Exception:
-                    upstream = []
-                upstream_match = next(
-                    (
-                        u
-                        for u in upstream
-                        if model in (u.id, f"{u.id}@{u.upstream_name or u.upstream_url}")
-                    ),
-                    None,
-                )
-                if upstream_match is not None:
-                    has_vision = "vision" in (upstream_match.metadata.get("capabilities") or [])
-                else:
-                    fuzzy_local = cfg.find_model(model)
-                    has_vision = fuzzy_local is not None and "vision" in model_capabilities(fuzzy_local)
+            doc_model, upstream_match = await _resolve_agent_model(request, model)
+            if doc_model is not None:
+                has_vision = "vision" in model_capabilities(doc_model)
+            elif upstream_match is not None:
+                has_vision = "vision" in (upstream_match.metadata.get("capabilities") or [])
+            else:
+                has_vision = False
             if not has_vision:
                 raise HTTPException(
                     status_code=400,
@@ -1428,7 +1411,7 @@ def create_app(
                         await asyncio.to_thread(tracker.begin)
                     tracker_begun = True
                 if harness == "opencode":
-                    local_model = cfg.find_model(model)
+                    local_model, _upstream_match = await _resolve_agent_model(request, model)
                     backend = request.app.state.router._servers.get(local_model.name) if local_model else None
                     context_argv = (backend.plan.argv if backend else
                                     local_model.launch_recipe().to_argv() if local_model else [])
@@ -1456,7 +1439,7 @@ def create_app(
                     )
                 else:
                     # Upstream models: unknown, so keep sending images as before.
-                    local_model = cfg.find_model(model)
+                    local_model, _upstream_match = await _resolve_agent_model(request, model)
                     supports_vision = local_model is None or "vision" in model_capabilities(local_model)
                     runner = run_agent(
                         task=prompt,
@@ -1790,7 +1773,13 @@ def create_app(
             ],
             "vision_models": sorted(
                 {m.name for m in request.app.state.router.all_models() if "vision" in model_capabilities(m)}
-                | {u.id for u in await _upstream_models(request) if "vision" in (u.metadata.get("capabilities") or [])}
+                | {
+                    entry_id
+                    for entry_id, u in _upstream_entry_ids(
+                        request.app.state.router, await _upstream_models(request)
+                    )
+                    if "vision" in (u.metadata.get("capabilities") or [])
+                }
             ),
             "harnesses": [
                 {"id": "builtin", "label": "Built-in", "available": True},
@@ -3544,14 +3533,50 @@ def _local_model_names(rt: Router) -> set[str]:
     return names
 
 
+def _upstream_entry_ids(rt: Router, upstream_models: list[Any]) -> list[tuple[str, Any]]:
+    """Pair each upstream model with its listed id, adding ``@server`` only on clashes."""
+    seen_ids = _local_model_names(rt)
+    entries: list[tuple[str, Any]] = []
+    for u in upstream_models:
+        server_label = u.upstream_name or u.upstream_url
+        entry_id = f"{u.id}@{server_label}" if u.id in seen_ids else u.id
+        seen_ids.add(entry_id)
+        entries.append((entry_id, u))
+    return entries
+
+
 def _find_local_exact(rt: Router, query: str) -> Any | None:
-    """Match *query* against exact local model names and aliases only."""
+    """Match *query* against exact local model names first, then exact aliases."""
     if not query:
         return None
-    for m in rt.all_models():
-        if m.name == query or query in m.aliases:
+    models = rt.all_models()
+    for m in models:
+        if m.name == query:
+            return m
+    for m in models:
+        if query in m.aliases:
             return m
     return None
+
+
+async def _resolve_agent_model(request: Request, model: str) -> tuple[Any | None, Any | None]:
+    """Resolve a Work/agent model id using the same local-exact -> upstream -> fuzzy order."""
+    rt: Router = request.app.state.router
+    local_exact = _find_local_exact(rt, model)
+    if local_exact is not None:
+        return local_exact, None
+    upstream = await _upstream_models(request)
+    upstream_match = next(
+        (
+            u
+            for u in upstream
+            if model in (u.id, f"{u.id}@{u.upstream_name or u.upstream_url}")
+        ),
+        None,
+    )
+    if upstream_match is not None:
+        return None, upstream_match
+    return request.app.state.cfg.find_model(model), None
 
 
 async def _upstream_models(request: Request) -> list[Any]:

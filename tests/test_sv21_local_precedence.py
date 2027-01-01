@@ -270,3 +270,57 @@ def test_admin_endpoints_operate_on_local_and_reject_upstream_suffix(
         assert (
             c.post("/admin/models/qwen@box2/edit", json={"idle_unload_minutes": 10}).status_code == 400
         )
+
+
+def test_find_model_unnamed_trailing_at_and_at_in_model_id() -> None:
+    unnamed = UpstreamConfig(url="http://127.0.0.1:19991")
+    named = UpstreamConfig(name="box2", url="http://127.0.0.1:19992")
+    mgr = UpstreamManager([unnamed, named])
+    mgr._cache[unnamed.label] = [UpstreamModel("qwen", "", unnamed.url)]
+    mgr._cache[named.label] = [UpstreamModel("foo@bar", "box2", named.url)]
+
+    assert mgr.find_model("qwen@") is None
+    matched_unnamed = mgr.find_model(f"qwen@{unnamed.url}")
+    assert matched_unnamed is not None and matched_unnamed.upstream_url == unnamed.url
+    matched_at = mgr.find_model("foo@bar")
+    assert matched_at is not None and matched_at.id == "foo@bar"
+    matched_at_suffixed = mgr.find_model("foo@bar@box2")
+    assert matched_at_suffixed is not None and matched_at_suffixed.id == "foo@bar"
+
+
+def test_tags_duplicate_upstreams_and_agent_vision_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import arc_llama.server as server_mod
+
+    cfg = _make_cfg(tmp_path)
+    cfg.upstreams.append(UpstreamConfig(name="box3", url="http://127.0.0.1:19998"))
+    cfg.paths.state_dir = str(tmp_path)
+    cfg.tune.auto = False
+
+    def make_router(c: Config, **_kw: Any) -> _LocalRouter:
+        return _LocalRouter(c)
+
+    async def fake_models(self: UpstreamManager) -> list[UpstreamModel]:
+        return [
+            UpstreamModel(
+                "qwen", "box2", "http://127.0.0.1:19999", metadata={"capabilities": ["vision"]}
+            ),
+            UpstreamModel("other", "box2", "http://127.0.0.1:19999"),
+            UpstreamModel("other", "box3", "http://127.0.0.1:19998"),
+        ]
+
+    monkeypatch.setattr(server_mod, "Router", make_router)
+    monkeypatch.setattr(UpstreamManager, "models", fake_models)
+    app = create_app(cfg, config_path=tmp_path / "config.toml", plugins=[])
+    with TestClient(app, client=("127.0.0.1", 5000)) as c:
+        tag_names = [m["name"] for m in c.get("/api/tags").json()["models"]]
+        vision_models = c.get("/v1/agent/info").json()["vision_models"]
+
+    assert "qwen" in tag_names
+    assert "qwen@box2" in tag_names
+    assert "other" in tag_names
+    assert "other@box3" in tag_names
+    assert "qwen@box2" in vision_models
+    assert "qwen" not in vision_models
+
