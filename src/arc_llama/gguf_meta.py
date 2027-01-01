@@ -588,13 +588,17 @@ def _read_gguf_meta(path: Path | str) -> dict[str, Any]:
     file_type_field = reader.get_field("general.file_type")
     if file_type_field is not None:
         try:
-            ft_name = gguf.LlamaFileType(int(file_type_field.contents())).name
-            for prefix in ("MOSTLY_", "ALL_"):
-                if ft_name.startswith(prefix):
-                    ft_name = ft_name[len(prefix):]
-                    break
-            if ft_name:
-                meta["quantization_level"] = ft_name
+            raw_ft = file_type_field.contents()
+            if not isinstance(raw_ft, bool):
+                ft = gguf.LlamaFileType(int(raw_ft))
+                if ft != gguf.LlamaFileType.GUESSED:
+                    ft_name = ft.name
+                    for prefix in ("MOSTLY_", "ALL_"):
+                        if ft_name.startswith(prefix):
+                            ft_name = ft_name[len(prefix):]
+                            break
+                    if ft_name:
+                        meta["quantization_level"] = ft_name
         except (TypeError, ValueError, AttributeError):
             pass
 

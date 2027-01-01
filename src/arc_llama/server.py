@@ -1068,7 +1068,9 @@ def create_app(
     @app.post("/api/generate")
     async def ollama_generate(request: Request):
         body = await _read_json_body(request)
-        prompt = body.get("prompt", "")
+        prompt = body.get("prompt")
+        if prompt is None:
+            prompt = ""
         if not isinstance(prompt, str):
             return JSONResponse({"error": "Ollama generate requests require a string prompt"}, status_code=400)
         if not prompt:
@@ -3221,7 +3223,7 @@ async def _read_json_body(request: Request) -> dict[str, Any]:
 
 
 _QUANT_NAME_RE = re.compile(
-    r"(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[0-9A-Z_]+|BF16|F16|F32|MXFP4)(?:$|[-_.])",
+    r"(?:^|[-_.])(MXFP4_MOE|MXFP4|NVFP4|TQ[12]_0|Q1_0|IQ[1-4]_(?:XXS|XS|S|M|NL)|Q[2-8]_(?:K(?:_(?:XXS|XS|XL|XXL|[SML]))?|[01])|BF16|F16|F32)(?=$|[-_.])",
     re.IGNORECASE,
 )
 
@@ -3276,7 +3278,7 @@ def _is_unload_keep_alive(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return math.isfinite(value) and value == 0
     if isinstance(value, str):
-        return bool(re.fullmatch(r"\s*0+(?:\.0+)?\s*(?:ns|us|µs|ms|s|m|h)?\s*", value, re.I))
+        return bool(re.fullmatch(r"\s*-?0+(?:\.0+)?\s*(?:ns|us|µs|ms|s|m|h)?\s*", value, re.I))
     return False
 
 
@@ -3289,7 +3291,18 @@ async def _ollama_lifecycle(
     mgr: UpstreamManager = request.app.state.upstream_mgr
     local = _find_local_exact(rt, model_name)
     if local is None:
-        if mgr.find_model(model_name) is not None:
+        try:
+            await mgr.models()
+        except Exception:
+            pass
+        upstream_match = mgr.find_model(model_name)
+        if upstream_match is None and rt.cfg.upstreams and rt.cfg.find_model(model_name) is None:
+            try:
+                await mgr.refresh()
+            except Exception:
+                pass
+            upstream_match = mgr.find_model(model_name)
+        if upstream_match is not None:
             return JSONResponse(
                 {"error": "Upstream models cannot be loaded or unloaded locally"},
                 status_code=400,
@@ -3328,7 +3341,7 @@ async def _ollama_lifecycle(
 
 def _ollama_messages(messages: list[Any]) -> list[dict[str, Any]]:
     if not messages:
-        raise ValueError("Load-only requests are not supported; use Arc Llama's model load controls")
+        raise ValueError("messages must be a non-empty array")
     result = []
     pending: list[tuple[str, str]] = []
     call_index = 0
