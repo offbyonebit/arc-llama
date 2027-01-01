@@ -41,7 +41,7 @@ either way. Moving between them:
 - pauses a job whose model call was cut off by the restart, for manual resume; that call is never
   replayed.
 
-The rehearsal results are in the rehearsal section below and in `docs/release-readiness-1.1.md`.
+The rehearsal results are in `docs/release-readiness-1.1.md`.
 
 ## Rolling back to an older version
 
@@ -65,14 +65,28 @@ Settings a rollback can reset:
 
 To roll back without losing them:
 
-1. Stop Arc Llama and copy the config file somewhere safe, e.g.
-   `cp ~/.config/arc-llama/config.toml ~/arc-llama-config.before-rollback.toml`.
+1. Stop Arc Llama and copy the config file somewhere safe:
+   - **Linux:** `cp ~/.config/arc-llama/config.toml ~/arc-llama-config.before-rollback.toml`
+   - **Windows (PowerShell):** `Copy-Item "$env:APPDATA\arc-llama\config.toml" "$HOME\arc-llama-config.before-rollback.toml"`
 2. Install the older version and use it.
 3. After upgrading again, copy the saved file back before starting Arc Llama.
 
+## Automatic config backups
+
+The first time a new version of Arc Llama saves an existing `config.toml`, it keeps a private copy
+next to it named `config.toml.bak-<UTC-timestamp>-<old-version>` (using `unknown` the first time
+no prior version was recorded). On Linux the backup uses owner-only permissions (`0600`). Arc Llama
+keeps the last three automatic backups and ignores backup failures so saving still succeeds.
+
+The last version that saved each config is recorded in `config-version.json` inside `paths.state_dir`.
+To restore one of those copies, stop Arc Llama and replace `config.toml` with the backup file:
+
+- **Linux:** `cp -p ~/.config/arc-llama/config.toml.bak-<stamp>-<version> ~/.config/arc-llama/config.toml`
+- **Windows (PowerShell):** `Copy-Item "$env:APPDATA\arc-llama\config.toml.bak-<stamp>-<version>" "$env:APPDATA\arc-llama\config.toml" -Force`
+
 ## Backing up before an upgrade
 
-Copying only the config file protects settings. It does **not** protect chats or Work jobs: in the
+Automatic backups protect only `config.toml`. They do **not** protect chats or Work jobs: in the
 1.1 rehearsal, a failed upgrade that damaged `work/work.sqlite3` left Work unreadable after a
 config-only restore. To be able to return to exactly where you were:
 
@@ -80,19 +94,32 @@ config-only restore. To be able to return to exactly where you were:
    while it runs can capture a half-written database.
 2. Copy the config folder (the config file and your skills) and the whole state directory:
 
+   **Linux:**
+
    ```bash
    mkdir -p ~/arc-llama-backup
    cp -a ~/.config/arc-llama ~/arc-llama-backup/config
    cp -a ~/.local/state/arc-llama ~/arc-llama-backup/state
    ```
 
+   **Windows (PowerShell):**
+
+   ```powershell
+   $backup = "$HOME\arc-llama-backup"
+   New-Item -ItemType Directory -Force -Path $backup | Out-Null
+   Copy-Item -Recurse -Force "$env:APPDATA\arc-llama" "$backup\config"
+   Copy-Item -Recurse -Force "$env:LOCALAPPDATA\arc-llama" "$backup\state"
+   ```
+
    Use your `--config` path, `paths.state_dir` and `paths.skills_dir` if you changed them. Downloaded
    models (`paths.models_dir`) are not touched by upgrades and need no copy. The state directory also
-   holds installed runtimes and harnesses, which can be large. Excluding `runtime/` and `harnesses/` is safe; they
-   can be reinstalled.
+   holds installed runtimes and harnesses, which can be large. Excluding `runtime/` (`runtime\`) and
+   `harnesses/` (`harnesses\`) is safe; they can be reinstalled.
 3. Upgrade and start Arc Llama.
 4. If the upgrade fails: stop Arc Llama, install the previous version, replace both folders with the
    copies, then start it:
+
+   **Linux:**
 
    ```bash
    rm -rf ~/.local/state/arc-llama
@@ -101,46 +128,23 @@ config-only restore. To be able to return to exactly where you were:
    cp -a ~/arc-llama-backup/config ~/.config/arc-llama
    ```
 
+   **Windows (PowerShell):**
+
+   ```powershell
+   $backup = "$HOME\arc-llama-backup"
+   Remove-Item -Recurse -Force "$env:LOCALAPPDATA\arc-llama"
+   Copy-Item -Recurse -Force "$backup\state" "$env:LOCALAPPDATA\arc-llama"
+   Remove-Item -Recurse -Force "$env:APPDATA\arc-llama"
+   Copy-Item -Recurse -Force "$backup\config" "$env:APPDATA\arc-llama"
+   ```
+
 The backup contains your chats and the admin token, so keep it private. The config file is saved
 with owner-only permissions; `cp -a` keeps them.
 
-## The 1.0 and 1.1 rehearsal
-
-The rehearsal used installed wheels:
-- `arc_llama-1.0.0-py3-none-any.whl`, SHA-256
-  `f2b11d418b09a9f8bf65e2aaf51f0528cbf78b478943e0b4f8458ab8751f42d2` (the PyPI release);
-- `arc_llama-1.1.0.dev0-py3-none-any.whl`, SHA-256
-  `8f9bc164688e6604e563ae20ca249e0c7c6d8ccaea6b22a7395160e0b3c0869d` (the candidate).
-
-Each ran in its own virtual environment, with isolated `HOME`/`XDG_*`/`HERMES_HOME` and fully
-synthetic state:
-- a hand-edited config with custom values and unknown keys at three levels;
-- two chats, one ending in an interrupted reply;
-- two Work projects in temporary folders;
-- a synthetic GGUF registered through `arc-llama add` and `model-runtime`, served by a scripted
-  stand-in for `llama-server` that logs every request;
-- one completed job, and one job left mid model-call by stopping the server.
-
-It moved 1.0.0 → 1.1 → 1.0.0 → 1.1. Every transition passed:
-- startup;
-- config preserved;
-- chats (including the interrupted reply) visible;
-- workspaces and jobs visible;
-- the completed job made no new model calls;
-- the cut-off job paused with no replayed call;
-- a chat edit, a workspace edit and a model setting persisted across a restart;
-- unknown config keys survived each version's saves;
-- an independent inventory, read from the files rather than through Arc Llama, matched.
-
-The full config-plus-state backup above restored the original inventory exactly after a simulated
-failed upgrade, and 1.0.0 ran normally on it.
-
-**Not covered:** these were Linux, CPU-only runs with a stand-in model server. The rehearsal did not
-cover Windows, a real GPU, real models, or Work conversations made with OpenCode or Hermes.
-
-From this version on, Arc Llama keeps settings it does not recognise: a config written by a later
-version keeps those settings when this version saves it, so rolling back from future releases to
-this one does not lose them.
+From 1.1 on, Arc Llama keeps settings it does not recognise: a config written by a later version
+keeps those settings when an older 1.1+ version saves it, so rolling back from future releases does
+not lose them. For the historical 1.0 → 1.1 → 1.0 → 1.1 rehearsal record, see
+`docs/release-readiness-1.1.md`.
 
 ## Checking it yourself
 

@@ -40,6 +40,7 @@ extra_flags      = ["--reasoning", "off"]
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import math
 import os
@@ -49,6 +50,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -69,8 +71,121 @@ from arc_llama.arch import Arch, Backend
 from arc_llama.recipes import KVCacheType, LaunchRecipe
 
 CONFIG_VERSION = 1
+CONFIG_BACKUP_KEEP = 3
 
 _save_locks: dict[str, threading.Lock] = {}
+
+
+def _current_app_version() -> str:
+    from arc_llama import __version__
+
+    return __version__
+
+
+def _safe_version_token(version: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._+-]", "_", version.strip())
+    return cleaned or "unknown"
+
+
+def _read_last_saved_version(state_file: Path, config_key: str) -> str | None:
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            val = data.get(config_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _write_last_saved_version(state_file: Path, config_key: str, version: str) -> None:
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(state_file.parent, 0o700)
+            except OSError:
+                pass
+        data: dict[str, str] = {}
+        try:
+            existing = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                data = {str(k): str(v) for k, v in existing.items() if isinstance(v, str)}
+        except (OSError, ValueError, TypeError):
+            pass
+        data[config_key] = version
+        tmp = state_file.with_name(f".{state_file.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, state_file)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        logging.getLogger("arc_llama.config").warning(
+            "could not record config version in %s", state_file, exc_info=True
+        )
+
+
+def _backup_config_file(path: Path, old_version: str, *, keep: int = CONFIG_BACKUP_KEEP) -> Path | None:
+    try:
+        raw = path.read_bytes()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        token = _safe_version_token(old_version)
+        base_name = f"{path.name}.bak-{stamp}-{token}"
+        backup_path = path.with_name(base_name)
+        counter = 1
+        while backup_path.exists():
+            backup_path = path.with_name(f"{base_name}-{counter:02d}")
+            counter += 1
+        tmp_bak = path.with_name(f".{backup_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        fd = os.open(tmp_bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp_bak, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_bak, backup_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_bak)
+            except OSError:
+                pass
+            raise
+        prefix = f"{path.name}.bak-"
+        backups = sorted(
+            (p for p in path.parent.iterdir() if p.is_file() and p.name.startswith(prefix)),
+            key=lambda p: p.name,
+        )
+        stale_list = backups[:-keep] if keep > 0 else backups
+        for stale in stale_list:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return backup_path
+    except OSError:
+        logging.getLogger("arc_llama.config").warning(
+            "could not back up config %s before saving", path, exc_info=True
+        )
+        return None
 
 
 def _xdg_config_home() -> Path:
@@ -661,6 +776,11 @@ class Config:
             model.update(self.model_saved_settings.get(model["name"], {}))
         return _restore_unknown_keys(_strip_none(d), self.unknown_keys)
 
+    def _config_version_state_path(self) -> Path:
+        raw = getattr(self.paths, "state_dir", "") or ""
+        base = Path(raw).expanduser() if raw else default_state_dir()
+        return base / "config-version.json"
+
     def save(self, path: Path | None = None) -> Path:
         """Persist the config, atomically.
 
@@ -708,10 +828,13 @@ class Config:
         lock = _save_locks.setdefault(key, threading.Lock())
         with lock:
             mine = self.to_toml_dict()
+            state_file = self._config_version_state_path()
+            current_version = _current_app_version()
             try:
                 # Read under the same lock as the replace, including edits made
                 # since load_config. A malformed file must not be overwritten.
-                doc = tomlkit.parse(path.read_text(encoding="utf-8-sig")) if path.exists() else tomlkit.document()
+                existed = path.exists()
+                doc = tomlkit.parse(path.read_text(encoding="utf-8-sig")) if existed else tomlkit.document()
                 _update_toml(doc, self._merge_with_disk(path, key, mine))
                 with open(tmp, "w", encoding="utf-8", newline="") as f:
                     tomlkit.dump(doc, f)
@@ -724,6 +847,10 @@ class Config:
                     logging.getLogger("arc_llama.config").debug(
                         "could not chmod config temp file", exc_info=True
                     )
+                if existed:
+                    recorded = _read_last_saved_version(state_file, key)
+                    if recorded != current_version:
+                        _backup_config_file(path, recorded or "unknown")
                 # Windows can briefly deny the rename when another handle is
                 # closing; a short retry absorbs the race without weakening
                 # atomicity.
@@ -746,6 +873,7 @@ class Config:
                     pass
                 raise
             self.disk_base, self.disk_path = copy.deepcopy(mine), key
+            _write_last_saved_version(state_file, key, current_version)
 
         # Best-effort durability for the rename itself. POSIX only: opening a
         # directory for fsync is not permitted on Windows.
