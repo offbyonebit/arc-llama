@@ -442,6 +442,8 @@ class GPUConfig:
     NVIDIA or AMD card the Arc may be Vulkan1 while sycl_index is still 0.
     Resolved from `llama-server --list-devices`; set it by hand to override.
     """
+    device_id: int | None = None
+    """PCI device ID (e.g. 0xE211) recorded at detection time for swap checks."""
 
 
 VALID_ENGINES: tuple[str, ...] = ("llama_cpp", "bline")
@@ -1348,6 +1350,7 @@ def init_config_from_detection(detected_gpus, llama_server_path: str | None = No
     candidates: list[tuple[int, int]] = []
     for index, g in enumerate(detected_gpus):
         arch = Arch(g.arch) if isinstance(g.arch, str) else g.arch
+        raw_did = getattr(g, "device_id", None)
         gc = GPUConfig(
             pci_slot=g.pci_slot,
             sycl_index=g.sycl_index_hint,
@@ -1356,6 +1359,7 @@ def init_config_from_detection(detected_gpus, llama_server_path: str | None = No
             enabled=False,
             name=g.name,
             backend=Backend.SYCL.value,
+            device_id=raw_did if isinstance(raw_did, int) and not isinstance(raw_did, bool) else None,
         )
         cfg.gpus.append(gc)
         if arch in (Arch.BATTLEMAGE, Arch.ALCHEMIST) and gc.vram_mb:

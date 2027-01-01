@@ -70,12 +70,42 @@ def register_model_commands(
     # ===========================================================================
 
     @cli.command("gpus")
-    def gpus_cmd() -> None:
+    @click.option(
+        "--refresh",
+        is_flag=True,
+        help="Update configured GPUs to match detected hardware without losing model settings.",
+    )
+    @click.pass_context
+    def gpus_cmd(ctx: click.Context, refresh: bool) -> None:
         """List detected Intel GPUs."""
         gpus = detect_gpus()
         if not gpus:
             console.print("[red]No Intel GPUs detected.[/red]")
             sys.exit(2)
+        if refresh:
+            from arc_llama.config import init_config_from_detection
+            from arc_llama.gpu_refresh import refresh_config_gpus
+
+            config_path = ctx.obj["config_path"]
+            cfg = load_config(config_path)
+            if not cfg.gpus:
+                cfg.gpus = init_config_from_detection(gpus).gpus
+                save_or_die(cfg, config_path)
+                print_gpu_table(gpus)
+                console.print(f"Saved {len(cfg.gpus)} detected GPU(s) to {config_path}.", markup=False)
+                return
+            report = refresh_config_gpus(cfg, gpus)
+            if report.has_changes or report.backfilled_device_ids:
+                save_or_die(cfg, config_path)
+            print_gpu_table(gpus)
+            if report.has_changes:
+                for line in report.summary_lines():
+                    console.print(line, markup=False)
+            elif report.backfilled_device_ids:
+                console.print("Configured GPUs match detected hardware (saved PCI device IDs).")
+            else:
+                console.print("Configured GPUs already match detected hardware.")
+            return
         print_gpu_table(gpus)
 
     def _print_gpu_table(gpus) -> None:

@@ -1141,6 +1141,22 @@ def _detect_missing_gpus(cfg: Config) -> None:
             console.print(f"[yellow]Hardware detection needs attention: {exc}[/yellow]")
 
 
+def _warn_gpu_changes(cfg: Config) -> None:
+    """Warn if configured GPUs are missing, swapped, or moved without blocking startup."""
+    if not cfg.gpus:
+        return
+    try:
+        from arc_llama.gpu_refresh import detect_gpu_changes
+
+        detected = detect_gpus(enrich=False)
+        report = detect_gpu_changes(cfg.gpus, detected)
+        if report.has_warnings:
+            for line in report.warning_lines():
+                console.print(line, style="yellow", markup=False)
+    except Exception:  # noqa: BLE001 - best-effort startup check
+        pass
+
+
 @cli.command("start")
 @click.option("--port", type=click.IntRange(1, 65535), default=None, help="Local web UI port.")
 @click.option("--open/--no-open", "open_browser", default=True, help="Open the browser when ready.")
@@ -1188,7 +1204,10 @@ def start(ctx: click.Context, port: int | None, open_browser: bool) -> None:
             f"Run: arc-llama start --port {alt_port}"
         )
     cfg = load_config(path)
+    had_gpus = bool(cfg.gpus)
     _detect_missing_gpus(cfg)
+    if had_gpus:
+        _warn_gpu_changes(cfg)
     _save_or_die(cfg, path)
     if cfg.paths.llama_server and (
         not cfg.models
@@ -1279,7 +1298,9 @@ def serve(
 ) -> None:
     """Run the OpenAI-compatible router."""
     cfg = load_config(ctx.obj["config_path"])
-    if not cfg.gpus and not ctx.obj.get("guided_start"):
+    if cfg.gpus and not ctx.obj.get("guided_start"):
+        _warn_gpu_changes(cfg)
+    elif not cfg.gpus and not ctx.obj.get("guided_start"):
         _detect_missing_gpus(cfg)
         if cfg.gpus:
             _save_or_die(cfg, ctx.obj["config_path"])

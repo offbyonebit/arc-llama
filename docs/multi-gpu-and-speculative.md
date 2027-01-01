@@ -83,7 +83,7 @@ llama.cpp chooses its default; ambiguous multi-device lists produce a warning.
 SYCL probes Level Zero devices by
 name before setting `ONEAPI_DEVICE_SELECTOR=level_zero:N`; if no unique match
 is found, it keeps the configured SYCL index. Explicit model selectors win. Add your second card,
-re-run `arc-llama init --force` to refresh `[[gpus]]`, then add models against
+run `arc-llama gpus --refresh` to update `[[gpus]]` without losing model settings, then add models against
 either GPU.
 
 The default swap policy is **single-resident across all GPUs**: pick a model,
