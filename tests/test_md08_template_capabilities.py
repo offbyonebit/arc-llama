@@ -194,9 +194,21 @@ def test_detect_template_capabilities_six_families(
 
 def test_detect_template_capabilities_linear_on_repeated_braces() -> None:
     t0 = time.monotonic()
-    assert detect_template_capabilities("{" * 8000) == (False, False)
-    assert detect_template_capabilities("{{" * 4000) == (False, False)
-    assert (time.monotonic() - t0) < 0.25
+    for payload in (
+        "{" * 8000,
+        "{{" * 4000,
+        "{%" * 4000,
+        "{%- " * 4000,
+        "{% if" + " " * 16000 + "x",
+        "{% if (" + " " * 16000 + "x",
+        "{% and" + " " * 16000 + "x",
+        "{% or" + " " * 16000 + "x",
+        "a" * 200000,
+    ):
+        assert detect_template_capabilities(payload) == (False, False)
+    assert detect_template_capabilities("{% if (tools) %}ok{% endif %}") == (True, False)
+    assert detect_template_capabilities("{% if foo and (not tools) %}ok{% endif %}") == (True, False)
+    assert (time.monotonic() - t0) < 0.5
 
 
 def _write_gguf_with_template(path: Path, template: str | None, arch: str = "qwen2") -> Path:

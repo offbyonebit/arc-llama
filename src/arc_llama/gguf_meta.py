@@ -765,8 +765,8 @@ _TOOLS_TEMPLATE_RE = re.compile(
     r"|\bnamespace\s+functions\b"
     r"|\btool_calls\b"
     r"|\{%-?[^%]*\bfor\s+\w+\s+in\s+tools\b"
-    r"|\{%-?[^%]*\b(?:el)?if\s+\(?\s*(?:not\s+)?tools\b"
-    r"|\{%-?[^%]*\b(?:and|or)\s+\(?\s*(?:not\s+)?tools\b"
+    r"|\{%-?[^%]*\b(?:el)?if(?:\s*\(\s*|\s+)(?:not\s+)?tools\b"
+    r"|\{%-?[^%]*\b(?:and|or)(?:\s*\(\s*|\s+)(?:not\s+)?tools\b"
     r"|\{%-?[^%]*\btools\s+is\s+(?:not\s+)?(?:defined|none)\b"
     r"|\{[%{][^%{}]*\btools\s*\|\s*(?:length|tojson)\b",
     re.IGNORECASE,
