@@ -686,6 +686,7 @@ async def tune_model(
                 model_name,
                 prompt_tokens=pt,
                 gen_tokens=gen_tokens,
+                gen_prompt_tokens=pt,
                 load=True,
                 cfg=cfg,
             )
