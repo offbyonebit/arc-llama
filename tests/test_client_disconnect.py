@@ -28,19 +28,25 @@ class Engine:
         self.answer = b""  # raw HTTP, or a list of that and pauses in seconds; empty: never answer
 
     async def __call__(self, reader, writer):
-        head = await reader.readuntil(b"\r\n\r\n")
-        length = next(line for line in head.lower().split(b"\r\n") if line.startswith(b"content-length"))
-        await reader.readexactly(int(length.split(b":")[1]))
-        self.asked.set()
-        for piece in self.answer if isinstance(self.answer, list) else [self.answer]:
-            if isinstance(piece, bytes):
-                writer.write(piece)
-            else:
-                await asyncio.sleep(piece)
-        if not self.answer:
-            await reader.read()
-            self.gone.set()
-        writer.close()
+        try:
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = next(line for line in head.lower().split(b"\r\n") if line.startswith(b"content-length"))
+                await reader.readexactly(int(length.split(b":")[1]))
+            except asyncio.IncompleteReadError:
+                self.gone.set()
+                return
+            self.asked.set()
+            for piece in self.answer if isinstance(self.answer, list) else [self.answer]:
+                if isinstance(piece, bytes):
+                    writer.write(piece)
+                else:
+                    await asyncio.sleep(piece)
+            if not self.answer:
+                await reader.read()
+                self.gone.set()
+        finally:
+            writer.close()
 
 
 def http_answer(body: bytes, status: str = "200 OK", kind: str = "application/json") -> bytes:
@@ -197,7 +203,7 @@ async def test_an_answer_that_arrives_as_the_handler_ends_is_released(monkeypatc
 
 @pytest.mark.parametrize(("path", "body"), PATHS)
 async def test_an_answer_over_the_time_limit_is_a_clear_504(monkeypatch, path, body):
-    async with running(monkeypatch, inference_first_response_seconds=0.1) as run:
+    async with running(monkeypatch, inference_first_response_seconds=0.3) as run:
         response = await run.client.post(path, json=body)
         assert response.status_code == 504
         assert "inference_first_response_seconds" in response.text
