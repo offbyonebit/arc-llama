@@ -462,6 +462,7 @@ const hFolder        = $("#h-folder");
 const hNewFolder     = $("#h-new-folder");
 
 let currentChatId = null;
+let currentChatVersion = null;
 
 const renderingComponent = window.ArcChat.createRendering({
   chatLog,
@@ -587,12 +588,15 @@ const historyComponent = window.ArcChat.createHistory({
   renderResponseStatus,
   shouldAutoScroll,
   showError,
+  showLoadChatError,
   updateCtxMeter,
   updatePickerStatus,
   get budgetBase() { return budgetBase; },
   set budgetBase(value) { budgetBase = value; },
   get currentChatId() { return currentChatId; },
   set currentChatId(value) { currentChatId = value; },
+  get currentChatVersion() { return currentChatVersion; },
+  set currentChatVersion(value) { currentChatVersion = value; },
   get lastAssistantDiv() { return lastAssistantDiv; },
   set lastAssistantDiv(value) { lastAssistantDiv = value; },
   get lastUserDiv() { return lastUserDiv; },
@@ -612,6 +616,7 @@ const {
   deleteChat,
   ensureServerChat,
   exportChats,
+  fetchServerChat,
   formatRelativeTime,
   generateId,
   importChatsFromFile,
@@ -638,50 +643,177 @@ function openSettingsFromLink() {
   renderSettingsPanel();
 }
 
+function validChatVersion(value) {
+  return Number.isInteger(value) && value >= 1 ? value : null;
+}
 
+function serializeChatMessage(m) {
+  return {
+    role: m.role,
+    content: m.content,
+    ...(m.images?.length ? { images: m.images } : {}),
+    ...(m.thinking ? { thinking: m.thinking } : {}),
+    ...(m.status ? { status: m.status } : {}),
+  };
+}
+
+function showLoadChatError(title, reason, onRetry) {
+  for (const old of chatLog.querySelectorAll(".chat-load-error")) old.remove();
+  const { div, content } = createMessage("error", "");
+  div.classList.add("error-card", "chat-load-error");
+  div.querySelector(".role").textContent = "Error";
+  const label = title ? ` "${title}"` : "";
+  content.textContent = `Could not open chat${label}: ${reason}. Your saved chat was not changed.`;
+  const meta = document.createElement("div");
+  meta.className = "load-failure-meta";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "load-failure-retry";
+  retry.textContent = "Retry";
+  retry.addEventListener("click", async () => {
+    div.remove();
+    await onRetry();
+  });
+  meta.appendChild(retry);
+  content.appendChild(meta);
+}
+
+function showChatConflictCard({ actionLabel, retryLabel, onRetry }) {
+  for (const old of chatLog.querySelectorAll(".chat-conflict-card")) old.remove();
+  const { div, content } = createMessage("error", "");
+  div.classList.add("error-card", "chat-conflict-card");
+  div.querySelector(".role").textContent = "Chat updated";
+  content.textContent = `This chat was updated in another tab, so ${actionLabel} was not applied. The latest messages are shown above.`;
+  const meta = document.createElement("div");
+  meta.className = "load-failure-meta";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "load-failure-retry";
+  retry.textContent = retryLabel;
+  retry.addEventListener("click", async () => {
+    div.remove();
+    await onRetry();
+  });
+  const keep = document.createElement("button");
+  keep.type = "button";
+  keep.className = "load-failure-details-toggle";
+  keep.textContent = "Keep newer chat";
+  keep.addEventListener("click", () => div.remove());
+  meta.append(retry, keep);
+  content.appendChild(meta);
+}
+
+function renderChatMessageEntry(m) {
+  if (m.role === "assistant") {
+    const rendered = createMessage("assistant", m.content || "");
+    if (m.thinking) renderThinking(rendered.div, m.thinking);
+    renderResponseStatus(rendered.div, m.status);
+    if (m.content) renderMarkdown(rendered.content, m.content);
+    return rendered;
+  }
+  const rendered = createMessage(m.role, m.content || "");
+  renderUserImages(rendered.div, m.images);
+  return rendered;
+}
+
+function applyServerChatSnapshot(serverChat, { renderActions = true } = {}) {
+  const chats = loadChats();
+  const idx = chats.findIndex(c => c.id === serverChat.id);
+  const existing = idx >= 0 ? chats[idx] : null;
+  const local = serverChatToLocal(serverChat, existing?.model || selectedModel);
+  if (idx >= 0) {
+    const merged = { ...existing, ...local };
+    delete merged.onlyHere;
+    chats[idx] = merged;
+  } else {
+    chats.unshift(local);
+  }
+  chats.sort((a, b) => b.updatedAt - a.updatedAt);
+  saveChats(historyComponent.trimChats(chats));
+
+  conversation.length = 0;
+  conversation.push(...local.messages);
+  currentChatId = local.id;
+  currentChatVersion = validChatVersion(local.version);
+  compactionState = local.compaction || null;
+  refreshCompactionControls();
+  setThinkingEnabled(local.thinking_enabled !== false);
+  budgetBase = null;
+  lastUserDiv = null;
+  lastAssistantDiv = null;
+  chatLog.innerHTML = "";
+  if (conversation.length === 0) {
+    chatLog.appendChild(emptyState);
+    emptyState.style.display = "";
+  } else {
+    for (const m of conversation) {
+      const { div } = renderChatMessageEntry(m);
+      if (m.role === "user") lastUserDiv = div;
+      else if (m.role === "assistant") lastAssistantDiv = div;
+    }
+  }
+  if (renderActions) renderTurnActions();
+  const m = models.find(x => x.id === selectedModel);
+  updateCtxMeter(estimateTokens(), m?.ctx || 131072);
+  refreshBudget();
+}
 
 async function saveCurrentChat({ strict = false, state = compactionState } = {}) {
-  if (conversation.length === 0 && !currentChatId) return;
+  if (conversation.length === 0 && !currentChatId) return { ok: false, conflict: false };
   const firstUser = conversation.find(m => m.role === "user");
   const savedTitle = loadChats().find(c => c.id === currentChatId)?.title;
   const title = savedTitle || truncateTitle(firstUser ? firstUser.content : "New chat");
   const now = Date.now();
   if (!currentChatId) {
     currentChatId = generateId();
+    currentChatVersion = null;
   }
 
   const chatDoc = {
     id: currentChatId,
     title,
     model: selectedModel,
-    messages: conversation.map(m => ({ role: m.role, content: m.content,
-      ...(m.images?.length ? { images: m.images } : {}), ...(m.thinking ? { thinking: m.thinking } : {}), ...(m.status ? { status: m.status } : {}) })),
+    messages: conversation.map(serializeChatMessage),
     compaction: state,
     thinking_enabled: thinkingEnabled,
     createdAt: now,
     updatedAt: now,
   };
+  const body = {
+    title,
+    messages: chatDoc.messages,
+    compaction: state,
+    thinking_enabled: thinkingEnabled,
+    ...(validChatVersion(currentChatVersion) ? { expected_version: currentChatVersion } : {}),
+  };
 
+  let result = { ok: false, conflict: false };
   // Server is the source of truth; persist the full chat there first.
   try {
     const saved = await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        messages: chatDoc.messages,
-        compaction: state,
-        thinking_enabled: thinkingEnabled,
-      }),
+      body: JSON.stringify(body),
     });
     if (strict && (state
       ? saved.compaction?.boundary !== state.boundary || saved.compaction?.summary !== state.summary
       : saved.compaction !== null)) {
       throw new Error("The server did not confirm the saved compaction. Restart Arc Llama to load the updated chat support, then retry.");
     }
+    const savedVersion = validChatVersion(saved?.version);
+    if (savedVersion) {
+      currentChatVersion = savedVersion;
+      chatDoc.version = savedVersion;
+    }
+    result = { ok: true, saved };
   } catch (e) {
+    if (e.status === 409 && e.data?.code === "chat_conflict") {
+      if (strict) throw e;
+      return { ok: false, conflict: true, serverChat: e.data.chat || null, error: e };
+    }
     if (strict) throw e;
     console.warn("Could not save chat to server:", e.message);
+    result = { ok: false, conflict: false, error: e };
   }
 
   // Update the local cache to match.
@@ -694,6 +826,7 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
   }
   chats.sort((a, b) => b.updatedAt - a.updatedAt);
   saveChats(historyComponent.trimChats(chats));
+  return result;
 }
 
 async function newChat() {
@@ -704,6 +837,7 @@ async function newChat() {
   lastUserDiv = null;
   lastAssistantDiv = null;
   currentChatId = null;
+  currentChatVersion = null;
   setThinkingEnabled(true);
   chatLog.innerHTML = "";
   chatLog.appendChild(emptyState);
@@ -1218,13 +1352,21 @@ thinkToggle?.addEventListener("change", async () => {
   savingThinking = true;
   thinkToggle.disabled = true;
   try {
-    await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
+    const saved = await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ thinking_enabled: thinkingEnabled }),
     });
+    const savedVersion = validChatVersion(saved?.version);
+    if (savedVersion) {
+      currentChatVersion = Math.max(validChatVersion(currentChatVersion) || 0, savedVersion);
+    }
     const chats = loadChats();
     const chat = chats.find(c => c.id === currentChatId);
-    if (chat) { chat.thinking_enabled = thinkingEnabled; saveChats(chats); }
+    if (chat) {
+      chat.thinking_enabled = thinkingEnabled;
+      if (savedVersion) chat.version = Math.max(validChatVersion(chat.version) || 0, savedVersion);
+      saveChats(chats);
+    }
   } catch (error) {
     setThinkingEnabled(previous);
     showError("Could not save Think setting: " + error.message);
@@ -1366,6 +1508,46 @@ function renderTurnActions() {
   }
 }
 
+async function persistAssistantTurn(entry) {
+  const serialized = serializeChatMessage(entry);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const patchRes = await serverAppendMessages(currentChatId, [serialized]);
+    if (patchRes?.conflict) {
+      const latest = patchRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+        return;
+      }
+      applyServerChatSnapshot(latest, { renderActions: false });
+      conversation.push(entry);
+      const rendered = renderChatMessageEntry(entry);
+      lastAssistantDiv = rendered.div;
+      continue;
+    }
+    const putRes = await saveCurrentChat();
+    if (putRes?.conflict) {
+      const latest = putRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+        return;
+      }
+      if (patchRes?.ok) {
+        // PATCH already persisted this assistant turn; adopt the newer snapshot without re-appending.
+        applyServerChatSnapshot(latest, { renderActions: false });
+        return;
+      }
+      // PATCH did not succeed, so preserve the reply on top of the newer snapshot and retry.
+      applyServerChatSnapshot(latest, { renderActions: false });
+      conversation.push(entry);
+      const rendered = renderChatMessageEntry(entry);
+      lastAssistantDiv = rendered.div;
+      continue;
+    }
+    return;
+  }
+  showError("Could not save the reply because this chat kept changing in another tab. Please reload and try again.");
+}
+
 async function regenerateLast() {
   if (chatBusy()) return;
   if (!conversation.length || conversation[conversation.length - 1].role !== "assistant") return;
@@ -1375,7 +1557,30 @@ async function regenerateLast() {
   lastAssistantDiv = null;
   budgetBase = null;
   clearTurnActions();
-  await saveCurrentChat();
+  let saveRes;
+  let latest = null;
+  sendingMessage = true;
+  try {
+    saveRes = await saveCurrentChat();
+    if (saveRes?.conflict) {
+      latest = saveRes.serverChat || await fetchServerChat(currentChatId);
+    }
+  } finally {
+    sendingMessage = false;
+  }
+  if (saveRes?.conflict) {
+    if (!latest) {
+      showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+      return;
+    }
+    applyServerChatSnapshot(latest);
+    showChatConflictCard({
+      actionLabel: "Regenerate",
+      retryLabel: "Regenerate latest reply",
+      onRetry: () => regenerateLast(),
+    });
+    return;
+  }
   await runSend();
 }
 
@@ -1385,6 +1590,7 @@ async function editLastUser() {
   while (i >= 0 && conversation[i].role !== "user") i--;
   if (i < 0) return;
   const entry = conversation[i];
+  const previousDraft = input.value;
   conversation.length = i;
   validateCompactionBoundary();
   if (lastAssistantDiv) lastAssistantDiv.remove();
@@ -1399,7 +1605,31 @@ async function editLastUser() {
   if (entry.images && entry.images.length) {
     showError("Images from the edited message were not kept; attach them again if needed.");
   }
-  await saveCurrentChat();
+  let saveRes;
+  let latest = null;
+  sendingMessage = true;
+  try {
+    saveRes = await saveCurrentChat();
+    if (saveRes?.conflict) {
+      latest = saveRes.serverChat || await fetchServerChat(currentChatId);
+    }
+  } finally {
+    sendingMessage = false;
+  }
+  if (saveRes?.conflict) {
+    if (!latest) {
+      showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+      return;
+    }
+    input.value = previousDraft;
+    input.dispatchEvent(new Event("input"));
+    applyServerChatSnapshot(latest);
+    showChatConflictCard({
+      actionLabel: "Edit",
+      retryLabel: "Edit latest message",
+      onRetry: () => editLastUser(),
+    });
+  }
 }
 
 function renderUserImages(div, images) {
@@ -1469,7 +1699,30 @@ async function sendMessage(queuedText = null) {
   sendingMessage = true;
   try {
     await ensureServerChat(fullText, getCurrentFolder());
-    await serverAppendMessages(currentChatId, [userEntry]);
+    const serialized = serializeChatMessage(userEntry);
+    let persisted = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const appendRes = await serverAppendMessages(currentChatId, [serialized]);
+      if (!appendRes?.conflict) {
+        persisted = true;
+        break;
+      }
+      const latest = appendRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh and send again.");
+        return;
+      }
+      applyServerChatSnapshot(latest, { renderActions: false });
+      conversation.push(userEntry);
+      const reappended = createMessage("user", fullText);
+      renderUserImages(reappended.div, userEntry.images);
+      lastUserDiv = reappended.div;
+      lastAssistantDiv = null;
+    }
+    if (!persisted) {
+      showError("Could not send because this chat kept changing in another tab. Please try again.");
+      return;
+    }
     await runSend();
   } finally {
     sendingMessage = false;
@@ -1659,8 +1912,7 @@ async function runSend() {
     }
     updateCtxMeter(totalToks, m?.usableCtx || m?.ctx || 131072, !lastUsage);
     budgetBase = lastUsage ? { tokens: lastUsage.total_tokens, length: conversation.length } : null;
-    await serverAppendMessages(currentChatId, [{ role: "assistant", content: conversation[convoIndex].content }]);
-    await saveCurrentChat();
+    await persistAssistantTurn(conversation[convoIndex]);
     renderTurnActions();
     if (replyFinished) {
       if (replyAnnouncement && finalParsed.content.trim()) replyAnnouncement.textContent = "Reply ready";
@@ -1678,8 +1930,7 @@ async function runSend() {
       renderThinking(assistantMsg.div, partial.thinking);
       renderResponseStatus(assistantMsg.div, entry.status);
       budgetBase = null;
-      await serverAppendMessages(currentChatId, [entry]);
-      await saveCurrentChat();
+      await persistAssistantTurn(entry);
       renderTurnActions();
     } else {
       assistantMsg.div.remove();
@@ -1904,7 +2155,30 @@ async function clearChat() {
   if (emptyState) emptyState.style.display = "";
   updateCtxMeter(0, models.find((m) => m.id === selectedModel)?.ctx || 131072);
   ctxLabelTps.textContent = "";
-  await saveCurrentChat();
+  let saveRes;
+  let latest = null;
+  sendingMessage = true;
+  try {
+    saveRes = await saveCurrentChat();
+    if (saveRes?.conflict) {
+      latest = saveRes.serverChat || await fetchServerChat(currentChatId);
+    }
+  } finally {
+    sendingMessage = false;
+  }
+  if (saveRes?.conflict) {
+    if (!latest) {
+      showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+      return;
+    }
+    applyServerChatSnapshot(latest);
+    showChatConflictCard({
+      actionLabel: "Clear",
+      retryLabel: "Clear newer chat",
+      onRetry: () => clearChat(),
+    });
+    return;
+  }
   refreshBudget();
 }
 
