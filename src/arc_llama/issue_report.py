@@ -41,7 +41,7 @@ MIN_LOG_LINES = 5
 
 _BEARER = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
 _HF_TOKEN = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
-_ARC_KEY = re.compile(r"\b(?:sk|arc)[-_][A-Za-z0-9]{20,}\b")
+_ARC_KEY = re.compile(r"\b(?:sk|arc)[-_][A-Za-z0-9_-]{20,}\b")
 _ASSIGNMENT = re.compile(
     r"(?i)\b(admin_token|hf_token|token|password|secret|api[_-]?key)(\s*[=:]\s*)\S+"
 )

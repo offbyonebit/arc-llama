@@ -202,7 +202,7 @@ class UpstreamConfig:
     """Base URL of the upstream, e.g. 'http://127.0.0.1:11435' or 'http://192.168.1.50:8080'."""
     name: str = ""
     """Short label for the UI (e.g. 'ollama', 'proxy'). Default: hostname from url."""
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     """Optional Bearer API key sent on model listing and proxied requests."""
 
     @property

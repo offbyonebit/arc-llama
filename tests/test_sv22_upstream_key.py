@@ -156,6 +156,7 @@ def test_linked_servers_authenticate_and_hide_api_key(
             )
             assert chat_resp.status_code == 200
             assert chat_resp.json()["choices"][0]["message"]["content"] == "hello-with-key"
+            assert _SECRET not in chat_resp.text
 
             status_resp = c_key.get("/admin/status")
             assert status_resp.status_code == 200
@@ -180,6 +181,8 @@ def test_api_key_cli_roundtrip_and_redaction(tmp_path: Path) -> None:
 
     loaded = load_config(config_path)
     assert loaded.upstreams[0].api_key == _SECRET
+    assert _SECRET not in repr(loaded.upstreams[0])
+    assert _SECRET not in repr(loaded)
 
     # Empty api_key is omitted from serialized config.
     plain_cfg = Config(upstreams=[UpstreamConfig(name="plain", url="http://127.0.0.1:11434")])
@@ -205,4 +208,7 @@ def test_api_key_cli_roundtrip_and_redaction(tmp_path: Path) -> None:
         for member in zf.namelist():
             assert _SECRET not in zf.read(member).decode("utf-8", errors="replace")
 
+    urlsafe_key = "arc_abc_defghijklmnopqrstuvwxyz1234567890"
     assert _SECRET not in redact(f"Authorization: Bearer {_SECRET}\napi_key = {_SECRET}")
+    assert _SECRET not in redact(_SECRET)
+    assert urlsafe_key not in redact(urlsafe_key)
