@@ -1007,32 +1007,54 @@ def create_app(
     async def embeddings(request: Request):
         return await _proxy_post(request, "/v1/embeddings", streaming_ok=False)
 
+    @app.get("/api/version")
+    async def ollama_version() -> dict[str, str]:
+        """Return the server version in Ollama's shape."""
+        return {"version": __version__}
+
     @app.get("/api/tags")
     async def ollama_tags(request: Request) -> dict:
         """Return the registry in Ollama's model-list shape."""
         models = await list_models(request)
-        return {
-            "models": [
+        local_models = _router_models(request.app.state.router)
+        local_meta = await asyncio.to_thread(_collect_ollama_tags_meta, local_models)
+        result = []
+        for item in models["data"]:
+            owned_by = item.get("owned_by", "arc-llama")
+            lookup = (
+                item["id"]
+                if owned_by == "arc-llama"
+                else item.get("metadata", {}).get("canonical")
+                if owned_by == "arc-llama-alias"
+                else None
+            )
+            if lookup is not None and lookup in local_meta:
+                size_bytes, details = local_meta[lookup]
+            else:
+                size_bytes = int(item.get("metadata", {}).get("model_file_mb", 0) or 0) * 1024 * 1024
+                details = {"family": owned_by}
+            result.append(
                 {
                     "name": item["id"],
                     "model": item["id"],
                     "modified_at": time.strftime(
                         "%Y-%m-%dT%H:%M:%SZ", time.gmtime(item.get("created", 0))
                     ),
-                    "size": int(item.get("metadata", {}).get("model_file_mb", 0) or 0)
-                    * 1024
-                    * 1024,
+                    "size": size_bytes,
                     "digest": "",
-                    "details": {"family": item.get("owned_by", "arc-llama")},
+                    "details": details,
                 }
-                for item in models["data"]
-            ]
-        }
+            )
+        return {"models": result}
 
     @app.post("/api/chat")
     async def ollama_chat(request: Request):
         body = await _read_json_body(request)
         messages = body.get("messages")
+        if messages is None or messages == []:
+            return await _ollama_lifecycle(
+                request, body.get("model", ""), body.get("keep_alive"), generate=False
+            )
         if not isinstance(messages, list):
             return JSONResponse({"error": "Ollama chat requests require a messages array"}, status_code=400)
         try:
@@ -1050,7 +1072,9 @@ def create_app(
         if not isinstance(prompt, str):
             return JSONResponse({"error": "Ollama generate requests require a string prompt"}, status_code=400)
         if not prompt:
-            return JSONResponse({"error": "Load-only requests are not supported; use Arc Llama's model load controls"}, status_code=400)
+            return await _ollama_lifecycle(
+                request, body.get("model", ""), body.get("keep_alive"), generate=True
+            )
         messages = []
         if "system" in body:
             messages.append({"role": "system", "content": body["system"]})
@@ -3196,6 +3220,12 @@ async def _read_json_body(request: Request) -> dict[str, Any]:
     return body
 
 
+_QUANT_NAME_RE = re.compile(
+    r"(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[0-9A-Z_]+|BF16|F16|F32|MXFP4)(?:$|[-_.])",
+    re.IGNORECASE,
+)
+
+
 def _ollama_model_info(model: Any) -> dict[str, Any]:
     meta = read_gguf_meta(model.path)
     details: dict[str, Any] = {"format": "gguf"}
@@ -3207,6 +3237,16 @@ def _ollama_model_info(model: Any) -> dict[str, Any]:
         for key in ("context_length", "block_count", "embedding_length", "attention.head_count", "attention.head_count_kv"):
             if key in meta:
                 model_info[f"{arch}.{key}"] = meta[key]
+    size_label = meta.get("size_label")
+    if size_label:
+        details["parameter_size"] = str(size_label)
+    quant = meta.get("quantization_level")
+    if not quant:
+        match = _QUANT_NAME_RE.search(Path(model.path).stem)
+        if match:
+            quant = match.group(1).upper()
+    if quant:
+        details["quantization_level"] = str(quant)
     result: dict[str, Any] = {
         "details": details, "model_info": model_info,
         "capabilities": [c for c in model_capabilities(model) if c in {"completion", "embedding", "vision"}],
@@ -3215,6 +3255,75 @@ def _ollama_model_info(model: Any) -> dict[str, Any]:
     if ctx is not None:
         result["parameters"] = f"num_ctx {ctx}"
     return result
+
+
+def _collect_ollama_tags_meta(models: list[Any]) -> dict[str, tuple[int, dict[str, Any]]]:
+    """Read local GGUF sizes and Ollama details off the event loop."""
+    collected: dict[str, tuple[int, dict[str, Any]]] = {}
+    for model in models:
+        try:
+            size_bytes = int(gguf_total_bytes(model.path))
+        except OSError:
+            size_bytes = 0
+        details = _ollama_model_info(model)["details"]
+        collected[model.name] = (size_bytes, details)
+    return collected
+
+
+def _is_unload_keep_alive(value: Any) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value) and value == 0
+    if isinstance(value, str):
+        return bool(re.fullmatch(r"\s*0+(?:\.0+)?\s*(?:ns|us|µs|ms|s|m|h)?\s*", value, re.I))
+    return False
+
+
+async def _ollama_lifecycle(
+    request: Request, model_name: Any, keep_alive: Any, *, generate: bool
+) -> JSONResponse:
+    if not isinstance(model_name, str) or not model_name.strip():
+        return JSONResponse({"error": "model must be a nonempty string"}, status_code=400)
+    rt: Router = request.app.state.router
+    mgr: UpstreamManager = request.app.state.upstream_mgr
+    local = _find_local_exact(rt, model_name)
+    if local is None:
+        if mgr.find_model(model_name) is not None:
+            return JSONResponse(
+                {"error": "Upstream models cannot be loaded or unloaded locally"},
+                status_code=400,
+            )
+        local = rt.cfg.find_model(model_name)
+    if local is None:
+        return JSONResponse({"error": f"Unknown model: {model_name!r}"}, status_code=404)
+
+    envelope: dict[str, Any] = {
+        "model": model_name,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "done": True,
+    }
+    if generate:
+        envelope["response"] = ""
+    else:
+        envelope["message"] = {"role": "assistant", "content": ""}
+
+    if _is_unload_keep_alive(keep_alive):
+        try:
+            await rt.stop_one(local.name, force=False)
+        except StartupFailureError as exc:
+            return JSONResponse({"error": exc.message}, status_code=exc.http_status)
+        return JSONResponse({**envelope, "done_reason": "unload"})
+
+    try:
+        await rt.ensure_active(local.name)
+    except KeyError:
+        return JSONResponse({"error": f"Unknown model: {model_name!r}"}, status_code=404)
+    except StartupFailureError as exc:
+        return JSONResponse({"error": exc.message}, status_code=exc.http_status)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    return JSONResponse({**envelope, "done_reason": "load"})
 
 
 def _ollama_messages(messages: list[Any]) -> list[dict[str, Any]]:
