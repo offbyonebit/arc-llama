@@ -927,21 +927,36 @@ async def _kill_and_reap_async(proc: asyncio.subprocess.Process) -> None:
             os.killpg(proc.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=0.3)
-        except (asyncio.TimeoutError, TimeoutError):
+        deadline = time.monotonic() + 0.3
+        if proc.returncode is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=remaining)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+        group_alive = True
+        while True:
+            try:
+                os.killpg(proc.pid, 0)
+            except (ProcessLookupError, PermissionError, OSError):
+                group_alive = False
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.02)
+        if group_alive:
             _force_kill_process_tree(proc.pid)
     try:
         await asyncio.wait_for(proc.communicate(), timeout=2.0)
     except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
-        if proc.returncode is None:
-            if sys.platform == "win32":
+        if sys.platform == "win32":
+            if proc.returncode is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-            else:
-                _force_kill_process_tree(proc.pid)
+        else:
+            _force_kill_process_tree(proc.pid)
         try:
             await asyncio.wait_for(proc.wait(), timeout=1.0)
         except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
@@ -1005,7 +1020,7 @@ async def run_command_async(command: str, root: Path, timeout: float = 60.0) -> 
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                if proc.returncode is None and sys.platform != "win32":
+                if sys.platform != "win32":
                     _force_kill_process_tree(proc.pid)
         if not task.cancelled():
             task.exception()
