@@ -1120,6 +1120,21 @@ def download_from_hf(
         if name not in siblings:
             raise ValueError(f"Missing integrity metadata for {name}")
         _hf_file_digest(siblings[name])
+    planned_bytes = sum(
+        int(getattr(siblings[n], "size", 0) or 0)
+        for n in names
+        if not (target_dir / n).is_file()
+    )
+    if planned_bytes > 0:
+        probe = target_dir
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        if free < planned_bytes:
+            raise ValueError(
+                f"Not enough disk space in {target_dir.parent}: need {planned_bytes / 2**30:.1f} GiB, "
+                f"{free / 2**30:.1f} GiB free. Point paths.models_dir at a larger disk."
+            )
     # Do not expose new model files to discovery until the entire requested set
     # has downloaded and passed its pinned integrity checks. Publication is per
     # file; this is not a crash-atomic replacement of an existing multi-file set.

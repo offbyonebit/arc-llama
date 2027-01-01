@@ -265,7 +265,8 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     const line = node("div", "discover-mem");
     const text = node("div", "discover-mem-text");
     if (!vram || !pick.need_mb) {
-      text.append(node("span", null, `${gb(pick.size_mb)} download`), node("span", null, "Graphics memory unknown"));
+      const totalMb = pick.download_size_mb || (pick.size_mb + (pick.mmproj_size_mb > 0 ? pick.mmproj_size_mb : 0));
+      text.append(node("span", null, `${gb(totalMb)} download`), node("span", null, "Graphics memory unknown"));
       line.append(text);
       return line;
     }
@@ -280,7 +281,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     text.append(need, right);
     const meter = node("div", "discover-meter");
     meter.setAttribute("aria-hidden", "true");
-    const weightMb = (pick.gpu_size_mb > 0 ? pick.gpu_size_mb : pick.size_mb) + (pick.mmproj_size_mb > 0 ? Math.round(pick.mmproj_size_mb * 1.25) : 0);
+    const weightMb = (pick.gpu_size_mb > 0 ? pick.gpu_size_mb : pick.size_mb) + (pick.mmproj_size_mb > 0 ? Math.ceil(pick.mmproj_size_mb * 1.25) : 0);
     const file = node("i", "discover-meter-file");
     file.style.width = `${Math.min(100, weightMb / vram * 100)}%`;
     const chat = node("i", "discover-meter-chat");
@@ -639,7 +640,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
       if (data.vision) {
         const v = doc.createElement("p");
         v.className = "plugin-meta";
-        v.textContent = "Extra vision file: this repository includes an image adapter (projector). A matching adapter downloads automatically; its extra size is not included below. Review the pairing after download.";
+        v.textContent = "Extra vision file: this repository includes an image adapter (projector). A matching adapter downloads automatically and its size is included in the download totals and fit estimates below. Review the pairing after download.";
         host.appendChild(v);
       }
       if (!data.options.length) { writeMessage(host, "No downloadable GGUF files."); return true; }
@@ -659,9 +660,11 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         summary.textContent = explanation;
         const size = doc.createElement("p");
         size.className = "library-option-size";
-        const optTotalMb = option.size_mb + (option.mmproj_size_mb > 0 ? option.mmproj_size_mb : 0);
-        const mmprojNote = option.mmproj_size_mb > 0 ? ` (+${gb(option.mmproj_size_mb)} for pictures)` : "";
-        size.textContent = `Download: ${modelSize(optTotalMb)}${mmprojNote}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
+        const optTotalMb = option.download_size_mb || (option.size_mb + (option.mmproj_size_mb > 0 ? option.mmproj_size_mb : 0));
+        const totalFiles = (option.shards || 1) + (option.mmproj_size_mb > 0 ? 1 : 0);
+        size.textContent = option.mmproj_size_mb > 0
+          ? `Download: ${gb(option.size_mb)} (+${gb(option.mmproj_size_mb)} for pictures, ${gb(optTotalMb)} total${totalFiles > 1 ? ` across ${totalFiles} files` : ""})`
+          : `Download: ${modelSize(option.size_mb)}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
         const [label, tone, fitExplanation] = fitLabel(option, data.vram_mb);
         const badge = doc.createElement("span");
         badge.className = `status-pill ${tone}`;
