@@ -11,8 +11,10 @@ pipx install arc-llama
 # Or uv (curl -LsSf https://astral.sh/uv/install.sh | sh && source "$HOME/.local/bin/env")
 uv tool install arc-llama
 
-# Or pip inside a virtual environment (Windows or Linux)
+# Or pip inside a virtual environment (Linux)
 python3 -m venv .venv && .venv/bin/pip install arc-llama
+# Windows (PowerShell):
+# py -m venv .venv; .\.venv\Scripts\pip install arc-llama
 
 arc-llama start
 ```
@@ -102,6 +104,8 @@ The individual steps remain available when you want explicit control:
 pipx install arc-llama
 # Or: uv tool install arc-llama
 # Or: python3 -m venv .venv && .venv/bin/pip install arc-llama
+# Windows (PowerShell):
+# py -m venv .venv; .\.venv\Scripts\pip install arc-llama
 
 # Or install in editable mode for development:
 # git clone https://github.com/offbyonebit/arc-llama
@@ -393,3 +397,19 @@ on the model card. Set `[server] watchdog = false` in config and restart Arc
 Llama to disable all watchdog probes and restarts. Recovery history is local to
 the running router, not persisted across restarts. Long-running B60 soak tests
 on Linux and Windows are still required before shipping this feature.
+
+## Uninstalling
+
+1. Stop any running `arc-llama` server and disable login startup if you turned it on:
+   - **Windows:** `arc-llama autostart disable`
+   - **Linux:** `systemctl --user disable --now arc-llama.service` (then remove `~/.config/systemd/user/arc-llama.service` and run `systemctl --user daemon-reload`)
+2. Remove the package:
+   - **pipx:** `pipx uninstall arc-llama`
+   - **uv:** `uv tool uninstall arc-llama`
+   - **pip / virtualenv:** `pip uninstall arc-llama` (or delete the `.venv` folder)
+3. *(Optional)* Delete leftover configuration, data, runtimes and downloaded models:
+   - **Config:** `~/.config/arc-llama` on Linux (`$XDG_CONFIG_HOME/arc-llama`), or `%APPDATA%\arc-llama` on Windows.
+   - **State (chats, Work jobs, harnesses, installed runtimes, caches):** `~/.local/state/arc-llama` on Linux (`$XDG_STATE_HOME/arc-llama`), or `%LOCALAPPDATA%\arc-llama` on Windows.
+   - **Models:** the folder configured as `paths.models_dir` (keep this if you want to reuse your `.gguf` files later).
+
+Uninstalling the package leaves these folders intact so upgrading or reinstalling keeps your settings and chats.

@@ -43,7 +43,7 @@ group, but a full re-login is the reliable fix.
   log in again.
 - A systemd **system** unit needs `SupplementaryGroups=render video` in its
   `[Service]` section.
-- Docker needs the device and both groups, as in the README:
+- Docker needs the device and both groups, as in [Container](container.md):
   `--device /dev/dri:/dev/dri --group-add video --group-add render`.
 
 ### Windows

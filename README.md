@@ -21,8 +21,9 @@ arc-llama start
 ```
 
 If your shell says `arc-llama: command not found`, run `pipx ensurepath` (or
-`uv tool update-shell`) and open a new terminal. On Windows, or if you prefer a
-virtual environment: `python3 -m venv .venv && .venv/bin/pip install arc-llama`
+`uv tool update-shell`) and open a new terminal. If you prefer a virtual
+environment: `python3 -m venv .venv && .venv/bin/pip install arc-llama` on Linux,
+or `py -m venv .venv; .\.venv\Scripts\pip install arc-llama` on Windows PowerShell
 (`python -m arc_llama` only works inside that venv). See [Quick start](#quick-start)
 for more.
 
@@ -85,6 +86,8 @@ uv tool install arc-llama
 
 # Option 3: pip inside a virtual environment
 python3 -m venv .venv && .venv/bin/pip install arc-llama
+# Windows (PowerShell):
+# py -m venv .venv; .\.venv\Scripts\pip install arc-llama
 
 arc-llama start            # guided browser setup, from card detected to first answer
 ```
@@ -143,7 +146,7 @@ install, are in [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/d
 
 ## Docs
 
-- <a name="updating-llamacpp-safely"></a><a name="thinking-models"></a><a name="starting-at-windows-login"></a><a name="keeping-long-chats-usable"></a><a name="context-budgets-and-interrupted-answers"></a><a name="choosing-a-model-download-disk"></a><a name="chat-from-a-phone"></a>[Using Arc Llama](https://github.com/offbyonebit/arc-llama/blob/main/docs/usage.md): full quick start, updating llama.cpp, thinking models, Windows login, long chats, context budgets, download folders, chat from a phone, the model watchdog
+- <a name="updating-llamacpp-safely"></a><a name="thinking-models"></a><a name="starting-at-windows-login"></a><a name="keeping-long-chats-usable"></a><a name="context-budgets-and-interrupted-answers"></a><a name="choosing-a-model-download-disk"></a><a name="chat-from-a-phone"></a><a name="uninstalling"></a>[Using Arc Llama](https://github.com/offbyonebit/arc-llama/blob/main/docs/usage.md): full quick start, updating llama.cpp, thinking models, Windows login, long chats, context budgets, download folders, chat from a phone, the model watchdog, uninstalling
 - <a name="work-local-project-conversations"></a><a name="supported-agents"></a><a name="resume-context-and-file-changes"></a><a name="copy-based-project-jobs"></a>[Work: local project conversations](https://github.com/offbyonebit/arc-llama/blob/main/docs/work-overview.md): agents, sessions, undo and the command sandbox. More in [Work details](https://github.com/offbyonebit/arc-llama/blob/main/docs/work.md) and [Work harness details](https://github.com/offbyonebit/arc-llama/blob/main/docs/work-harnesses.md)
 - <a name="benchmark--autotune"></a>[Benchmark & autotune](https://github.com/offbyonebit/arc-llama/blob/main/docs/benchmarks-and-autotune.md)
 - <a name="multi-gpu"></a><a name="speculative-decoding"></a><a name="tune-mtp-speculation-on-your-hardware"></a>[Multi-GPU and speculative decoding](https://github.com/offbyonebit/arc-llama/blob/main/docs/multi-gpu-and-speculative.md), including MTP tuning

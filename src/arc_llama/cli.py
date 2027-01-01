@@ -1364,10 +1364,16 @@ def serve(
         if guided:
             # `start` already printed the address; the browser offers the
             # download, so CLI registration hints would contradict it.
-            console.print(
-                "[yellow]No models yet — open the address above and choose "
-                "[bold]Download and start[/bold].[/yellow]"
-            )
+            if cfg.gpus:
+                console.print(
+                    "[yellow]No models yet — open the address above and choose "
+                    "[bold]Download and start[/bold].[/yellow]"
+                )
+            else:
+                console.print(
+                    "[yellow]No Intel GPU detected yet — open the address above to "
+                    "check hardware and setup status.[/yellow]"
+                )
         else:
             console.print(
                 "[yellow]No models registered yet — run `arc-llama start` for "
