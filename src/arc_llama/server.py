@@ -1646,12 +1646,15 @@ def create_app(
                     # Upstream models: unknown, so keep sending images as before.
                     local_model, _upstream_match = await _resolve_agent_model(request, model)
                     supports_vision = local_model is None or "vision" in model_capabilities(local_model)
+                    raw_ctx = (local_model.recipe or {}).get("ctx") if local_model is not None else None
+                    model_ctx = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else None
                     runner = run_agent(
                         task=prompt,
                         model=model,
                         base_url=base_url,
                         root=root,
                         supports_vision=supports_vision,
+                        context_tokens=model_ctx,
                         auto_confirm=auto_confirm,
                         confirm_callback=confirm_callback,
                         plan_mode=plan_mode,

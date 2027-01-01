@@ -17,6 +17,11 @@ import httpx
 
 from arc_llama.agent import landlock
 from arc_llama.agent.checkpoints import CheckpointStore
+from arc_llama.agent.context import (
+    DEFAULT_CONTEXT_TOKENS,
+    format_http_error,
+    trim_conversation_for_context,
+)
 from arc_llama.agent.prompts import (
     PLANNING_INSTRUCTIONS,
     SYSTEM_PROMPT,
@@ -52,6 +57,7 @@ class InteractiveAgent:
         checkpoint_store: CheckpointStore | None = None,
         run_id: str | None = None,
         extra: dict[str, Any] | None = None,
+        context_tokens: int | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -67,6 +73,11 @@ class InteractiveAgent:
         self.checkpoint_store = checkpoint_store
         self.run_id = run_id
         self.extra = dict(extra or {})
+        self.context_tokens = (
+            context_tokens
+            if isinstance(context_tokens, int) and not isinstance(context_tokens, bool) and context_tokens > 0
+            else DEFAULT_CONTEXT_TOKENS
+        )
 
         self.conversation: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -139,6 +150,9 @@ class InteractiveAgent:
                 if plan_message.get("tool_calls"):
                     raise ModelResponseError("The model returned tool calls instead of a plan. Retry the request.")
                 plan_content = plan_message.get("content")
+            except httpx.HTTPStatusError as e:
+                yield {"type": "error", "message": f"LLM request failed while planning: {format_http_error(e.response)}"}
+                return
             except (httpx.HTTPError, UnicodeEncodeError) as e:
                 yield {"type": "error", "message": f"LLM request failed while planning: {e}"}
                 return
@@ -181,6 +195,11 @@ class InteractiveAgent:
 
         for turn in range(self.max_turns):
             yield {"type": "status", "message": f"Turn {turn + 1}/{self.max_turns}"}
+            self.conversation[:] = trim_conversation_for_context(
+                self.conversation,
+                context_tokens=self.context_tokens,
+                tools=TOOLS.definitions,
+            )
 
             try:
                 response = await client.post(
@@ -195,6 +214,9 @@ class InteractiveAgent:
                 response.raise_for_status()
                 data = response.json()
                 choice, message = completion_message(data, call_prefix=f"turn-{turn}-call")
+            except httpx.HTTPStatusError as e:
+                yield {"type": "error", "message": f"LLM request failed: {format_http_error(e.response)}"}
+                return
             except (httpx.HTTPError, UnicodeEncodeError) as e:
                 yield {"type": "error", "message": f"LLM request failed: {e}"}
                 return
