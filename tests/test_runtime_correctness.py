@@ -51,12 +51,12 @@ def rig(tmp_path, monkeypatch):
 async def test_change_passes_once_and_survives_reload_and_restart(rig):
     cfg, rt = rig.cfg, rig.router
     await rt.ensure_active("m")
-    assert rig.calls == []
-    assert checks.read_checks(cfg)["m"]["status"] == "baseline"
+    assert len(rig.calls) == 2
+    assert checks.read_checks(cfg)["m"]["status"] == "passed"
     await rt.stop_one("m")
     rig.binary.write_bytes(b"controlled runtime changed and longer")
     _, server = await rt.ensure_active("m")
-    assert len(rig.calls) == 2 and server.is_running
+    assert len(rig.calls) == 4 and server.is_running
     record = checks.read_checks(cfg)["m"]
     assert record["status"] == "passed" and record["build"] == "b100"
     for body in rig.calls:
@@ -64,11 +64,11 @@ async def test_change_passes_once_and_survives_reload_and_restart(rig):
         assert body["chat_template_kwargs"] == {"enable_thinking": False}
     await rt.stop_one("m")
     await rt.ensure_active("m")
-    assert len(rig.calls) == 2
+    assert len(rig.calls) == 4
     await rt.shutdown()
     restarted = Router(cfg)
     await restarted.ensure_active("m")
-    assert len(rig.calls) == 2
+    assert len(rig.calls) == 4
     assert checks.read_checks(cfg)["m"]["checked_at"] == record["checked_at"]
     await restarted.shutdown()
 
@@ -114,14 +114,15 @@ async def test_check_leaves_room_for_a_slow_first_sycl_answer(rig, monkeypatch):
 
 async def test_backend_change_checks_but_recipe_reload_does_not(rig):
     await rig.router.ensure_active("m")
+    assert len(rig.calls) == 2
     await rig.router.stop_one("m")
     rig.cfg.gpus[0].backend = "vulkan"
     await rig.router.ensure_active("m")
-    assert len(rig.calls) == 2
+    assert len(rig.calls) == 4
     await rig.router.stop_one("m")
     rig.cfg.models[0].recipe["ctx"] = 16384
     await rig.router.ensure_active("m")
-    assert len(rig.calls) == 2
+    assert len(rig.calls) == 4
     await rig.router.shutdown()
 
 
@@ -163,6 +164,7 @@ async def test_update_then_rollback_each_schedule_one_check(rig, tmp_path):
     from arc_llama.server_caps import ServerCaps
 
     await rig.router.ensure_active("m")
+    assert len(rig.calls) == 2
     await rig.router.stop_one("m")
     candidate = tmp_path / "new" / "llama-server"
     candidate.parent.mkdir()
@@ -174,12 +176,12 @@ async def test_update_then_rollback_each_schedule_one_check(rig, tmp_path):
     assert result.switched and checks.read_checks(rig.cfg)["m"]["pending"]
     await rig.router.rebuild_model("m")
     await rig.router.ensure_active("m")
-    assert len(rig.calls) == 2 and checks.read_checks(rig.cfg)["m"]["build"] == "b101"
+    assert len(rig.calls) == 4 and checks.read_checks(rig.cfg)["m"]["build"] == "b101"
     await rig.router.stop_one("m")
     assert rollback_runtime(rig.cfg, tmp_path / "config.toml")
     await rig.router.rebuild_model("m")
     await rig.router.ensure_active("m")
-    assert len(rig.calls) == 4 and checks.read_checks(rig.cfg)["m"]["build"] == "b100"
+    assert len(rig.calls) == 6 and checks.read_checks(rig.cfg)["m"]["build"] == "b100"
     await rig.router.shutdown()
 
 
