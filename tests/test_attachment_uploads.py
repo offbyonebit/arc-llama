@@ -90,7 +90,9 @@ def test_missing_optional_reader_is_clear(client, monkeypatch):
     monkeypatch.setattr(documents, "_library", missing)
     response = client.post("/admin/parse-document", files={"file": ("x.docx", content)}, headers=HEADERS)
     assert response.status_code == 501
-    assert "arc-llama[documents]" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert documents.INSTALL_HINT in detail
+    assert "arc-llama[" in detail and "documents" in detail
 
 
 UPLOADS = ["/admin/parse-document", "/admin/parse-pdf"]
