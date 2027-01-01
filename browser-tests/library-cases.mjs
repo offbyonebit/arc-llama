@@ -117,7 +117,7 @@ export async function testLibrarySearchAndDownload({ page, origin }) {
   if (await page.locator(".library-technical").first().evaluate(node => node.open)) throw new Error("technical detail was expanded by default");
   await page.locator(".library-technical summary").first().click();
   if (!(await page.locator(".library-technical").first().innerText()).includes("Q4_K_M")) throw new Error("exact encoding missing from expandable details");
-  if (!(await page.locator(".library-options").innerText()).includes("extra size is not included")) throw new Error("projector download cost was not explained");
+  if (!(await page.locator(".library-options").innerText()).includes("size is included in the download totals")) throw new Error("projector download cost was not explained");
   await page.locator(".library-option button", { hasText: "Download" }).first().click();
   await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("downloaded and added"));
   if (downloads.length !== 1 || downloads[0].file !== "Qwen3-Q4_K_M.gguf" || downloads[0].size_mb !== 5000) throw new Error("download request was wrong");

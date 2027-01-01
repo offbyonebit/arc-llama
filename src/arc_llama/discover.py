@@ -25,6 +25,7 @@ from arc_llama.model_library import (
     group_draft_files,
     group_repo_files,
     pick_draft_option,
+    remember_repo_download_sizes,
 )
 from arc_llama.recipes import KVCacheType
 
@@ -566,6 +567,7 @@ def dynamic_entry(
     hub = _api(api)
     info = hub.model_info(repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (getattr(info, "siblings", None) or [])]
+    remember_repo_download_sizes(repo, files)
     ram_mib = system_ram_mib if system_ram_mib is not None else _default_system_ram_mib()
     options, vision = group_repo_files(files, vram_mb, kv_type, system_ram_mib=ram_mib)
     pick = pick_option(options)
@@ -672,6 +674,7 @@ def featured_entry(
     }
     info = _api(api).model_info(item.repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (info.siblings or [])]
+    remember_repo_download_sizes(item.repo, files)
     ram_mib = system_ram_mib if system_ram_mib is not None else _default_system_ram_mib()
     options, vision = group_repo_files(files, vram_mb, kv_type, system_ram_mib=ram_mib)
     revision = getattr(info, "sha", None)
@@ -731,7 +734,7 @@ def _assemble_live_shelves(
         and (
             e["_param_billions"] <= _SMALL_MAX_BILLIONS
             if e.get("_param_billions") is not None
-            else (e.get("pick") or {}).get("size_mb", 0) <= _SMALL_MAX_SIZE_MB
+            else ((e.get("pick") or {}).get("download_size_mb") or (e.get("pick") or {}).get("size_mb", 0)) <= _SMALL_MAX_SIZE_MB
         )
     ]
     small = small_pool[:_SHELF_SMALL_LIMIT]

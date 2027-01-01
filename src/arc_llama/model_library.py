@@ -32,7 +32,7 @@ from arc_llama.gguf_meta import (
     remote_header_weight_summary,
     split_info,
 )
-from arc_llama.models import is_auxiliary_gguf, is_draft_gguf, is_mmproj_gguf
+from arc_llama.models import is_auxiliary_gguf, is_draft_gguf, is_mmproj_gguf, pick_repo_mmproj
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
 
 log = logging.getLogger("arc_llama.model_library")
@@ -62,6 +62,9 @@ _REMOTE_HEADER_MAX_BYTES = 32 * 1024 * 1024
 _HEADER_CACHE: dict[tuple[str, str, str], dict[str, Any] | None] = {}
 _HEADER_LOCK = threading.Lock()
 _HEADER_CACHE_MAX = 256
+_DOWNLOAD_SIZE_CACHE: dict[tuple[str, str], int] = {}
+_DOWNLOAD_SIZE_LOCK = threading.Lock()
+_DOWNLOAD_SIZE_CACHE_MAX = 256
 
 
 def _kv_bytes_for_header(
@@ -91,12 +94,18 @@ def gpu_weight_mb_from_header(size_mb: int, header_summary: dict[str, Any] | Non
     return size_mb - host_only_mb
 
 
+def mmproj_gpu_mb(mmproj_size_mb: int) -> int:
+    """Vision projector VRAM allowance matching router.mmproj_vram_mb (file + 25%)."""
+    return (mmproj_size_mb * 5 + 3) // 4 if mmproj_size_mb > 0 else 0
+
+
 def memory_need_mb(
     size_mb: int,
     ctx: int = FIT_CTX,
     kv_type: KVCacheType = KVCacheType.Q8_0,
     *,
     header_summary: dict[str, Any] | None = None,
+    mmproj_size_mb: int = 0,
 ) -> int:
     """GPU memory for a model file of ``size_mb`` plus a ``ctx``-token conversation.
 
@@ -107,7 +116,7 @@ def memory_need_mb(
     """
     weight_mb = gpu_weight_mb_from_header(size_mb, header_summary)
     kv = _kv_bytes_for_header(ctx, kv_type, header_summary) // 1_048_576
-    return weight_mb + kv + _COMPUTE_MB + _SAFETY_MB
+    return weight_mb + mmproj_gpu_mb(mmproj_size_mb) + kv + _COMPUTE_MB + _SAFETY_MB
 
 
 def _can_moe_offload(
@@ -118,12 +127,13 @@ def _can_moe_offload(
     system_ram_mib: int | None,
     *,
     shards: int = 1,
+    mmproj_size_mb: int = 0,
 ) -> bool:
     if not header_summary or not header_summary.get("is_moe") or not system_ram_mib:
         return False
     weight_mb = gpu_weight_mb_from_header(size_mb, header_summary)
     kv_mb = _kv_bytes_for_header(TIGHT_CTX, kv_type, header_summary) // 1_048_576
-    fixed_mb = kv_mb + _COMPUTE_MB + _SAFETY_MB
+    fixed_mb = kv_mb + mmproj_gpu_mb(mmproj_size_mb) + _COMPUTE_MB + _SAFETY_MB
     overflow_mb = weight_mb + fixed_mb - vram_mb
     if overflow_mb <= 0:
         return False
@@ -153,6 +163,7 @@ def fit_badge(
     header_summary: dict[str, Any] | None = None,
     system_ram_mib: int | None = None,
     shards: int = 1,
+    mmproj_size_mb: int = 0,
 ) -> str:
     """``fits``, ``tight``, ``offload``, ``too_big``, or ``unknown`` for a model of ``size_mb``.
 
@@ -163,11 +174,11 @@ def fit_badge(
         return "unknown"
     # "fits" keeps 10% of the card free for the driver, desktop, and
     # estimate error; "tight" only promises a short context.
-    if memory_need_mb(size_mb, FIT_CTX, kv_type, header_summary=header_summary) <= vram_mb * 0.9:
+    if memory_need_mb(size_mb, FIT_CTX, kv_type, header_summary=header_summary, mmproj_size_mb=mmproj_size_mb) <= vram_mb * 0.9:
         return "fits"
-    if memory_need_mb(size_mb, TIGHT_CTX, kv_type, header_summary=header_summary) <= vram_mb:
+    if memory_need_mb(size_mb, TIGHT_CTX, kv_type, header_summary=header_summary, mmproj_size_mb=mmproj_size_mb) <= vram_mb:
         return "tight"
-    if _can_moe_offload(size_mb, vram_mb, kv_type, header_summary, system_ram_mib, shards=shards):
+    if _can_moe_offload(size_mb, vram_mb, kv_type, header_summary, system_ram_mib, shards=shards, mmproj_size_mb=mmproj_size_mb):
         return "offload"
     return "too_big"
 
@@ -240,6 +251,11 @@ class QuantOption:
     """Estimated GPU memory in use: the file plus the conversation its badge promises."""
     gpu_size_mb: int = 0
     """Weight footprint on GPU after subtracting host-only tables (0 means same as size_mb)."""
+    mmproj_file: str | None = None
+    mmproj_size_mb: int = 0
+    """Companion vision projector file and size in MiB (separate from size_mb; included in download_size_mb)."""
+    download_size_mb: int = 0
+    """Total download size in MiB including split shards and companion vision projector."""
 
 
 @dataclass
@@ -336,6 +352,45 @@ def pick_draft_option(drafts: list[DraftOption]) -> DraftOption | None:
     return min(usable, key=rank)
 
 
+def _option_file_bytes(name: str, sizes: dict[str, int]) -> tuple[list[str], int, str | None, int]:
+    shards = [name]
+    info = split_info(name)
+    if info is not None:
+        folder = str(Path(name).parent).replace("\\", "/")
+        prefix = "" if folder == "." else folder + "/"
+        shards = [prefix + p.name for p in gguf_shards(name)]
+    main_bytes = sum(sizes.get(s, 0) for s in shards)
+    mmproj_file = pick_repo_mmproj(name, list(sizes))
+    mmproj_bytes = sizes.get(mmproj_file, 0) if mmproj_file else 0
+    return shards, main_bytes, mmproj_file, mmproj_bytes
+
+
+def remember_repo_download_sizes(repo: str, files: list[tuple[str, int | None]]) -> None:
+    """Cache exact main+shard+mmproj byte totals from repo metadata for DownloadManager checks."""
+    sizes = {name: int(size or 0) for name, size in files if name.lower().endswith(".gguf")}
+    entries: dict[tuple[str, str], int] = {}
+    for name in sizes:
+        if is_auxiliary_gguf(Path(name).name) or is_draft_gguf(name):
+            continue
+        _shards, main_bytes, _mmproj_file, mmproj_bytes = _option_file_bytes(name, sizes)
+        total = main_bytes + mmproj_bytes
+        if total > 0:
+            entries[(repo, name)] = total
+    if not entries:
+        return
+    with _DOWNLOAD_SIZE_LOCK:
+        for key, value in entries.items():
+            if key not in _DOWNLOAD_SIZE_CACHE and len(_DOWNLOAD_SIZE_CACHE) >= _DOWNLOAD_SIZE_CACHE_MAX:
+                _DOWNLOAD_SIZE_CACHE.pop(next(iter(_DOWNLOAD_SIZE_CACHE)))
+            _DOWNLOAD_SIZE_CACHE[key] = value
+
+
+def cached_download_bytes(repo: str, file: str) -> int | None:
+    """Return cached exact download bytes (including companion vision projector), if known."""
+    with _DOWNLOAD_SIZE_LOCK:
+        return _DOWNLOAD_SIZE_CACHE.get((repo, file))
+
+
 def group_repo_files(
     files: list[tuple[str, int | None]],
     vram_mb: int | None,
@@ -350,21 +405,25 @@ def group_repo_files(
     and other auxiliary/draft GGUFs are not main options.
     Returns ``(options sorted by size, has_vision)``.
     """
-    sizes = {name: size or 0 for name, size in files if name.lower().endswith(".gguf")}
+    sizes = {name: int(size or 0) for name, size in files if name.lower().endswith(".gguf")}
     vision = any(is_mmproj_gguf(name) for name in sizes)
     options: list[QuantOption] = []
     for name in sorted(sizes):
         if is_auxiliary_gguf(Path(name).name) or is_draft_gguf(name):
             continue
-        shards = [name]
-        info = split_info(name)
-        if info is not None:
-            folder = str(Path(name).parent).replace("\\", "/")
-            prefix = "" if folder == "." else folder + "/"
-            shards = [prefix + p.name for p in gguf_shards(name)]
-        size_mb = sum(sizes.get(s, 0) for s in shards) // 1_048_576
+        shards, main_bytes, mmproj_file, mmproj_bytes = _option_file_bytes(name, sizes)
+        size_mb = main_bytes // 1_048_576
+        mmproj_mb = mmproj_bytes // 1_048_576 if mmproj_file else 0
         options.append(
-            QuantOption(file=name, quant=quant_label(name), size_mb=size_mb, shards=len(shards))
+            QuantOption(
+                file=name,
+                quant=quant_label(name),
+                size_mb=size_mb,
+                shards=len(shards),
+                mmproj_file=mmproj_file,
+                mmproj_size_mb=mmproj_mb,
+                download_size_mb=size_mb + mmproj_mb,
+            )
         )
     for option in options:
         summary = (header_summaries or {}).get(option.file)
@@ -376,6 +435,7 @@ def group_repo_files(
                 header_summary=summary,
                 system_ram_mib=system_ram_mib,
                 shards=option.shards,
+                mmproj_size_mb=option.mmproj_size_mb,
             )
             if option.size_mb
             else "unknown"
@@ -384,7 +444,11 @@ def group_repo_files(
             ctx = TIGHT_CTX if option.fit in ("tight", "offload") else FIT_CTX
             option.gpu_size_mb = gpu_weight_mb_from_header(option.size_mb, summary)
             option.need_mb = memory_need_mb(
-                option.size_mb, ctx, kv_type, header_summary=summary
+                option.size_mb,
+                ctx,
+                kv_type,
+                header_summary=summary,
+                mmproj_size_mb=option.mmproj_size_mb,
             )
     options.sort(key=lambda o: (o.size_mb, o.file))
     return options, vision
@@ -489,6 +553,7 @@ def repo_options(
         raise ValueError("repo must look like owner/name")
     info = _api(api).model_info(repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (info.siblings or [])]
+    remember_repo_download_sizes(repo, files)
     ram_mib = system_ram_mib if system_ram_mib is not None else _default_system_ram_mib()
     options, vision = group_repo_files(files, vram_mb, kv_type, system_ram_mib=ram_mib)
     revision = getattr(info, "sha", None)
@@ -592,14 +657,16 @@ class DownloadManager:
             else Path(self.cfg.paths.models_dir).expanduser()
         )
         target = root / repo.split("/")[-1]
-        if bytes_total:
+        planned = cached_download_bytes(repo, file)
+        effective_total = max(bytes_total or 0, planned or 0) or None
+        if effective_total:
             probe = target
             while not probe.exists() and probe != probe.parent:
                 probe = probe.parent
             free = shutil.disk_usage(probe).free
             # Reserve the full requested size: this folder can contain other
             # quantizations or stale downloads, not reusable bytes for this job.
-            need = bytes_total
+            need = effective_total
             if free < need:
                 raise ValueError(
                     f"Not enough disk space in {target.parent}: need {need / 2**30:.1f} GiB, "
@@ -610,7 +677,7 @@ class DownloadManager:
             repo=repo,
             file=file,
             target_dir=str(target),
-            bytes_total=bytes_total,
+            bytes_total=effective_total,
             revision=revision,
         )
         self.jobs[job.id] = job

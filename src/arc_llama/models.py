@@ -1120,6 +1120,21 @@ def download_from_hf(
         if name not in siblings:
             raise ValueError(f"Missing integrity metadata for {name}")
         _hf_file_digest(siblings[name])
+    planned_bytes = sum(
+        int(getattr(siblings[n], "size", 0) or 0)
+        for n in names
+        if not (target_dir / n).is_file()
+    )
+    if planned_bytes > 0:
+        probe = target_dir
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        if free < planned_bytes:
+            raise ValueError(
+                f"Not enough disk space in {target_dir.parent}: need {planned_bytes / 2**30:.1f} GiB, "
+                f"{free / 2**30:.1f} GiB free. Point paths.models_dir at a larger disk."
+            )
     # Do not expose new model files to discovery until the entire requested set
     # has downloaded and passed its pinned integrity checks. Publication is per
     # file; this is not a crash-atomic replacement of an existing multi-file set.
@@ -1171,6 +1186,30 @@ def download_from_hf(
     return target_dir / main_file
 
 
+def pick_repo_mmproj(main_file: str, repo_files: list[str]) -> str | None:
+    """Pick the companion vision projector in ``main_file``'s folder, matching ``plan_hf_files``."""
+    ggufs = [f for f in repo_files if f.lower().endswith(".gguf")]
+    folder = str(Path(main_file).parent).replace("\\", "/")
+    folder = "" if folder == "." else folder + "/"
+    family = _family(Path(main_file).stem)
+    projectors = [
+        f
+        for f in ggufs
+        if is_mmproj_gguf(f)
+        and f.startswith(folder)
+        and "/" not in f[len(folder) :]
+        and _family(Path(f).stem) in (family, None)
+    ]
+    if not projectors:
+        return None
+
+    def rank(name: str) -> tuple[int, str]:
+        tokens = {t.lower() for t in _TOKEN_SPLIT_RE.split(Path(name).stem)}
+        return (min((_MMPROJ_PRECISION_RANK.get(t, 3) for t in tokens), default=3), name)
+
+    return sorted(projectors, key=rank)[0]
+
+
 def plan_hf_files(spec: HFModelSpec, repo_files: list[str] | None) -> tuple[str, list[str]]:
     """Choose the GGUF to register and the companion files it needs.
 
@@ -1213,22 +1252,7 @@ def plan_hf_files(spec: HFModelSpec, repo_files: list[str] | None) -> tuple[str,
                 raise FileNotFoundError(f"Missing model shard in pinned repository: {name}")
             if name != file:
                 extras.append(name)
-    # Only a projector in the model's own folder is fetched: that is where
-    # find_mmproj looks when the model is registered.
-    family = _family(Path(file).stem)
-    projectors = [
-        f
-        for f in ggufs
-        if is_mmproj_gguf(f)
-        and f.startswith(folder)
-        and "/" not in f[len(folder) :]
-        and _family(Path(f).stem) in (family, None)
-    ]
-    if projectors:
-
-        def rank(name: str) -> tuple[int, str]:
-            tokens = {t.lower() for t in _TOKEN_SPLIT_RE.split(Path(name).stem)}
-            return (min((_MMPROJ_PRECISION_RANK.get(t, 3) for t in tokens), default=3), name)
-
-        extras.append(sorted(projectors, key=rank)[0])
+    mmproj = pick_repo_mmproj(file, ggufs)
+    if mmproj is not None:
+        extras.append(mmproj)
     return file, extras
