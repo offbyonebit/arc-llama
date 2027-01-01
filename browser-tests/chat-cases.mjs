@@ -1681,3 +1681,141 @@ export async function testChatTwoTabsAndRenameVersioning({ page, origin }) {
     await tab2.close();
   }
 }
+
+export async function testChatReloadKeepsOpenChatAndPartial({ page, origin }) {
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  let chat = null;
+  let postCount = 0;
+
+  await page.addInitScript(() => {
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (!url.endsWith("/v1/chat/completions")) return realFetch(input, init);
+      const attempt = Number(sessionStorage.getItem("pg10-stream-attempt") || "0") + 1;
+      sessionStorage.setItem("pg10-stream-attempt", String(attempt));
+      const enc = new TextEncoder();
+      const body = new ReadableStream({
+        start(controller) {
+          if (attempt === 1) {
+            controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"Working on the first half..."}}]}\n\n'));
+            init.signal?.addEventListener("abort", () => {
+              controller.error(new DOMException("aborted", "AbortError"));
+            });
+            return;
+          }
+          controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"Starting final "}}]}\n\n'));
+          window.__finishSecondStream = () => {
+            controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"answer"}}]}\n\n'));
+            controller.enqueue(enc.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":4,"total_tokens":10}}\n\n'));
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          };
+        },
+      });
+      return Promise.resolve(new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
+    };
+  });
+
+  await page.route("**/v1/models", (route) => route.fulfill(json(MODELS)));
+  await page.route("**/admin/status", (route) => route.fulfill(json({
+    ...ADMIN_STATUS,
+    models: ADMIN_STATUS.models.map((m) => ({ ...m, loaded: true, state: "ready" })),
+  })));
+  await page.route("**/v1/chats/folders", (route) => route.fulfill(json({ data: [] })));
+  await page.route("**/v1/chats", (route) => {
+    if (route.request().method() === "POST") {
+      postCount += 1;
+      const body = route.request().postDataJSON();
+      chat = {
+        id: `pg10-chat-${postCount}`,
+        title: body.title || "New chat",
+        folder: body.folder || "",
+        created_at: 1,
+        updated_at: 1,
+        messages: [],
+        version: 1,
+        thinking_enabled: body.thinking_enabled !== false,
+        compaction: null,
+      };
+      return route.fulfill(json(chat));
+    }
+    const list = chat ? [{
+      id: chat.id, title: chat.title, folder: chat.folder,
+      created_at: chat.created_at, updated_at: chat.updated_at,
+      message_count: chat.messages.length, version: chat.version,
+    }] : [];
+    return route.fulfill(json({ object: "list", data: list }));
+  });
+  await page.route("**/v1/chats/pg10-chat-*", (route) => {
+    const method = route.request().method();
+    if (!chat) return route.fulfill(json({ detail: "Not found" }, 404));
+    if (method === "GET") return route.fulfill(json(chat));
+    const body = route.request().postDataJSON();
+    if (body.expected_version !== undefined && body.expected_version !== chat.version) {
+      return route.fulfill(json({ detail: "conflict", code: "chat_conflict", chat }, 409));
+    }
+    if (method === "PATCH") {
+      if (body.title !== undefined) chat.title = body.title;
+      if (body.messages) chat.messages = [...chat.messages, ...body.messages];
+    } else if (method === "PUT") {
+      if (body.title !== undefined) chat.title = body.title;
+      if (body.messages !== undefined) chat.messages = body.messages;
+      if (body.compaction !== undefined) chat.compaction = body.compaction;
+      if (body.thinking_enabled !== undefined) chat.thinking_enabled = body.thinking_enabled;
+    }
+    chat.version += 1;
+    chat.updated_at += 1;
+    return route.fulfill(json(chat));
+  });
+
+  // Part A: ?model=gemma selects gemma, strips ?model= from URL, and reload restores partial "Interrupted" answer.
+  await page.goto(`${origin}/chat?model=gemma`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => document.getElementById("model-select")?.value === "gemma" && !new URL(location.href).searchParams.has("model"));
+
+  const firstCheckpoint = page.waitForResponse((r) => r.url().includes("/v1/chats/pg10-chat-1") && r.request().method() === "PUT");
+  await page.fill("#message-input", "Tell me a long story");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelector(".message.assistant .content")?.textContent.includes("Working on the first half..."));
+  await firstCheckpoint;
+
+  if (chat.messages.length !== 2 || chat.messages[1].status !== "interrupted" || !chat.messages[1].content.includes("Working on the first half...")) {
+    throw new Error(`Checkpoint PUT did not persist interrupted partial: ${JSON.stringify(chat.messages)}`);
+  }
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => {
+    const log = document.getElementById("chat-log")?.innerText || "";
+    const note = document.querySelector(".message.assistant .stopped-note")?.textContent || "";
+    return log.includes("Tell me a long story") && log.includes("Working on the first half...") && note.includes("Interrupted");
+  });
+
+  // Part B: A second answer checkpointed mid-stream replaces "interrupted" on completion and survives reload.
+  const secondCheckpoint = page.waitForResponse((r) => r.url().includes("/v1/chats/pg10-chat-1") && r.request().method() === "PUT");
+  await page.fill("#message-input", "Finish normally");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".message.assistant").length === 2 && document.querySelectorAll(".message.assistant")[1].textContent.includes("Starting final"));
+  await secondCheckpoint;
+  await page.evaluate(() => window.__finishSecondStream());
+  await page.waitForFunction(() => {
+    const msgs = document.querySelectorAll(".message.assistant");
+    return msgs.length === 2 && !!msgs[1].querySelector(".turn-action") && msgs[1].textContent.includes("Starting final answer");
+  });
+  if (chat.messages.length !== 4 || chat.messages[3].status !== undefined || chat.messages[3].content !== "Starting final answer") {
+    throw new Error(`Final save did not cleanly replace partial checkpoint: ${JSON.stringify(chat.messages)}`);
+  }
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => {
+    const msgs = document.querySelectorAll(".message.assistant");
+    return msgs.length === 2 && msgs[1].textContent.includes("Starting final answer") && !msgs[1].querySelector(".stopped-note");
+  });
+
+  // Part C: Navigating with ?model=qwen starts a new empty chat on qwen and strips ?model=.
+  await page.goto(`${origin}/chat?model=qwen`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => {
+    return document.getElementById("model-select")?.value === "qwen" &&
+      !new URL(location.href).searchParams.has("model") &&
+      document.querySelectorAll("#chat-log .message.user").length === 0;
+  });
+}
