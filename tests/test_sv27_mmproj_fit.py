@@ -121,8 +121,8 @@ def test_download_from_hf_checks_main_plus_mmproj_space_before_fetch(tmp_path, m
 
     fake_hub = ModuleType("huggingface_hub")
     fake_hub.HfApi = FakeApi  # type: ignore[attr-defined]
-    fake_hub.hf_hub_download = lambda **kw: called.append(kw["filename"])  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setattr("arc_llama.models._fetch_hf_file", lambda **kw: called.append(kw["filename"]))
     usage = namedtuple("usage", ["total", "used", "free"])
     monkeypatch.setattr("arc_llama.models.shutil.disk_usage", lambda _p: usage(100 * mib, 0, 21_000 * mib))
 

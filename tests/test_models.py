@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
@@ -112,10 +113,15 @@ def mock_hf_module():
     return mock, api
 
 
+@contextmanager
 def _make_download_from_hf_test_env(mock_hf_module):
-    """Patch sys.modules so huggingface_hub resolves to our mock."""
+    """Patch sys.modules and _fetch_hf_file so download_from_hf uses our mock."""
     mock_module, _ = mock_hf_module
-    return patch.dict(sys.modules, {"huggingface_hub": mock_module})
+    with (
+        patch.dict(sys.modules, {"huggingface_hub": mock_module}),
+        patch("arc_llama.models._fetch_hf_file", mock_module.hf_hub_download),
+    ):
+        yield
 
 
 def test_download_from_hf_explicit_filename(mock_hf_module, tmp_path):
@@ -135,6 +141,7 @@ def test_download_from_hf_explicit_filename(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -158,6 +165,7 @@ def test_download_from_hf_quant_hint_single_match(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -182,6 +190,7 @@ def test_download_from_hf_quant_hint_prefers_uniform(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -229,6 +238,7 @@ def test_download_from_hf_single_gguf_auto_picks(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -303,6 +313,7 @@ def test_download_from_hf_passes_token(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token="hf_12345",
+        expected_size=ANY,
     )
 
 

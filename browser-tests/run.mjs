@@ -119,6 +119,7 @@ import {
   testDiscoverDraftOptionOnMainCard,
   testBLineAsksBeforeDownloading,
   testLibraryDiskDeleteMessages,
+  testInterruptedDownloadResumeAndDelete,
 } from "./library-cases.mjs";
 
 import {
@@ -323,6 +324,7 @@ const TESTS = [
   ["unreadable-attachments-blocked-and-visible", testUnreadableAttachmentsBlockedAndVisible],
   ["chat-hides-embedding-and-reranker-models", testChatHidesEmbeddingAndRerankerModels],
   ["work-warns-on-model-without-tool-support", testWorkWarnsOnModelWithoutToolSupport],
+  ["interrupted-download-resume-and-delete", testInterruptedDownloadResumeAndDelete],
 ];
 
 // ---------------------------------------------------------------------------

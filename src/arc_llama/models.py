@@ -16,10 +16,11 @@ import logging
 import os
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from arc_llama.config import (
     Config,
@@ -1157,6 +1158,211 @@ def _verify_hf_download(path: Path, sibling: Any) -> None:
         raise ValueError(f"Downloaded file checksum mismatch: {path.name}")
 
 
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_RANGE_TOTAL_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_DOWNLOAD_REDIRECTS = 10
+
+
+def _same_origin(a: str, b: str) -> bool:
+    """Return True when two HTTP(S) URLs share scheme, host, and effective port."""
+    pa, pb = urlsplit(a), urlsplit(b)
+    sa, sb = pa.scheme.lower(), pb.scheme.lower()
+    ha = (pa.hostname or "").strip().lower().rstrip(".")
+    hb = (pb.hostname or "").strip().lower().rstrip(".")
+    if not sa or sa != sb or not ha or ha != hb:
+        return False
+    default_a = 443 if sa == "https" else 80 if sa == "http" else None
+    default_b = 443 if sb == "https" else 80 if sb == "http" else None
+    return (pa.port or default_a) == (pb.port or default_b)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    import tempfile
+    import time
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "nt":
+            deadline = time.monotonic() + 0.5
+            while True:
+                try:
+                    os.replace(tmp_name, path)
+                    break
+                except PermissionError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.01)
+        else:
+            os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _download_file_resumable(
+    url: str,
+    dest: Path,
+    *,
+    headers: Mapping[str, str] | None = None,
+    expected_size: int | None = None,
+) -> Path:
+    """Download ``url`` into ``dest`` using HTTP ``Range`` to resume partial bytes."""
+    import httpx
+
+    from arc_llama.http_client import sync_http_client
+
+    if urlsplit(url).scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"Unsupported download URL scheme: {urlsplit(url).scheme!r}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink():
+        dest.unlink()
+    existing_size = dest.stat().st_size if dest.is_file() else 0
+    if expected_size is not None and expected_size > 0:
+        if existing_size == expected_size:
+            return dest
+        if existing_size > expected_size:
+            dest.unlink(missing_ok=True)
+            existing_size = 0
+
+    base_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+    restarted = False
+
+    while True:
+        current_url = url
+        req_headers = dict(base_headers)
+        req_headers["Accept-Encoding"] = "identity"
+        if existing_size > 0:
+            req_headers["Range"] = f"bytes={existing_size}-"
+        else:
+            for key in list(req_headers):
+                if key.lower() == "range":
+                    del req_headers[key]
+
+        restart_from_zero = False
+        for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+            if urlsplit(current_url).scheme.lower() not in {"http", "https"}:
+                raise ValueError(
+                    f"Unsupported redirect URL scheme: {urlsplit(current_url).scheme!r}"
+                )
+            with sync_http_client(
+                current_url,
+                timeout=httpx.Timeout(30.0, read=60.0),
+                follow_redirects=False,
+            ) as client:
+                with client.stream("GET", current_url, headers=req_headers) as resp:
+                    if resp.status_code in _REDIRECT_STATUSES:
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise ValueError("Download redirect missing Location header")
+                        next_url = urljoin(current_url, location)
+                        if urlsplit(next_url).scheme.lower() not in {"http", "https"}:
+                            raise ValueError(
+                                f"Unsupported redirect URL scheme: {urlsplit(next_url).scheme!r}"
+                            )
+                        if not _same_origin(current_url, next_url):
+                            for key in list(req_headers):
+                                if key.lower() in _CROSS_ORIGIN_STRIP_HEADERS:
+                                    del req_headers[key]
+                        current_url = next_url
+                        continue
+
+                    if resp.status_code == 206:
+                        content_range = resp.headers.get("content-range", "").strip()
+                        match = _CONTENT_RANGE_RE.match(content_range)
+                        valid = False
+                        if match is not None and existing_size > 0:
+                            start = int(match.group(1))
+                            end = int(match.group(2))
+                            raw_total = match.group(3)
+                            if start == existing_size and end >= start:
+                                if raw_total == "*":
+                                    valid = True
+                                else:
+                                    total = int(raw_total)
+                                    valid = end < total and (
+                                        expected_size is None or total == expected_size
+                                    )
+                        if not valid:
+                            if not restarted:
+                                dest.unlink(missing_ok=True)
+                                existing_size = 0
+                                restarted = True
+                                restart_from_zero = True
+                                break
+                            raise ValueError(f"Invalid Content-Range header: {content_range!r}")
+                        with dest.open("r+b") as out:
+                            out.seek(existing_size)
+                            out.truncate(existing_size)
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                                if chunk:
+                                    out.write(chunk)
+                            out.flush()
+                        return dest
+
+                    if resp.status_code == 200:
+                        with dest.open("wb") as out:
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                                if chunk:
+                                    out.write(chunk)
+                            out.flush()
+                        return dest
+
+                    if resp.status_code == 416:
+                        content_range = resp.headers.get("content-range", "").strip()
+                        match = _RANGE_TOTAL_RE.match(content_range)
+                        if match is not None:
+                            total = int(match.group(1))
+                            if total == existing_size and (
+                                expected_size is None or total == expected_size
+                            ):
+                                return dest
+                        if not restarted:
+                            dest.unlink(missing_ok=True)
+                            existing_size = 0
+                            restarted = True
+                            restart_from_zero = True
+                            break
+                        resp.raise_for_status()
+
+                    resp.raise_for_status()
+        else:
+            raise RuntimeError(f"Too many redirects while downloading {url}")
+
+        if not restart_from_zero:
+            raise RuntimeError(f"Download did not complete for {url}")
+
+
+def _fetch_hf_file(
+    *,
+    repo_id: str,
+    filename: str,
+    revision: str,
+    local_dir: Path,
+    token: str | None = None,
+    expected_size: int | None = None,
+) -> Path:
+    """Fetch a single pinned Hugging Face file directly with HTTP ``Range`` resume."""
+    from huggingface_hub import hf_hub_url
+    from huggingface_hub.utils import build_hf_headers
+
+    url = hf_hub_url(repo_id=repo_id, filename=filename, revision=revision)
+    headers = build_hf_headers(token=token)
+    dest = Path(local_dir) / filename
+    return _download_file_resumable(url, dest, headers=headers, expected_size=expected_size)
+
+
 def download_from_hf(
     spec: HFModelSpec,
     *,
@@ -1174,7 +1380,7 @@ def download_from_hf(
     target_dir = Path(target_dir).expanduser()
     target_dir.mkdir(parents=True, exist_ok=True)
     try:
-        from huggingface_hub import HfApi, hf_hub_download
+        from huggingface_hub import HfApi
     except ImportError as e:
         raise RuntimeError(
             "huggingface-hub is required for downloads. "
@@ -1205,11 +1411,27 @@ def download_from_hf(
         if name not in siblings:
             raise ValueError(f"Missing integrity metadata for {name}")
         _hf_file_digest(siblings[name])
-    planned_bytes = sum(
-        int(getattr(siblings[n], "size", 0) or 0)
-        for n in names
-        if not (target_dir / n).is_file()
-    )
+    # Do not expose new model files to discovery until the entire requested set
+    # has downloaded and passed its pinned integrity checks. Publication is per
+    # file; this is not a crash-atomic replacement of an existing multi-file set.
+    # The staging folder is named for the repo and commit so a retry after a
+    # dropped connection or a restart resumes partial files and keeps finished
+    # shards; every file is verified again before it is published.
+    key = hashlib.sha256(f"{spec.repo}@{revision}".encode()).hexdigest()[:16]
+    staging = (staging_root or target_dir) / f".arc-download-{key}"
+    planned_bytes = 0
+    for name in names:
+        if (target_dir / name).is_file():
+            continue
+        file_total = int(getattr(siblings[name], "size", 0) or 0)
+        staged_file = staging / name
+        staged_have = 0
+        try:
+            if staged_file.is_file() and not staged_file.is_symlink():
+                staged_have = min(file_total, staged_file.stat().st_size)
+        except OSError:
+            staged_have = 0
+        planned_bytes += max(0, file_total - staged_have)
     if planned_bytes > 0:
         probe = target_dir
         while not probe.exists() and probe != probe.parent:
@@ -1220,15 +1442,13 @@ def download_from_hf(
                 f"Not enough disk space in {target_dir.parent}: need {planned_bytes / 2**30:.1f} GiB, "
                 f"{free / 2**30:.1f} GiB free. Point paths.models_dir at a larger disk."
             )
-    # Do not expose new model files to discovery until the entire requested set
-    # has downloaded and passed its pinned integrity checks. Publication is per
-    # file; this is not a crash-atomic replacement of an existing multi-file set.
-    # The staging folder is named for the repo and commit so a retry after a
-    # dropped connection or a restart resumes partial files and keeps finished
-    # shards; every file is verified again before it is published.
-    key = hashlib.sha256(f"{spec.repo}@{revision}".encode()).hexdigest()[:16]
-    staging = (staging_root or target_dir) / f".arc-download-{key}"
     staging.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_text_atomic(staging / ".arc-revision", revision)
+        if staging_root is not None:
+            _write_text_atomic(staging_root / ".arc-revision", revision)
+    except OSError:
+        log.debug("could not write .arc-revision marker", exc_info=True)
     published: set[str] = set()
     for name in names:
         existing = target_dir / name
@@ -1239,16 +1459,22 @@ def download_from_hf(
                 continue
             except Exception:  # noqa: BLE001 - mismatched or partial: fetch it again
                 pass
-        source = Path(hf_hub_download(repo_id=spec.repo, filename=name,
-            revision=revision, local_dir=str(staging), token=token))
-        # The hub SDK resolves local_dir, so a models_dir reached through a
-        # symlink (or a mapped drive on Windows) comes back as its real path.
+        file_size = int(getattr(siblings[name], "size", 0) or 0) or None
+        source = Path(
+            _fetch_hf_file(
+                repo_id=spec.repo,
+                filename=name,
+                revision=revision,
+                local_dir=staging,
+                token=token,
+                expected_size=file_size,
+            )
+        )
         # Resolve only the folder: the file itself may be a cache symlink.
         expected = staging / name
         if (source.parent.resolve() / source.name) != (expected.parent.resolve() / expected.name):
             raise ValueError("The model hub downloader returned an unexpected destination")
         if source.is_symlink():
-            # Older SDKs may link a local-dir file into their shared cache.
             # Materialize and verify private bytes before publishing them.
             copy = source.with_name(source.name + ".verified-copy")
             shutil.copyfile(source, copy)

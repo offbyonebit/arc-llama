@@ -180,7 +180,8 @@ def _hub(monkeypatch, payloads, *, corrupt=False, missing_digest=False):
         path.write_bytes(b"X" * len(payloads[kwargs["filename"]]) if corrupt else payloads[kwargs["filename"]])
         return str(path)
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=API, hf_hub_download=transfer))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=API))
+    monkeypatch.setattr("arc_llama.models._fetch_hf_file", transfer)
     return calls
 
 
