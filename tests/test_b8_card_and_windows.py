@@ -110,3 +110,58 @@ async def test_h5_tuner_reads_model_own_ctx(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("arc_llama.http_client.async_http_client", lambda **_kw: _NoopClient())
     await tune_mod.tune_model("http://127.0.0.1:11437", "m", apply=False, cfg=cfg)
     assert seen_ctx and all(c == 32768 for c in seen_ctx), seen_ctx
+
+
+def test_h8_forced_stop_uses_minimum_wait_floors(monkeypatch) -> None:
+    import arc_llama.launcher as launcher_mod
+
+    waits: list[float] = []
+    run_timeouts: list[float] = []
+
+    class _FakeProc:
+        pid = 43210
+
+        def __init__(self) -> None:
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def wait(self, timeout: float = 0):
+            waits.append(timeout)
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired("fake", timeout)
+            self.alive = False
+            return 0
+
+    plan = launcher_mod.LaunchPlan(
+        argv=["llama-server"],
+        env={},
+        backend_url="http://127.0.0.1:18080",
+        health_url="http://127.0.0.1:18080/health",
+    )
+
+    # POSIX: drain_seconds=0 still waits >= 5.0s after SIGKILL.
+    waits.clear()
+    monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", False)
+    monkeypatch.setattr(launcher_mod.os, "killpg", lambda *_a, **_kw: None)
+    srv = launcher_mod.LlamaServer(plan, "m")
+    srv.process = _FakeProc()  # type: ignore[assignment]
+    srv.stop(drain_seconds=0.0)
+    assert waits == [0.0, 5.0]
+
+    # Windows: drain_seconds=0 passes >= 10.0s to taskkill and >= 5.0s to proc.wait.
+    waits.clear()
+    run_timeouts.clear()
+    monkeypatch.setattr(launcher_mod, "_IS_WINDOWS", True)
+    monkeypatch.setattr(launcher_mod, "_send_ctrl_c", lambda _pid: False)
+    monkeypatch.setattr(
+        launcher_mod.subprocess,
+        "run",
+        lambda *_a, **kw: run_timeouts.append(kw["timeout"]) or types.SimpleNamespace(returncode=0),
+    )
+    srv_w = launcher_mod.LlamaServer(plan, "m")
+    srv_w.process = _FakeProc()  # type: ignore[assignment]
+    srv_w.stop(drain_seconds=0.0)
+    assert run_timeouts == [10.0]
+    assert waits == [0.0, 5.0]

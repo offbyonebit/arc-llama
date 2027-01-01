@@ -1376,7 +1376,7 @@ class LlamaServer:
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                         capture_output=True,
-                        timeout=drain_seconds,
+                        timeout=max(drain_seconds, 10.0),
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except (subprocess.TimeoutExpired, OSError) as exc:
@@ -1384,7 +1384,7 @@ class LlamaServer:
                         raise self._stop_timeout(proc.pid) from exc
 
                 try:
-                    proc.wait(timeout=drain_seconds)
+                    proc.wait(timeout=max(drain_seconds, 5.0))
                 except subprocess.TimeoutExpired as exc:
                     raise self._stop_timeout(proc.pid) from exc
         else:
@@ -1401,7 +1401,7 @@ class LlamaServer:
                 except ProcessLookupError:
                     pass
                 try:
-                    proc.wait(timeout=drain_seconds)
+                    proc.wait(timeout=max(drain_seconds, 5.0))
                 except subprocess.TimeoutExpired as exc:
                     raise self._stop_timeout(proc.pid) from exc
         self._finish_stop()
