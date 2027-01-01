@@ -934,6 +934,7 @@ async function fetchStatus() {
 }
 
 function updatePickerStatus() {
+  syncThinkControl();
   refreshBudget();
   syncDeviceWarningNotice();
   const m = models.find(m => m.id === selectedModel);

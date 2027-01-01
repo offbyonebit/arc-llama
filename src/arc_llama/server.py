@@ -1073,7 +1073,7 @@ def create_app(
         if not isinstance(messages, list):
             return JSONResponse({"error": "Ollama chat requests require a messages array"}, status_code=400)
         thinking_mode: str | None = None
-        if isinstance(body.get("think"), (bool, str)) and isinstance(body.get("model"), str):
+        if _ollama_think_needs_mode(body.get("think")) and isinstance(body.get("model"), str):
             local_model, _ = await _resolve_agent_model(request, body["model"])
             if local_model is not None:
                 thinking_mode = await _resolve_thinking_mode(request.app, local_model)
@@ -1102,7 +1102,7 @@ def create_app(
             messages.append({"role": "system", "content": body["system"]})
         messages.append({"role": "user", "content": prompt, "images": body.get("images", [])})
         thinking_mode: str | None = None
-        if isinstance(body.get("think"), (bool, str)) and isinstance(body.get("model"), str):
+        if _ollama_think_needs_mode(body.get("think")) and isinstance(body.get("model"), str):
             local_model, _ = await _resolve_agent_model(request, body["model"])
             if local_model is not None:
                 thinking_mode = await _resolve_thinking_mode(request.app, local_model)
@@ -3641,6 +3641,14 @@ def _ollama_messages(messages: list[Any]) -> list[dict[str, Any]]:
 _OLLAMA_THINK_LEVELS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 
+def _ollama_think_needs_mode(think: Any) -> bool:
+    if isinstance(think, bool):
+        return True
+    if isinstance(think, str):
+        return think.strip().lower() in _OLLAMA_THINK_LEVELS
+    return False
+
+
 def _apply_ollama_think(
     payload: dict[str, Any], think: Any, thinking_mode: str | None
 ) -> None:
@@ -4168,15 +4176,17 @@ def _effective_thinking_mode(app: Any, model: Any) -> str | None:
 
 
 async def _resolve_thinking_mode(app: Any, model: Any) -> str | None:
-    """Resolve ``thinking_mode`` for explicit Ollama ``think`` calls, reading GGUF off-loop if uncached."""
-    mode = _effective_thinking_mode(app, model)
-    if mode is not None:
-        return mode
+    """Resolve ``thinking_mode`` for explicit Ollama ``think`` calls, reading/caching off-loop on miss."""
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("embedding") or recipe.get("reranking"):
         return "none"
     if getattr(model, "engine", "llama_cpp") != "llama_cpp":
         return None
+    cache = getattr(app.state, "template_caps", None)
+    if cache is not None and hasattr(cache, "get_cached_thinking_mode"):
+        cached = cache.get_cached_thinking_mode(model.path)
+        if cached is not None:
+            return cached
 
     from arc_llama.gguf_meta import (
         detect_template_capabilities,
@@ -4185,18 +4195,18 @@ async def _resolve_thinking_mode(app: Any, model: Any) -> str | None:
     )
     from arc_llama.template_caps import stat_key as template_stat_key
 
-    def _read() -> tuple[tuple[str, int, int] | None, tuple[bool, bool] | None, str | None]:
+    def _read_and_record() -> str | None:
         pre_stat = template_stat_key(model.path)
         ok, tpl = read_chat_template_checked(model.path)
         if not ok:
-            return pre_stat, None, None
-        return pre_stat, detect_template_capabilities(tpl), detect_thinking_mode(tpl)
+            return None
+        caps = detect_template_capabilities(tpl)
+        detected = detect_thinking_mode(tpl)
+        if cache is not None and hasattr(cache, "record"):
+            cache.record(model.path, caps, pre_stat=pre_stat, thinking_mode=detected)
+        return detected
 
-    pre_stat, caps, detected = await asyncio.to_thread(_read)
-    cache = getattr(app.state, "template_caps", None)
-    if caps is not None and detected is not None and cache is not None and hasattr(cache, "record"):
-        cache.record(model.path, caps, pre_stat=pre_stat, thinking_mode=detected)
-    return detected
+    return await asyncio.to_thread(_read_and_record)
 
 
 def _check_local_capabilities(

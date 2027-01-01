@@ -791,7 +791,22 @@ _THINKING_TEMPLATE_RE = re.compile(
 
 _ENABLE_THINKING_RE = re.compile(r"\benable_thinking\b", re.IGNORECASE)
 _REASONING_EFFORT_RE = re.compile(r"\breasoning_(?:effort|strength)\b", re.IGNORECASE)
-_EFFORT_NONE_LITERAL_RE = re.compile(r"""['"]none['"]""", re.IGNORECASE)
+_EFFORT_ALIAS_RE = re.compile(
+    r"\{%-?\s*set\s+([a-z_][a-z0-9_]*)\s*=\s*reasoning_(?:effort|strength)\b",
+    re.IGNORECASE,
+)
+
+
+def _var_allows_none(text: str, var_name: str) -> bool:
+    escaped = re.escape(var_name)
+    pattern = re.compile(
+        rf"\b{escaped}\b\s*(?:==|!=)\s*['\"]none['\"]"
+        rf"|['\"]none['\"]\s*(?:==|!=)\s*\b{escaped}\b"
+        rf"|\b{escaped}\b\s*\|\s*default\(\s*['\"]none['\"]"
+        rf"|\b{escaped}\b\s+in\s*[\[\(][^\]\)%{{}}]{{0,80}}['\"]none['\"]",
+        re.IGNORECASE,
+    )
+    return bool(pattern.search(text))
 
 
 def read_chat_template_checked(path: Path | str) -> tuple[bool, str | None]:
@@ -845,7 +860,10 @@ def detect_thinking_mode(template: str | None) -> str:
     if _ENABLE_THINKING_RE.search(bounded):
         return "enable_thinking"
     if _REASONING_EFFORT_RE.search(bounded):
-        if _EFFORT_NONE_LITERAL_RE.search(bounded):
+        effort_vars = {"reasoning_effort", "reasoning_strength"}
+        for match in _EFFORT_ALIAS_RE.finditer(bounded):
+            effort_vars.add(match.group(1).lower())
+        if any(_var_allows_none(bounded, var) for var in effort_vars):
             return "effort_none"
         return "effort_low"
     return "none"

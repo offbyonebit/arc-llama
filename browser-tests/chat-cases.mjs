@@ -1217,21 +1217,34 @@ export async function testThinkSwitchAdaptsToModel({ page, origin }) {
   const requests = [];
   const budgets = [];
   let chat = { id: "think-mode-chat", title: "Think mode chat", folder: "default", created_at: 1, updated_at: 1, messages: [], thinking_enabled: true };
+  let failSave = false;
+  const savedEffortChat = {
+    id: "saved-effort-chat",
+    title: "Saved effort chat",
+    folder: "default",
+    created_at: 1,
+    updated_at: 1,
+    model: "gpt-oss",
+    thinking_enabled: false,
+    messages: [{ role: "user", content: "earlier" }],
+  };
   const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 
   await page.route("**/v1/models", (route) => route.fulfill(json({ object: "list", data: models })));
   await page.route("**/admin/status", (route) => route.fulfill(json({ ...ADMIN_STATUS, models: adminModels })));
   await page.route("**/v1/chats", (route) => {
-    if (route.request().method() === "GET") return route.fulfill(json({ object: "list", data: [chat] }));
+    if (route.request().method() === "GET") return route.fulfill(json({ object: "list", data: [chat, savedEffortChat] }));
     chat = { ...chat, ...route.request().postDataJSON() };
     return route.fulfill(json(chat));
   });
   await page.route("**/v1/chats/think-mode-chat", (route) => {
     if (["PATCH", "PUT"].includes(route.request().method())) {
+      if (failSave) return route.fulfill(json({ detail: "disk full" }, 500));
       chat = { ...chat, ...route.request().postDataJSON() };
     }
     return route.fulfill(json(chat));
   });
+  await page.route("**/v1/chats/saved-effort-chat", (route) => route.fulfill(json(savedEffortChat)));
   await page.route("**/v1/chat/completions", (route) => {
     requests.push(route.request().postDataJSON());
     return route.fulfill({ status: 200, contentType: "text/event-stream", body: ASSISTANT_REPLY });
@@ -1286,6 +1299,13 @@ export async function testThinkSwitchAdaptsToModel({ page, origin }) {
   await toggle.check();
   await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
   if (chat.thinking_enabled !== false) throw new Error("Checking Think less did not persist thinking_enabled=false");
+  failSave = true;
+  await toggle.uncheck();
+  await page.waitForFunction(() => !document.querySelector("#think-toggle").disabled);
+  if (!(await toggle.isChecked()) || chat.thinking_enabled !== false) {
+    throw new Error("PATCH failure in effort_low did not roll back Think less checkbox");
+  }
+  failSave = false;
   await page.fill("#message-input", "gpt oss low");
   await page.press("#message-input", "Enter");
   await page.waitForFunction(() => document.querySelectorAll(".message.assistant .turn-action").length > 0 && document.querySelectorAll(".message.assistant").length === 3 && !document.querySelector("#send-button").classList.contains("stop"));
@@ -1306,4 +1326,21 @@ export async function testThinkSwitchAdaptsToModel({ page, origin }) {
   if ("chat_template_kwargs" in requests[3] || "reasoning_effort" in requests[3]) {
     throw new Error(`plain model must omit thinking fields: ${JSON.stringify(requests[3])}`);
   }
+
+  // 5. Loading a saved chat on gpt-oss from plain immediately refreshes control & polarity.
+  await page.evaluate(() => localStorage.setItem("arc-llama-chats", JSON.stringify([
+    { id: "saved-effort-chat", title: "Saved effort chat", model: "gpt-oss", thinking_enabled: false, messages: [{ role: "user", content: "earlier" }], createdAt: 1, updatedAt: 1 },
+  ])));
+  await page.reload();
+  await page.waitForSelector("#message-input");
+  await choosePaperModel(page, "plain");
+  await page.waitForFunction(() => document.getElementById("think-control")?.hidden === true);
+  await page.click("#history-toggle");
+  await page.locator('.h-card[data-id="saved-effort-chat"] .h-card-title').click();
+  await page.waitForFunction(() => {
+    const ctrl = document.getElementById("think-control");
+    const lbl = document.getElementById("think-label");
+    const box = document.getElementById("think-toggle");
+    return ctrl && !ctrl.hidden && lbl?.textContent === "Think less" && box?.checked === true;
+  });
 }

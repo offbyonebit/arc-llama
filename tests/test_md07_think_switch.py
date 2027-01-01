@@ -86,6 +86,12 @@ def _model(name: str, path: Path, port: int, *, recipe: dict | None = None) -> M
     )
 
 
+EFFORT_LOW_WITH_TOOL_CHOICE_NONE = """{%- if reasoning_effort == 'low' or tool_choice == 'none' %}LOW{%- else %}HIGH{%- endif %}"""
+
+EFFORT_ALIAS_WITH_NONE = """{%- set effort = reasoning_effort | default('medium') %}
+{%- if effort == 'none' %}OFF{%- else %}ON{%- endif %}"""
+
+
 @pytest.mark.parametrize(
     ("template", "expected_mode", "expected_thinking"),
     [
@@ -94,6 +100,8 @@ def _model(name: str, path: Path, port: int, *, recipe: dict | None = None) -> M
         (MUSE_GLIMMER_10_TEMPLATE, "effort_low", True),
         (MUSE_GLIMMER_15_TEMPLATE, "effort_low", True),
         (EFFORT_WITH_NONE_TEMPLATE, "effort_none", True),
+        (EFFORT_LOW_WITH_TOOL_CHOICE_NONE, "effort_low", True),
+        (EFFORT_ALIAS_WITH_NONE, "effort_none", True),
         (PLAIN_CHATML_TEMPLATE, "none", False),
         (TAG_ONLY_TEMPLATE, "none", True),
         (None, "none", False),
@@ -153,11 +161,13 @@ def test_template_caps_cache_persists_and_upgrades_legacy_entries(tmp_path: Path
 
 def test_models_and_admin_status_expose_thinking_mode_without_blocking(tmp_path: Path):
     qwen_path = _write_gguf(tmp_path / "qwen.gguf", QWEN_TEMPLATE)
+    uncached_path = _write_gguf(tmp_path / "uncached.gguf", GPT_OSS_TEMPLATE)
     embed_path = _write_gguf(tmp_path / "embed.gguf", PLAIN_CHATML_TEMPLATE)
     cfg = _make_config(
         tmp_path,
         [
             _model("qwen", qwen_path, 18080),
+            _model("uncached", uncached_path, 18082),
             _model("embed", embed_path, 18081, recipe={"ctx": 2048, "embedding": True}),
         ],
     )
@@ -167,18 +177,34 @@ def test_models_and_admin_status_expose_thinking_mode_without_blocking(tmp_path:
         key = stat_key(qwen_path)
         assert key is not None
         cache.record(qwen_path, (False, True), pre_stat=key, thinking_mode="enable_thinking")
+        uncached_resolved = str(uncached_path.resolve())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with cache._lock:
+                if uncached_resolved not in cache._inflight:
+                    cache._entries.pop(uncached_resolved, None)
+                    break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("startup template refresh for uncached.gguf did not finish")
 
-        with patch("arc_llama.gguf_meta.read_chat_template_checked", side_effect=AssertionError("blocked")):
+        scheduled: list[str] = []
+        with patch("arc_llama.gguf_meta.read_chat_template_checked", side_effect=AssertionError("blocked")), patch.object(
+            cache, "schedule_refresh", side_effect=lambda paths: scheduled.extend(str(p) for p in paths)
+        ):
             v1 = client.get("/v1/models").json()["data"]
             by_id = {m["id"]: m["metadata"] for m in v1}
             assert by_id["qwen"]["thinking_mode"] == "enable_thinking"
+            assert by_id["uncached"]["thinking_mode"] is None
             assert by_id["embed"]["thinking_mode"] == "none"
+            assert str(uncached_path) in scheduled
 
             status = client.get(
                 "/admin/status", headers={"Authorization": "Bearer md07-test-token"}
             ).json()["models"]
             status_by_name = {m["name"]: m for m in status}
             assert status_by_name["qwen"]["thinking_mode"] == "enable_thinking"
+            assert status_by_name["uncached"]["thinking_mode"] is None
             assert status_by_name["embed"]["thinking_mode"] == "none"
 
 
@@ -304,12 +330,15 @@ def test_ollama_chat_and_generate_forward_translated_think_and_reject_invalid(tm
             assert captured[0].get("reasoning_effort") == "low"
             assert "chat_template_kwargs" not in captured[0]
 
-            for bad in (123, "extreme", ""):
-                err = client.post(
-                    "/api/chat",
-                    json={"model": "qwen", "messages": [{"role": "user", "content": "hi"}], "stream": False, "think": bad},
-                )
-                assert err.status_code == 400
+            with patch(
+                "arc_llama.server._resolve_agent_model", side_effect=AssertionError("should fail fast")
+            ):
+                for bad in (123, "extreme", ""):
+                    err = client.post(
+                        "/api/chat",
+                        json={"model": "qwen", "messages": [{"role": "user", "content": "hi"}], "stream": False, "think": bad},
+                    )
+                    assert err.status_code == 400
 
 
 def test_context_budget_forwards_string_reasoning_effort(tmp_path: Path):
