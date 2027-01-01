@@ -50,11 +50,17 @@ async def remote_metadata(repo: str) -> dict[str, Any]:
     return value
 
 
-async def remote_header(repo: str, file: str, revision: str) -> bytes:
+_MAX_EXTENDED_HEADER = 32 * 1024 * 1024
+
+
+async def remote_header(
+    repo: str, file: str, revision: str, *, max_bytes: int = _MAX_HEADER
+) -> bytes:
     from huggingface_hub import hf_hub_url
 
+    limit = max(1, min(int(max_bytes), _MAX_EXTENDED_HEADER))
     return await _hub_read(
-        hf_hub_url(repo, file, revision=revision), _MAX_HEADER, range_header=True
+        hf_hub_url(repo, file, revision=revision), limit, range_header=True
     )
 
 

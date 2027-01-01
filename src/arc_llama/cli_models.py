@@ -24,7 +24,7 @@ from arc_llama.config import (
 )
 from arc_llama.gguf_meta import (
     estimate_weight_vram_bytes,
-    gguf_total_bytes,
+    gguf_weight_bytes,
     kv_bytes_per_token_f16,
     missing_shards,
     trained_context_length,
@@ -314,7 +314,7 @@ def register_model_commands(
                 else None
             )
         else:
-            weight_bytes = gguf_total_bytes(selected.path)
+            weight_bytes = gguf_weight_bytes(selected.path)
         f16_per_token = kv_bytes_per_token_f16(selected.path)
         source = "gguf_metadata" if f16_per_token is not None else "family_estimate"
         if f16_per_token is None:

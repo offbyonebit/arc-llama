@@ -303,6 +303,210 @@ def _read_gguf_light(path: Path | str) -> _LightGGUF:
     return _LightGGUF(fields, tensors)
 
 
+def _meta_from_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized architecture metadata from raw GGUF KV fields."""
+    meta: dict[str, Any] = {}
+    arch = fields.get("general.architecture")
+    if isinstance(arch, str) and arch:
+        meta["architecture"] = arch
+        for suffix in (
+            "block_count",
+            "context_length",
+            "expert_count",
+            "expert_used_count",
+            "nextn_predict_layers",
+            *_KV_METADATA_SUFFIXES,
+        ):
+            key = f"{arch}.{suffix}"
+            if key in fields:
+                meta[suffix] = fields[key]
+        if "expert_count" not in meta:
+            for exp_key in _expert_count_key_candidates(arch):
+                val = fields.get(exp_key)
+                if val is not None:
+                    try:
+                        if int(val) > 0:
+                            meta["expert_count"] = int(val)
+                            break
+                    except (TypeError, ValueError):
+                        continue
+    return meta
+
+
+def parse_gguf_header_prefix(data: bytes) -> dict[str, Any]:
+    """Parse a bounded prefix of a GGUF file in memory without touching disk.
+
+    Walks key-value pairs and then the tensor table, tolerating truncation
+    (e.g. a 256 KB range read cutting through a large tokenizer vocabulary).
+    Returns ``{fields, meta, tensors, complete_tensors, needs_more_bytes}``.
+    """
+    size = len(data)
+    empty: dict[str, Any] = {
+        "fields": {},
+        "meta": {},
+        "tensors": [],
+        "complete_tensors": False,
+        "needs_more_bytes": False,
+    }
+    if size < 24 or data[:4] != b"GGUF":
+        return empty
+    order = "<"
+    if struct.unpack_from("<I", data, 4)[0] not in (2, 3):
+        order = ">"
+        if struct.unpack_from(">I", data, 4)[0] not in (2, 3):
+            return empty
+    u32, u64 = struct.Struct(order + "I"), struct.Struct(order + "Q")
+    n_tensors, n_kv = struct.unpack_from(order + "QQ", data, 8)
+    pos = 24
+    fields: dict[str, Any] = {}
+    tensors: list[_LightTensor] = []
+    complete_tensors = False
+    needs_more = False
+
+    def need(n: int) -> None:
+        if n < 0 or pos + n > size:
+            raise EOFError("truncated GGUF prefix")
+
+    def read_string() -> str:
+        nonlocal pos
+        need(8)
+        length = u64.unpack_from(data, pos)[0]
+        pos += 8
+        need(length)
+        text = data[pos : pos + length].decode("utf-8", errors="replace")
+        pos += length
+        return text
+
+    def skip_string() -> None:
+        nonlocal pos
+        need(8)
+        length = u64.unpack_from(data, pos)[0]
+        pos += 8
+        need(length)
+        pos += length
+
+    def read_value(kind: int, depth: int = 0) -> Any:
+        nonlocal pos
+        fmt = _GGUF_SCALAR_FORMATS.get(kind)
+        if fmt is not None:
+            width = _GGUF_SCALAR_SIZES[kind]
+            need(width)
+            value = struct.unpack_from(order + fmt, data, pos)[0]
+            pos += width
+            return value
+        if kind == 8:
+            return read_string()
+        if kind != 9:
+            raise ValueError(f"unknown GGUF metadata type {kind}")
+        if depth > 4:
+            raise ValueError("GGUF arrays nested too deeply")
+        need(12)
+        inner = u32.unpack_from(data, pos)[0]
+        count = u64.unpack_from(data, pos + 4)[0]
+        pos += 12
+        inner_fmt = _GGUF_SCALAR_FORMATS.get(inner)
+        if inner_fmt is not None:
+            width = _GGUF_SCALAR_SIZES[inner]
+            need(count * width)
+            if count > _LIGHT_ARRAY_LIMIT:
+                pos += count * width
+                return None
+            values = list(struct.unpack_from(f"{order}{count}{inner_fmt}", data, pos))
+            pos += count * width
+            return values
+        need(count * (8 if inner == 8 else 12))
+        if inner == 8 and count > _LIGHT_ARRAY_LIMIT:
+            for _ in range(count):
+                skip_string()
+            return None
+        return [read_value(inner, depth + 1) for _ in range(count)]
+
+    try:
+        need(n_kv * 12)
+        for _ in range(n_kv):
+            key = read_string()
+            need(4)
+            kind = u32.unpack_from(data, pos)[0]
+            pos += 4
+            value = read_value(kind)
+            if value is not None:
+                fields[key] = value
+        need(n_tensors * 24)
+        for _ in range(n_tensors):
+            name = read_string()
+            need(4)
+            n_dims = u32.unpack_from(data, pos)[0]
+            pos += 4
+            if n_dims > 8:
+                raise ValueError(f"tensor {name!r} declares {n_dims} dimensions")
+            need(8 * n_dims + 12)
+            dims = struct.unpack_from(f"{order}{n_dims}Q", data, pos)
+            pos += 8 * n_dims
+            raw_type = u32.unpack_from(data, pos)[0]
+            pos += 12
+            block_size, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(raw_type)]
+            n_elements = 1
+            for dim in dims:
+                n_elements *= int(dim)
+            tensors.append(_LightTensor(name, raw_type, n_elements, n_elements * type_size // block_size))
+        complete_tensors = True
+    except EOFError:
+        needs_more = True
+    except (ValueError, KeyError, struct.error):
+        pass
+
+    return {
+        "fields": fields,
+        "meta": _meta_from_fields(fields) if fields else {},
+        "tensors": tensors,
+        "complete_tensors": complete_tensors,
+        "needs_more_bytes": needs_more,
+    }
+
+
+def remote_header_weight_summary(data: bytes) -> dict[str, Any] | None:
+    """Summarize architecture, KV cost, MoE experts, and host-only tables from a GGUF prefix."""
+    parsed = parse_gguf_header_prefix(data)
+    meta = parsed["meta"]
+    if not meta:
+        return None
+    tensors: list[_LightTensor] = parsed["tensors"]
+    host_only_bytes = sum(t.n_bytes for t in tensors if _is_host_only_tensor(t.name))
+    tensor_total_bytes = sum(t.n_bytes for t in tensors if not _is_host_only_tensor(t.name))
+    expert_by_layer: dict[int, int] = {}
+    for t in tensors:
+        if _is_host_only_tensor(t.name):
+            continue
+        layer = _expert_tensor_layer(t.name)
+        if layer is not None:
+            expert_by_layer[layer] = expert_by_layer.get(layer, 0) + t.n_bytes
+    expert_count_raw = meta.get("expert_count")
+    try:
+        expert_count = int(expert_count_raw) if expert_count_raw is not None else 0
+    except (TypeError, ValueError):
+        expert_count = 0
+    block_count_raw = meta.get("block_count")
+    try:
+        block_count = int(block_count_raw) if block_count_raw is not None else 0
+    except (TypeError, ValueError):
+        block_count = 0
+    arch = str(meta.get("architecture") or "")
+    has_per_layer_embd = bool(meta.get("embedding_length_per_layer_input"))
+    return {
+        "architecture": arch,
+        "block_count": block_count,
+        "meta": meta,
+        "is_moe": expert_count > 0 or bool(expert_by_layer),
+        "expert_count": expert_count,
+        "has_per_layer_embd": has_per_layer_embd,
+        "host_only_bytes": host_only_bytes,
+        "tensor_total_bytes": tensor_total_bytes,
+        "expert_by_layer": expert_by_layer,
+        "expert_bytes": sum(expert_by_layer.values()),
+        "complete_tensors": bool(parsed["complete_tensors"]),
+        "needs_more_bytes": bool(parsed["needs_more_bytes"]),
+    }
+
 def _gguf_tensors(path: Path | str) -> list[Any]:
     """Tensor table of one GGUF file: the light reader, else GGUFReader."""
     try:
@@ -546,11 +750,8 @@ def _resolve_layer_kv_geometry(
     return kv_heads, resolved_keys, resolved_values
 
 
-@lru_cache(maxsize=128)
-def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> int | None:
-    """Cached implementation keyed by file identity-relevant stat fields."""
-    del file_size, mtime_ns  # values deliberately participate in the cache key
-    meta = read_gguf_meta(path)
+def kv_bytes_per_token_f16_from_meta(meta: dict[str, Any]) -> int | None:
+    """Calculate f16 KV bytes/token from decoded GGUF metadata when safe."""
     try:
         layers = int(meta["block_count"])
     except (KeyError, TypeError, ValueError):
@@ -588,6 +789,13 @@ def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> 
     # One f16 K element and one f16 V element are already represented in the
     # sum above; each element occupies two bytes.
     return total_elements * 2 if total_elements > 0 else None
+
+
+@lru_cache(maxsize=128)
+def _kv_bytes_per_token_f16_cached(path: str, file_size: int, mtime_ns: int) -> int | None:
+    """Cached implementation keyed by file identity-relevant stat fields."""
+    del file_size, mtime_ns  # values deliberately participate in the cache key
+    return kv_bytes_per_token_f16_from_meta(read_gguf_meta(path))
 
 
 def recurrent_state_bytes(path: Path | str, n_seq: int = 1) -> int | None:
@@ -678,21 +886,16 @@ def kv_bytes_per_token_f16(path: Path | str) -> int | None:
     return _kv_bytes_per_token_f16_cached(resolved, stat.st_size, stat.st_mtime_ns)
 
 
-def kv_bytes_f16_at_ctx(
-    path: Path | str, ctx: int, n_ubatch: int = 512, n_seq: int = 1
+def kv_bytes_f16_at_ctx_from_meta(
+    meta: dict[str, Any], ctx: int, n_ubatch: int = 512, n_seq: int = 1
 ) -> int | None:
-    """Calculate the f16 KV allocation at *ctx*, including supported SWA caches.
-
-    With ``n_seq`` > 1 (``--parallel``, non-unified KV) llama.cpp gives each
-    sequence its own SWA window, so the SWA cells scale with ``n_seq``.
-    """
-    if ctx <= 0 or n_ubatch < 0 or n_seq <= 0:
+    """Calculate the f16 KV allocation at *ctx* from decoded metadata."""
+    if ctx <= 0 or n_ubatch < 0 or n_seq <= 0 or not meta:
         return None
-    meta = read_gguf_meta(path)
     arch = str(meta.get("architecture", "")).lower()
     spec = _SWA_ARCH_DEFAULTS.get(arch)
     if spec is None:
-        per_token = kv_bytes_per_token_f16(path)
+        per_token = kv_bytes_per_token_f16_from_meta(meta)
         return per_token * ctx if per_token is not None else None
     try:
         layers = int(meta["block_count"])
@@ -774,6 +977,19 @@ def kv_bytes_f16_at_ctx(
         value_length = swa_value_lengths[i] if is_swa else value_lengths[i]
         total += kv_heads[i] * (key_length + value_length) * 2 * (swa_cells if is_swa else full_cells)
     return total if total > 0 else None
+
+
+def kv_bytes_f16_at_ctx(
+    path: Path | str, ctx: int, n_ubatch: int = 512, n_seq: int = 1
+) -> int | None:
+    """Calculate the f16 KV allocation at *ctx*, including supported SWA caches.
+
+    With ``n_seq`` > 1 (``--parallel``, non-unified KV) llama.cpp gives each
+    sequence its own SWA window, so the SWA cells scale with ``n_seq``.
+    """
+    if ctx <= 0 or n_ubatch < 0 or n_seq <= 0:
+        return None
+    return kv_bytes_f16_at_ctx_from_meta(read_gguf_meta(path), ctx, n_ubatch=n_ubatch, n_seq=n_seq)
 
 
 def max_layer_kv_bytes_f16_per_token(path: Path | str) -> int | None:

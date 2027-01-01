@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -24,7 +25,13 @@ from typing import Any
 
 from arc_llama import bline_runtime
 from arc_llama.config import Config, ModelConfig
-from arc_llama.gguf_meta import gguf_shards, split_info
+from arc_llama.gguf_meta import (
+    gguf_shards,
+    kv_bytes_f16_at_ctx_from_meta,
+    parse_gguf_header_prefix,
+    remote_header_weight_summary,
+    split_info,
+)
 from arc_llama.models import is_auxiliary_gguf, is_draft_gguf, is_mmproj_gguf
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
 
@@ -48,31 +55,177 @@ def quant_label(filename: str) -> str:
     return match.group(0).upper() if match else "unknown"
 
 
-def memory_need_mb(size_mb: int, ctx: int = FIT_CTX, kv_type: KVCacheType = KVCacheType.Q8_0) -> int:
+# Leave host RAM headroom for the OS and buffers before promising MoE partial offload.
+_HOST_RAM_HEADROOM_MB = 4096
+_REMOTE_HEADER_INITIAL_BYTES = 262_144
+_REMOTE_HEADER_MAX_BYTES = 32 * 1024 * 1024
+_HEADER_CACHE: dict[tuple[str, str, str], dict[str, Any] | None] = {}
+_HEADER_LOCK = threading.Lock()
+_HEADER_CACHE_MAX = 256
+
+
+def _kv_bytes_for_header(
+    ctx: int,
+    kv_type: KVCacheType,
+    header_summary: dict[str, Any] | None,
+) -> int:
+    if header_summary and header_summary.get("meta"):
+        f16_bytes = kv_bytes_f16_at_ctx_from_meta(header_summary["meta"], ctx)
+        if f16_bytes is not None:
+            ratio = {KVCacheType.F16: 1.0, KVCacheType.Q8_0: 0.5, KVCacheType.Q4_0: 0.25}.get(
+                kv_type, 0.5
+            )
+            return int(f16_bytes * ratio)
+    return estimate_kv_bytes(ctx, kv_type)
+
+
+def gpu_weight_mb_from_header(size_mb: int, header_summary: dict[str, Any] | None) -> int:
+    """Subtract host-only per-layer input embedding tables when the header tensor table is complete."""
+    if not header_summary or not header_summary.get("has_per_layer_embd"):
+        return size_mb
+    if not header_summary.get("complete_tensors"):
+        return size_mb
+    host_only_mb = int(header_summary.get("host_only_bytes") or 0) // 1_048_576
+    if host_only_mb <= 0 or host_only_mb >= size_mb:
+        return size_mb
+    return size_mb - host_only_mb
+
+
+def memory_need_mb(
+    size_mb: int,
+    ctx: int = FIT_CTX,
+    kv_type: KVCacheType = KVCacheType.Q8_0,
+    *,
+    header_summary: dict[str, Any] | None = None,
+) -> int:
     """GPU memory for a model file of ``size_mb`` plus a ``ctx``-token conversation.
 
     ``kv_type`` is the cache a new model would get on this GPU and backend
-    (see :func:`arc_llama.recipes.new_model_kv_type`)."""
-    kv = estimate_kv_bytes(ctx, kv_type) // 1_048_576
-    return size_mb + kv + _COMPUTE_MB + _SAFETY_MB
+    (see :func:`arc_llama.recipes.new_model_kv_type`). When ``header_summary``
+    is supplied, host-only per-layer embedding tables are subtracted and the
+    model's real KV geometry is used when available.
+    """
+    weight_mb = gpu_weight_mb_from_header(size_mb, header_summary)
+    kv = _kv_bytes_for_header(ctx, kv_type, header_summary) // 1_048_576
+    return weight_mb + kv + _COMPUTE_MB + _SAFETY_MB
 
 
-def fit_badge(size_mb: int, vram_mb: int | None, kv_type: KVCacheType = KVCacheType.Q8_0) -> str:
-    """``fits``, ``tight``, ``too_big``, or ``unknown`` for a model of ``size_mb``.
+def _can_moe_offload(
+    size_mb: int,
+    vram_mb: int,
+    kv_type: KVCacheType,
+    header_summary: dict[str, Any] | None,
+    system_ram_mib: int | None,
+    *,
+    shards: int = 1,
+) -> bool:
+    if not header_summary or not header_summary.get("is_moe") or not system_ram_mib:
+        return False
+    weight_mb = gpu_weight_mb_from_header(size_mb, header_summary)
+    kv_mb = _kv_bytes_for_header(TIGHT_CTX, kv_type, header_summary) // 1_048_576
+    fixed_mb = kv_mb + _COMPUTE_MB + _SAFETY_MB
+    overflow_mb = weight_mb + fixed_mb - vram_mb
+    if overflow_mb <= 0:
+        return False
+    host_only_mb = (
+        int(header_summary.get("host_only_bytes") or 0) // 1_048_576
+        if header_summary.get("has_per_layer_embd") and header_summary.get("complete_tensors")
+        else 0
+    )
+    expert_bytes = int(header_summary.get("expert_bytes") or 0)
+    # For single-file GGUFs with a complete tensor table, require routed experts to cover overflow.
+    # Split GGUFs only expose shard 1's tensor table in a single remote header read.
+    if shards == 1 and header_summary.get("complete_tensors"):
+        if overflow_mb > expert_bytes // 1_048_576:
+            return False
+    elif shards == 1 and header_summary.get("expert_share") is not None:
+        estimated_expert_mb = int(weight_mb * float(header_summary["expert_share"]))
+        if overflow_mb > estimated_expert_mb:
+            return False
+    return (overflow_mb + host_only_mb + _HOST_RAM_HEADROOM_MB) <= system_ram_mib
 
-    Uses the generic KV-per-token constant: the exact figure needs the GGUF
-    header, which is not downloaded yet. Registration recomputes the context
-    from the real metadata, so the badge is a shopping guide, not a promise.
+
+def fit_badge(
+    size_mb: int,
+    vram_mb: int | None,
+    kv_type: KVCacheType = KVCacheType.Q8_0,
+    *,
+    header_summary: dict[str, Any] | None = None,
+    system_ram_mib: int | None = None,
+    shards: int = 1,
+) -> str:
+    """``fits``, ``tight``, ``offload``, ``too_big``, or ``unknown`` for a model of ``size_mb``.
+
+    Uses remote GGUF header metadata when provided; falls back to the generic
+    file-size estimate when the header could not be read.
     """
     if not vram_mb:
         return "unknown"
     # "fits" keeps 10% of the card free for the driver, desktop, and
     # estimate error; "tight" only promises a short context.
-    if memory_need_mb(size_mb, FIT_CTX, kv_type) <= vram_mb * 0.9:
+    if memory_need_mb(size_mb, FIT_CTX, kv_type, header_summary=header_summary) <= vram_mb * 0.9:
         return "fits"
-    if memory_need_mb(size_mb, TIGHT_CTX, kv_type) <= vram_mb:
+    if memory_need_mb(size_mb, TIGHT_CTX, kv_type, header_summary=header_summary) <= vram_mb:
         return "tight"
+    if _can_moe_offload(size_mb, vram_mb, kv_type, header_summary, system_ram_mib, shards=shards):
+        return "offload"
     return "too_big"
+
+
+def _fetch_remote_header_bytes(repo: str, file: str, revision: str, max_bytes: int) -> bytes:
+    from arc_llama.compatibility_io import remote_header
+
+    return asyncio.run(remote_header(repo, file, revision, max_bytes=max_bytes))
+
+
+def fetch_remote_header_summary(
+    repo: str,
+    file: str,
+    revision: str | None,
+    *,
+    fetch_fn: Any = None,
+) -> dict[str, Any] | None:
+    """Read and summarize a remote GGUF header with a 32 MiB cap for per-layer tables."""
+    if not revision:
+        return None
+    cache_key = (repo, file, revision)
+    if fetch_fn is None:
+        with _HEADER_LOCK:
+            if cache_key in _HEADER_CACHE:
+                return _HEADER_CACHE[cache_key]
+    reader = fetch_fn or _fetch_remote_header_bytes
+    summary: dict[str, Any] | None = None
+    try:
+        prefix = reader(repo, file, revision, _REMOTE_HEADER_INITIAL_BYTES)
+        parsed_prefix = parse_gguf_header_prefix(prefix)
+        summary = remote_header_weight_summary(prefix)
+        # Re-read further (up to 32 MiB) only when a valid GGUF v2/v3 header actually truncated.
+        should_extend = bool(
+            parsed_prefix["needs_more_bytes"]
+            and not parsed_prefix["complete_tensors"]
+            and (
+                summary is None
+                or summary.get("has_per_layer_embd")
+                or summary.get("is_moe")
+            )
+        )
+        if should_extend:
+            extended = reader(repo, file, revision, _REMOTE_HEADER_MAX_BYTES)
+            summary = remote_header_weight_summary(extended) or summary
+    except Exception as exc:  # noqa: BLE001 - network/range read fallback keeps file-size badge
+        log.debug("remote GGUF header read failed for %s/%s@%s: %s", repo, file, revision, type(exc).__name__)
+        if fetch_fn is None:
+            with _HEADER_LOCK:
+                if len(_HEADER_CACHE) >= _HEADER_CACHE_MAX:
+                    _HEADER_CACHE.pop(next(iter(_HEADER_CACHE)))
+                _HEADER_CACHE[cache_key] = None
+        return None
+    if fetch_fn is None:
+        with _HEADER_LOCK:
+            if cache_key not in _HEADER_CACHE and len(_HEADER_CACHE) >= _HEADER_CACHE_MAX:
+                _HEADER_CACHE.pop(next(iter(_HEADER_CACHE)))
+            _HEADER_CACHE[cache_key] = summary
+    return summary
 
 
 @dataclass
@@ -85,6 +238,8 @@ class QuantOption:
     fit: str = "unknown"
     need_mb: int = 0
     """Estimated GPU memory in use: the file plus the conversation its badge promises."""
+    gpu_size_mb: int = 0
+    """Weight footprint on GPU after subtracting host-only tables (0 means same as size_mb)."""
 
 
 @dataclass
@@ -185,6 +340,9 @@ def group_repo_files(
     files: list[tuple[str, int | None]],
     vram_mb: int | None,
     kv_type: KVCacheType = KVCacheType.Q8_0,
+    *,
+    system_ram_mib: int | None = None,
+    header_summaries: dict[str, dict[str, Any] | None] | None = None,
 ) -> tuple[list[QuantOption], bool]:
     """Turn a repo's ``(path, size)`` list into downloadable options.
 
@@ -209,10 +367,24 @@ def group_repo_files(
             QuantOption(file=name, quant=quant_label(name), size_mb=size_mb, shards=len(shards))
         )
     for option in options:
-        option.fit = fit_badge(option.size_mb, vram_mb, kv_type) if option.size_mb else "unknown"
+        summary = (header_summaries or {}).get(option.file)
+        option.fit = (
+            fit_badge(
+                option.size_mb,
+                vram_mb,
+                kv_type,
+                header_summary=summary,
+                system_ram_mib=system_ram_mib,
+                shards=option.shards,
+            )
+            if option.size_mb
+            else "unknown"
+        )
         if option.size_mb:
+            ctx = TIGHT_CTX if option.fit in ("tight", "offload") else FIT_CTX
+            option.gpu_size_mb = gpu_weight_mb_from_header(option.size_mb, summary)
             option.need_mb = memory_need_mb(
-                option.size_mb, TIGHT_CTX if option.fit == "tight" else FIT_CTX, kv_type
+                option.size_mb, ctx, kv_type, header_summary=summary
             )
     options.sort(key=lambda o: (o.size_mb, o.file))
     return options, vision
@@ -243,14 +415,95 @@ def search_repos(query: str, *, limit: int = 20, api: Any = None) -> list[dict[s
     return out
 
 
+def _default_system_ram_mib() -> int | None:
+    from arc_llama.issue_report import _total_ram_mib
+
+    return _total_ram_mib()
+
+
+def _header_summaries_for_options(
+    repo: str,
+    revision: str | None,
+    options: list[QuantOption],
+    vram_mb: int | None,
+    *,
+    header_fn: Any = None,
+) -> dict[str, dict[str, Any] | None]:
+    if not revision or not vram_mb or not options:
+        return {}
+    candidates = [o for o in options if o.size_mb > 0 and o.fit in ("tight", "too_big", "offload")]
+    if not candidates:
+        return {}
+    # Prefer a 4-bit candidate (smallest >=4-bit if available) so one remote header read
+    # represents the repo cleanly without triggering 15-25 sequential range requests.
+    four_bit = [
+        o for o in candidates
+        if re.match(r"^(?:UD-)?I?Q4(?:_|$)", o.quant.upper())
+    ]
+    probe = min(four_bit, key=lambda o: (o.size_mb, o.file)) if four_bit else candidates[0]
+    reader = header_fn or fetch_remote_header_summary
+    summary = reader(repo, probe.file, revision)
+    if not summary:
+        return {}
+    summaries: dict[str, dict[str, Any] | None] = {probe.file: summary}
+    # Propagate repo-wide architecture/KV/MoE metadata to siblings without copying
+    # quantization-specific tensor byte counts (host_only_bytes / expert_bytes).
+    # If the probed single-file quant exposed all tensors with zero routed experts,
+    # siblings must not claim partial MoE offload without expert coverage data.
+    probe_has_zero_experts = (
+        probe.shards == 1
+        and bool(summary.get("complete_tensors"))
+        and int(summary.get("expert_bytes") or 0) == 0
+    )
+    expert_ratio = None
+    if probe.shards == 1 and bool(summary.get("complete_tensors")):
+        total_t = int(summary.get("tensor_total_bytes") or 0)
+        if total_t > 0:
+            expert_ratio = int(summary.get("expert_bytes") or 0) / total_t
+    shared = {
+        **summary,
+        "is_moe": False if probe_has_zero_experts else bool(summary.get("is_moe")),
+        "expert_share": expert_ratio,
+        "host_only_bytes": 0,
+        "tensor_total_bytes": 0,
+        "expert_by_layer": {},
+        "expert_bytes": 0,
+        "complete_tensors": False,
+    }
+    for option in candidates:
+        if option.file != probe.file:
+            summaries[option.file] = shared
+    return summaries
+
+
 def repo_options(
-    repo: str, vram_mb: int | None, *, api: Any = None, kv_type: KVCacheType = KVCacheType.Q8_0
+    repo: str,
+    vram_mb: int | None,
+    *,
+    api: Any = None,
+    kv_type: KVCacheType = KVCacheType.Q8_0,
+    system_ram_mib: int | None = None,
+    header_fn: Any = None,
 ) -> dict[str, Any]:
     if not _REPO_RE.match(repo):
         raise ValueError("repo must look like owner/name")
     info = _api(api).model_info(repo, files_metadata=True)
     files = [(s.rfilename, getattr(s, "size", None)) for s in (info.siblings or [])]
-    options, vision = group_repo_files(files, vram_mb, kv_type)
+    ram_mib = system_ram_mib if system_ram_mib is not None else _default_system_ram_mib()
+    options, vision = group_repo_files(files, vram_mb, kv_type, system_ram_mib=ram_mib)
+    revision = getattr(info, "sha", None)
+    if isinstance(revision, str) and revision and (header_fn is not None or api is None):
+        summaries = _header_summaries_for_options(
+            repo, revision, options, vram_mb, header_fn=header_fn
+        )
+        if summaries:
+            options, vision = group_repo_files(
+                files,
+                vram_mb,
+                kv_type,
+                system_ram_mib=ram_mib,
+                header_summaries=summaries,
+            )
     drafts = group_draft_files(files, repo=repo)
     return {
         "repo": repo,
