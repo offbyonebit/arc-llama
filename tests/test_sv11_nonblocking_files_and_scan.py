@@ -824,10 +824,12 @@ def test_admin_scan_reconciles_concurrent_registration_collisions(
         assert by_name[new_name].port != 18081
         assert len({m.port for m in cfg.models}) == 3
 
-        on_disk = cfg_path.read_text(encoding="utf-8")
-        assert "dup-tilde" in on_disk
-        assert str(other_file) in on_disk
-        assert new_name in on_disk
+        from arc_llama.config import load_config
+
+        reloaded = {m.name: m for m in load_config(cfg_path).models}
+        assert set(reloaded) == {"dup-tilde", "shared-name", new_name}
+        assert reloaded["shared-name"].path == str(other_file)
+        assert reloaded[new_name].path == str(unique_file)
 
     asyncio.run(run())
 
