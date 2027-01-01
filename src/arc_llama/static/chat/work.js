@@ -259,21 +259,39 @@
       refreshWorkContext();
     }
 
+    let noToolsIds = new Set();
+
     // Starting on a model that is not in memory makes the server swap models, which is slow
     // and evicts whatever else is loaded. Default to a loaded model; say so when it isn't.
     async function preferLoadedModel() {
+      const target = $("#work-model");
+      if (target && !target.options.length) {
+        modelNote();
+        return;
+      }
       if (Date.now() - loadedAt > 15000) {
         loadedAt = Date.now();
         try {
           const r = await ctx.request("/v1/models");
           if (r.ok) {
             const data = await r.json();
-            loadedIds = new Set((data.data || []).filter((m) => m.metadata && m.metadata.loaded).map((m) => m.id));
+            const list = data.data || [];
+            loadedIds = new Set(list.filter((m) => m.metadata && m.metadata.loaded).map((m) => m.id));
             loadedKnown = true;
+            const seenIds = new Set();
+            for (const m of list) {
+              seenIds.add(m.id);
+              if (m.metadata && Object.prototype.hasOwnProperty.call(m.metadata, "tools_supported")) {
+                if (m.metadata.tools_supported === false) noToolsIds.add(m.id);
+                else noToolsIds.delete(m.id);
+              }
+            }
+            for (const id of Array.from(noToolsIds)) {
+              if (!seenIds.has(id)) noToolsIds.delete(id);
+            }
           }
         } catch (_) { /* keep the previous answer */ }
       }
-      const target = $("#work-model");
       if (!modelPicked && !recall(MODEL_KEY) && loadedKnown && loadedIds.size && !loadedIds.has(target.value)) {
         const loaded = Array.from(target.options).find((o) => loadedIds.has(o.value));
         if (loaded) target.value = loaded.value;
@@ -282,9 +300,19 @@
     }
 
     function modelNote() {
+      const toolsWarn = $("#work-tools-warn");
+      const value = $("#work-model").value;
+      if (toolsWarn) {
+        if (value && noToolsIds.has(value)) {
+          toolsWarn.textContent = `${value} does not report tool-calling support, so Work agents may fail or be unable to edit files and run commands. Choose a model with tool support for best results.`;
+          toolsWarn.hidden = false;
+        } else {
+          toolsWarn.textContent = "";
+          toolsWarn.hidden = true;
+        }
+      }
       const hint = $("#work-hint");
       if (!hint || hint.classList.contains("error")) return;
-      const value = $("#work-model").value;
       const parts = [];
       if (value && loadedKnown && !loadedIds.has(value)) parts.push(`${value} is not loaded yet, so starting will load it first. This can take a while.`);
       const selectedHarness = info?.harnesses?.find(h => h.id === $("#work-harness").value);
@@ -1676,7 +1704,7 @@
       const source = $("#model-select");
       if (source) {
         new MutationObserver(syncModels).observe(source, { childList: true });
-        source.addEventListener("change", () => { syncModels(); const t = $("#work-model"); if (source.value) t.value = source.value; });
+        source.addEventListener("change", () => { syncModels(); const t = $("#work-model"); if (source.value) t.value = source.value; modelNote(); });
       }
       task.addEventListener("keydown", (e) => {
         const open = !$("#work-commands").hidden && menuItems.length;
@@ -1713,7 +1741,10 @@
     async function harnessInstalled(name) {
       try {
         const r = await ctx.request("/v1/agent/info");
-        if (r.ok) info = await r.json();
+        if (r.ok) {
+          info = await r.json();
+          if (Array.isArray(info.no_tools_models)) noToolsIds = new Set(info.no_tools_models);
+        }
       } catch (_) { return; }
       renderHarnessOptions();
       if (info.harnesses.find((h) => h.id === name)?.available) {
@@ -1744,6 +1775,9 @@
         info = await r.json();
       } catch (_) { return workUnavailable("Could not reach the agent service."); }
       if (!info || !info.experimental) return workUnavailable("Work is not enabled on this server (set ARC_LLAMA_EXPERIMENTAL_AGENT=1).");
+      if (Array.isArray(info.no_tools_models)) {
+        noToolsIds = new Set(info.no_tools_models);
+      }
       $("#mode-switch").hidden = false;
       // Only offer auto-approve when the server says its adapter keeps destructive commands asking.
       $("#work-auto").hidden = !info.auto_approve;

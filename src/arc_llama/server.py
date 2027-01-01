@@ -550,6 +550,17 @@ def create_app(
 
         if any(m.engine == "bline" for m in cfg.models):
             await app.state.router.clear_leftovers()
+        from arc_llama.template_caps import TemplateCapsCache
+
+        template_caps = TemplateCapsCache(state_dir)
+        app.state.template_caps = template_caps
+        template_caps.schedule_refresh(
+            m.path
+            for m in cfg.models
+            if m.engine == "llama_cpp"
+            and not (m.recipe or {}).get("embedding")
+            and not (m.recipe or {}).get("reranking")
+        )
         idle_task = asyncio.create_task(idle_loop())
         watchdog = getattr(app.state.router, "watchdog", None)
         if watchdog is not None:
@@ -574,6 +585,7 @@ def create_app(
             if app.state.perf_history is not None:
                 app.state.perf_history.flush()
             await app.state.compatibility_checks.shutdown()
+            await template_caps.aclose()
             first_answer = getattr(app.state, "first_answer", None)
             if first_answer is not None:
                 await first_answer.shutdown()
@@ -924,6 +936,7 @@ def create_app(
                 created = int(os.path.getmtime(m.path))
             except OSError:
                 created = 0
+            caps, tools_supported = _effective_model_caps(request.app, m)
             data.append(
                 {
                     "id": m.name,
@@ -938,7 +951,8 @@ def create_app(
                         "gpu_pci_slot": m.gpu_pci_slot,
                         "loaded": bool(srv and srv.is_running and srv.ready),
                         "aliases": list(m.aliases),
-                        "capabilities": model_capabilities(m),
+                        "capabilities": caps,
+                        "tools_supported": tools_supported,
                         "ctx": (m.recipe or {}).get("ctx"),
                     },
                 }
@@ -1208,7 +1222,19 @@ def create_app(
         model = next((m for m in request.app.state.router.all_models() if query in [m.name, *m.aliases]), None)
         if model is None:
             return JSONResponse({"error": "No local model metadata for that name"}, status_code=404)
-        return await asyncio.to_thread(_ollama_model_info, model)
+        srv = request.app.state.router._servers.get(model.name)
+        rt_caps = (
+            getattr(srv, "runtime_caps", None)
+            if srv and getattr(srv, "is_running", False) and getattr(srv, "ready", False)
+            else None
+        )
+        cache = getattr(request.app.state, "template_caps", None)
+        return await asyncio.to_thread(
+            _ollama_model_info,
+            model,
+            runtime_caps=rt_caps,
+            template_caps_cache=cache,
+        )
 
     @app.get("/api/ps")
     async def ollama_ps(request: Request):
@@ -1896,6 +1922,15 @@ def create_app(
     async def agent_info(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
         """What the Work view can offer on this server."""
         experimental = experimental_enabled(cfg)
+        upstream_models = await _upstream_models(request)
+        no_tools: set[str] = set()
+        for m in request.app.state.router.all_models():
+            _caps, tools_supported = _effective_model_caps(request.app, m)
+            if tools_supported is False:
+                no_tools.add(m.name)
+        for entry_id, u in _upstream_entry_ids(request.app.state.router, upstream_models):
+            if u.metadata.get("tools_supported") is False:
+                no_tools.add(entry_id)
         return {
             "experimental": experimental,
             "work_mode": cfg.server.work_mode,
@@ -1912,11 +1947,12 @@ def create_app(
                 | {
                     entry_id
                     for entry_id, u in _upstream_entry_ids(
-                        request.app.state.router, await _upstream_models(request)
+                        request.app.state.router, upstream_models
                     )
                     if "vision" in (u.metadata.get("capabilities") or [])
                 }
             ),
+            "no_tools_models": sorted(no_tools),
             "harnesses": [
                 {"id": "builtin", "label": "Built-in", "available": True},
                 {"id": "opencode", "label": "OpenCode", **_harness_status("opencode")},
@@ -3364,7 +3400,16 @@ _QUANT_NAME_RE = re.compile(
 )
 
 
-def _ollama_model_info(model: Any) -> dict[str, Any]:
+def _ollama_model_info(
+    model: Any,
+    *,
+    runtime_caps: dict[str, bool] | None = None,
+    template_caps_cache: Any = None,
+) -> dict[str, Any]:
+    from arc_llama.gguf_meta import detect_template_capabilities, read_chat_template_checked
+    from arc_llama.template_caps import stat_key as template_stat_key
+
+    pre_stat = template_stat_key(model.path) if template_caps_cache is not None else None
     meta = read_gguf_meta(model.path)
     details: dict[str, Any] = {"format": "gguf"}
     model_info = {}
@@ -3385,11 +3430,25 @@ def _ollama_model_info(model: Any) -> dict[str, Any]:
             quant = match.group(1).upper()
     if quant:
         details["quantization_level"] = str(quant)
+    tpl_caps: tuple[bool, bool] | None = None
+    recipe = getattr(model, "recipe", None) or {}
+    if getattr(model, "engine", "llama_cpp") == "llama_cpp" and not recipe.get("embedding") and not recipe.get("reranking"):
+        if "chat_template" in meta:
+            tpl_caps = detect_template_capabilities(meta.get("chat_template"))
+        else:
+            ok, checked_tpl = read_chat_template_checked(model.path)
+            if ok:
+                tpl_caps = detect_template_capabilities(checked_tpl)
+        if tpl_caps is not None and template_caps_cache is not None and hasattr(template_caps_cache, "record"):
+            template_caps_cache.record(model.path, tpl_caps, pre_stat=pre_stat)
+    caps = model_capabilities(model, runtime_caps=runtime_caps, template_caps=tpl_caps)
     result: dict[str, Any] = {
         "details": details, "model_info": model_info,
-        "capabilities": [c for c in model_capabilities(model) if c in {"completion", "embedding", "vision"}],
+        "capabilities": [
+            c for c in caps if c in {"completion", "embedding", "vision", "tools", "thinking"}
+        ],
     }
-    ctx = (model.recipe or {}).get("ctx")
+    ctx = recipe.get("ctx")
     if ctx is not None:
         result["parameters"] = f"num_ctx {ctx}"
     return result
@@ -3946,7 +4005,12 @@ async def _upstream_models(request: Request) -> list[Any]:
         return []
 
 
-def model_capabilities(model: Any) -> list[str]:
+def model_capabilities(
+    model: Any,
+    *,
+    runtime_caps: dict[str, bool] | None = None,
+    template_caps: tuple[bool, bool] | None = None,
+) -> list[str]:
     """Capability tags advertised in /v1/models and used for validation."""
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("reranking"):
@@ -3959,7 +4023,53 @@ def model_capabilities(model: Any) -> list[str]:
     flags = [str(f) for f in recipe.get("extra_flags") or []]
     if recipe.get("mmproj") or any(f in ("--mmproj", "-mm") or f.startswith("--mmproj=") for f in flags):
         caps.append("vision")
+    tools_cap: bool | None = template_caps[0] if template_caps is not None else None
+    thinking_cap: bool | None = template_caps[1] if template_caps is not None else None
+    if isinstance(runtime_caps, dict):
+        if isinstance(runtime_caps.get("tools"), bool):
+            tools_cap = runtime_caps["tools"]
+        if isinstance(runtime_caps.get("thinking"), bool):
+            thinking_cap = runtime_caps["thinking"]
+    if tools_cap is True:
+        caps.append("tools")
+    if thinking_cap is True:
+        caps.append("thinking")
     return caps
+
+
+def _effective_model_caps(app: Any, model: Any) -> tuple[list[str], bool | None]:
+    """Return ``(capabilities, tools_supported)`` without blocking on disk/GGUF reads."""
+    recipe = getattr(model, "recipe", None) or {}
+    if recipe.get("embedding") or recipe.get("reranking"):
+        return model_capabilities(model), False
+    if getattr(model, "engine", "llama_cpp") != "llama_cpp":
+        return model_capabilities(model), None
+    rt = getattr(app.state, "router", None)
+    srv = getattr(rt, "_servers", {}).get(model.name) if rt is not None else None
+    rt_caps = (
+        getattr(srv, "runtime_caps", None)
+        if srv and getattr(srv, "is_running", False) and getattr(srv, "ready", False)
+        else None
+    )
+    if not isinstance(rt_caps, dict):
+        rt_caps = None
+    cache = getattr(app.state, "template_caps", None)
+    tpl_caps = cache.get_cached(model.path) if cache is not None and hasattr(cache, "get_cached") else None
+    if tpl_caps is None and (
+        rt_caps is None or "tools" not in rt_caps or "thinking" not in rt_caps
+    ):
+        if cache is not None and hasattr(cache, "schedule_refresh"):
+            cache.schedule_refresh([model.path])
+    caps = model_capabilities(model, runtime_caps=rt_caps, template_caps=tpl_caps)
+    if "tools" in caps:
+        tools_supported: bool | None = True
+    elif (rt_caps is not None and rt_caps.get("tools") is False) or (
+        tpl_caps is not None and tpl_caps[0] is False
+    ):
+        tools_supported = False
+    else:
+        tools_supported = None
+    return caps, tools_supported
 
 
 def _check_local_capabilities(

@@ -1080,6 +1080,7 @@ class LlamaServer:
         self.startup_device_warning: str | None = None
         self.suspect_reason: str | None = None
         self.first_load_after_runtime_change: bool = False
+        self.runtime_caps: dict[str, bool] | None = None
         self._log_file: Any = None  # file handle opened in start(), closed in stop()
         self._log_path: Path | None = None
         self._log_offset = 0  # where this run's output starts in the appended log
@@ -1102,6 +1103,7 @@ class LlamaServer:
         self.startup_device_warning = None
         self.suspect_reason = None
         self.first_load_after_runtime_change = False
+        self.runtime_caps = None
         stdout = subprocess.DEVNULL
         stderr = subprocess.DEVNULL
         self._log_path = None
@@ -1390,6 +1392,7 @@ class LlamaServer:
 
     def _stop(self, drain_seconds: float) -> None:
         self.ready = False
+        self.runtime_caps = None
         if not self.is_running:
             # The child may have exited between the health check and cleanup;
             # release our parent-held coordination lock in that case too.
@@ -1485,6 +1488,7 @@ class LlamaServer:
         self.process = None
         self.started_at = None
         self.startup_device_warning = None
+        self.runtime_caps = None
         if self._log_file is not None:
             try:
                 self._log_file.close()
@@ -1493,6 +1497,42 @@ class LlamaServer:
             self._log_file = None
         self._remove_key_file()
         self._release_resident_lock()
+
+    async def probe_runtime_caps(self, timeout: float = 2.0) -> None:
+        """Query llama-server /props for chat_template_caps best-effort after becoming ready."""
+        if self.plan.container:
+            return
+        from arc_llama.http_client import async_http_client
+
+        url = f"{self.plan.backend_url}/props"
+        headers = (
+            {"Authorization": f"Bearer {self.plan.auth_token}"} if self.plan.auth_token else {}
+        )
+        proc = self.process
+        try:
+            async with async_http_client(url, timeout=timeout) as client:
+                resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                return
+            data = resp.json()
+        except Exception:
+            log.debug("[%s] /props capability probe skipped", self.name, exc_info=True)
+            return
+        raw_caps = data.get("chat_template_caps") if isinstance(data, dict) else None
+        if not isinstance(raw_caps, dict):
+            return
+        parsed: dict[str, bool] = {}
+        for dst, keys in (
+            ("tools", ("supports_tools", "supports_tool_calls")),
+            ("thinking", ("supports_thinking", "supports_reasoning")),
+        ):
+            for key in keys:
+                val = raw_caps.get(key)
+                if isinstance(val, bool):
+                    parsed[dst] = val
+                    break
+        if parsed and proc is not None and self.process is proc and self.is_running and self.ready:
+            self.runtime_caps = parsed
 
     async def astop(self, drain_seconds: float | None = None) -> None:
         """Async version of stop() for callers running on the event loop.

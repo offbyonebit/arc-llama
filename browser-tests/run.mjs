@@ -83,6 +83,7 @@ import {
   testWorkUndoReloadBeforePersistShowsRestored,
   testWorkToolProfilesLimitWhatARunCanUse,
   testWorkProfilesRecoverFromDiscoveryFailure,
+  testWorkWarnsOnModelWithoutToolSupport,
   testWorkProfilesIgnoreClosedDiscovery,
 } from "./work-cases.mjs";
 import {
@@ -321,6 +322,7 @@ const TESTS = [
   ["system-agents-off-without-experimental", testSystemAgentsOffWithoutExperimental],
   ["unreadable-attachments-blocked-and-visible", testUnreadableAttachmentsBlockedAndVisible],
   ["chat-hides-embedding-and-reranker-models", testChatHidesEmbeddingAndRerankerModels],
+  ["work-warns-on-model-without-tool-support", testWorkWarnsOnModelWithoutToolSupport],
 ];
 
 // ---------------------------------------------------------------------------
