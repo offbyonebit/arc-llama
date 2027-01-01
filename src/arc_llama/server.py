@@ -2519,11 +2519,11 @@ def create_app(
     ) -> Any:
         rt: Router = request.app.state.router
         mgr: UpstreamManager = request.app.state.upstream_mgr
-        if not any(m.name == name for m in rt.all_models()) and mgr.find_model(name) is not None:
+        if not any(m.name == name for m in _router_models(rt)) and mgr.find_model(name) is not None:
             raise HTTPException(
                 status_code=400, detail=f"Upstream model cannot be stopped locally: {name!r}"
             )
-        if name not in {m.name for m in rt.all_models()}:
+        if name not in {m.name for m in _router_models(rt)}:
             raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
         try:
             was_running = await rt.stop_one(name, force=force)
@@ -2671,7 +2671,7 @@ def create_app(
         c: Config = request.app.state.cfg
         rt: Router = request.app.state.router
         mgr: UpstreamManager = request.app.state.upstream_mgr
-        if not any(m.name == name for m in rt.all_models()) and mgr.find_model(name) is not None:
+        if not any(m.name == name for m in _router_models(rt)) and mgr.find_model(name) is not None:
             raise HTTPException(
                 status_code=400, detail=f"Upstream model cannot be edited locally: {name!r}"
             )
@@ -3525,10 +3525,18 @@ def request_has_images(body: dict[str, Any]) -> bool:
 WORK_TYPES = ("code", "documents")
 
 
+def _router_models(rt: Any) -> list[Any]:
+    all_models = getattr(rt, "all_models", None)
+    if callable(all_models):
+        return list(all_models())
+    cfg = getattr(rt, "cfg", None)
+    return list(getattr(cfg, "models", ()))
+
+
 def _local_model_names(rt: Router) -> set[str]:
     """Canonical names and aliases owned by local models."""
     names: set[str] = set()
-    for m in rt.all_models():
+    for m in _router_models(rt):
         names.add(m.name)
         names.update(m.aliases)
     return names
@@ -3550,7 +3558,7 @@ def _find_local_exact(rt: Router, query: str) -> Any | None:
     """Match *query* against exact local model names first, then exact aliases."""
     if not query:
         return None
-    models = rt.all_models()
+    models = _router_models(rt)
     for m in models:
         if m.name == query:
             return m
