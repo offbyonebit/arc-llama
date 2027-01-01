@@ -3393,33 +3393,64 @@ def create_app(
         rt: Router = request.app.state.router
         target_cfg_path = config_path or default_config_path()
 
-        def _scan_work() -> tuple[list[Any], list[Any]]:
-            # scan_paths may have been edited since startup; walk what the file says now.
-            c.refresh_paths_from_disk(target_cfg_path)
-            found = discover_ggufs(c)
-            added = register_discovered(c, found)
-            return found, added
-
         async with _get_scan_lock(request.app):
+            staged = copy.deepcopy(c)
+
+            def _scan_work() -> tuple[list[Any], list[Any], bool]:
+                # scan_paths may have been edited since startup; walk what the file says now.
+                staged.refresh_paths_from_disk(target_cfg_path)
+                found = discover_ggufs(staged)
+                added = register_discovered(staged, found)
+                saved = False
+                if added:
+                    staged.save(target_cfg_path)
+                    saved = True
+                return found, added, saved
+
             try:
-                found, added = await asyncio.to_thread(_scan_work)
+                found, added, saved = await asyncio.to_thread(_scan_work)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            if added:
-                try:
-                    await asyncio.to_thread(c.save, target_cfg_path)
-                except OSError as e:
-                    added_ids = {id(m) for m in added}
-                    c.models[:] = [m for m in c.models if id(m) not in added_ids]
-                    log.warning("scan: persist failed: %s", e)
-                    raise HTTPException(
-                        status_code=503,
-                        detail=f"Found {len(added)} new model(s), but could not save config: {e}",
-                    ) from e
-                # Rebuild the router's server map so new entries are immediately
-                # visible to /admin/load. We don't disturb running servers.
-                rt._build_servers()  # type: ignore[attr-defined]
-                _get_model_file_cache(request.app).invalidate()
+            except OSError as e:
+                log.warning("scan: persist failed: %s", e)
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Found new model(s), but could not save config: {e}",
+                ) from e
+
+            # Commit staged paths and newly persisted models atomically on the event loop
+            # so readers never see uncommitted entries and concurrent DELETEs are preserved.
+            c.paths = staged.paths
+            if c.disk_base is not None and staged.disk_base is not None and "paths" in staged.disk_base:
+                c.disk_base["paths"] = copy.deepcopy(staged.disk_base["paths"])
+            if saved:
+                existing_names = {m.name for m in c.models}
+                existing_paths = {m.path for m in c.models}
+                added_now = [
+                    m for m in added if m.name not in existing_names and m.path not in existing_paths
+                ]
+                if added_now:
+                    c.models.extend(added_now)
+                    if c.disk_base is None and staged.disk_base is not None:
+                        c.disk_base, c.disk_path = copy.deepcopy(staged.disk_base), staged.disk_path
+                    elif c.disk_base is not None and staged.disk_base is not None:
+                        added_names = {m.name for m in added_now}
+                        base_models = c.disk_base.setdefault("models", [])
+                        base_names = {
+                            e.get("name") for e in base_models if isinstance(e, dict)
+                        }
+                        base_models.extend(
+                            copy.deepcopy(e)
+                            for e in staged.disk_base.get("models", [])
+                            if isinstance(e, dict)
+                            and e.get("name") in added_names
+                            and e.get("name") not in base_names
+                        )
+                    # Rebuild the router's server map so new entries are immediately
+                    # visible to /admin/load. We don't disturb running servers.
+                    rt._build_servers()  # type: ignore[attr-defined]
+                    _get_model_file_cache(request.app).invalidate()
+                added = added_now
         return {
             "found": len(found),
             "added": [m.name for m in added],
@@ -4222,7 +4253,7 @@ def _probe_model_file(path: str, *, include_size: bool = False) -> _ModelFileInf
     size_bytes: int | None = None
     if include_size:
         try:
-            size_bytes = gguf_total_bytes(path)
+            size_bytes = gguf_total_bytes(Path(path).expanduser())
         except OSError:
             size_bytes = None
     return _ModelFileInfo(
@@ -4239,6 +4270,7 @@ class _ModelFileInfoCache:
     def __init__(self, ttl_seconds: float = 5.0) -> None:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
+        self._generation = 0
         self._entries: dict[str, tuple[float, _ModelFileInfo]] = {}
 
     def get_cached(self, path: str, *, include_size: bool = False) -> _ModelFileInfo | None:
@@ -4258,9 +4290,13 @@ class _ModelFileInfoCache:
         cached = self.get_cached(path, include_size=include_size)
         if cached is not None:
             return cached
+        with self._lock:
+            gen = self._generation
         info = _probe_model_file(path, include_size=include_size)
         now = time.monotonic()
         with self._lock:
+            if self._generation != gen:
+                return info
             if not include_size and info.exists and info.size_bytes is None:
                 existing = self._entries.get(path)
                 if (
@@ -4280,6 +4316,7 @@ class _ModelFileInfoCache:
 
     def invalidate(self, path: str | None = None) -> None:
         with self._lock:
+            self._generation += 1
             if path is None:
                 self._entries.clear()
             else:
@@ -4308,7 +4345,7 @@ def _call_template_cache_get(fn: Any, path: str, pre_stat: tuple[str, int, int] 
     try:
         return fn(path, pre_stat=pre_stat)
     except TypeError as exc:
-        if "pre_stat" in str(exc):
+        if "unexpected keyword argument 'pre_stat'" in str(exc):
             return fn(path)
         raise
 
@@ -4322,7 +4359,7 @@ def _call_template_cache_schedule(
     try:
         cache.schedule_refresh([path], pre_stats={str(path): pre_stat})
     except TypeError as exc:
-        if "pre_stats" in str(exc):
+        if "unexpected keyword argument 'pre_stats'" in str(exc):
             cache.schedule_refresh([path])
         else:
             raise

@@ -450,3 +450,243 @@ def test_scan_models_ui_displays_server_detail_on_503():
     )
     assert "could not save config: read-only filesystem" in result["footer"]
     assert result["disabled"] is False
+
+
+def test_probe_model_file_expands_tilde_for_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    model_file = tmp_path / "home-model.gguf"
+    model_file.write_bytes(b"GGUF" + b"\x00" * 1020)
+    info = server_mod._probe_model_file("~/home-model.gguf", include_size=True)
+    assert info.exists is True
+    assert info.size_bytes == 1024
+
+
+def test_template_cache_compat_wrappers_do_not_mask_internal_type_error():
+    def bad_get(_path: str, *, pre_stat: Any = None) -> None:
+        raise TypeError("pre_stat must be a tuple")
+
+    class _BadCache:
+        def schedule_refresh(self, _paths: Any, *, pre_stats: Any = None) -> None:
+            raise TypeError("pre_stats must be a mapping")
+
+    with pytest.raises(TypeError, match="pre_stat must be a tuple"):
+        server_mod._call_template_cache_get(bad_get, "/m.gguf", ("/m.gguf", 1, 2))
+    with pytest.raises(TypeError, match="pre_stats must be a mapping"):
+        server_mod._call_template_cache_schedule(_BadCache(), "/m.gguf", ("/m.gguf", 1, 2))
+
+    # Legacy positional-only monkeypatches still work.
+    assert server_mod._call_template_cache_get(lambda p: f"legacy:{p}", "/m.gguf", ("/m.gguf", 1, 2)) == "legacy:/m.gguf"
+    seen: list[str] = []
+
+    class _LegacyCache:
+        def schedule_refresh(self, paths: Any) -> None:
+            seen.extend(paths)
+
+    server_mod._call_template_cache_schedule(_LegacyCache(), "/m.gguf", ("/m.gguf", 1, 2))
+    assert seen == ["/m.gguf"]
+
+
+def test_file_cache_preserves_size_and_respects_invalidate_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    model_file = tmp_path / "gen.gguf"
+    model_file.write_bytes(b"GGUF" + b"\x00" * 2044)
+    stat_tuple = template_caps_mod.stat_key(model_file)
+    assert stat_tuple is not None
+    cache = server_mod._ModelFileInfoCache(ttl_seconds=5.0)
+    clock = [100.0]
+    monkeypatch.setattr(server_mod.time, "monotonic", lambda: clock[0])
+
+    # Seed entry with size_bytes.
+    seeded = cache.get(str(model_file), include_size=True)
+    assert seeded.size_bytes == 2048
+
+    # Bypass get_cached() to exercise the merge branch preserving unexpired size_bytes.
+    orig_get_cached = cache.get_cached
+    monkeypatch.setattr(cache, "get_cached", lambda *_a, **_kw: None)
+    merged = cache.get(str(model_file), include_size=False)
+    assert merged.size_bytes == 2048
+    monkeypatch.setattr(cache, "get_cached", orig_get_cached)
+
+    # An in-flight probe overlapping invalidate() must not repopulate stale data.
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_probe(_path: str, *, include_size: bool = False):
+        entered.set()
+        release.wait(2.0)
+        return server_mod._ModelFileInfo(exists=True, mtime=1, size_bytes=999, stat_key=stat_tuple)
+
+    monkeypatch.setattr(server_mod, "_probe_model_file", blocking_probe)
+    cache.invalidate()
+    result_box: list[Any] = []
+    worker = threading.Thread(target=lambda: result_box.append(cache.get(str(model_file), include_size=True)))
+    worker.start()
+    assert entered.wait(2.0)
+    cache.invalidate()
+    release.set()
+    worker.join(2.0)
+    assert result_box[0].size_bytes == 999
+    assert cache.get_cached(str(model_file), include_size=True) is None
+
+
+def test_admin_scan_isolates_uncommitted_models_and_serializes_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, cfg, app = _make_app(tmp_path, monkeypatch)
+    new_file = tmp_path / "staged.gguf"
+    new_file.write_bytes(b"GGUF")
+    active = 0
+    max_active = 0
+    save_entered = threading.Event()
+    allow_save = threading.Event()
+    orig_save = Config.save
+
+    def fake_discover(_c: Config) -> list[Path]:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        time.sleep(0.15)
+        active -= 1
+        return [new_file]
+
+    def fake_register(c: Config, _found: list[Path]) -> list[ModelConfig]:
+        if any(m.name == "staged" for m in c.models):
+            return []
+        added = ModelConfig(
+            name="staged",
+            path=str(new_file),
+            port=18091,
+            gpu_pci_slot=GPU.pci_slot,
+            recipe={"ctx": 4096},
+        )
+        c.models.append(added)
+        return [added]
+
+    def slow_save(self: Config, path: Path | None = None) -> None:
+        save_entered.set()
+        allow_save.wait(2.0)
+        orig_save(self, path)
+
+    monkeypatch.setattr(models_mod, "discover_ggufs", fake_discover)
+    monkeypatch.setattr(models_mod, "register_discovered", fake_register)
+    monkeypatch.setattr(Config, "save", slow_save)
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app):
+            await _wait_started(app)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                t1 = asyncio.create_task(client.post("/admin/scan", headers=AUTH))
+                t2 = asyncio.create_task(client.post("/admin/scan", headers=AUTH))
+                assert await asyncio.to_thread(save_entered.wait, 2.0)
+                # While save is still running in the worker thread, readers must not see "staged".
+                mid_models = (await client.get("/v1/models", headers=AUTH)).json()["data"]
+                assert mid_models == []
+                assert cfg.models == []
+                allow_save.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+
+        assert max_active == 1
+        assert r1.status_code == r2.status_code == 200
+        assert sorted([r1.json()["added"], r2.json()["added"]]) == [[], ["staged"]]
+        assert [m.name for m in cfg.models] == ["staged"]
+
+    asyncio.run(run())
+
+
+def test_admin_scan_midway_register_failure_leaves_config_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, cfg, app = _make_app(tmp_path, monkeypatch)
+
+    def partial_fail_register(c: Config, _found: list[Path]) -> list[ModelConfig]:
+        c.models.append(
+            ModelConfig(
+                name="halfway",
+                path="/tmp/halfway.gguf",
+                port=18092,
+                gpu_pci_slot=GPU.pci_slot,
+                recipe={"ctx": 4096},
+            )
+        )
+        raise ValueError("bad metadata")
+
+    monkeypatch.setattr(models_mod, "discover_ggufs", lambda _c: [tmp_path / "halfway.gguf"])
+    monkeypatch.setattr(models_mod, "register_discovered", partial_fail_register)
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app):
+            await _wait_started(app)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.post("/admin/scan", headers=AUTH)
+        assert resp.status_code == 400
+        assert cfg.models == []
+
+    asyncio.run(run())
+
+
+def test_schedule_refresh_skips_stat_key_for_none_pre_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cache = TemplateCapsCache(tmp_path / "state")
+    missing = str(tmp_path / "missing.gguf")
+    monkeypatch.setattr(
+        template_caps_mod,
+        "stat_key",
+        lambda _p: (_ for _ in ()).throw(AssertionError("stat_key must not be called")),
+    )
+
+    async def run() -> None:
+        cache.schedule_refresh([missing], pre_stats={missing: None})
+
+    asyncio.run(run())
+
+
+def test_scan_models_ui_falls_back_to_http_status_on_non_json_error():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    static = Path(__file__).resolve().parent.parent / "src" / "arc_llama" / "static"
+    app_js = static / "app.js"
+    program = f"""
+      const fs = require("fs");
+      const elements = new Map();
+      function el(id) {{
+        if (!elements.has(id)) {{
+          elements.set(id, {{
+            id, disabled: false, textContent: "", hidden: true, innerHTML: "", className: "",
+            attributes: {{}}, classList: {{ toggle() {{}}, add() {{}}, remove() {{}} }},
+            setAttribute(name, value) {{ this.attributes[name] = value; }},
+            removeAttribute(name) {{ delete this.attributes[name]; }},
+            querySelector() {{ return el(id + "-child-" + elements.size); }},
+            replaceChildren() {{}}, append() {{}}, appendChild() {{}}, addEventListener() {{}},
+          }});
+        }}
+        return elements.get(id);
+      }}
+      const scanButton = el("scan");
+      scanButton.textContent = "Scan for models";
+      const statusText = el("scan-status-text");
+      globalThis.window = globalThis;
+      globalThis.navigator = {{ platform: "linux" }};
+      globalThis.document = {{ querySelector: (sel) => el(sel.slice(1)), createElement: () => el("created-" + elements.size) }};
+      globalThis.fetch = async () => ({{
+        ok: false,
+        status: 502,
+        json: async () => {{ throw new SyntaxError("Unexpected token"); }},
+      }});
+      for (const component of ["library.js", "measurements.js", "plugins.js", "integration.js"]) {{
+        (0, eval)(fs.readFileSync({json.dumps(str(static / "dashboard"))} + "/" + component, "utf8"));
+      }}
+      const source = fs.readFileSync({json.dumps(str(app_js))}, "utf8");
+      (0, eval)(source.slice(0, source.indexOf("// Dashboard event binding and bootstrap.")));
+      scanModels().then(() => {{
+        process.stdout.write(JSON.stringify({{ status: statusText.textContent, disabled: scanButton.disabled }}));
+      }}).catch((err) => {{ console.error(err); process.exit(1); }});
+    """
+    completed = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
+    result = json.loads(completed.stdout)
+    assert result["status"].startswith("Scan failed: HTTP 502")
+    assert result["disabled"] is False
