@@ -9,7 +9,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -128,9 +128,11 @@ class TemplateCapsCache:
         except OSError:
             log.debug("could not persist template-caps cache", exc_info=True)
 
-    def get_cached(self, path: str | Path) -> tuple[bool, bool] | None:
+    def get_cached(
+        self, path: str | Path, *, pre_stat: tuple[str, int, int] | None = None
+    ) -> tuple[bool, bool] | None:
         """Return cached ``(tools, thinking)`` when the file stat still matches, else ``None``."""
-        info = stat_key(path)
+        info = pre_stat if pre_stat is not None else stat_key(path)
         if info is None:
             return None
         resolved, size, mtime_ns = info
@@ -142,9 +144,11 @@ class TemplateCapsCache:
                 return None
             return bool(entry["tools"]), bool(entry["thinking"])
 
-    def get_cached_thinking_mode(self, path: str | Path) -> str | None:
+    def get_cached_thinking_mode(
+        self, path: str | Path, *, pre_stat: tuple[str, int, int] | None = None
+    ) -> str | None:
         """Return cached ``thinking_mode`` when file stat matches and mode is populated."""
-        info = stat_key(path)
+        info = pre_stat if pre_stat is not None else stat_key(path)
         if info is None:
             return None
         resolved, size, mtime_ns = info
@@ -220,7 +224,12 @@ class TemplateCapsCache:
         thinking_mode = detect_thinking_mode(template)
         self.record(path_str, caps, pre_stat=pre_stat, thinking_mode=thinking_mode)
 
-    def schedule_refresh(self, paths: Iterable[str | Path]) -> None:
+    def schedule_refresh(
+        self,
+        paths: Iterable[str | Path],
+        *,
+        pre_stats: Mapping[str, tuple[str, int, int] | None] | None = None,
+    ) -> None:
         """Schedule background template inspection for uncached, stale, or legacy GGUF files."""
         with self._lock:
             if self._closed:
@@ -233,7 +242,11 @@ class TemplateCapsCache:
         for raw in paths:
             if not raw:
                 continue
-            info = stat_key(raw)
+            key_str = str(raw)
+            if pre_stats is not None and key_str in pre_stats:
+                info = pre_stats[key_str]
+            else:
+                info = stat_key(raw)
             if info is None:
                 continue
             resolved, size, mtime_ns = info

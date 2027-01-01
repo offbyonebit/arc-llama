@@ -16,6 +16,14 @@ from arc_llama.perf_history import PerfHistory
 from arc_llama.router import Router
 
 
+def _config_lock(app: Any) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(app.state, "config_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.config_lock = lock
+    return lock
+
+
 async def _compatibility_until_disconnect(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     async def disconnected() -> None:
         # Body parsing has finished; a blocking receive can now watch the
@@ -80,16 +88,21 @@ def register_library_routes(
         if manager is None:
             c: Config = request.app.state.cfg
             rt: Router = request.app.state.router
+            target_app = request.app
 
             async def register(path: Path) -> list[str]:
                 from arc_llama.config import default_config_path
                 from arc_llama.models import register_discovered
 
-                added = register_discovered(c, [path])
-                if added:
-                    c.save(config_path or default_config_path())
-                    rt._build_servers()  # type: ignore[attr-defined]
-                return [m.name for m in added]
+                async with _config_lock(target_app):
+                    added = register_discovered(c, [path])
+                    if added:
+                        c.save(config_path or default_config_path())
+                        rt._build_servers()  # type: ignore[attr-defined]
+                        cache = getattr(target_app.state, "model_file_cache", None)
+                        if cache is not None:
+                            cache.invalidate()
+                    return [m.name for m in added]
 
             manager = download_manager_factory(c, register)
             request.app.state.downloads = manager
@@ -326,17 +339,28 @@ def register_library_routes(
                 await server.astop()
             except StartupFailureError as e:
                 raise HTTPException(status_code=409, detail=e.message) from e
-        doomed = deletable_files_fn(c, model) if delete_files else []
-        previous = list(c.models)
-        c.models = [m for m in c.models if m.name != name]
-        try:
-            c.save(config_path or default_config_path())
-        except OSError as e:
-            c.models = previous
-            raise HTTPException(
-                status_code=500, detail=f"Could not persist config; nothing removed: {e}"
-            ) from e
-        rt._servers.pop(name, None)
+        async with _config_lock(request.app):
+            model = next((m for m in c.models if m.name == name), None)
+            if model is None:
+                raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
+            server = rt._servers.get(name)
+            if ((server and server.is_running) or name in getattr(rt, "_loading_futures", {})
+                    or name in getattr(rt, "_stopping", set())):
+                raise HTTPException(status_code=409, detail="Stop the model before deleting it; it is loaded or loading")
+            doomed = deletable_files_fn(c, model) if delete_files else []
+            previous = list(c.models)
+            c.models = [m for m in c.models if m.name != name]
+            try:
+                c.save(config_path or default_config_path())
+            except OSError as e:
+                c.models = previous
+                raise HTTPException(
+                    status_code=500, detail=f"Could not persist config; nothing removed: {e}"
+                ) from e
+            rt._servers.pop(name, None)
+            cache = getattr(request.app.state, "model_file_cache", None)
+            if cache is not None:
+                cache.invalidate()
         freed = 0
         failed: list[str] = []
         for path in doomed:
