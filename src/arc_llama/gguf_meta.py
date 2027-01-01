@@ -1868,18 +1868,28 @@ def scan_weight_tensors(path: Path | str) -> tuple[int, dict[int, int]] | None:
     takes seconds, and the VRAM estimate asks for the same file again and again."""
     try:
         p = Path(path).resolve()
-        stat = p.stat()
     except OSError:
         return None
-    scan = _scan_weight_tensors_cached(str(p), stat.st_size, stat.st_mtime_ns)
+    shard_stats: list[tuple[int, int] | None] = []
+    for shard in gguf_shards(p):
+        try:
+            st = shard.stat()
+        except OSError:
+            shard_stats.append(None)
+        else:
+            shard_stats.append((st.st_size, st.st_mtime_ns))
+    stats_key = tuple(shard_stats)
+    if not stats_key or stats_key[0] is None:
+        return None
+    scan = _scan_weight_tensors_cached(str(p), stats_key)
     return None if scan is None else (scan[0], dict(scan[1]))
 
 
 @lru_cache(maxsize=128)
 def _scan_weight_tensors_cached(
-    path: str, file_size: int, mtime_ns: int
+    path: str, shard_stats: tuple[tuple[int, int] | None, ...]
 ) -> tuple[int, dict[int, int]] | None:
-    del file_size, mtime_ns  # Stat values participate in cache invalidation.
+    del shard_stats  # Stat values for every shard participate in cache invalidation.
     return _scan_weight_tensors(path)
 
 

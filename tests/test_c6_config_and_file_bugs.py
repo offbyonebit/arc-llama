@@ -129,3 +129,46 @@ def test_m21_bad_plugin_actions_do_not_break_catalog_or_health(bad_actions: obje
 
     health = plugin_health([_EP(bad), _EP(good)])
     assert {item["name"] for item in health} == {"bad-plugin", "good-plugin"}
+
+
+def test_m12_scan_weight_tensors_invalidates_on_split_shard_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from arc_llama import gguf_meta
+
+    shard1 = tmp_path / "split-00001-of-00002.gguf"
+    shard2 = tmp_path / "split-00002-of-00002.gguf"
+    shard1.write_bytes(b"s1")
+    os.utime(shard1, (1700000000, 1700000000))
+
+    class _FakeTensor:
+        def __init__(self, name: str, n_bytes: int) -> None:
+            self.name = name
+            self.n_bytes = n_bytes
+
+    def fake_tensors(path: Path) -> list[_FakeTensor]:
+        data = Path(path).read_bytes()
+        if data == b"s1":
+            return [_FakeTensor("blk.0.ffn_up_exps.weight", 100)]
+        if data == b"s2-small":
+            return [_FakeTensor("blk.1.ffn_up_exps.weight", 250)]
+        if data == b"s2-large":
+            return [_FakeTensor("blk.1.ffn_up_exps.weight", 600)]
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(gguf_meta, "_gguf_tensors", fake_tensors)
+
+    # Shard 2 missing -> None (cached under ((s1, m1), None)).
+    assert gguf_meta.scan_weight_tensors(shard1) is None
+
+    # Shard 2 appears in the same process -> cache refreshes with real total.
+    shard2.write_bytes(b"s2-small")
+    os.utime(shard2, (1700000001, 1700000001))
+    assert gguf_meta.scan_weight_tensors(shard1) == (350, {0: 100, 1: 250})
+
+    # Shard 2 replaced with a bigger/newer copy -> cache refreshes again.
+    shard2.write_bytes(b"s2-large")
+    os.utime(shard2, (1700000005, 1700000005))
+    assert gguf_meta.scan_weight_tensors(shard1) == (700, {0: 100, 1: 600})
