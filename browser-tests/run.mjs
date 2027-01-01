@@ -138,6 +138,12 @@ import { testInterruptedAnswerPersists, testStoppedAnswerPersists, testExactBudg
   testBudgetDiscardsStaleResponses, testDownloadFolderAndRetry } from "./release-cases.mjs";
 
 import { testWorkProjectsJobsAndReview, testWorkManualTokenLoadsModels, testWorkAttemptSettingsAndResults } from "./workbench-cases.mjs";
+import {
+  testReloadMidAnswerRecovers,
+  testSwitchModelsAndChat,
+  testSettingSticksAfterReload,
+  testChatEngineErrorClearMessage,
+} from "./core-flows-cases.mjs";
 
 const TESTS = [
   ["chat-queue-auto-send", testChatQueueAutoSend],
@@ -325,6 +331,10 @@ const TESTS = [
   ["chat-hides-embedding-and-reranker-models", testChatHidesEmbeddingAndRerankerModels],
   ["work-warns-on-model-without-tool-support", testWorkWarnsOnModelWithoutToolSupport],
   ["interrupted-download-resume-and-delete", testInterruptedDownloadResumeAndDelete],
+  ["c10-reload-mid-answer-recovers", testReloadMidAnswerRecovers],
+  ["c10-switch-models-and-chat", testSwitchModelsAndChat],
+  ["c10-setting-sticks-after-reload", testSettingSticksAfterReload],
+  ["c10-chat-engine-error-clear-message", testChatEngineErrorClearMessage],
 ];
 
 // ---------------------------------------------------------------------------
