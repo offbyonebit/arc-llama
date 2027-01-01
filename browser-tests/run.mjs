@@ -51,6 +51,7 @@ import {
   testChatFailedReadKeepsMessagesAndRetries,
   testChatTwoTabsAndRenameVersioning,
   testChatReloadKeepsOpenChatAndPartial,
+  testChatTitlesNoEmptiesAndNewFolder,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -343,6 +344,7 @@ const TESTS = [
   ["chat-failed-read-keeps-messages-and-retries", testChatFailedReadKeepsMessagesAndRetries],
   ["chat-two-tabs-and-rename-versioning", testChatTwoTabsAndRenameVersioning],
   ["chat-reload-keeps-open-chat-and-partial", testChatReloadKeepsOpenChatAndPartial],
+  ["chat-titles-no-empties-and-new-folder", testChatTitlesNoEmptiesAndNewFolder],
 ];
 
 // ---------------------------------------------------------------------------

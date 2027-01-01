@@ -1822,3 +1822,157 @@ export async function testChatReloadKeepsOpenChatAndPartial({ page, origin }) {
       document.querySelectorAll("#chat-log .message.user").length === 0;
   });
 }
+
+export async function testChatTitlesNoEmptiesAndNewFolder({ page, origin }) {
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  const chats = [
+    {
+      id: "default-titled",
+      title: "New chat",
+      folder: "",
+      created_at: 1,
+      updated_at: 1,
+      messages: [],
+      version: 1,
+      thinking_enabled: true,
+      compaction: null,
+    },
+  ];
+  let postCount = 0;
+  const patches = [];
+
+  const folderCounts = () => {
+    const counts = new Map();
+    for (const c of chats) counts.set(c.folder || "", (counts.get(c.folder || "") || 0) + 1);
+    return [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => a.name.localeCompare(b.name));
+  };
+
+  await page.route("**/v1/models", (route) => route.fulfill(json(MODELS)));
+  await page.route("**/admin/status", (route) => route.fulfill(json({
+    ...ADMIN_STATUS,
+    models: ADMIN_STATUS.models.map((m) => ({ ...m, loaded: true, state: "ready" })),
+  })));
+  await page.route("**/v1/chats/folders", (route) => route.fulfill(json({ data: folderCounts() })));
+  await page.route("**/v1/chats", (route) => {
+    if (route.request().method() === "POST") {
+      postCount += 1;
+      const body = route.request().postDataJSON();
+      const created = {
+        id: `pg15-chat-${postCount}`,
+        title: body.title || "Untitled chat",
+        folder: body.folder || "",
+        created_at: 10 + postCount,
+        updated_at: 10 + postCount,
+        messages: [],
+        version: 1,
+        thinking_enabled: body.thinking_enabled !== false,
+        compaction: null,
+      };
+      chats.unshift(created);
+      return route.fulfill(json(created));
+    }
+    const list = chats.map((c) => ({
+      id: c.id, title: c.title, folder: c.folder,
+      created_at: c.created_at, updated_at: c.updated_at,
+      message_count: c.messages.length, version: c.version,
+    }));
+    return route.fulfill(json({ object: "list", data: list }));
+  });
+  await page.route("**/v1/chats/*", (route) => {
+    const url = new URL(route.request().url());
+    const id = decodeURIComponent(url.pathname.split("/").pop());
+    if (id === "folders") return route.fallback();
+    const chat = chats.find((c) => c.id === id);
+    if (!chat) return route.fulfill(json({ detail: "Not found" }, 404));
+    const method = route.request().method();
+    if (method === "GET") return route.fulfill(json(chat));
+    const body = route.request().postDataJSON();
+    if (body.expected_version !== undefined && body.expected_version !== chat.version) {
+      return route.fulfill(json({ detail: "conflict", code: "chat_conflict", chat }, 409));
+    }
+    if (method === "PATCH") {
+      patches.push({ id, ...body });
+      if (body.title !== undefined) chat.title = body.title;
+      if (body.folder !== undefined) chat.folder = body.folder;
+      if (body.thinking_enabled !== undefined) chat.thinking_enabled = body.thinking_enabled;
+      if (body.messages) chat.messages = [...chat.messages, ...body.messages];
+    } else if (method === "PUT") {
+      if (body.title !== undefined) chat.title = body.title;
+      if (body.messages !== undefined) chat.messages = body.messages;
+      if (body.compaction !== undefined) chat.compaction = body.compaction;
+      if (body.thinking_enabled !== undefined) chat.thinking_enabled = body.thinking_enabled;
+    }
+    chat.version += 1;
+    chat.updated_at += 1;
+    return route.fulfill(json(chat));
+  });
+
+  await openChat(page, origin);
+
+  // 1. Clicking New Chat 5 times creates zero empty chats.
+  for (let i = 0; i < 5; i++) {
+    await page.click("#history-toggle");
+    await page.click("#h-new");
+  }
+  if (postCount !== 0 || chats.length !== 1) {
+    throw new Error(`New Chat created empty chats: postCount=${postCount} total=${chats.length}`);
+  }
+
+  // 2a. First message creates the chat titled from that message.
+  await page.fill("#message-input", "Plan the weekend hike");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => !!document.querySelector(".message.assistant .turn-action"));
+  if (postCount !== 1) throw new Error(`Expected 1 POST after first message, got ${postCount}`);
+  const firstChat = chats.find((c) => c.id === "pg15-chat-1");
+  if (!firstChat || firstChat.title !== "Plan the weekend hike") {
+    throw new Error(`Unexpected first chat title: ${JSON.stringify(firstChat)}`);
+  }
+
+  // 2b. Opening a pre-existing "New chat" and sending updates its title.
+  await page.click("#history-toggle");
+  await page.locator('.h-card[data-id="default-titled"] .h-card-title').click();
+  await page.waitForFunction(() => document.querySelectorAll(".message.user").length === 0);
+  await page.fill("#message-input", "Replace default title");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => !!document.querySelector(".message.assistant .turn-action"));
+  const defaultChat = chats.find((c) => c.id === "default-titled");
+  if (!defaultChat || defaultChat.title !== "Replace default title") {
+    throw new Error(`Default chat title was not replaced: ${JSON.stringify(defaultChat)}`);
+  }
+
+  // 3. New folder WITH a chat open moves that chat there.
+  await page.click("#history-toggle");
+  page.once("dialog", (d) => d.accept("Trips"));
+  await page.click("#h-new-folder");
+  await page.waitForFunction(() => document.getElementById("h-folder")?.value === "Trips");
+  if (defaultChat.folder !== "Trips" || !patches.some((p) => p.id === "default-titled" && p.folder === "Trips")) {
+    throw new Error(`New folder did not move open chat: folder=${defaultChat.folder} patches=${JSON.stringify(patches)}`);
+  }
+  const tripsCards = await page.locator("#h-list .h-card-title").allTextContents();
+  if (!tripsCards.includes("Replace default title")) {
+    throw new Error(`History Trips filter missing moved chat: ${JSON.stringify(tripsCards)}`);
+  }
+
+  // 4. New folder WITHOUT a chat open keeps the folder pending and assigns it on first message.
+  await page.click("#h-new");
+  if (postCount !== 1) throw new Error(`New Chat after folder created a POST: ${postCount}`);
+  await page.click("#history-toggle");
+  page.once("dialog", (d) => d.accept("WorkNotes"));
+  await page.click("#h-new-folder");
+  await page.waitForFunction(() => document.getElementById("h-folder")?.value === "WorkNotes");
+  if (postCount !== 1) throw new Error(`New folder with no chat open should not POST: ${postCount}`);
+
+  // Close & reopen History so loadFolders() runs; pending folder must remain selected.
+  await page.click("#history-toggle");
+  await page.click("#history-toggle");
+  await page.waitForFunction(() => [...document.getElementById("h-folder").options].some((o) => o.value === "WorkNotes") && document.getElementById("h-folder").value === "WorkNotes");
+
+  await page.fill("#message-input", "Draft quarterly roadmap");
+  await page.press("#message-input", "Enter");
+  await page.waitForFunction(() => !!document.querySelector(".message.assistant .turn-action"));
+  if (postCount !== 2) throw new Error(`Expected 2nd POST in WorkNotes, got ${postCount}`);
+  const workChat = chats.find((c) => c.id === "pg15-chat-2");
+  if (!workChat || workChat.folder !== "WorkNotes" || workChat.title !== "Draft quarterly roadmap") {
+    throw new Error(`Unexpected WorkNotes chat: ${JSON.stringify(workChat)}`);
+  }
+}
