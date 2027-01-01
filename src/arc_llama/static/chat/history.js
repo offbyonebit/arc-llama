@@ -8,6 +8,7 @@
     let currentFolder = ALL_FOLDERS;
     let folders = [];
     const pendingFolders = new Set();
+    let folderEpoch = 0;
     const searchInput = ctx.historyPanel.querySelector("#h-search");
     let searchMatches = null;
     let searchEpoch = 0;
@@ -298,8 +299,8 @@
         chats[0].updatedAt = now;
         saveChats(chats);
         if (chatFolder) {
-          pendingFolders.delete(chatFolder);
           await loadFolders();
+          if (folders.some(f => f.name === chatFolder)) pendingFolders.delete(chatFolder);
         }
       } catch (e) {
         console.warn("Could not create chat on server:", e.message);
@@ -660,24 +661,34 @@
     }
 
     async function loadFolders() {
+      const epoch = ++folderEpoch;
       try {
         const data = await apiRequest("/v1/chats/folders");
+        if (epoch !== folderEpoch) return false;
         folders = data.data || [];
+        populateFolderSelects();
+        return true;
       } catch (e) {
+        if (epoch !== folderEpoch) return false;
         console.warn("Could not load folders:", e.message);
-        folders = [];
+        populateFolderSelects();
+        return false;
       }
-      populateFolderSelects();
     }
 
     async function createFolder() {
+      if (!ctx.allowChatChange()) return;
       const name = prompt("Name for the new folder:");
       if (!name || !name.trim()) return;
       const folder = name.trim();
+      if (folder === ALL_FOLDERS || folder === "." || folder === "..") {
+        ctx.showError("Choose a different folder name.");
+        return;
+      }
       if (ctx.currentChatId) {
         const moved = await moveChat(ctx.currentChatId, folder);
         if (!moved) return;
-      } else {
+      } else if (!folders.some(f => f.name === folder)) {
         pendingFolders.add(folder);
       }
       currentFolder = folder;
@@ -702,7 +713,6 @@
         ctx.showError("Could not move chat: " + e.message);
         return false;
       }
-      pendingFolders.delete(folder);
       const version = noteChatVersion(chatId, saved, { persist: !localOnly });
       const chats = loadChats();
       const chat = chats.find(c => c.id === chatId);
@@ -712,6 +722,7 @@
         saveChats(chats);
       }
       await loadFolders();
+      if (folders.some(f => f.name === folder)) pendingFolders.delete(folder);
       renderHistoryPanel();
       return true;
     }

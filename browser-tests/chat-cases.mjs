@@ -1964,15 +1964,23 @@ export async function testChatTitlesNoEmptiesAndNewFolder({ page, origin }) {
 
   // Close & reopen History so loadFolders() runs; pending folder must remain selected.
   await page.click("#history-toggle");
+  const foldersRefreshed = page.waitForResponse((r) => new URL(r.url()).pathname === "/v1/chats/folders");
   await page.click("#history-toggle");
+  await foldersRefreshed;
   await page.waitForFunction(() => [...document.getElementById("h-folder").options].some((o) => o.value === "WorkNotes") && document.getElementById("h-folder").value === "WorkNotes");
 
+  const createdFoldersRefresh = page.waitForResponse((r) => new URL(r.url()).pathname === "/v1/chats/folders");
   await page.fill("#message-input", "Draft quarterly roadmap");
   await page.press("#message-input", "Enter");
+  await createdFoldersRefresh;
   await page.waitForFunction(() => !!document.querySelector(".message.assistant .turn-action"));
   if (postCount !== 2) throw new Error(`Expected 2nd POST in WorkNotes, got ${postCount}`);
   const workChat = chats.find((c) => c.id === "pg15-chat-2");
   if (!workChat || workChat.folder !== "WorkNotes" || workChat.title !== "Draft quarterly roadmap") {
     throw new Error(`Unexpected WorkNotes chat: ${JSON.stringify(workChat)}`);
+  }
+  const workOptText = await page.locator('#h-folder option[value="WorkNotes"]').textContent();
+  if (!workOptText?.includes("(1)")) {
+    throw new Error(`Expected WorkNotes (1) after first send, got ${JSON.stringify(workOptText)}`);
   }
 }

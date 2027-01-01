@@ -778,7 +778,8 @@ function applyServerChatSnapshot(serverChat, { renderActions = true } = {}) {
 }
 
 function isDefaultChatTitle(title) {
-  return !title || title === "New chat" || title === "Untitled chat";
+  const trimmed = String(title || "").trim();
+  return !trimmed || trimmed === "New chat" || trimmed === "Untitled chat";
 }
 
 async function saveCurrentChat({ strict = false, state = compactionState, messagesOverride = null } = {}) {
