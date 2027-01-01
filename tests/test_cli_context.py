@@ -232,7 +232,7 @@ def test_context_missing_model_file_stops_before_estimates(
     for helper in (
         "kv_bytes_per_token_f16",
         "trained_context_length",
-        "gguf_total_bytes",
+        "gguf_weight_bytes",
         "estimate_weight_vram_bytes",
         "estimate_model_vram_quick_mb",
         "suggest_ctx",
@@ -261,7 +261,7 @@ def moe_context_config(context_config, monkeypatch):
         "arc_llama.gguf_meta.gguf.GGUFReader",
         lambda _path: FakeTensorReader(tensors, "qwen3moe"),
     )
-    monkeypatch.setattr("arc_llama.cli_models.gguf_total_bytes", lambda _path: 6144 * mib)
+    monkeypatch.setattr("arc_llama.cli_models.gguf_weight_bytes", lambda _path: 6144 * mib)
     return context_config
 
 
