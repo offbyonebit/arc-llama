@@ -777,15 +777,20 @@ function applyServerChatSnapshot(serverChat, { renderActions = true } = {}) {
   refreshBudget();
 }
 
+function isDefaultChatTitle(title) {
+  const trimmed = String(title || "").trim();
+  return !trimmed || trimmed === "New chat" || trimmed === "Untitled chat";
+}
+
 async function saveCurrentChat({ strict = false, state = compactionState, messagesOverride = null } = {}) {
   if (conversation.length === 0 && !currentChatId) return { ok: false, conflict: false };
   const firstUser = conversation.find(m => m.role === "user");
   const savedTitle = loadChats().find(c => c.id === currentChatId)?.title;
-  const title = savedTitle || truncateTitle(firstUser ? firstUser.content : "New chat");
+  const title = (!isDefaultChatTitle(savedTitle) ? savedTitle : null)
+    || truncateTitle(firstUser ? firstUser.content : "New chat");
   const now = Date.now();
   if (!currentChatId) {
-    setCurrentChatId(generateId());
-    currentChatVersion = null;
+    await ensureServerChat(title, getCurrentFolder());
   }
 
   const serializedMessages = messagesOverride || conversation.map(serializeChatMessage);
@@ -869,7 +874,6 @@ async function newChat() {
   updateCtxMeter(0, models.find(m => m.id === selectedModel)?.ctx || 131072);
   ctxMeter.classList.remove("visible");
   ctxLabelTps.textContent = "";
-  await ensureServerChat("New chat", getCurrentFolder());
   refreshCompactionControls();
   input.focus();
 }
@@ -1781,8 +1785,18 @@ async function sendMessage(queuedText = null) {
     const serialized = serializeChatMessage(userEntry);
     let persisted = false;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const appendRes = await serverAppendMessages(currentChatId, [serialized]);
+      const cachedTitle = loadChats().find(c => c.id === currentChatId)?.title;
+      const nextTitle = isDefaultChatTitle(cachedTitle) ? truncateTitle(fullText) : null;
+      const appendRes = await serverAppendMessages(currentChatId, [serialized], nextTitle || undefined);
       if (!appendRes?.conflict) {
+        if (appendRes?.ok && nextTitle) {
+          const chats = loadChats();
+          const target = chats.find(c => c.id === currentChatId);
+          if (target) {
+            target.title = appendRes.saved?.title || nextTitle;
+            saveChats(chats);
+          }
+        }
         persisted = true;
         break;
       }

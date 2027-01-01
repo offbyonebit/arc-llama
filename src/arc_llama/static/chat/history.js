@@ -7,6 +7,8 @@
     let chatCache = [];
     let currentFolder = ALL_FOLDERS;
     let folders = [];
+    const pendingFolders = new Set();
+    let folderEpoch = 0;
     const searchInput = ctx.historyPanel.querySelector("#h-search");
     let searchMatches = null;
     let searchEpoch = 0;
@@ -296,6 +298,10 @@
         chats[0].createdAt = now;
         chats[0].updatedAt = now;
         saveChats(chats);
+        if (chatFolder) {
+          await loadFolders();
+          if (folders.some(f => f.name === chatFolder)) pendingFolders.delete(chatFolder);
+        }
       } catch (e) {
         console.warn("Could not create chat on server:", e.message);
         // Local-only fallback so the UI keeps working offline.
@@ -631,11 +637,19 @@
     function populateFolderSelects() {
       if (!ctx.hFolder) return;
 
-      const saved = ctx.hFolder.value;
+      const saved = currentFolder;
       ctx.hFolder.innerHTML = `<option value="${ALL_FOLDERS}">All folders</option>`;
+      const seen = new Set();
       for (const f of folders) {
+        seen.add(f.name);
         const label = getFolderLabel(f.name);
         ctx.hFolder.insertAdjacentHTML("beforeend", `<option value="${ctx.escapeHtml(f.name)}">${ctx.escapeHtml(label)} (${f.count})</option>`);
+      }
+      for (const name of pendingFolders) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const label = getFolderLabel(name);
+        ctx.hFolder.insertAdjacentHTML("beforeend", `<option value="${ctx.escapeHtml(name)}">${ctx.escapeHtml(label)} (0)</option>`);
       }
       if ([...ctx.hFolder.options].some(o => o.value === saved)) {
         ctx.hFolder.value = saved;
@@ -647,31 +661,46 @@
     }
 
     async function loadFolders() {
+      const epoch = ++folderEpoch;
       try {
         const data = await apiRequest("/v1/chats/folders");
+        if (epoch !== folderEpoch) return false;
         folders = data.data || [];
+        populateFolderSelects();
+        return true;
       } catch (e) {
+        if (epoch !== folderEpoch) return false;
         console.warn("Could not load folders:", e.message);
-        folders = [];
+        populateFolderSelects();
+        return false;
       }
-      populateFolderSelects();
     }
 
     async function createFolder() {
+      if (!ctx.allowChatChange()) return;
       const name = prompt("Name for the new folder:");
       if (!name || !name.trim()) return;
       const folder = name.trim();
-      await ensureServerChat("New chat", folder);
+      if (folder === ALL_FOLDERS || folder === "." || folder === "..") {
+        ctx.showError("Choose a different folder name.");
+        return;
+      }
+      if (ctx.currentChatId) {
+        const moved = await moveChat(ctx.currentChatId, folder);
+        if (!moved) return;
+      } else if (!folders.some(f => f.name === folder)) {
+        pendingFolders.add(folder);
+      }
       currentFolder = folder;
-      ctx.hFolder.value = folder;
-      await loadFolders();
+      populateFolderSelects();
+      if (ctx.hFolder) ctx.hFolder.value = folder;
       renderHistoryPanel();
       ctx.historyPanel.classList.add("open");
       ctx.historyToggle.classList.add("open");
     }
 
     async function moveChat(chatId, folder) {
-      if (!ctx.allowChatChange()) return;
+      if (!ctx.allowChatChange()) return false;
       let saved = null;
       try {
         saved = await apiRequest(`/v1/chats/${encodeURIComponent(chatId)}`, {
@@ -682,7 +711,7 @@
       } catch (e) {
         console.warn("Could not move chat:", e.message);
         ctx.showError("Could not move chat: " + e.message);
-        return;
+        return false;
       }
       const version = noteChatVersion(chatId, saved, { persist: !localOnly });
       const chats = loadChats();
@@ -693,17 +722,26 @@
         saveChats(chats);
       }
       await loadFolders();
+      if (folders.some(f => f.name === folder)) pendingFolders.delete(folder);
       renderHistoryPanel();
+      return true;
     }
 
     function buildMoveSelect(chat) {
       const select = document.createElement("select");
       select.className = "h-move";
       select.innerHTML = `<option value="">Move to…</option>`;
+      const seen = new Set();
       for (const f of folders) {
+        seen.add(f.name);
         if (f.name === chat.folder) continue;
         const label = getFolderLabel(f.name);
         select.insertAdjacentHTML("beforeend", `<option value="${ctx.escapeHtml(f.name)}">${ctx.escapeHtml(label)}</option>`);
+      }
+      for (const name of pendingFolders) {
+        if (seen.has(name) || name === chat.folder) continue;
+        const label = getFolderLabel(name);
+        select.insertAdjacentHTML("beforeend", `<option value="${ctx.escapeHtml(name)}">${ctx.escapeHtml(label)}</option>`);
       }
       select.insertAdjacentHTML("beforeend", `<option value="__new__">+ New folder</option>`);
       select.addEventListener("change", async (e) => {
