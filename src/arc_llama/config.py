@@ -1142,16 +1142,24 @@ def _check_section_types(raw: dict[str, Any]) -> None:
                 raise ValueError(f"config '{section}' entry #{idx} must be a table")
 
 
+def _parse_version(raw_version: Any) -> int:
+    if isinstance(raw_version, bool) or not isinstance(raw_version, (int, str)):
+        raise ValueError("config 'version' must be an integer")
+    try:
+        return int(raw_version)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("config 'version' must be an integer") from exc
+
+
 def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
     """Bump an on-disk config dict to the current schema version.
 
     Applies field-level migrations so older configs (0.1 → 0.2 → 0.3) pick up
     new defaults without losing user edits.
     """
-    try:
-        version = int(raw.get("version", 1))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("config 'version' must be an integer") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("config root must be a table")
+    version = _parse_version(raw.get("version", 1))
     if version > CONFIG_VERSION:
         raise ValueError(
             f"config version {version} is newer than the supported version "
@@ -1215,7 +1223,10 @@ def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
 
 def validate_config(raw: dict[str, Any]) -> None:
     """Basic structural validation for a loaded config dict."""
-    if not isinstance(raw.get("version"), int):
+    if not isinstance(raw, dict):
+        raise ValueError("config root must be a table")
+    raw_version = raw.get("version")
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
         raise ValueError("config 'version' must be an integer")
     _check_section_types(raw)
 

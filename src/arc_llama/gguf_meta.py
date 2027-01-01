@@ -1870,8 +1870,9 @@ def scan_weight_tensors(path: Path | str) -> tuple[int, dict[int, int]] | None:
         p = Path(path).resolve()
     except OSError:
         return None
+    shards = gguf_shards(p)
     shard_stats: list[tuple[int, int] | None] = []
-    for shard in gguf_shards(p):
+    for shard in shards:
         try:
             st = shard.stat()
         except OSError:
@@ -1879,9 +1880,9 @@ def scan_weight_tensors(path: Path | str) -> tuple[int, dict[int, int]] | None:
         else:
             shard_stats.append((st.st_size, st.st_mtime_ns))
     stats_key = tuple(shard_stats)
-    if not stats_key or stats_key[0] is None:
+    if not stats_key or None in stats_key:
         return None
-    scan = _scan_weight_tensors_cached(str(p), stats_key)
+    scan = _scan_weight_tensors_cached(str(shards[0]), stats_key)
     return None if scan is None else (scan[0], dict(scan[1]))
 
 

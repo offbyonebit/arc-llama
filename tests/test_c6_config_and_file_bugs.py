@@ -216,3 +216,150 @@ def test_l8_discover_ggufs_handles_uppercase_extension_and_skips_uppercase_split
         "MyModel.GGUF",
         "Qwen3-8B-00001-of-00002.gguf",
     }
+
+
+@pytest.mark.parametrize(
+    "toml_text,expected_substr",
+    [
+        ("bline = 5\n", "bline"),
+        ("version = true\n", "version"),
+        ("version = false\n", "version"),
+        ("version = 1.5\n", "version"),
+        ("version = inf\n", "version"),
+        ("version = -inf\n", "version"),
+        ("version = nan\n", "version"),
+    ],
+)
+def test_m24_r1_version_and_bline_type_guards(
+    tmp_path: Path, toml_text: str, expected_substr: str
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(toml_text, encoding="utf-8")
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(cfg_path)
+    assert expected_substr in str(exc_info.value)
+
+
+def test_m24_r1_non_string_name_and_context_cmd_broken_config(tmp_path: Path) -> None:
+    from click.testing import CliRunner
+
+    from arc_llama.cli import cli
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[[models]]\nname = 123\nport = 18080\ngpu_pci_slot = "0000:03:00.0"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(cfg_path)
+    assert "[[models]] entry #1" in str(exc_info.value)
+    assert "path" in str(exc_info.value)
+
+    runner = CliRunner()
+    result = runner.invoke(cli, ["--config", str(cfg_path), "context", "foo"])
+    assert result.exit_code != 0
+    assert "path" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_m21_r1_dict_and_omitted_actions() -> None:
+    from arc_llama.plugins import plugin_info
+
+    class _DictActionsPlugin:
+        name = "dict-actions"
+
+        def info(self) -> dict[str, object]:
+            return {"version": "1.0", "ui": {"actions": {"id": "x", "label": "X"}}}
+
+    class _NoActionsPlugin:
+        name = "no-actions"
+
+        def info(self) -> dict[str, object]:
+            return {"version": "1.0", "ui": {}}
+
+    assert plugin_info(_DictActionsPlugin())["ui"]["actions"] == []
+    assert "actions" not in plugin_info(_NoActionsPlugin())["ui"]
+
+
+def test_m12_r1_independent_size_mtime_missing_shard1_and_shard2_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from arc_llama import gguf_meta
+
+    shard1 = tmp_path / "cache-00001-of-00002.gguf"
+    shard2 = tmp_path / "cache-00002-of-00002.gguf"
+    shard1.write_bytes(b"s1")
+    os.utime(shard1, (1700000000, 1700000000))
+    reads: list[str] = []
+
+    class _FakeTensor:
+        def __init__(self, name: str, n_bytes: int) -> None:
+            self.name = name
+            self.n_bytes = n_bytes
+
+    def fake_tensors(path: Path) -> list[_FakeTensor]:
+        reads.append(Path(path).name)
+        data = Path(path).read_bytes()
+        if data == b"s1":
+            return [_FakeTensor("blk.0.ffn_up_exps.weight", 100)]
+        if data == b"aa":
+            return [_FakeTensor("blk.1.ffn_up_exps.weight", 200)]
+        if data == b"bb":
+            return [_FakeTensor("blk.1.ffn_up_exps.weight", 300)]
+        return [_FakeTensor("blk.1.ffn_up_exps.weight", 400)]
+
+    monkeypatch.setattr(gguf_meta, "_gguf_tensors", fake_tensors)
+
+    # Missing shard 2 short-circuits without parsing shard 1.
+    assert gguf_meta.scan_weight_tensors(shard1) is None
+    assert reads == []
+
+    # Same-size, different-mtime change invalidates cache.
+    shard2.write_bytes(b"aa")
+    os.utime(shard2, (1700000001, 1700000001))
+    assert gguf_meta.scan_weight_tensors(shard1) == (300, {0: 100, 1: 200})
+    # Calling on shard 2 hits the same cache entry keyed on shard 1.
+    count_after_s1 = len(reads)
+    assert gguf_meta.scan_weight_tensors(shard2) == (300, {0: 100, 1: 200})
+    assert len(reads) == count_after_s1
+
+    shard2.write_bytes(b"bb")
+    os.utime(shard2, (1700000002, 1700000002))
+    assert gguf_meta.scan_weight_tensors(shard1) == (400, {0: 100, 1: 300})
+
+    # Same-mtime, different-size change invalidates cache.
+    shard2.write_bytes(b"cccc")
+    os.utime(shard2, (1700000002, 1700000002))
+    assert gguf_meta.scan_weight_tensors(shard1) == (500, {0: 100, 1: 400})
+
+    # Missing shard 1 returns None cleanly.
+    shard1.unlink()
+    assert gguf_meta.scan_weight_tensors(shard2) is None
+
+
+def test_l8_r1_scan_models_and_mixed_case_gguf(tmp_path: Path) -> None:
+    from arc_llama.config import Config, GPUConfig, PathsConfig
+    from arc_llama.models import scan_models
+
+    (tmp_path / "Mixed.Gguf").write_bytes(b"GGUF")
+    (tmp_path / "BadSplit-00001-of-00002.Gguf").write_bytes(b"GGUF")
+    (tmp_path / "BadSplit-00002-of-00002.Gguf").write_bytes(b"GGUF")
+    (tmp_path / "mmproj-F16.GGUF").write_bytes(b"GGUF")
+
+    cfg = Config(
+        paths=PathsConfig(models_dir=str(tmp_path)),
+        gpus=[
+            GPUConfig(
+                pci_slot="0000:03:00.0",
+                sycl_index=0,
+                arch="battlemage",
+                vram_mb=24576,
+                enabled=True,
+            )
+        ],
+    )
+    res = scan_models(cfg)
+    assert [Path(m.path).name for m in res.new] == ["Mixed.Gguf"]
+    assert [p.name for p in res.skipped_aux] == ["mmproj-F16.GGUF"]
