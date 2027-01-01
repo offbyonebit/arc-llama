@@ -954,19 +954,24 @@ def create_app(
                         }
                     )
         # Upstream models
+        seen_ids = _local_model_names(rt)
         try:
             upstream_models = await mgr.models()
         except Exception:
             upstream_models = []
         for u in upstream_models:
+            server_label = u.upstream_name or u.upstream_url
+            entry_id = f"{u.id}@{server_label}" if u.id in seen_ids else u.id
+            seen_ids.add(entry_id)
             data.append(
                 {
-                    "id": u.id,
+                    "id": entry_id,
                     "object": "model",
                     "owned_by": f"upstream:{u.upstream_name}",
                     "created": 0,
                     "metadata": {
                         "upstream": u.upstream_name,
+                        "upstream_model": u.id,
                         **u.metadata,
                     },
                 }
@@ -1245,16 +1250,26 @@ def create_app(
         if work_type == "documents":
             if harness != "builtin":
                 raise HTTPException(status_code=400, detail="Documents work uses the built-in agent")
-            doc_model = cfg.find_model(model)
+            doc_model = _find_local_exact(request.app.state.router, model)
             has_vision = doc_model is not None and "vision" in model_capabilities(doc_model)
             if doc_model is None:
                 try:
                     upstream = await request.app.state.upstream_mgr.models()
                 except Exception:
                     upstream = []
-                has_vision = any(
-                    u.id == model and "vision" in (u.metadata.get("capabilities") or []) for u in upstream
+                upstream_match = next(
+                    (
+                        u
+                        for u in upstream
+                        if model in (u.id, f"{u.id}@{u.upstream_name or u.upstream_url}")
+                    ),
+                    None,
                 )
+                if upstream_match is not None:
+                    has_vision = "vision" in (upstream_match.metadata.get("capabilities") or [])
+                else:
+                    fuzzy_local = cfg.find_model(model)
+                    has_vision = fuzzy_local is not None and "vision" in model_capabilities(fuzzy_local)
             if not has_vision:
                 raise HTTPException(
                     status_code=400,
@@ -2465,7 +2480,7 @@ def create_app(
     async def admin_load(name: str, request: Request, _auth: None = Depends(_require_admin)) -> Any:
         rt: Router = request.app.state.router
         mgr: UpstreamManager = request.app.state.upstream_mgr
-        if mgr.find_model(name) is not None:
+        if _find_local_exact(rt, name) is None and mgr.find_model(name) is not None:
             raise HTTPException(
                 status_code=400, detail=f"Upstream model cannot be loaded locally: {name!r}"
             )
@@ -2514,7 +2529,7 @@ def create_app(
     ) -> Any:
         rt: Router = request.app.state.router
         mgr: UpstreamManager = request.app.state.upstream_mgr
-        if mgr.find_model(name) is not None:
+        if not any(m.name == name for m in rt.all_models()) and mgr.find_model(name) is not None:
             raise HTTPException(
                 status_code=400, detail=f"Upstream model cannot be stopped locally: {name!r}"
             )
@@ -2666,7 +2681,7 @@ def create_app(
         c: Config = request.app.state.cfg
         rt: Router = request.app.state.router
         mgr: UpstreamManager = request.app.state.upstream_mgr
-        if mgr.find_model(name) is not None:
+        if not any(m.name == name for m in rt.all_models()) and mgr.find_model(name) is not None:
             raise HTTPException(
                 status_code=400, detail=f"Upstream model cannot be edited locally: {name!r}"
             )
@@ -3520,6 +3535,25 @@ def request_has_images(body: dict[str, Any]) -> bool:
 WORK_TYPES = ("code", "documents")
 
 
+def _local_model_names(rt: Router) -> set[str]:
+    """Canonical names and aliases owned by local models."""
+    names: set[str] = set()
+    for m in rt.all_models():
+        names.add(m.name)
+        names.update(m.aliases)
+    return names
+
+
+def _find_local_exact(rt: Router, query: str) -> Any | None:
+    """Match *query* against exact local model names and aliases only."""
+    if not query:
+        return None
+    for m in rt.all_models():
+        if m.name == query or query in m.aliases:
+            return m
+    return None
+
+
 async def _upstream_models(request: Request) -> list[Any]:
     try:
         return list(await request.app.state.upstream_mgr.models())
@@ -3728,21 +3762,35 @@ async def _forward(
     mgr: UpstreamManager = request.app.state.upstream_mgr
     model_query = body.get("model", "")
 
-    # Check upstreams first — they are passive proxies, no llama-server to start.
-    # Ensure the model list cache is warm before looking up the model id; otherwise
-    # the very first chat request after startup can incorrectly 404 an upstream
-    # model until /v1/models has been queried.
-    await mgr.models()
-    upstream_model = mgr.find_model(model_query)
-    if upstream_model is None and model_query and rt.cfg.upstreams and rt.cfg.find_model(model_query) is None:
-        await mgr.refresh()  # it may be new there; ask before saying it doesn't exist
+    # Prefer exact local model names/aliases over linked upstreams; avoid letting
+    # Config.find_model's substring matching hijack an exact upstream model id.
+    local_exact = _find_local_exact(rt, model_query) if model_query else None
+    upstream_model = None
+    if local_exact is None:
+        # Ensure the model list cache is warm before looking up the model id; otherwise
+        # the very first chat request after startup can incorrectly 404 an upstream
+        # model until /v1/models has been queried.
+        await mgr.models()
         upstream_model = mgr.find_model(model_query)
+        if (
+            upstream_model is None
+            and model_query
+            and rt.cfg.upstreams
+            and rt.cfg.find_model(model_query) is None
+        ):
+            await mgr.refresh()  # it may be new there; ask before saying it doesn't exist
+            upstream_model = mgr.find_model(model_query)
     if upstream_model is not None:
+        forward_bytes = (
+            json.dumps({**body, "model": upstream_model.id}).encode("utf-8")
+            if upstream_model.id != model_query
+            else body_bytes
+        )
         try:
             upstream_client, upstream_resp = await mgr.proxy(
                 upstream_model,
                 target_path,
-                body_bytes,
+                forward_bytes,
                 {"Content-Type": "application/json"},
                 streaming_ok=streaming_ok,
             )
