@@ -1084,3 +1084,89 @@ export async function testChatShowsStartupDeviceWarningOnce({ page, origin }) {
   if (count !== 1) throw new Error(`expected warning shown once in Chat, got ${count}`);
 }
 
+export async function testUnreadableAttachmentsBlockedAndVisible({ page, origin }) {
+  const requests = [];
+  let pdfMode = "single-422";
+  await page.route("**/admin/parse-pdf", route => {
+    if (pdfMode === "single-422") {
+      return route.fulfill({
+        status: 422,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "This PDF is pictures only. Attach the pages as images." }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ filename: "three-page-scan.pdf", text: "\n  \n" }),
+    });
+  });
+  await page.route("**/v1/chat/completions", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: ASSISTANT_REPLY });
+  });
+
+  await openChat(page, origin);
+
+  // 1) One-page scanned PDF (server 422) shows visible reason and blocks sending.
+  await page.setInputFiles("#pdf-input", { name: "one-page-scan.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") });
+  await page.waitForSelector(".attachment-chip.error .attachment-error");
+  const onePageErr = await page.locator(".attachment-chip.error .attachment-error").innerText();
+  if (!onePageErr.includes("This PDF is pictures only. Attach the pages as images.")) {
+    throw new Error("unexpected 1-page PDF error: " + onePageErr);
+  }
+  await page.fill("#message-input", "summarize this");
+  await page.press("#message-input", "Enter");
+  await page.waitForSelector(".error-card");
+  const blockedNotice = await page.locator(".error-card").last().innerText();
+  if (!blockedNotice.includes("Remove one-page-scan.pdf before sending")) {
+    throw new Error("unexpected remove-first notice: " + blockedNotice);
+  }
+  await page.waitForTimeout(100);
+  if (requests.length !== 0) throw new Error("1-page failed PDF should not have sent a request");
+  if (await page.inputValue("#message-input") !== "summarize this") throw new Error("composer text was cleared on blocked send");
+  await page.click(".attachment-chip.error .remove");
+
+  // 2) Three-page scanned PDF returning blank lines only (HTTP 200) is also rejected client-side.
+  pdfMode = "three-blank-200";
+  await page.setInputFiles("#pdf-input", { name: "three-page-scan.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") });
+  await page.waitForSelector(".attachment-chip.error .attachment-error");
+  const threePageErr = await page.locator(".attachment-chip.error .attachment-error").innerText();
+  if (!threePageErr.includes("This PDF is pictures only. Attach the pages as images.")) {
+    throw new Error("unexpected 3-page PDF error: " + threePageErr);
+  }
+  await page.press("#message-input", "Enter");
+  await page.waitForTimeout(100);
+  if (requests.length !== 0) throw new Error("3-page blank PDF should not have sent a request");
+  await page.click(".attachment-chip.error .remove");
+
+  // 3) Unsupported file shows visible reason and blocks sending.
+  await page.setInputFiles("#pdf-input", { name: "archive.zip", mimeType: "application/zip", buffer: Buffer.from("PK") });
+  await page.waitForSelector(".attachment-chip.error .attachment-error");
+  const zipErr = await page.locator(".attachment-chip.error .attachment-error").innerText();
+  if (!zipErr.includes("Unsupported file type")) throw new Error("unexpected unsupported error: " + zipErr);
+  await page.press("#message-input", "Enter");
+  await page.waitForTimeout(100);
+  if (requests.length !== 0) throw new Error("unsupported file should not have sent a request");
+  await page.click(".attachment-chip.error .remove");
+
+  // 4) Mix of good text file and failed scanned PDF stays blocked until the failed chip is removed.
+  await page.setInputFiles("#pdf-input", [
+    { name: "good.txt", mimeType: "text/plain", buffer: Buffer.from("Useful text content") },
+    { name: "bad-scan.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") },
+  ]);
+  await page.waitForFunction(() => document.querySelectorAll(".attachment-chip:not(.processing)").length === 2);
+  await page.press("#message-input", "Enter");
+  await page.waitForTimeout(100);
+  if (requests.length !== 0) throw new Error("mixed good+bad attachments should block send");
+  await page.click(".attachment-chip.error .remove");
+  await page.press("#message-input", "Enter");
+  await page.waitForSelector(".message.assistant .turn-action");
+  if (requests.length !== 1) throw new Error(`expected 1 request after removing bad chip, got ${requests.length}`);
+  const sent = JSON.stringify(requests[0]);
+  if (!sent.includes("Useful text content") || sent.includes("bad-scan.pdf")) {
+    throw new Error("unexpected mixed attachment payload: " + sent);
+  }
+}
+
+

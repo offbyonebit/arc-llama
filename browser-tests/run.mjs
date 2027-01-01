@@ -45,6 +45,7 @@ import {
   testImagesNeedVisionModel,
   testLargePhotoResizedAndBudgetDropsImageData,
   testWebpConvertedToJpegOrPng,
+  testUnreadableAttachmentsBlockedAndVisible,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -316,6 +317,7 @@ const TESTS = [
   ["system-agents-panel", testSystemAgentsPanel],
   ["system-work-setting", testSystemWorkSetting],
   ["system-agents-off-without-experimental", testSystemAgentsOffWithoutExperimental],
+  ["unreadable-attachments-blocked-and-visible", testUnreadableAttachmentsBlockedAndVisible],
 ];
 
 // ---------------------------------------------------------------------------

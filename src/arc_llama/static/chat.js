@@ -142,6 +142,14 @@ async function sendComposerAction() {
   const action = activeComposerAction;
   const prompt = input.value.trim();
   if (!action || chatBusy()) return;
+  if (hasProcessingAttachments()) {
+    showError("Please wait for attachments to finish processing.");
+    return;
+  }
+  if (hasFailedAttachments()) {
+    showError(failedAttachmentsNotice());
+    return;
+  }
   if (!prompt && !hasReadyAttachments()) return;
   if (!action.route) {
     showError("Selected tool has no route.");
@@ -489,6 +497,8 @@ const {
   clearAttachments,
   hasProcessingAttachments,
   hasReadyAttachments,
+  hasFailedAttachments,
+  getFailedAttachments,
   isImageFile,
   isPdfFile,
   isTextFile,
@@ -497,6 +507,14 @@ const {
   renderAttachments,
   getItems: getAttachments,
 } = attachmentsComponent;
+
+function failedAttachmentsNotice() {
+  const failed = getFailedAttachments();
+  if (failed.length === 1) {
+    return `Remove ${failed[0].file.name} before sending (${failed[0].error}).`;
+  }
+  return `Remove ${failed.length} unread attachments before sending.`;
+}
 
 const settingsComponent = window.ArcChat.createSettings({
   $,
@@ -1368,16 +1386,20 @@ async function sendMessage(queuedText = null) {
   if (!fromQueue && isComposerActionActive()) { sendComposerAction(); return; }
   if (chatBusy()) return;
   const text = fromQueue ? queuedText : input.value.trim();
+  if (!fromQueue && hasProcessingAttachments()) {
+    showError("Please wait for attachments to finish processing.");
+    return;
+  }
+  if (!fromQueue && hasFailedAttachments()) {
+    showError(failedAttachmentsNotice());
+    return;
+  }
   if (!text && !hasReadyAttachments()) return;
   if (!selectedModel) {
     // The message stays in the composer for when a model is ready.
     const note = models.length ? "Choose a model first." : "No models yet. Open Models to get your first one.";
     const last = chatLog.lastElementChild;
     if (!(last?.classList.contains("error-card") && last.textContent.includes(note))) showError(note);
-    return;
-  }
-  if (!fromQueue && hasProcessingAttachments()) {
-    showError("Please wait for attachments to finish processing.");
     return;
   }
 

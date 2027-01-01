@@ -172,7 +172,9 @@ def test_pdf_upload_still_works(app):
     def post(name, content, field="file"):
         return client.post("/admin/parse-pdf", files={field: (name, content)})
 
-    assert post("page.pdf", stream.getvalue()).json() == {"filename": "page.pdf", "text": ""}
+    blank_resp = post("page.pdf", stream.getvalue())
+    assert blank_resp.status_code == 422
+    assert blank_resp.json()["detail"] == "This PDF is pictures only. Attach the pages as images."
     assert post("page.txt", b"x").status_code == 400
     assert post("page.pdf", b"broken").status_code == 422
     assert post("page.pdf", b"x", field="other").status_code == 422
