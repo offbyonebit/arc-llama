@@ -49,7 +49,7 @@ import secrets
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1123,30 +1123,49 @@ _SECTION_CLASSES.update(
 )
 
 
+_TABLE_SECTIONS = ("server", "paths", "tune", "workload", "agent", "bline")
+_ARRAY_SECTIONS = ("gpus", "models", "upstreams", "mcp_servers", "profiles")
+
+
+def _check_section_types(raw: dict[str, Any]) -> None:
+    if not isinstance(raw, dict):
+        raise ValueError("config root must be a table")
+    for section in _TABLE_SECTIONS:
+        if not isinstance(raw.get(section, {}), dict):
+            raise ValueError(f"config '{section}' must be a table")
+    for section in _ARRAY_SECTIONS:
+        value = raw.get(section, [])
+        if not isinstance(value, list):
+            raise ValueError(f"config '{section}' must be an array")
+        for idx, entry in enumerate(value, start=1):
+            if not isinstance(entry, dict):
+                raise ValueError(f"config '{section}' entry #{idx} must be a table")
+
+
 def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
     """Bump an on-disk config dict to the current schema version.
 
     Applies field-level migrations so older configs (0.1 → 0.2 → 0.3) pick up
     new defaults without losing user edits.
     """
-    version = int(raw.get("version", 1))
+    try:
+        version = int(raw.get("version", 1))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("config 'version' must be an integer") from exc
     if version > CONFIG_VERSION:
         raise ValueError(
             f"config version {version} is newer than the supported version "
             f"{CONFIG_VERSION}; upgrade arc-llama"
         )
 
+    _check_section_types(raw)
+
     # Ensure all top-level sections exist so downstream code can assume them.
-    raw.setdefault("server", {})
-    raw.setdefault("paths", {})
-    raw.setdefault("tune", {})
-    raw.setdefault("workload", {})
-    raw.setdefault("agent", {})
-    raw.setdefault("gpus", [])
-    raw.setdefault("models", [])
-    raw.setdefault("upstreams", [])
-    raw.setdefault("mcp_servers", [])
-    raw.setdefault("profiles", [])
+    for section in _TABLE_SECTIONS:
+        if section != "bline":
+            raw.setdefault(section, {})
+    for section in _ARRAY_SECTIONS:
+        raw.setdefault(section, [])
 
     # 0.2 → 0.3: GPU backend field (SYCL vs Vulkan). Default to SYCL to match
     # pre-0.3 behaviour, but log so the user knows they can set it explicitly.
@@ -1198,28 +1217,7 @@ def validate_config(raw: dict[str, Any]) -> None:
     """Basic structural validation for a loaded config dict."""
     if not isinstance(raw.get("version"), int):
         raise ValueError("config 'version' must be an integer")
-    if not isinstance(raw.get("server", {}), dict):
-        raise ValueError("config 'server' must be a table")
-    if not isinstance(raw.get("paths", {}), dict):
-        raise ValueError("config 'paths' must be a table")
-    if not isinstance(raw.get("agent", {}), dict):
-        raise ValueError("config 'agent' must be a table")
-    if not isinstance(raw.get("gpus", []), list):
-        raise ValueError("config 'gpus' must be an array")
-    if not isinstance(raw.get("models", []), list):
-        raise ValueError("config 'models' must be an array")
-    if not isinstance(raw.get("upstreams", []), list):
-        raise ValueError("config 'upstreams' must be an array")
-    if not isinstance(raw.get("mcp_servers", []), list):
-        raise ValueError("config 'mcp_servers' must be an array")
-    if not isinstance(raw.get("profiles", []), list):
-        raise ValueError("config 'profiles' must be an array")
-    if not isinstance(raw.get("tune", {}), dict):
-        raise ValueError("config 'tune' must be a table")
-    if not isinstance(raw.get("workload", {}), dict):
-        raise ValueError("config 'workload' must be a table")
-    if not isinstance(raw.get("bline", {}), dict):
-        raise ValueError("config 'bline' must be a table")
+    _check_section_types(raw)
 
 
 def _resolve_admin_token(cfg: Config, path: Path, *, persist: bool) -> None:
@@ -1284,6 +1282,40 @@ class ConfigError(ValueError):
     """config.toml exists but can't be read; the message says how to fix it."""
 
 
+def _entry_label(section: str, entry: dict[str, Any], index: int) -> str:
+    key = _ENTRY_KEYS.get(section)
+    ident = entry.get(key) if key else None
+    if isinstance(ident, str) and ident.strip():
+        return f"[[{section}]] entry '{ident}'"
+    return f"[[{section}]] entry #{index}"
+
+
+def _build_dataclass(cls: type[Any], raw_dict: Any, section_label: str, path: Path) -> Any:
+    if not isinstance(raw_dict, dict):
+        raise ConfigError(
+            f"Config at {path} is broken: {section_label} must be a table. Fix that line, "
+            "or delete the file and run `arc-llama init`."
+        )
+    filtered = _filter_fields(cls, raw_dict)
+    missing = [
+        f.name
+        for f in fields(cls)
+        if f.default is MISSING and f.default_factory is MISSING and f.name not in filtered
+    ]
+    if missing:
+        raise ConfigError(
+            f"Config at {path} is broken: {section_label} is missing required field(s): "
+            f"{', '.join(missing)}. Fix that line, or delete the file and run `arc-llama init`."
+        )
+    try:
+        return cls(**filtered)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"Config at {path} is broken in {section_label}: {exc}. Fix that line, "
+            "or delete the file and run `arc-llama init`."
+        ) from exc
+
+
 def read_config_file(path: Path) -> dict[str, Any]:
     """Parse, migrate and check config.toml, tolerating a UTF-8 BOM.
 
@@ -1299,7 +1331,7 @@ def read_config_file(path: Path) -> dict[str, Any]:
             f"Config at {path} isn't UTF-8 text ({exc.reason}). Save it as UTF-8, "
             "or delete it and run `arc-llama init`."
         ) from exc
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise ConfigError(
             f"Config at {path} is broken: {exc}. Fix that line, or delete the file "
             "and run `arc-llama init`."
@@ -1318,23 +1350,31 @@ def load_config(path: Path | None = None) -> Config:
     top = _filter_fields(Config, raw)
     cfg = Config(
         version=int(top.get("version", CONFIG_VERSION)),
-        server=ServerConfig(**_filter_fields(ServerConfig, top.get("server", {}))),
-        paths=PathsConfig(**_filter_fields(PathsConfig, top.get("paths", {}))),
-        tune=TuneConfig(**_filter_fields(TuneConfig, top.get("tune", {}))),
-        workload=WorkloadConfig(**_filter_fields(WorkloadConfig, top.get("workload", {}))),
-        agent=AgentConfig(**_filter_fields(AgentConfig, top.get("agent", {}))),
-        bline=BLineConfig(**_filter_fields(BLineConfig, top.get("bline", {}))),
-        gpus=[GPUConfig(**_filter_fields(GPUConfig, g)) for g in top.get("gpus", [])],
-        models=[ModelConfig(**_filter_fields(ModelConfig, m)) for m in top.get("models", [])],
+        server=_build_dataclass(ServerConfig, top.get("server", {}), "[server]", path),
+        paths=_build_dataclass(PathsConfig, top.get("paths", {}), "[paths]", path),
+        tune=_build_dataclass(TuneConfig, top.get("tune", {}), "[tune]", path),
+        workload=_build_dataclass(WorkloadConfig, top.get("workload", {}), "[workload]", path),
+        agent=_build_dataclass(AgentConfig, top.get("agent", {}), "[agent]", path),
+        bline=_build_dataclass(BLineConfig, top.get("bline", {}), "[bline]", path),
+        gpus=[
+            _build_dataclass(GPUConfig, g, _entry_label("gpus", g, i), path)
+            for i, g in enumerate(top.get("gpus", []), start=1)
+        ],
+        models=[
+            _build_dataclass(ModelConfig, m, _entry_label("models", m, i), path)
+            for i, m in enumerate(top.get("models", []), start=1)
+        ],
         upstreams=[
-            UpstreamConfig(**_filter_fields(UpstreamConfig, u)) for u in top.get("upstreams", [])
+            _build_dataclass(UpstreamConfig, u, _entry_label("upstreams", u, i), path)
+            for i, u in enumerate(top.get("upstreams", []), start=1)
         ],
         mcp_servers=[
-            MCPServerConfig(**_filter_fields(MCPServerConfig, s))
-            for s in top.get("mcp_servers", [])
+            _build_dataclass(MCPServerConfig, s, _entry_label("mcp_servers", s, i), path)
+            for i, s in enumerate(top.get("mcp_servers", []), start=1)
         ],
         profiles=[
-            ProfileConfig(**_filter_fields(ProfileConfig, p)) for p in top.get("profiles", [])
+            _build_dataclass(ProfileConfig, p, _entry_label("profiles", p, i), path)
+            for i, p in enumerate(top.get("profiles", []), start=1)
         ],
         unknown_keys=unknown,
     )
