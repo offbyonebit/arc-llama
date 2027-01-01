@@ -126,11 +126,18 @@ class UpstreamManager:
             log.debug("upstream %s refreshed: %d models", upstream.label, len(parsed))
 
     def find_model(self, model_id: str) -> UpstreamModel | None:
-        """Look up a model id in the cached upstream lists."""
+        """Look up a model id (or ``name@server`` on clash) in the cached upstream lists."""
         for u in self._upstreams:
             for m in self._cache.get(u.label, []):
                 if m.id == model_id:
                     return m
+        if "@" in model_id:
+            base_id, server_label = model_id.rsplit("@", 1)
+            for u in self._upstreams:
+                if server_label and u.label == server_label:
+                    for m in self._cache.get(u.label, []):
+                        if m.id == base_id:
+                            return m
         return None
 
     async def proxy(
