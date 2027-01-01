@@ -96,7 +96,28 @@
       return chats.filter((c, index) => c.onlyHere || index < MAX_HISTORY);
     }
 
+    function validVersion(value) {
+      return Number.isInteger(value) && value >= 1 ? value : null;
+    }
+
+    function noteChatVersion(chatId, data, { persist = true } = {}) {
+      const version = validVersion(data?.version);
+      if (!version) return null;
+      if (persist) {
+        const chats = loadChats();
+        const existing = chats.find(c => c.id === chatId);
+        if (existing) {
+          existing.version = version;
+          if (data.updated_at) existing.updatedAt = Math.round(data.updated_at * 1000);
+          saveChats(chats);
+        }
+      }
+      if (ctx.currentChatId === chatId) ctx.currentChatVersion = version;
+      return version;
+    }
+
     function serverChatToLocal(data, modelHint) {
+      const version = validVersion(data?.version);
       return {
         id: data.id,
         title: data.title || "New chat",
@@ -108,6 +129,7 @@
           ...(m.images?.length ? { images: m.images } : {}), ...(m.thinking ? { thinking: m.thinking } : {}), ...(m.status ? { status: m.status } : {}) })),
         compaction: data.compaction || null,
         thinking_enabled: data.thinking_enabled !== false,
+        ...(version ? { version } : {}),
       };
     }
 
@@ -123,7 +145,8 @@
     function localChatToServer(chat) {
       return { id: chat.id, title: chat.title, folder: chat.folder || "",
         created_at: chat.createdAt / 1000, updated_at: chat.updatedAt / 1000, messages: chat.messages || [],
-        compaction: chat.compaction || null, thinking_enabled: chat.thinking_enabled !== false };
+        compaction: chat.compaction || null, thinking_enabled: chat.thinking_enabled !== false,
+        version: validVersion(chat?.version) || 1 };
     }
 
     function answerLocally(path, options) {
@@ -151,15 +174,25 @@
         saveChats([...added.map(c => serverChatToLocal(c)), ...chats].sort((a, b) => b.updatedAt - a.updatedAt));
         return { imported: added.length, skipped: body.chats.length - added.length };
       }
-      if (path === "/v1/chats") return method === "POST" ? { ...body, id: generateId() } : { data: [] };
+      if (path === "/v1/chats") return method === "POST" ? { ...body, id: generateId(), version: 1 } : { data: [] };
       const chat = chats.find(c => path === `/v1/chats/${encodeURIComponent(c.id)}`);
       if (!chat && method === "GET") throw new Error("This chat is not saved in this browser.");
       // Deleting, and saving a chat that isn't listed yet, is finished by the caller.
-      if (!chat || method === "DELETE") return { ...body, compaction: body.compaction || null };
+      if (!chat || method === "DELETE") return { ...body, compaction: body.compaction || null, version: validVersion(chat?.version) || 1 };
       if (method !== "GET") {
-        const messages = body.messages && method === "PATCH" ? [...(chat.messages || []), ...body.messages] : body.messages;
-        Object.assign(chat, body, { messages: messages || chat.messages, updatedAt: Date.now() });
+        const currentVersion = validVersion(chat.version) || 1;
+        const expectedVersion = validVersion(body.expected_version);
+        if (expectedVersion && currentVersion !== expectedVersion) {
+          const err = new Error("This chat was updated elsewhere.");
+          err.status = 409;
+          err.data = { code: "chat_conflict", chat: localChatToServer(chat) };
+          throw err;
+        }
+        const { expected_version: _ignored, ...updates } = body;
+        const messages = updates.messages && method === "PATCH" ? [...(chat.messages || []), ...updates.messages] : updates.messages;
+        Object.assign(chat, updates, { messages: messages || chat.messages, updatedAt: Date.now(), version: currentVersion + 1 });
         saveChats(chats);
+        if (chat.id === ctx.currentChatId) ctx.currentChatVersion = chat.version;
       }
       return localChatToServer(chat);
     }
@@ -172,16 +205,31 @@
           return answerLocally(path, options);
         }
         if (!r.ok) {
+          const data = await r.clone().json().catch(() => null);
           const structured = await ctx.parseStructuredFailure(r);
           if (structured) {
             const err = new Error(structured.message);
             err.structured = structured;
+            err.status = r.status;
+            err.data = data;
             throw err;
           }
           const t = await r.text();
-          throw new Error(`${r.status} ${t}`);
+          const err = new Error(`${r.status} ${t}`);
+          err.status = r.status;
+          err.data = data;
+          throw err;
         }
       return r.json();
+    }
+
+    async function fetchServerChat(id) {
+      try {
+        return await apiRequest(`/v1/chats/${encodeURIComponent(id)}`);
+      } catch (e) {
+        console.warn("Could not refresh chat from server:", e.message);
+        return null;
+      }
     }
 
     async function syncChatsFromServer() {
@@ -194,12 +242,14 @@
         for (const s of summaries) {
           const existing = map.get(s.id);
           const updatedAt = Math.round((s.updated_at || 0) * 1000);
+          const version = validVersion(s.version);
           if (existing) {
             existing.title = s.title;
             existing.folder = s.folder || "";
             existing.createdAt = Math.round((s.created_at || 0) * 1000);
             existing.updatedAt = updatedAt;
             existing.message_count = s.message_count;
+            if (version) existing.version = version;
           } else {
             map.set(s.id, {
               id: s.id,
@@ -210,6 +260,7 @@
               createdAt: Math.round((s.created_at || 0) * 1000),
               updatedAt: updatedAt,
               message_count: s.message_count,
+              ...(version ? { version } : {}),
             });
           }
         }
@@ -234,6 +285,7 @@
           body: JSON.stringify(body),
         });
         ctx.currentChatId = data.id;
+        ctx.currentChatVersion = validVersion(data.version);
         const now = Date.now();
         const chats = loadChats();
         chats.unshift(serverChatToLocal(data, ctx.selectedModel));
@@ -245,27 +297,37 @@
         // Local-only fallback so the UI keeps working offline.
         const id = generateId();
         ctx.currentChatId = id;
+        ctx.currentChatVersion = null;
         const now = Date.now();
         const chats = loadChats();
-        chats.unshift({ id, title, folder: chatFolder || "", thinking_enabled: ctx.thinkingEnabled, model: ctx.selectedModel, messages: [], createdAt: now, updatedAt: now });
+        chats.unshift({ id, title, folder: chatFolder || "", thinking_enabled: ctx.thinkingEnabled, model: ctx.selectedModel, messages: [], createdAt: now, updatedAt: now, onlyHere: true });
         saveChats(chats);
       }
     }
 
     async function serverAppendMessages(chatId, messages, title) {
-      if (!chatId) return;
-      if ((!messages || messages.length === 0) && !title) return;
+      if (!chatId) return { ok: false, conflict: false };
+      if ((!messages || messages.length === 0) && !title) return { ok: true };
       const body = {};
       if (messages && messages.length > 0) body.messages = messages;
       if (title) body.title = title;
+      if (chatId === ctx.currentChatId && validVersion(ctx.currentChatVersion)) {
+        body.expected_version = ctx.currentChatVersion;
+      }
       try {
-        await apiRequest(`/v1/chats/${encodeURIComponent(chatId)}`, {
+        const saved = await apiRequest(`/v1/chats/${encodeURIComponent(chatId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
+        noteChatVersion(chatId, saved, { persist: !localOnly });
+        return { ok: true, saved };
       } catch (e) {
+        if (e.status === 409 && e.data?.code === "chat_conflict") {
+          return { ok: false, conflict: true, serverChat: e.data.chat || null, error: e };
+        }
         console.warn("Could not append messages to server:", e.message);
+        return { ok: false, conflict: false, error: e };
       }
     }
 
@@ -397,6 +459,8 @@
             body: JSON.stringify({ title: value }),
           });
           chat.title = saved.title || value;
+          const version = noteChatVersion(chat.id, saved);
+          if (version) chat.version = version;
           title.textContent = chat.title;
           saveChats(loadChats());
           finish();
@@ -468,8 +532,15 @@
         saveChats(chatCache);
       } catch (e) {
         console.warn("Could not load chat from server:", e.message);
-        chat = chatCache.find(c => c.id === id);
-        if (!chat) return;
+        const cached = chatCache.find(c => c.id === id);
+        if (localOnly || (cached?.onlyHere && Array.isArray(cached.messages))) {
+          chat = cached;
+        } else {
+          ctx.historyPanel.classList.remove("open");
+          ctx.historyToggle.classList.remove("open");
+          ctx.showLoadChatError(cached?.title || "", e.message || "Could not reach the server.", () => loadChat(id));
+          return;
+        }
       }
       if (!chat || !ctx.allowChatChange()) return;
       ctx.conversation.length = 0;
@@ -480,6 +551,7 @@
         ctx.conversation.push(...chat.messages);
       }
       ctx.currentChatId = chat.id;
+      ctx.currentChatVersion = chat.onlyHere ? null : validVersion(chat.version);
       ctx.thinkingEnabled = chat.thinking_enabled !== false;
       ctx.compactionState = chat.compaction || null;
       ctx.chatLog.innerHTML = "";
@@ -530,6 +602,7 @@
       saveChats(chats);
       if (ctx.currentChatId === id) {
         ctx.currentChatId = null;
+        ctx.currentChatVersion = null;
       }
       renderHistoryPanel();
       return true;
@@ -582,8 +655,9 @@
     }
 
     async function moveChat(chatId, folder) {
+      let saved = null;
       try {
-        await apiRequest(`/v1/chats/${encodeURIComponent(chatId)}`, {
+        saved = await apiRequest(`/v1/chats/${encodeURIComponent(chatId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folder }),
@@ -595,8 +669,10 @@
       }
       const chats = loadChats();
       const chat = chats.find(c => c.id === chatId);
+      const version = noteChatVersion(chatId, saved);
       if (chat) {
         chat.folder = folder;
+        if (version) chat.version = version;
         saveChats(chats);
       }
       await loadFolders();
@@ -735,6 +811,7 @@
       saveChats,
       serverChatToLocal,
       apiRequest,
+      fetchServerChat,
       syncChatsFromServer,
       ensureServerChat,
       serverAppendMessages,

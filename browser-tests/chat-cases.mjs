@@ -1344,3 +1344,283 @@ export async function testThinkSwitchAdaptsToModel({ page, origin }) {
     return ctrl && !ctrl.hidden && lbl?.textContent === "Think less" && box?.checked === true;
   });
 }
+
+export async function testChatFailedReadKeepsMessagesAndRetries({ page, origin }) {
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  const savedMessages = [
+    { role: "user", content: "Old message 1" },
+    { role: "assistant", content: "Old message 2" },
+    { role: "user", content: "Old message 3" },
+    { role: "assistant", content: "Old message 4" },
+  ];
+  const savedChat = {
+    id: "saved-4",
+    title: "Saved four",
+    folder: "",
+    created_at: 1,
+    updated_at: 2,
+    messages: savedMessages,
+    version: 4,
+    thinking_enabled: true,
+    compaction: null,
+  };
+  let failRead = true;
+  const writes = [];
+
+  await page.addInitScript(() => {
+    localStorage.setItem("arc-llama-chats", JSON.stringify([
+      {
+        id: "browser-only-chat",
+        title: "Browser only",
+        folder: "",
+        model: "qwen",
+        createdAt: 1,
+        updatedAt: 1,
+        onlyHere: true,
+        messages: [
+          { role: "user", content: "Local note 1" },
+          { role: "assistant", content: "Local note 2" },
+        ],
+      },
+    ]));
+  });
+
+  await page.route("**/v1/models", (route) => route.fulfill(json(MODELS)));
+  await page.route("**/admin/status", (route) => route.fulfill(json(ADMIN_STATUS)));
+  await page.route("**/v1/chats", (route) => route.fulfill(json({
+    object: "list",
+    data: [{ id: savedChat.id, title: savedChat.title, folder: "", created_at: 1, updated_at: 2, message_count: 4, version: 4 }],
+  })));
+  await page.route("**/v1/chats/saved-4", (route) => {
+    if (route.request().method() !== "GET") {
+      writes.push(route.request().method());
+      return route.fulfill(json({ detail: "unexpected write" }, 500));
+    }
+    if (failRead) return route.fulfill(json({ detail: "Server restarting" }, 503));
+    return route.fulfill(json(savedChat));
+  });
+  await page.route("**/v1/chats/browser-only-chat", (route) => route.fulfill(json({ detail: "Not found" }, 404)));
+
+  await openChat(page, origin);
+
+  // 1. Failed GET on server chat shows Retry error card and never writes.
+  await page.click("#history-toggle");
+  await page.locator('.h-card[data-id="saved-4"] .h-card-title').click();
+  await page.waitForSelector(".chat-load-error");
+  if (!(await page.locator(".chat-load-error button", { hasText: "Retry" }).isVisible())) {
+    throw new Error("Failed chat read did not show a visible Retry button");
+  }
+  if (writes.length !== 0 || savedChat.messages.length !== 4) {
+    throw new Error(`Failed read triggered unexpected writes: ${JSON.stringify(writes)}`);
+  }
+
+  // 2. An onlyHere browser chat with local messages still opens despite 404.
+  await page.click("#history-toggle");
+  await page.locator('.h-card[data-id="browser-only-chat"] .h-card-title').click();
+  await page.waitForFunction(() => document.body.innerText.includes("Local note 1") && document.body.innerText.includes("Local note 2"));
+
+  // 3. Another failed GET on saved-4 keeps browser-only-chat intact.
+  await page.click("#history-toggle");
+  await page.locator('.h-card[data-id="saved-4"] .h-card-title').click();
+  await page.waitForSelector(".chat-load-error");
+  const preserved = await page.evaluate(() => document.body.innerText);
+  if (!preserved.includes("Local note 1") || !preserved.includes("Local note 2")) {
+    throw new Error("Failed read cleared the currently open chat messages");
+  }
+
+  // 4. Clearing the outage and clicking Retry loads all 4 saved messages.
+  failRead = false;
+  await page.locator(".chat-load-error button", { hasText: "Retry" }).click();
+  await page.waitForFunction(() => {
+    const text = document.getElementById("chat-log")?.innerText || "";
+    return ["Old message 1", "Old message 2", "Old message 3", "Old message 4"].every((m) => text.includes(m));
+  });
+  if (writes.length !== 0) {
+    throw new Error(`Unexpected writes during read/retry: ${JSON.stringify(writes)}`);
+  }
+}
+
+export async function testChatTwoTabsAndRenameVersioning({ page, origin }) {
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  const sseFor = (text) =>
+    `data: ${JSON.stringify({ id: "cmpl-1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n` +
+    `data: ${JSON.stringify({ id: "cmpl-1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } })}\n\n` +
+    `data: [DONE]\n\n`;
+
+  const chat = {
+    id: "shared-chat",
+    title: "Shared chat",
+    folder: "",
+    created_at: 1,
+    updated_at: 2,
+    messages: [
+      { role: "user", content: "Seed user" },
+      { role: "assistant", content: "Seed assistant" },
+    ],
+    version: 2,
+    thinking_enabled: true,
+    compaction: null,
+  };
+  let conflicts = 0;
+  let completionsCount = 0;
+
+  const summary = () => ({
+    id: chat.id,
+    title: chat.title,
+    folder: chat.folder,
+    created_at: chat.created_at,
+    updated_at: chat.updated_at,
+    message_count: chat.messages.length,
+    version: chat.version,
+  });
+
+  const attachRoutes = async (targetPage) => {
+    await targetPage.route("**/v1/models", (route) => route.fulfill(json(MODELS)));
+    await targetPage.route("**/admin/status", (route) => route.fulfill(json(ADMIN_STATUS)));
+    await targetPage.route("**/v1/chats/folders", (route) => route.fulfill(json({ data: [{ name: "", count: 1 }] })));
+    await targetPage.route("**/v1/chats", (route) => route.fulfill(json({ object: "list", data: [summary()] })));
+    await targetPage.route("**/v1/chats/shared-chat", (route) => {
+      const method = route.request().method();
+      if (method === "GET") return route.fulfill(json(chat));
+      const body = route.request().postDataJSON();
+      if (body.expected_version !== undefined && body.expected_version !== chat.version) {
+        conflicts += 1;
+        return route.fulfill(json({
+          detail: `Chat conflict (saved ${chat.version}, expected ${body.expected_version})`,
+          code: "chat_conflict",
+          chat,
+        }, 409));
+      }
+      if (method === "PATCH") {
+        if (body.title !== undefined) chat.title = body.title;
+        if (body.folder !== undefined) chat.folder = body.folder;
+        if (body.thinking_enabled !== undefined) chat.thinking_enabled = body.thinking_enabled;
+        if (body.messages) chat.messages = [...chat.messages, ...body.messages];
+      } else if (method === "PUT") {
+        if (body.title !== undefined) chat.title = body.title;
+        if (body.messages !== undefined) chat.messages = body.messages;
+        if (body.compaction !== undefined) chat.compaction = body.compaction;
+        if (body.thinking_enabled !== undefined) chat.thinking_enabled = body.thinking_enabled;
+      }
+      chat.version += 1;
+      chat.updated_at += 1;
+      return route.fulfill(json(chat));
+    });
+    await targetPage.route("**/v1/chat/completions", (route) => {
+      completionsCount += 1;
+      const body = route.request().postDataJSON();
+      const lastUser = [...(body.messages || [])].reverse().find((m) => m.role === "user")?.content || "msg";
+      return route.fulfill({ status: 200, contentType: "text/event-stream", body: sseFor(`Reply to: ${lastUser}`) });
+    });
+  };
+
+  const tab2 = await page.context().newPage();
+  try {
+    await attachRoutes(page);
+    await attachRoutes(tab2);
+
+    // Part A: Send -> rename -> send in one tab gives zero 409s.
+    await openChat(page, origin);
+    await page.click("#history-toggle");
+    await page.locator('.h-card[data-id="shared-chat"] .h-card-title').click();
+    await page.waitForFunction(() => document.querySelectorAll(".message.user").length === 1);
+
+    const waitTurnSaved = (p, count) => p.waitForFunction(
+      (n) => {
+        const msgs = document.querySelectorAll(".message.assistant");
+        return msgs.length === n && !!msgs[n - 1].querySelector(".turn-action") && !document.querySelector("#send-button").classList.contains("stop");
+      },
+      count,
+    );
+
+    await page.fill("#message-input", "Turn A");
+    await page.press("#message-input", "Enter");
+    await waitTurnSaved(page, 2);
+
+    await page.click("#history-toggle");
+    const rename = page.locator('.h-card[data-id="shared-chat"] .h-rename');
+    await rename.click();
+    const editor = page.getByRole("textbox", { name: "Chat title", exact: true });
+    await editor.fill("Shared Renamed");
+    await editor.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".h-card-title")?.textContent === "Shared Renamed");
+    await page.click("#history-toggle");
+
+    await page.fill("#message-input", "Turn B");
+    await page.press("#message-input", "Enter");
+    await waitTurnSaved(page, 3);
+    if (conflicts !== 0) throw new Error(`Send -> rename -> send caused ${conflicts} conflict(s)`);
+    if (chat.title !== "Shared Renamed" || chat.messages.length !== 6) {
+      throw new Error(`Unexpected state after Part A: title=${chat.title} len=${chat.messages.length}`);
+    }
+
+    // Part B: Two tabs open the same chat; both add turns and both survive.
+    await openChat(tab2, origin);
+    await tab2.click("#history-toggle");
+    await tab2.locator('.h-card[data-id="shared-chat"] .h-card-title').click();
+    await tab2.waitForFunction(() => document.querySelectorAll(".message.assistant").length === 3);
+
+    await page.fill("#message-input", "From tab one");
+    await page.press("#message-input", "Enter");
+    await waitTurnSaved(page, 4);
+
+    const conflictsBeforeTab2 = conflicts;
+    await tab2.fill("#message-input", "From tab two");
+    await tab2.press("#message-input", "Enter");
+    await waitTurnSaved(tab2, 5);
+    if (conflicts <= conflictsBeforeTab2) {
+      throw new Error("Expected tab2 stale send to hit a 409 conflict and retry");
+    }
+    const serverTexts = chat.messages.map((m) => m.content);
+    for (const expected of ["From tab one", "Reply to: From tab one", "From tab two", "Reply to: From tab two"]) {
+      if (!serverTexts.includes(expected)) {
+        throw new Error(`Server missing "${expected}": ${JSON.stringify(serverTexts)}`);
+      }
+    }
+    if (chat.messages.length !== 10) {
+      throw new Error(`Expected 10 messages after two-tab turns, got ${chat.messages.length}`);
+    }
+
+    // Part C1: Stale Regenerate in tab1 hits 409, does not generate or overwrite, and asks user.
+    const completionsBeforeRegen = completionsCount;
+    await page.locator(".message.assistant .turn-action", { hasText: "Regenerate" }).click();
+    await page.waitForSelector(".chat-conflict-card");
+    if (completionsCount !== completionsBeforeRegen) {
+      throw new Error("Conflicted Regenerate should not call /v1/chat/completions");
+    }
+    if (chat.messages.length !== 10) {
+      throw new Error(`Conflicted Regenerate overwrote server messages: len=${chat.messages.length}`);
+    }
+    const tab1AfterRegen = await page.locator("#chat-log").innerText();
+    if (!tab1AfterRegen.includes("From tab two")) {
+      throw new Error("Conflicted Regenerate did not reload the newer chat");
+    }
+    await page.locator(".chat-conflict-card button", { hasText: "Keep newer chat" }).click();
+    await page.waitForFunction(() => !document.querySelector(".chat-conflict-card"));
+
+    // Part C2: Advance server by one turn so tab1 is stale again, then test Edit conflict.
+    chat.messages = [
+      ...chat.messages,
+      { role: "user", content: "External turn" },
+      { role: "assistant", content: "External reply" },
+    ];
+    chat.version += 1;
+    await page.locator(".message.user .turn-action", { hasText: "Edit" }).click();
+    await page.waitForSelector(".chat-conflict-card");
+    if (chat.messages.length !== 12) {
+      throw new Error(`Conflicted Edit overwrote server messages: len=${chat.messages.length}`);
+    }
+    if ((await page.inputValue("#message-input")) !== "") {
+      throw new Error("Conflicted Edit left stale message text in composer");
+    }
+    const tab1AfterEdit = await page.locator("#chat-log").innerText();
+    if (!tab1AfterEdit.includes("External turn") || !tab1AfterEdit.includes("External reply")) {
+      throw new Error("Conflicted Edit did not reload the newer chat");
+    }
+    if (!(await page.locator(".chat-conflict-card button", { hasText: "Edit latest message" }).isVisible())) {
+      throw new Error("Conflicted Edit did not ask user before retrying");
+    }
+  } finally {
+    await tab2.close();
+  }
+}

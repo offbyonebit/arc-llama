@@ -48,6 +48,8 @@ import {
   testUnreadableAttachmentsBlockedAndVisible,
   testChatHidesEmbeddingAndRerankerModels,
   testThinkSwitchAdaptsToModel,
+  testChatFailedReadKeepsMessagesAndRetries,
+  testChatTwoTabsAndRenameVersioning,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -337,6 +339,8 @@ const TESTS = [
   ["c10-setting-sticks-after-reload", testSettingSticksAfterReload],
   ["c10-chat-engine-error-clear-message", testChatEngineErrorClearMessage],
   ["think-switch-adapts-to-model", testThinkSwitchAdaptsToModel],
+  ["chat-failed-read-keeps-messages-and-retries", testChatFailedReadKeepsMessagesAndRetries],
+  ["chat-two-tabs-and-rename-versioning", testChatTwoTabsAndRenameVersioning],
 ];
 
 // ---------------------------------------------------------------------------

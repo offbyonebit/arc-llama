@@ -2123,6 +2123,12 @@ def create_app(
             raise HTTPException(status_code=400, detail="Body must be a JSON object")
         if "thinking_enabled" in body and not isinstance(body["thinking_enabled"], bool):
             raise HTTPException(status_code=400, detail="thinking_enabled must be a boolean")
+        if "expected_version" in body:
+            expected_version = body["expected_version"]
+            if type(expected_version) is not int or expected_version < 1:
+                raise HTTPException(
+                    status_code=400, detail="expected_version must be a positive integer"
+                )
         return body
 
     def _chat_messages(body: dict[str, Any]) -> list[ChatMessage]:
@@ -2144,6 +2150,22 @@ def create_app(
                 status_code=503,
                 detail="Could not save chat. Check disk space and storage permissions, then retry.",
             ) from exc
+
+    def _check_expected_version(body: dict[str, Any], chat: Chat) -> JSONResponse | None:
+        expected = body.get("expected_version")
+        if expected is not None and chat.version != expected:
+            return JSONResponse(
+                {
+                    "detail": (
+                        f"This chat was updated elsewhere (saved version {chat.version}, "
+                        f"expected {expected}). Reload to see the latest messages."
+                    ),
+                    "code": "chat_conflict",
+                    "chat": chat.to_dict(),
+                },
+                status_code=409,
+            )
+        return None
 
     @app.get("/v1/chats")
     async def list_chats(request: Request, folder: str | None = Query(None)) -> dict[str, Any]:
@@ -2289,7 +2311,7 @@ def create_app(
         return chat.to_dict()
 
     @app.put("/v1/chats/{chat_id}")
-    async def update_chat(chat_id: str, request: Request) -> dict[str, Any]:
+    async def update_chat(chat_id: str, request: Request) -> Any:
         """Replace an entire chat (title and/or messages)."""
         body = await _chat_body(request)
 
@@ -2297,6 +2319,9 @@ def create_app(
         chat = store.get(chat_id)
         if chat is None:
             raise HTTPException(status_code=404, detail="Chat not found")
+        conflict = _check_expected_version(body, chat)
+        if conflict is not None:
+            return conflict
 
         if "title" in body:
             chat.title = str(body["title"])
@@ -2316,7 +2341,7 @@ def create_app(
         return chat.to_dict()
 
     @app.patch("/v1/chats/{chat_id}")
-    async def patch_chat(chat_id: str, request: Request) -> dict[str, Any]:
+    async def patch_chat(chat_id: str, request: Request) -> Any:
         """Append messages or update a chat's title/folder without replacing everything.
 
         Body:
@@ -2335,6 +2360,9 @@ def create_app(
         chat = store.get(chat_id)
         if chat is None:
             raise HTTPException(status_code=404, detail="Chat not found")
+        conflict = _check_expected_version(body, chat)
+        if conflict is not None:
+            return conflict
 
         if "title" in body:
             chat.title = str(body["title"])
