@@ -27,6 +27,7 @@ import copy
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -3316,13 +3317,38 @@ def _ollama_to_openai(body: dict[str, Any], *, messages: list[Any], generate: bo
         options = {}
     if not isinstance(options, dict):
         raise ValueError("options must be an object")
-    mapping = {"temperature": "temperature", "top_p": "top_p", "stop": "stop", "num_predict": "max_tokens",
-               "seed": "seed", "top_k": "top_k", "min_p": "min_p", "repeat_penalty": "repeat_penalty"}
+    mapping = {
+        "temperature": "temperature",
+        "top_p": "top_p",
+        "stop": "stop",
+        "num_predict": "max_tokens",
+        "seed": "seed",
+        "top_k": "top_k",
+        "min_p": "min_p",
+        "repeat_penalty": "repeat_penalty",
+        "repeat_last_n": "repeat_last_n",
+        "presence_penalty": "presence_penalty",
+        "frequency_penalty": "frequency_penalty",
+        "typical_p": "typical_p",
+    }
     # These are commonly sent by clients; Arc Llama's model config owns the
     # runtime settings. keep_alive and think above are likewise not forwarded.
     load_options = {"num_ctx", "num_batch", "num_gpu", "main_gpu", "num_thread", "numa",
                     "low_vram", "f16_kv", "logits_all", "vocab_only", "use_mmap", "use_mlock", "num_gqa"}
-    unknown_options = set(options) - mapping.keys() - load_options
+    # Documented Ollama options with no direct OpenAI/llama.cpp match here.
+    ignored_options = {
+        "num_keep",
+        "penalize_newline",
+        "mirostat",
+        "mirostat_tau",
+        "mirostat_eta",
+        "tfs_z",
+        "draft_num_predict",
+        "rope_frequency_base",
+        "rope_frequency_scale",
+        "embedding_only",
+    }
+    unknown_options = set(options) - mapping.keys() - load_options - ignored_options
     if unknown_options:
         raise ValueError(f"Unsupported Ollama options: {', '.join(sorted(unknown_options))}")
     payload: dict[str, Any] = {
@@ -3339,6 +3365,8 @@ def _ollama_to_openai(body: dict[str, Any], *, messages: list[Any], generate: bo
             )
         },
     }
+    if payload["stream"]:
+        payload["stream_options"] = {"include_usage": True}
     if body.get("format") is not None:
         fmt = body["format"]
         if fmt == "json":
@@ -3379,6 +3407,46 @@ def _ollama_usage(obj: dict[str, Any]) -> dict[str, int]:
     usage = obj.get("usage") or {}
     return {dest: usage[source] for source, dest in (("prompt_tokens", "prompt_eval_count"), ("completion_tokens", "eval_count"))
             if type(usage.get(source)) is int}
+
+
+def _ollama_timings(obj: dict[str, Any]) -> dict[str, int]:
+    timings = obj.get("timings")
+    if not isinstance(timings, dict):
+        return {}
+
+    def _ms(key: str) -> float | None:
+        val = timings.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        num = float(val)
+        return num if math.isfinite(num) and num >= 0 else None
+
+    out: dict[str, int] = {}
+    prompt_ms = _ms("prompt_ms")
+    predicted_ms = _ms("predicted_ms")
+    load_ms = _ms("load_ms")
+    total_ms = _ms("total_ms")
+    if prompt_ms is not None:
+        out["prompt_eval_duration"] = int(round(prompt_ms * 1_000_000))
+    if predicted_ms is not None:
+        out["eval_duration"] = int(round(predicted_ms * 1_000_000))
+    if load_ms is not None:
+        out["load_duration"] = int(round(load_ms * 1_000_000))
+    elif "prompt_eval_duration" in out or "eval_duration" in out:
+        out["load_duration"] = 0
+    if total_ms is not None:
+        out["total_duration"] = int(round(total_ms * 1_000_000))
+    elif out:
+        out["total_duration"] = (
+            out.get("load_duration", 0)
+            + out.get("prompt_eval_duration", 0)
+            + out.get("eval_duration", 0)
+        )
+    for source, dest in (("prompt_n", "prompt_eval_count"), ("predicted_n", "eval_count")):
+        val = timings.get(source)
+        if type(val) is int and val >= 0:
+            out[dest] = val
+    return out
 
 
 async def _ollama_events(response: StreamingResponse) -> AsyncGenerator[dict[str, Any], None]:
@@ -3447,6 +3515,7 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
         async def stream() -> AsyncIterator[bytes]:
             calls: dict[int, dict[str, Any]] = {}
             usage: dict[str, int] = {}
+            timings: dict[str, int] = {}
             finish = None
             events = _ollama_events(response)
             try:
@@ -3454,6 +3523,7 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
                     if obj.get("error"):
                         error = obj["error"]
                         raise ValueError(error.get("message", "Upstream stream failed") if isinstance(error, dict) else str(error))
+                    timings.update(_ollama_timings(obj))
                     usage.update(_ollama_usage(obj))
                     choice = (obj.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}
@@ -3481,7 +3551,7 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
                     packet = {**envelope(), "message": {"role": "assistant", "content": "",
                               "tool_calls": _ollama_tool_calls([calls[i] for i in sorted(calls)])}}
                     yield (json.dumps(packet) + "\n").encode()
-                final = {**envelope(True), **message_result({}), **usage,
+                final = {**envelope(True), **message_result({}), **timings, **usage,
                          "done_reason": "stop" if finish == "tool_calls" else finish}
                 yield (json.dumps(final) + "\n").encode()
             except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError) as exc:
@@ -3494,7 +3564,7 @@ def _openai_response_as_ollama(response: Response, model: str, *, generate: bool
         obj = json.loads(bytes(response.body))
         choice = obj["choices"][0]
         message = choice.get("message") or {"content": choice.get("text", "")}
-        result = {**envelope(True), **message_result(message), **_ollama_usage(obj),
+        result = {**envelope(True), **message_result(message), **_ollama_timings(obj), **_ollama_usage(obj),
                   "done_reason": "stop" if choice.get("finish_reason") == "tool_calls" else choice.get("finish_reason")}
         if message.get("tool_calls"):
             if generate:
