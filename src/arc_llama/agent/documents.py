@@ -350,25 +350,43 @@ def _run_in_group(cmd: list[str], *, timeout: float) -> None:
         **process_group_kwargs(),
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid, proc=proc)
         try:
-            proc.communicate(timeout=5.0)
-        except (subprocess.TimeoutExpired, OSError):
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid, proc=proc)
             try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.wait(timeout=5.0)
-        raise
-    except BaseException:
-        kill_process_tree(proc.pid, proc=proc)
-        try:
-            proc.wait(timeout=5.0)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        raise
+                proc.communicate(timeout=5.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            raise
+        except BaseException:
+            kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.wait(timeout=5.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
 

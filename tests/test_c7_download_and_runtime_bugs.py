@@ -302,7 +302,7 @@ def test_m29_libreoffice_profile_uses_encoded_file_uri(
             _seen.append(cmd)
             (_wd / "deck.pdf").write_bytes(b"%PDF-1.4")
 
-        monkeypatch.setattr(documents.subprocess, "run", fake_run)
+        monkeypatch.setattr(documents, "_run_in_group", fake_run)
         out = documents._to_pdf(source, workdir)
         assert out == workdir / "deck.pdf"
         assert len(seen_cmds) == 1

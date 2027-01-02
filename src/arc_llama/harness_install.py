@@ -265,9 +265,8 @@ def _run(ctx: _Context, args: list[str], *, cwd: Path | None = None, env: dict[s
     try:
         while proc.poll() is None:
             if ctx.cancel.is_set() or time.monotonic() > deadline:
-                stopped = True
                 _stop_process(proc)
-                reader.join(5)
+                stopped = True
                 if ctx.cancel.is_set():
                     raise InstallCancelledError("Install cancelled.")
                 raise HarnessInstallError(
@@ -277,7 +276,6 @@ def _run(ctx: _Context, args: list[str], *, cwd: Path | None = None, env: dict[s
     except BaseException:
         if not stopped:
             _stop_process(proc)
-            reader.join(5)
         raise
     finally:
         reader.join(5)
@@ -300,7 +298,7 @@ def _stop_process(proc: Any) -> None:
     from arc_llama.process_tree import kill_process_tree
 
     pid = getattr(proc, "pid", None)
-    if sys.platform == "win32" and isinstance(pid, int):
+    if sys.platform == "win32" and isinstance(pid, int) and pid > 0:
         try:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=30,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -727,10 +725,12 @@ class HarnessInstallManager:
         self.jobs: dict[str, InstallJob] = {}
         self._cancel: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
-        self._lock = threading.Lock()
+        self._shutting_down = False
+        self._lock = threading.RLock()
 
     def active(self) -> InstallJob | None:
-        return next((j for j in self.jobs.values() if j.status in ("queued", "running")), None)
+        with self._lock:
+            return next((j for j in self.jobs.values() if j.status in ("queued", "running")), None)
 
     def submit(self, name: str, version: str = "pinned") -> InstallJob:
         if name not in HARNESSES:
@@ -738,6 +738,8 @@ class HarnessInstallManager:
         if version not in ("pinned", "latest"):
             raise ValueError("version must be 'pinned' or 'latest'.")
         with self._lock:
+            if self._shutting_down:
+                raise ValueError("Server is shutting down.")
             if self.active() is not None:
                 raise ValueError("Another agent install is already running.")
             import uuid
@@ -749,22 +751,24 @@ class HarnessInstallManager:
                 target=self._run, args=(job,), name=f"harness-install-{name}", daemon=True
             )
             self._threads[job.id] = thread
-        thread.start()
+            thread.start()
         return job
 
     def cancel(self, job_id: str) -> bool:
-        event = self._cancel.get(job_id)
-        job = self.jobs.get(job_id)
-        if event is None or job is None or job.status not in ("queued", "running"):
-            return False
-        event.set()
-        return True
+        with self._lock:
+            event = self._cancel.get(job_id)
+            job = self.jobs.get(job_id)
+            if event is None or job is None or job.status not in ("queued", "running"):
+                return False
+            event.set()
+            return True
 
     async def shutdown(self, timeout: float = 5.0) -> None:
         """Cancel any active install and wait briefly for its process group to exit."""
         import asyncio
 
         with self._lock:
+            self._shutting_down = True
             active_ids = [
                 jid for jid, job in self.jobs.items() if job.status in ("queued", "running")
             ]
@@ -776,7 +780,8 @@ class HarnessInstallManager:
                 await asyncio.to_thread(thread.join, timeout)
 
     def _run(self, job: InstallJob) -> None:
-        job.status = "running"
+        with self._lock:
+            job.status = "running"
 
         def progress(step: str, done: int | None, total: int | None) -> None:
             job.step, job.bytes_done, job.bytes_total = step, done, total
@@ -791,13 +796,16 @@ class HarnessInstallManager:
                 progress=progress, log_line=log_line, cancel=self._cancel[job.id],
             )
         except InstallCancelledError:
-            job.status, job.error = "cancelled", "Install cancelled."
+            with self._lock:
+                job.status, job.error = "cancelled", "Install cancelled."
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the job
-            job.status, job.error = "error", str(exc)[:500]
+            with self._lock:
+                job.status, job.error = "error", str(exc)[:500]
             log.warning("harness install %s failed: %s", job.harness, exc)
         else:
-            job.status, job.installed_version, job.tested = "done", result.version, result.tested
-        finally:
-            job.finished_at = time.time()
             with self._lock:
+                job.status, job.installed_version, job.tested = "done", result.version, result.tested
+        finally:
+            with self._lock:
+                job.finished_at = time.time()
                 self._threads.pop(job.id, None)

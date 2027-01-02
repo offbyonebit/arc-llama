@@ -137,7 +137,7 @@ def test_installer_cancel_kills_grandchild(tmp_path: Path, monkeypatch) -> None:
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group test")
 def test_installer_timeout_kills_grandchild(tmp_path: Path, monkeypatch) -> None:
     own_pids, real_kill, real_killpg = _scoped_signals(monkeypatch)
-    monkeypatch.setattr(hi, "COMMAND_TIMEOUT", 0.4)
+    monkeypatch.setattr(hi, "COMMAND_TIMEOUT", 1.5)
     pid_file = tmp_path / "child.pid"
     try:
         with pytest.raises(hi.HarnessInstallError, match="took longer"):
@@ -195,7 +195,13 @@ async def test_server_shutdown_cancels_active_install_and_kills_grandchild(
             [sys.executable, "-c", _spawner_script(pid_file)],
             step="install",
         )
-        return hi.InstallResult(harness="opencode", version="v1", path=tmp_path, tested=True)
+        return hi.InstallResult(
+            name="opencode",
+            version="v1",
+            binary=tmp_path / "opencode",
+            install_dir=tmp_path,
+            tested=True,
+        )
 
     try:
         async with app.router.lifespan_context(app):
@@ -226,7 +232,7 @@ def test_to_pdf_timeout_kills_fake_soffice_grandchild(tmp_path: Path, monkeypatc
     real_run_in_group = documents._run_in_group
 
     def short_timeout(cmd, *, timeout):
-        return real_run_in_group(cmd, timeout=min(timeout, 0.4))
+        return real_run_in_group(cmd, timeout=min(timeout, 1.5))
 
     monkeypatch.setattr(documents, "_run_in_group", short_timeout)
     src = tmp_path / "sheet.xlsx"

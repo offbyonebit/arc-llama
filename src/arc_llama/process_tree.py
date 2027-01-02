@@ -34,21 +34,23 @@ def kill_process_tree(
         return
     if sys.platform == "win32":
         try:
-            subprocess.run(
+            done = subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 check=False,
                 timeout=5.0,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            return
+            if done.returncode == 0:
+                return
         except (OSError, subprocess.SubprocessError):
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            return
+            pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
     if not force_only:
         try:
             os.killpg(pid, signal.SIGTERM)

@@ -506,12 +506,9 @@ def test_stopping_a_command_elsewhere_kills_its_process_group(monkeypatch):
     import os
     import signal
 
-    import arc_llama.process_tree as pt
-
     seen: list = []
     kills: list = []
     monkeypatch.setattr(hi.sys, "platform", "linux")
-    monkeypatch.setattr(pt.sys, "platform", "linux")
     monkeypatch.setattr(hi.subprocess, "run", lambda args, **kw: seen.append(args))
 
     def fake_killpg(pid, sig):
@@ -519,7 +516,7 @@ def test_stopping_a_command_elsewhere_kills_its_process_group(monkeypatch):
         if sig == 0:
             raise ProcessLookupError
 
-    monkeypatch.setattr(os, "killpg", fake_killpg)
+    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
     proc = FakeProc(["uv", "sync"])
     proc.pid = 4242
     hi._stop_process(proc)
