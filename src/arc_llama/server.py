@@ -3294,7 +3294,9 @@ def create_app(
         If the model is currently loaded, the server is stopped first. With
         `"reload": true` (the settings panel's Apply) a model that was loaded
         is started again in the background with the new recipe; otherwise it
-        comes back on the next request or /admin/load.
+        comes back on the next request or /admin/load. With
+        `"force_reload": true`, a rebuild runs even when the launch signature
+        is unchanged (used for noise-confirming re-measurements).
         """
         from arc_llama.config import validate_model_runtime
         from arc_llama.gguf_meta import validate_override_patterns, weight_tensor_table
@@ -3722,6 +3724,7 @@ def create_app(
             saved_settings = c.model_saved_settings.get(name)
             persist = body.get("persist", True) is not False
             want_reload = body.get("reload") is True
+            force_reload = body.get("force_reload") is True
             if not persist and saved_settings is None:
                 saved_entry = {
                     "recipe": previous_recipe,
@@ -3764,7 +3767,11 @@ def create_app(
             sig_unchanged = (
                 before_sig is not None and after_sig is not None and before_sig == after_sig
             )
-            will_rebuild = not sig_unchanged or (persist and had_failed_reload and want_reload)
+            will_rebuild = (
+                force_reload
+                or not sig_unchanged
+                or (persist and had_failed_reload and want_reload)
+            )
             gen: int | None = None
             if persist:
                 reload_errors.pop(name, None)
@@ -3790,7 +3797,7 @@ def create_app(
         if not will_rebuild:
             rebuilt, was_running, reloading = False, False, False
         else:
-            if not sig_unchanged:
+            if force_reload or not sig_unchanged:
                 try:
                     rebuilt, was_running = await rt.rebuild_model(name)
                 except Exception:

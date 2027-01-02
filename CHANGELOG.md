@@ -31,6 +31,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   `GET /v1/models/{id}` (supporting slash-containing model IDs), and `POST /v1/responses` streaming pass-through.
 
 ### Fixed
+- Auto-tune now re-measures close wins (within 20%) with forced reloads of both settings, compares medians against a
+  5% minimum real gain, and reports `"no real difference, kept yours"` instead of adopting run-to-run noise.
 - On Windows, model servers now run inside a kill-on-close Job Object so force-closing Arc Llama does not leave the
   engine holding GPU memory, and port-in-use errors detect unmanaged leftover `llama-server`/B-Line processes by PID
   with an admin endpoint to stop them.
