@@ -1972,6 +1972,7 @@ async function runSend() {
   let currentThinking = "";
   let replyFinished = false;
   let succeeded = false;
+  let offeredBudgetFallback = false;
   let checkpointTimer = null;
   let checkpointInFlight = null;
   let checkpointDisabled = false;
@@ -2211,6 +2212,7 @@ async function runSend() {
           over_budget: true,
           reason: "The engine rejected this prompt because it exceeded the model's maximum context length.",
         };
+        offeredBudgetFallback = true;
         offerBudgetChoices(overBudget, retryTurn);
       } else if (e.structured) showStartupFailure(e.structured, { onRetry: retryTurn, retryLabel: "Retry" });
       else showError("Generation failed: " + e.message);
@@ -2226,7 +2228,7 @@ async function runSend() {
     streamLastTokenAt = null;
     finishGeneration(succeeded);
     const activeModel = models.find(m => m.id === retryModel);
-    if (activeModel?.engine === "bline") {
+    if (activeModel?.engine === "bline" && !offeredBudgetFallback) {
       fetchStatus().catch(() => {});
     }
   }
