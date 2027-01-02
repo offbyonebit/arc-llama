@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from arc_llama.arch import Arch, Backend
+from arc_llama.arch import Backend
 from arc_llama.binary import detect_backends
 from arc_llama.config import Config, GPUConfig
-from arc_llama.detect import WSL_INSTALL_ON_WINDOWS_HINT, is_wsl
+from arc_llama.detect import WSL_INSTALL_ON_WINDOWS_HINT, is_integrated_gpu, is_wsl
 from arc_llama.failures import StartupFailureError
 from arc_llama.model_library import (
     DownloadJob,
@@ -151,14 +151,10 @@ class FirstAnswerSetup:
         self.discovery_error = None
         gpu = enabled_gpu(self.cfg)
         if not gpu or not gpu.vram_mb:
-            # Integrated GPUs (Lunar Lake, or no Arc ID match) report no VRAM and
-            # aren't tuned for; say so instead of "memory capacity unavailable".
-            integrated = gpu is not None and Arch(gpu.arch) in (
-                Arch.LUNAR_LAKE,
-                Arch.PANTHER_LAKE,
-                Arch.WILDCAT_LAKE,
-                Arch.UNKNOWN,
-            )
+            # Integrated GPUs (Lunar/Panther/Wildcat Lake, or slot 0000:00:02.0)
+            # report no VRAM and aren't tuned for; say so instead of "memory
+            # capacity unavailable" without misclassifying unknown discrete cards.
+            integrated = gpu is not None and is_integrated_gpu(gpu.arch, gpu.pci_slot)
             self.discovery_status = "integrated" if integrated else "hardware"
             self.discovery_at = time.monotonic()
             return

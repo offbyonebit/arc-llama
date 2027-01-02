@@ -12,6 +12,11 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - When a chat interrupts auto-tune, the model is loaded again with its old settings right away, so
   the next message doesn't wait for it. Auto-tune then leaves that model alone for 30 minutes, then
   2 hours, then 12 hours. "Tune now" doesn't wait.
+- On laptops with only integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake, etc.),
+  Windows and Linux detection now reports them with VRAM left empty (ignoring shared-memory
+  sizes reported by the registry or `clinfo`) instead of saying no Intel GPU was found or
+  listing shared RAM as dedicated VRAM. `init`, `run`, `doctor`, and the setup page explain
+  that integrated GPUs aren't tuned for yet and how to pick a small model manually.
 
 ### Added
 - Arc Pro B65 and B70 detection with the `bmg-g31` build target and 32 GB VRAM size.

@@ -21,7 +21,14 @@ from arc_llama import __version__
 from arc_llama.arch import Arch, Backend, aot_arch_for, hardware_support
 from arc_llama.binary import detect_backends, detect_llama_server_backend
 from arc_llama.config import Config
-from arc_llama.detect import WSL_INSTALL_ON_WINDOWS_HINT, is_wsl, lspci_intel_gpus
+from arc_llama.detect import (
+    WSL_INSTALL_ON_WINDOWS_HINT,
+    integrated_gpu_notice,
+    is_integrated_gpu,
+    is_wsl,
+    lspci_intel_gpus,
+    only_integrated_gpus,
+)
 from arc_llama.platform_checks import (
     DoctorReport,
     format_bytes,
@@ -240,10 +247,10 @@ def register_diagnostic_commands(
                             "If it should run full width, reseat the card. Idle power saving can lower speed, so confirm under load.",
                         )
                 # ReBAR aperture — critical for discrete Arc llama.cpp performance.
-                # Skip integrated graphics at PCI slot 0000:00:02.0 (never by "unknown card").
-                if not is_windows() and g.pci_slot == "0000:00:02.0":
+                # Skip integrated graphics (never by "unknown card").
+                if is_integrated_gpu(g.arch, g.pci_slot):
                     console.print(
-                        "        ReBAR:   [dim]skipped (integrated graphics @ 0000:00:02.0)[/dim]"
+                        f"        ReBAR:   [dim]skipped (integrated graphics @ {g.pci_slot})[/dim]"
                     )
                     report.add("rebar", None, f"{g.pci_slot} skipped (integrated graphics)")
                 elif not is_windows() and g.sysfs_path:
@@ -298,7 +305,12 @@ def register_diagnostic_commands(
                         f"-DGGML_SYCL_DEVICE_ARCH={aot} "
                         f"(ocloc -device {aot}) to avoid the ~20s compile on uncached launches[/dim]"
                     )
-            report.add("gpus", True, f"{len(gpus)} Intel GPU(s)")
+            if only_integrated_gpus(gpus):
+                notice = integrated_gpu_notice(gpus)
+                console.print(f"\n  [yellow]{escape(notice)}[/yellow]")
+                report.add("gpus", False, notice, severity="warn")
+            else:
+                report.add("gpus", True, f"{len(gpus)} Intel GPU(s)")
         else:
             console.print("\n  [red]no Intel GPUs detected via sysfs[/red]")
             if is_wsl():

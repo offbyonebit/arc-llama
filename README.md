@@ -27,10 +27,11 @@ or `py -m venv .venv; .\.venv\Scripts\pip install arc-llama` on Windows PowerShe
 (`python -m arc_llama` only works inside that venv). See [Quick start](#quick-start)
 for more.
 
-**Works with:** Arc B-series (Battlemage), A-series (Alchemist) and Lunar Lake,
+**Works with:** Arc B-series (Battlemage) and A-series (Alchemist) discrete cards,
 on Linux and Windows 11, Python 3.10 or newer. Validated hardware is listed in
-[Tested hardware](#tested-hardware). Integrated GPUs without a known VRAM
-budget get no guided starter; choose a model manually in Discover.
+[Tested hardware](#tested-hardware). Integrated Intel graphics (such as Lunar Lake,
+Panther Lake, and Arrow Lake) are detected but not tuned for yet; they get no guided
+starter, though you can still pick a small model manually in Discover.
 
 **Something broke?** Click **Report a problem** on the System page, or run
 `arc-llama report`. It opens a GitHub issue with your version, GPU, backend and
@@ -121,12 +122,13 @@ not establish validation for every driver, model, or later release.
 | --- | --- | --- | --- |
 | Arc Pro B60 (24 GiB) | Linux | Vulkan and SYCL | [Native release validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-linux-2026-10-03.md) |
 | Alchemist (A-series) | Linux / Windows | Vulkan / SYCL | Hardware reports [requested](https://github.com/offbyonebit/arc-llama/issues/71) |
-| Lunar Lake | Linux / Windows | Vulkan / SYCL | Hardware reports [requested](https://github.com/offbyonebit/arc-llama/issues/71) |
+| Lunar Lake (integrated) | Linux / Windows | Vulkan / SYCL | Detected, not tuned for yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
 | Arc Pro B60 (24 GiB) | Windows 11 | Vulkan | [Native Windows validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-windows-2026-10-22.md) |
 
-Alchemist and Lunar Lake are detected and use the same runtimes, so they are
-expected to work, but they stay outside the [compatibility
+Alchemist discrete cards stay outside the [compatibility
 contract](https://github.com/offbyonebit/arc-llama/blob/main/docs/compatibility.md) until a native result is recorded.
+Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake, etc.) are detected
+when no discrete Arc card is present, but are not tuned for yet.
 
 Have one of these devices? [Submit a hardware validation report](https://github.com/offbyonebit/arc-llama/issues/new?template=hardware-validation.yml)
 with your environment, configuration, and observed results. Reports can include

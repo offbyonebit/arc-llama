@@ -62,6 +62,43 @@ def is_wsl() -> bool:
     return "microsoft" in platform.release().lower()
 
 
+INTEGRATED_ARCHES = frozenset({Arch.LUNAR_LAKE, Arch.PANTHER_LAKE, Arch.WILDCAT_LAKE})
+INTEGRATED_PCI_SLOT = "0000:00:02.0"
+
+
+def is_integrated_gpu(arch: Arch | str, pci_slot: str | None = None) -> bool:
+    """Return True for integrated Intel graphics (by arch or slot 0000:00:02.0).
+
+    Never classifies an unknown card by arch alone, so a new discrete Arc card
+    at another PCI slot is not mistaken for a laptop iGPU.
+    """
+    resolved = arch if isinstance(arch, Arch) else Arch(arch)
+    if resolved in INTEGRATED_ARCHES:
+        return True
+    return (
+        (pci_slot or "").lower() == INTEGRATED_PCI_SLOT
+        and resolved not in (Arch.ALCHEMIST, Arch.BATTLEMAGE)
+    )
+
+
+def only_integrated_gpus(gpus: list[Any]) -> bool:
+    """Return True when Intel graphics were found and all of them are integrated."""
+    return bool(gpus) and all(
+        is_integrated_gpu(g.arch, getattr(g, "pci_slot", None)) for g in gpus
+    )
+
+
+def integrated_gpu_notice(gpus: list[Any]) -> str:
+    """Plain explanation shown when only integrated Intel graphics are found."""
+    names = ", ".join(dict.fromkeys(g.name or g.pci_slot for g in gpus))
+    return (
+        f"Found integrated Intel graphics ({names}). Arc Llama isn't tuned for "
+        "integrated GPUs yet (it targets discrete Arc A-series and B-series cards). "
+        "You can still pick a small model manually in Discover or with "
+        "`arc-llama add` / `arc-llama run` if your driver runs it."
+    )
+
+
 @dataclass
 class DetectedGPU:
     """One Intel GPU discovered on this host."""
@@ -430,17 +467,14 @@ def _scan_windows() -> list[DetectedGPU]:
             )
         )
 
-    found: list[DetectedGPU] = []
+    discrete: list[DetectedGPU] = []
+    integrated: list[DetectedGPU] = []
     for dev_id, slot_list in slots_by_dev.items():
         for slot_entry in slot_list:
             arch, name = arch_for_device_id(dev_id)
-
-            # iGPU discrimination: never let an integrated GPU masquerade as Arc.
-            if arch == Arch.LUNAR_LAKE:
-                continue
-
             versions = driver_map.get(dev_id, [])
             driver = versions[0] if versions else None
+            source = slot_entry.get("source")
 
             vram_mb: int | None = None
             vram_source: str | None = None
@@ -449,15 +483,22 @@ def _scan_windows() -> list[DetectedGPU]:
                 vram_bytes, vram_source = vram_entries.pop(0)
                 vram_mb = vram_bytes // (1024 * 1024)
 
-            if not vram_mb:
-                known = known_vram_mib(dev_id)
-                if known is not None:
-                    vram_mb = known
-                    vram_source = "device-id table"
-
             is_dgpu = arch in (Arch.ALCHEMIST, Arch.BATTLEMAGE)
-            if vram_mb is not None and vram_mb < 512 and not is_dgpu:
-                continue
+            is_igpu = is_integrated_gpu(arch, slot_entry["pci_slot"])
+            if is_igpu or (
+                not is_dgpu and source == "unknown" and vram_mb is not None and vram_mb < 512
+            ):
+                is_igpu = True
+                vram_mb = None
+                vram_source = "integrated"
+            else:
+                if not vram_mb:
+                    known = known_vram_mib(dev_id)
+                    if known is not None:
+                        vram_mb = known
+                        vram_source = "device-id table"
+                if vram_mb is not None and vram_mb < 512 and not is_dgpu:
+                    continue
 
             gpu = DetectedGPU(
                 pci_slot=slot_entry["pci_slot"],
@@ -471,7 +512,11 @@ def _scan_windows() -> list[DetectedGPU]:
                 sysfs_path="",
             )
 
-            if vram_mb is not None and vram_source == "registry":
+            if vram_source == "integrated":
+                gpu.notes.append(
+                    "Integrated Intel GPU (uses shared system memory; VRAM intentionally left unset)."
+                )
+            elif vram_mb is not None and vram_source == "registry":
                 gpu.notes.append(
                     f"VRAM {vram_mb // 1024} GB from HardwareInformation.qwMemorySize."
                 )
@@ -489,7 +534,6 @@ def _scan_windows() -> list[DetectedGPU]:
                     "may not be installed."
                 )
 
-            source = slot_entry.get("source")
             if source == "LocationInformation":
                 gpu.notes.append(
                     "PCI location parsed from localized LocationInformation string; "
@@ -498,7 +542,12 @@ def _scan_windows() -> list[DetectedGPU]:
             elif source == "unknown":
                 gpu.notes.append("PCI location could not be determined; using a synthetic slot.")
 
-            found.append(gpu)
+            if is_igpu:
+                integrated.append(gpu)
+            else:
+                discrete.append(gpu)
+
+    found = discrete if discrete else integrated
 
     def _slot_sort_key(g: DetectedGPU):
         m = re.match(r"0000:([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-9a-fA-F])", g.pci_slot)
@@ -870,15 +919,20 @@ def _scan_pci() -> list[DetectedGPU]:
         arch, name = arch_for_device_id(device_id)
         driver = _driver_name(slot_dir)
         card, render = _drm_nodes(slot_dir)
-        vram = _vram_mib(slot_dir)
+        is_igpu = is_integrated_gpu(arch, slot_dir.name)
+        vram: int | None
         vram_from_table_mb: int | None = None
-        if vram is None:
-            # Driver didn't expose VRAM via sysfs (common on older i915 and some
-            # early xe releases). Fall back to the known-size table keyed by
-            # PCI device ID so context sizing still works without clinfo.
-            vram_from_table_mb = known_vram_mib(device_id)
-            if vram_from_table_mb is not None:
-                vram = vram_from_table_mb
+        if is_igpu:
+            vram = None
+        else:
+            vram = _vram_mib(slot_dir)
+            if vram is None:
+                # Driver didn't expose VRAM via sysfs (common on older i915 and some
+                # early xe releases). Fall back to the known-size table keyed by
+                # PCI device ID so context sizing still works without clinfo.
+                vram_from_table_mb = known_vram_mib(device_id)
+                if vram_from_table_mb is not None:
+                    vram = vram_from_table_mb
         gpu = DetectedGPU(
             pci_slot=slot_dir.name,
             device_id=device_id,
@@ -890,7 +944,11 @@ def _scan_pci() -> list[DetectedGPU]:
             drm_render=render,
             sysfs_path=str(slot_dir),
         )
-        if vram_from_table_mb is not None:
+        if is_igpu:
+            gpu.notes.append(
+                "Integrated Intel GPU (uses shared system memory; VRAM intentionally left unset)."
+            )
+        elif vram_from_table_mb is not None:
             gpu.notes.append(
                 f"VRAM {vram_from_table_mb // 1024} GB from device-ID fallback table "
                 f"(driver exposed no mem_info_vram_total)."
@@ -962,7 +1020,12 @@ def _enrich_with_clinfo(gpus: list[DetectedGPU]) -> None:
         gpu.notes.append(f"OpenCL: {n}")
         # A measured sysfs/registry size wins; clinfo replaces only a
         # missing or table-assumed one (e.g. 8 GB A770 shares 0x56A0).
-        if gmem and (gpu.vram_mb is None or _vram_from_table(gpu)):
+        # Skip integrated GPUs so OpenCL's shared-RAM share never looks like VRAM.
+        if (
+            gmem
+            and not is_integrated_gpu(gpu.arch, gpu.pci_slot)
+            and (gpu.vram_mb is None or _vram_from_table(gpu))
+        ):
             gpu.vram_mb = gmem // (1024 * 1024)
             gpu.notes.append(f"VRAM {gpu.vram_gb} GB from OpenCL global memory size.")
 
