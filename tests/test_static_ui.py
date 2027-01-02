@@ -1411,3 +1411,148 @@ def test_work_turn_key_invalidates_on_undo_refresh() -> None:
     assert out["kReopened"] != out["kTruncated"]
     assert out["kUndoable"] != out["kTruncated"]
 
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_thinking_parser_scales_linearly_and_handles_edge_cases() -> None:
+    rendering = STATIC / "chat" / "rendering.js"
+    program = f"""
+      const fs = require("fs");
+      globalThis.window = globalThis;
+      eval(fs.readFileSync({json.dumps(str(rendering))}, "utf8"));
+      const createThinkingParser = globalThis.ArcChat.createThinkingParser;
+
+      function measure(mode, n) {{
+        const p = createThinkingParser();
+        const t0 = performance.now();
+        for (let i = 0; i < n; i++) {{
+          if (mode === "reasoning") p.pushReasoning("tok ");
+          else if (mode === "tagged") p.pushContent("<think>tok </think>");
+          else p.pushContent("word ");
+        }}
+        const out = p.finalize();
+        const ms = performance.now() - t0;
+        return {{
+          ms,
+          charsScanned: p.stats().charsScanned,
+          thinkingLen: out.thinking.length,
+          contentLen: out.content.length,
+        }};
+      }}
+
+      const scaling = {{}};
+      for (const mode of ["reasoning", "tagged", "plain"]) {{
+        scaling[mode] = {{
+          n4: measure(mode, 4000),
+          n8: measure(mode, 8000),
+          n16: measure(mode, 16000),
+        }};
+      }}
+
+      // Split tags across single characters and edge cases.
+      function feedChunks(chunks, reasoningChunks = []) {{
+        const p = createThinkingParser();
+        for (const r of reasoningChunks) p.pushReasoning(r);
+        for (const c of chunks) p.pushContent(c);
+        return {{ snap: p.snapshot(), fin: p.finalize() }};
+      }}
+
+      const splitThink = feedChunks(["Hi ", "<", "thi", "nk", ">", "step ", "1", "</", "thi", "nk", ">", " answer"]);
+      const splitThinking = feedChunks(["<th", "inking>deep</thin", "king>done"]);
+      const strayAndNested = feedChunks(["a < b ", "<th", "<think>hi</think>", " ok ", "<thinkx>"]);
+      const closePartialThenReal = feedChunks(["<think>a</th", "</think>b"]);
+      const trailingPartial = feedChunks(["hello <thi"]);
+      const trailingPartialInThink = feedChunks(["<think>hmm </th"]);
+      const mixed = feedChunks(["<think>b</think>ans"], ["a "]);
+      const wsOnly = feedChunks(["   \\n"], ["   "]);
+      const wsParser = createThinkingParser();
+      wsParser.pushReasoning("   ");
+      wsParser.pushContent("  \\n");
+      const wsFlagsBefore = {{ t: wsParser.hasThinking(), c: wsParser.hasContent() }};
+      wsParser.pushContent("ok");
+      const wsFlagsAfter = {{ t: wsParser.hasThinking(), c: wsParser.hasContent() }};
+
+      process.stdout.write(JSON.stringify({{
+        scaling,
+        splitThink,
+        splitThinking,
+        strayAndNested,
+        closePartialThenReal,
+        trailingPartial,
+        trailingPartialInThink,
+        mixed,
+        wsFlagsBefore,
+        wsFlagsAfter,
+      }}));
+    """
+    out = json.loads(
+        subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout
+    )
+    for mode in ("reasoning", "tagged", "plain"):
+        s = out["scaling"][mode]
+        r84 = s["n8"]["charsScanned"] / s["n4"]["charsScanned"]
+        r168 = s["n16"]["charsScanned"] / s["n8"]["charsScanned"]
+        assert 1.9 <= r84 <= 2.1, f"{mode} 8k/4k ratio {r84}"
+        assert 1.9 <= r168 <= 2.1, f"{mode} 16k/8k ratio {r168}"
+        assert s["n16"]["ms"] < 500, f"{mode} 16k took {s['n16']['ms']} ms"
+    assert out["scaling"]["reasoning"]["n4"]["thinkingLen"] == len(("tok " * 4000).strip())
+    assert out["scaling"]["reasoning"]["n4"]["contentLen"] == 0
+    assert out["scaling"]["tagged"]["n4"]["thinkingLen"] == len(("tok " * 4000).strip())
+    assert out["scaling"]["tagged"]["n4"]["contentLen"] == 0
+    assert out["scaling"]["plain"]["n4"]["thinkingLen"] == 0
+    assert out["scaling"]["plain"]["n4"]["contentLen"] == len(("word " * 4000).rstrip())
+
+    assert out["splitThink"]["fin"] == {"thinking": "step 1", "content": "Hi  answer", "hasPartialTag": False}
+    assert out["splitThinking"]["fin"] == {"thinking": "deep", "content": "done", "hasPartialTag": False}
+    assert out["strayAndNested"]["fin"] == {
+        "thinking": "hi",
+        "content": "a < b <th ok <thinkx>",
+        "hasPartialTag": False,
+    }
+    assert out["closePartialThenReal"]["fin"] == {"thinking": "a</th", "content": "b", "hasPartialTag": False}
+    assert out["trailingPartial"]["snap"] == {"thinking": "", "content": "hello", "hasPartialTag": True}
+    assert out["trailingPartial"]["fin"] == {"thinking": "", "content": "hello <thi", "hasPartialTag": False}
+    assert out["trailingPartialInThink"]["snap"] == {"thinking": "hmm", "content": "", "hasPartialTag": True}
+    assert out["trailingPartialInThink"]["fin"] == {"thinking": "hmm </th", "content": "", "hasPartialTag": False}
+    assert out["mixed"]["fin"] == {"thinking": "a b", "content": "ans", "hasPartialTag": False}
+    assert out["wsFlagsBefore"] == {"t": False, "c": False}
+    assert out["wsFlagsAfter"] == {"t": False, "c": True}
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_append_chunk_reuses_single_text_node() -> None:
+    rendering = STATIC / "chat" / "rendering.js"
+    program = f"""
+      const fs = require("fs");
+      let rafCalls = 0;
+      globalThis.window = globalThis;
+      globalThis.requestAnimationFrame = () => {{ rafCalls++; return rafCalls; }};
+      globalThis.document = {{
+        createElement() {{ throw new Error("appendChunk must not create element nodes"); }},
+        createTextNode(text) {{
+          return {{
+            nodeType: 3,
+            data: text,
+            appendData(extra) {{ this.data += extra; }},
+          }};
+        }},
+      }};
+      eval(fs.readFileSync({json.dumps(str(rendering))}, "utf8"));
+      const r = globalThis.ArcChat.createRendering({{}});
+      const container = {{
+        children: [],
+        get lastChild() {{ return this.children[this.children.length - 1] || null; }},
+        appendChild(node) {{ this.children.push(node); return node; }},
+      }};
+      for (let i = 0; i < 100; i++) r.appendChunk(container, "x ");
+      r.appendChunk(container, "");
+      process.stdout.write(JSON.stringify({{
+        childCount: container.children.length,
+        nodeType: container.children[0].nodeType,
+        dataLen: container.children[0].data.length,
+        rafCalls,
+      }}));
+    """
+    out = json.loads(
+        subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout
+    )
+    assert out == {"childCount": 1, "nodeType": 3, "dataLen": 200, "rafCalls": 0}

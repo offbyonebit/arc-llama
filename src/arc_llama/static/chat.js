@@ -505,6 +505,7 @@ const {
   createMessage,
   escapeHtml,
   parseThinking,
+  createThinkingParser,
   renderMarkdown,
   renderThinking,
   showError,
@@ -2126,9 +2127,14 @@ async function runSend() {
   setStopMode(true);
   const preset = presetFor(selectedModel);
 
-  let streamRaw = "";
-  let lastDisplayedContent = "";
-  let currentThinking = "";
+  const thinkingParser = createThinkingParser();
+  const thinkingBlock = assistantMsg.div.querySelector(".thinking-block");
+  const thinkingContent = assistantMsg.div.querySelector(".thinking-content");
+  let pendingRenderContent = "";
+  let pendingRenderThinking = "";
+  let renderFrameId = null;
+  let thinkingShown = false;
+  let lastLivePhase = null;
   let replyFinished = false;
   let succeeded = false;
   let offeredBudgetFallback = false;
@@ -2139,6 +2145,55 @@ async function runSend() {
   let partialPersisted = false;
   let lastCheckpointKey = "";
   let lastCheckpointEntry = null;
+
+  function cancelRenderFrame() {
+    if (renderFrameId !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(renderFrameId);
+      renderFrameId = null;
+    }
+    pendingRenderContent = "";
+    pendingRenderThinking = "";
+  }
+
+  function flushRenderFrame() {
+    renderFrameId = null;
+    if (streamEnding) {
+      pendingRenderContent = "";
+      pendingRenderThinking = "";
+      return;
+    }
+    let wroteDom = false;
+    if (pendingRenderContent) {
+      appendChunk(assistantMsg.content, pendingRenderContent);
+      pendingRenderContent = "";
+      wroteDom = true;
+    }
+    if (pendingRenderThinking && thinkingBlock && thinkingContent) {
+      let chunk = pendingRenderThinking;
+      pendingRenderThinking = "";
+      if (!thinkingShown) {
+        chunk = chunk.replace(/^\s+/, "");
+        if (chunk) {
+          thinkingShown = true;
+          thinkingBlock.style.display = "";
+        }
+      }
+      if (chunk) {
+        appendChunk(thinkingContent, chunk);
+        wroteDom = true;
+      }
+    }
+    if (wroteDom && shouldAutoScroll(chatLog)) autoScroll(chatLog);
+  }
+
+  function scheduleRenderFrame() {
+    if (streamEnding || renderFrameId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      renderFrameId = requestAnimationFrame(flushRenderFrame);
+    } else {
+      flushRenderFrame();
+    }
+  }
 
   function schedulePartialCheckpoint() {
     if (streamEnding || checkpointDisabled || checkpointTimer || !currentChatId || currentChatId !== retryChatId) return;
@@ -2151,9 +2206,9 @@ async function runSend() {
   async function flushPartialCheckpoint() {
     checkpointTimer = null;
     if (streamEnding || checkpointDisabled || !currentChatId || currentChatId !== retryChatId) return;
-    const snap = parseThinking(streamRaw);
-    const content = snap.hasPartialTag ? lastDisplayedContent : snap.content;
-    const thinking = snap.hasPartialTag ? currentThinking : snap.thinking;
+    const snap = thinkingParser.snapshot();
+    const content = snap.content;
+    const thinking = snap.thinking;
     if (!content.trim() && !thinking.trim()) return;
     const partialEntry = serializeChatMessage({
       role: "assistant",
@@ -2186,8 +2241,8 @@ async function runSend() {
       if (checkpointInFlight === task) checkpointInFlight = null;
     }
     if (!streamEnding && !checkpointDisabled) {
-      const latestSnap = parseThinking(streamRaw);
-      if (!latestSnap.hasPartialTag && (latestSnap.content.trim() || latestSnap.thinking.trim())) {
+      const latestSnap = thinkingParser.snapshot();
+      if (latestSnap.content.trim() || latestSnap.thinking.trim()) {
         const latestKey = JSON.stringify(
           serializeChatMessage({
             role: "assistant",
@@ -2268,38 +2323,35 @@ async function runSend() {
       const delta = event.choices?.[0]?.delta;
       if (!delta) return;
       const thinking = delta.reasoning_content ?? delta.reasoning;
-      const reasoning = !!thinking;
-      const chunkText = (thinking ? "<think>" + thinking + "</think>" : "") + (delta.content || "");
-      if (chunkText) {
+      const textChunk = delta.content || "";
+      if (thinking || textChunk) {
         const now = Date.now();
         if (streamFirstTokenAt === null) streamFirstTokenAt = now;
         streamLastTokenAt = now;
-        streamRaw += chunkText;
-        const parsed = parseThinking(streamRaw);
-        if (!parsed.hasPartialTag) {
-          const phase = reasoning || (parsed.thinking && !parsed.content.trim()) ? "thinking" : "answering";
-          live.dataset.phase = phase; liveLabel.textContent = phase === "thinking" ? "Thinking" : "Writing answer";
-          const newContent = parsed.content.slice(lastDisplayedContent.length);
-          lastDisplayedContent = parsed.content;
-          currentThinking = parsed.thinking;
-          if (newContent) {
-            conversation[convoIndex].content = parsed.content;
-            appendChunk(assistantMsg.content, newContent);
-            if (shouldAutoScroll(chatLog)) autoScroll(chatLog);
+        let thinkingDelta = "";
+        let contentDelta = "";
+        if (thinking) {
+          const res = thinkingParser.pushReasoning(thinking);
+          thinkingDelta += res.thinkingDelta;
+        }
+        if (textChunk) {
+          const res = thinkingParser.pushContent(textChunk);
+          thinkingDelta += res.thinkingDelta;
+          contentDelta += res.contentDelta;
+        }
+        if (thinkingDelta || contentDelta || thinkingParser.inThinking()) {
+          const phase = (thinking || thinkingParser.inThinking() || (thinkingParser.hasThinking() && !thinkingParser.hasContent()))
+            ? "thinking"
+            : "answering";
+          if (phase !== lastLivePhase) {
+            lastLivePhase = phase;
+            live.dataset.phase = phase;
+            liveLabel.textContent = phase === "thinking" ? "Thinking" : "Writing answer";
           }
-          const thinkingBlock = assistantMsg.div.querySelector(".thinking-block");
-          const thinkingContent = assistantMsg.div.querySelector(".thinking-content");
-          if (thinkingBlock && thinkingContent) {
-            const trimmedThinking = currentThinking.trim();
-            if (trimmedThinking) {
-              thinkingBlock.style.display = "";
-              thinkingContent.textContent = trimmedThinking;
-            } else {
-              thinkingBlock.style.display = "none";
-              thinkingContent.textContent = "";
-            }
-          }
-          if (parsed.content.trim() || parsed.thinking.trim()) schedulePartialCheckpoint();
+          if (contentDelta) pendingRenderContent += contentDelta;
+          if (thinkingDelta) pendingRenderThinking += thinkingDelta;
+          if (pendingRenderContent || pendingRenderThinking) scheduleRenderFrame();
+          if (thinkingParser.hasContent() || thinkingParser.hasThinking()) schedulePartialCheckpoint();
         }
       }
     });
@@ -2316,11 +2368,14 @@ async function runSend() {
       try { await reader.cancel(); } catch (_) {}
       reader.releaseLock();
     }
+    streamEnding = true;
+    cancelRenderFrame();
     await stopPartialCheckpoints();
-    const finalParsed = parseThinking(streamRaw);
+    const finalParsed = thinkingParser.finalize();
     conversation[convoIndex].content = finalParsed.content;
     conversation[convoIndex].thinking = finalParsed.thinking;
     renderMarkdown(assistantMsg.content, finalParsed.content);
+    renderThinking(assistantMsg.div, finalParsed.thinking);
     const m = models.find(m => m.id === selectedModel);
     const totalToks      = lastUsage ? lastUsage.total_tokens : estimateTokens();
     const completionToks = (lastUsage && Number.isFinite(lastUsage.completion_tokens) && lastUsage.completion_tokens > 0)
@@ -2350,8 +2405,10 @@ async function runSend() {
     }
     succeeded = replyFinished && !controller.signal.aborted;
   } catch (e) {
+    streamEnding = true;
+    cancelRenderFrame();
     await stopPartialCheckpoints();
-    const partial = parseThinking(streamRaw);
+    const partial = thinkingParser.finalize();
     if (partial.content.trim() || partial.thinking.trim()) {
       const entry = conversation[convoIndex];
       entry.content = partial.content;
@@ -2393,6 +2450,8 @@ async function runSend() {
       else showError("Generation failed: " + e.message);
     }
   } finally {
+    streamEnding = true;
+    cancelRenderFrame();
     await stopPartialCheckpoints();
     clearInterval(liveTimer); live.remove();
     controller.abort();

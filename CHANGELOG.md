@@ -29,6 +29,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- Long thinking and long answers no longer slow down the chat page while streaming: thinking and answer text are
+  tracked incrementally and painted once per frame, with a synchronous final render on completion, Stop, or error.
 - Apps now show the real reason when a request fails, such as "Unknown model" or "too big", instead of a blank or
   "undefined": `/v1` errors have OpenAI's `error.message`, `type` and `code` (`detail` stays where it was),
   `/v1/messages` errors have Anthropic's shape, and Ollama's `/api` errors are plain text.

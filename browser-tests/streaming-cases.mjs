@@ -263,3 +263,178 @@ export async function testBl12PromptProgress({ page, origin }) {
   assert.equal(shapeCheck.seenCount, 1);
   assert.ok(shapeCheck.errors.every(msg => msg.includes("invalid completion event")), `expected invalid errors, got ${JSON.stringify(shapeCheck.errors)}`);
 }
+
+export async function testPg21LongThinkingAndFrameBatching({ page, origin }) {
+  let saved = { id: "pg21-fixture", title: "PG21 stream", messages: [], created_at: 1, updated_at: 1 };
+  const json = body => ({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route("**/v1/chats", route => route.fulfill(json(route.request().method() === "POST" ? saved : { data: [saved] })));
+  await page.route("**/v1/chats/pg21-fixture", route => {
+    const req = route.request();
+    if (req.method() === "PUT") saved = { ...saved, ...req.postDataJSON() };
+    if (req.method() === "PATCH") saved.messages.push(...(req.postDataJSON().messages || []));
+    return route.fulfill(json(saved));
+  });
+  await page.addInitScript(() => {
+    const realFetch = window.fetch.bind(window);
+    const realRaf = window.requestAnimationFrame.bind(window);
+    const realCaf = window.cancelAnimationFrame.bind(window);
+    let nextId = 10000;
+    window.__deferRaf = false;
+    window.__queuedRafs = new Map();
+    window.__rafScheduled = 0;
+    window.__rafCancelled = 0;
+    window.requestAnimationFrame = cb => {
+      if (!window.__deferRaf) return realRaf(cb);
+      window.__rafScheduled++;
+      const id = nextId++;
+      window.__queuedRafs.set(id, cb);
+      return id;
+    };
+    window.cancelAnimationFrame = id => {
+      if (window.__queuedRafs.has(id)) {
+        window.__rafCancelled++;
+        window.__queuedRafs.delete(id);
+        return;
+      }
+      return realCaf(id);
+    };
+    window.__flushStaleRafs = () => {
+      const cbs = [...window.__queuedRafs.values()];
+      window.__queuedRafs.clear();
+      for (const cb of cbs) cb(performance.now());
+    };
+    window.fetch = (input, init = {}) => {
+      if (typeof input === "string" && input.endsWith("/v1/chat/completions") && init.method === "POST") {
+        const encoder = new TextEncoder();
+        return Promise.resolve(new Response(new ReadableStream({
+          start(controller) {
+            window.__pg21Push = raw => controller.enqueue(encoder.encode(raw));
+            window.__pg21End = () => { controller.enqueue(encoder.encode("data: [DONE]\n\n")); controller.close(); };
+            init.signal?.addEventListener("abort", () => {
+              try { controller.error(new DOMException("Stopped", "AbortError")); } catch (_) {}
+            }, { once: true });
+          },
+        }), { headers: { "Content-Type": "text/event-stream" } }));
+      }
+      return realFetch(input, init);
+    };
+  });
+
+  await openChat(page, origin);
+
+  // 1. Burst of reasoning + split <think> tags + plain content uses a single text node (no .token-chunk spans).
+  await page.evaluate(() => { window.__deferRaf = true; window.__rafScheduled = 0; window.__rafCancelled = 0; window.__queuedRafs.clear(); });
+  await page.fill("#message-input", "Burst test");
+  await page.press("#message-input", "Enter");
+  await page.locator(".message.assistant .live-activity").waitFor();
+  await page.evaluate(() => {
+    const ev = delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`;
+    for (let i = 0; i < 40; i++) window.__pg21Push(ev({ reasoning_content: `r${i} ` }));
+    window.__pg21Push(ev({ content: "<th" }));
+    window.__pg21Push(ev({ content: "ink>split</thi" }));
+    window.__pg21Push(ev({ content: "nk>" }));
+    for (let i = 0; i < 20; i++) window.__pg21Push(ev({ content: `w${i} ` }));
+    window.__pg21Push(ev({ content: "TAIL" }));
+  });
+  await page.waitForFunction(() => window.__rafScheduled > 0, null, { polling: 20 });
+  const midBurst = await page.evaluate(() => {
+    const scheduledBefore = window.__rafScheduled;
+    window.__flushStaleRafs();
+    const msg = [...document.querySelectorAll(".message.assistant")].at(-1);
+    const contentEl = msg.querySelector(".content");
+    const thinkEl = msg.querySelector(".thinking-content");
+    return {
+      scheduledBefore,
+      tokenChunks: contentEl.querySelectorAll(".token-chunk").length,
+      contentNodes: contentEl.childNodes.length,
+      contentNodeType: contentEl.firstChild?.nodeType || 0,
+      contentText: contentEl.textContent,
+      thinkNodes: thinkEl.childNodes.length,
+      thinkText: thinkEl.textContent,
+    };
+  });
+  assert.equal(midBurst.tokenChunks, 0, "streaming must not create .token-chunk spans");
+  assert.equal(midBurst.contentNodes, 1, "streaming content should append into a single Text node");
+  assert.equal(midBurst.contentNodeType, 3);
+  assert.equal(midBurst.thinkNodes, 1, "streaming thinking should append into a single Text node");
+  assert.ok(midBurst.contentText.endsWith("TAIL"));
+  assert.ok(midBurst.thinkText.includes("r0 ") && midBurst.thinkText.endsWith("split"));
+  assert.ok(midBurst.scheduledBefore <= 2, `burst should batch into 1-2 rAFs, got ${midBurst.scheduledBefore}`);
+
+  // 2. Hidden tab (deferred rAF never fires before stream ends): final render must still be complete with no duplicates.
+  await page.evaluate(() => {
+    const ev = delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`;
+    window.__rafCancelled = 0;
+    window.__pg21Push(ev({ reasoning_content: " hidden-tail" }));
+    window.__pg21Push(ev({ content: " ENDWORD" }));
+    window.__pg21Push('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    window.__pg21End();
+  });
+  await page.waitForFunction(() => !generating && document.querySelectorAll(".message.assistant .turn-action").length > 0, null, { polling: 20 });
+  const hiddenDone = await page.evaluate(() => {
+    const cancelled = window.__rafCancelled;
+    window.__flushStaleRafs();
+    const msg = [...document.querySelectorAll(".message.assistant")].at(-1);
+    return {
+      cancelled,
+      content: msg.querySelector(".content").textContent,
+      thinking: msg.querySelector(".thinking-content").textContent,
+    };
+  });
+  assert.ok(hiddenDone.cancelled >= 1, "completion must cancel pending rAF");
+  assert.equal((hiddenDone.content.match(/ENDWORD/g) || []).length, 1);
+  assert.equal((hiddenDone.thinking.match(/hidden-tail/g) || []).length, 1);
+
+  // 3. Stop path with pending rAF cancels queued frame and renders partial once.
+  await page.evaluate(() => { window.__rafScheduled = 0; window.__rafCancelled = 0; window.__queuedRafs.clear(); });
+  await page.fill("#message-input", "Stop test");
+  await page.press("#message-input", "Enter");
+  await page.locator(".message.assistant .live-activity").waitFor();
+  await page.evaluate(() => {
+    const ev = delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`;
+    window.__pg21Push(ev({ reasoning_content: "stop-think" }));
+    window.__pg21Push(ev({ content: "stop-tail" }));
+  });
+  await page.waitForFunction(() => window.__queuedRafs.size > 0, null, { polling: 20 });
+  await page.click("#stop-reply");
+  await page.waitForFunction(() => !generating && document.querySelectorAll(".message.assistant .stopped-note").length === 1, null, { polling: 20 });
+  const stoppedState = await page.evaluate(() => {
+    const cancelled = window.__rafCancelled;
+    window.__flushStaleRafs();
+    const msg = [...document.querySelectorAll(".message.assistant")].at(-1);
+    return {
+      cancelled,
+      content: msg.querySelector(".content").textContent,
+      thinking: msg.querySelector(".thinking-content").textContent,
+    };
+  });
+  assert.ok(stoppedState.cancelled >= 1, "Stop must cancel pending rAF");
+  assert.equal((stoppedState.content.match(/stop-tail/g) || []).length, 1);
+  assert.equal((stoppedState.thinking.match(/stop-think/g) || []).length, 1);
+
+  // 4. Error path with pending rAF cancels queued frame and renders partial once.
+  await page.evaluate(() => { window.__rafScheduled = 0; window.__rafCancelled = 0; window.__queuedRafs.clear(); });
+  await page.fill("#message-input", "Error test");
+  await page.press("#message-input", "Enter");
+  await page.locator(".message.assistant .live-activity").waitFor();
+  await page.evaluate(() => {
+    const ev = delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`;
+    window.__pg21Push(ev({ reasoning_content: "err-think" }));
+    window.__pg21Push(ev({ content: "err-tail" }));
+    window.__pg21Push("data: {malformed}\n\n");
+  });
+  await page.waitForFunction(() => !generating && document.querySelectorAll(".message.assistant .stopped-note").length === 2, null, { polling: 20 });
+  const errState = await page.evaluate(() => {
+    const cancelled = window.__rafCancelled;
+    window.__flushStaleRafs();
+    const msg = [...document.querySelectorAll(".message.assistant")].at(-1);
+    return {
+      cancelled,
+      content: msg.querySelector(".content").textContent,
+      thinking: msg.querySelector(".thinking-content").textContent,
+    };
+  });
+  assert.ok(errState.cancelled >= 1, "error path must cancel pending rAF");
+  assert.equal((errState.content.match(/err-tail/g) || []).length, 1);
+  assert.equal((errState.thinking.match(/err-think/g) || []).length, 1);
+}
