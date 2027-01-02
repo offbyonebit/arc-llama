@@ -498,6 +498,7 @@ async def test_full_app_setup_routes_register_into_real_router_without_a_prompt(
     cfg = manager.cfg
     cfg.gpus[0].vram_mb = SMALL_CARD_MB
     cfg.tune.auto = False
+    cfg.server.runtime_self_check = False  # FakeServer has no HTTP listener; avoids Windows loopback connect delay
     FakeServer.starts = []
     FakeServer.stops = []
     monkeypatch.setattr("arc_llama.router.LlamaServer", FakeServer)
