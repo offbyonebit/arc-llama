@@ -1252,11 +1252,12 @@ class LlamaServer:
             raise
 
     def _check_host_memory_pressure(self) -> dict[str, int] | None:
-        if self.plan.host_ram_reserve_mb is None:
+        reserve_mb = getattr(self.plan, "host_ram_reserve_mb", None)
+        if reserve_mb is None:
             return host_memory_pressure()
         try:
             return host_memory_pressure(
-                max_reserve_mb=self.plan.host_ram_reserve_mb,
+                max_reserve_mb=reserve_mb,
                 reserve_fraction=(1, 1),
             )
         except TypeError:
