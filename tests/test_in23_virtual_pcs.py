@@ -7,6 +7,7 @@ Windows fixtures use in-memory registry/cfgmgr32 dicts.
 
 from __future__ import annotations
 
+import copy
 import logging
 import subprocess
 import sys
@@ -90,18 +91,19 @@ def _plan_for_enabled_gpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cfg: Config,
-    vk_devices: list[tuple[int, str, int | None]],
+    runtime_devices: list[tuple[int, str, int | None]],
     *,
     backend: str = "vulkan",
 ) -> launcher_mod.LaunchPlan:
-    enabled = next(g for g in cfg.gpus if g.enabled)
+    local_cfg = copy.deepcopy(cfg)
+    enabled = next(g for g in local_cfg.gpus if g.enabled)
     enabled.backend = backend
     fake_bin = tmp_path / "llama-server"
     fake_bin.write_text("#!/bin/sh\n")
     fake_model = tmp_path / "model.gguf"
     fake_model.write_bytes(b"GGUF")
-    cfg.paths.llama_server = str(fake_bin)
-    cfg.paths.state_dir = str(tmp_path / "state")
+    local_cfg.paths.llama_server = str(fake_bin)
+    local_cfg.paths.state_dir = str(tmp_path / "state")
     model = ModelConfig(
         name="m",
         path=str(fake_model),
@@ -109,16 +111,38 @@ def _plan_for_enabled_gpu(
         gpu_pci_slot=enabled.pci_slot,
         recipe={"ctx": 4096},
     )
-    cfg.models = [model]
+    local_cfg.models = [model]
+
+    def fake_devices_cached(_bin: str, dev_backend: str, env_key: tuple[tuple[str, str], ...] = ()):
+        if dev_backend == "SYCL":
+            sel = dict(env_key).get("ONEAPI_DEVICE_SELECTOR", "")
+            if sel.startswith("level_zero:"):
+                idx = int(sel.split(":", 1)[1])
+                return tuple(d for d in runtime_devices if d[0] == idx)
+        return tuple(runtime_devices)
+
     monkeypatch.setattr(launcher_mod, "probe_server_caps", lambda *_a, **_kw: ServerCaps())
-    monkeypatch.setattr(launcher_mod, "_devices_cached", lambda *_a, **_kw: tuple(vk_devices))
-    return build_plan(cfg, model, enabled)
+    monkeypatch.setattr(launcher_mod, "_devices_cached", fake_devices_cached)
+    monkeypatch.setattr(launcher_mod, "oneapi_runtime_env_needed", lambda: False)
+    monkeypatch.setattr(launcher_mod, "oneapi_setvars_path", lambda: None)
+    return build_plan(local_cfg, model, enabled)
 
 
 def _device_flag(argv: list[str]) -> str | None:
     if "--device" not in argv:
         return None
     return argv[argv.index("--device") + 1]
+
+
+def _fake_subprocess_run(clinfo_entries: list[tuple[str, int]] | None):
+    stdout = _fake_clinfo(clinfo_entries) if clinfo_entries else ""
+    rc = 0 if clinfo_entries else 1
+
+    def _run(cmd, *_a, **_kw):
+        assert cmd and cmd[0] == "clinfo", f"unexpected command: {cmd!r}"
+        return subprocess.CompletedProcess(cmd, rc, stdout, "")
+
+    return _run
 
 
 def _scan_linux_pc(
@@ -132,25 +156,15 @@ def _scan_linux_pc(
     for card in cards:
         _make_sysfs_gpu(pci_root, **card)
     real_path = detect_mod.Path
-    monkeypatch.setattr(
-        detect_mod,
-        "Path",
-        lambda p: pci_root if p == "/sys/bus/pci/devices" else real_path(p),
-    )
+
+    def _fake_path(*args, **kwargs):
+        if args == ("/sys/bus/pci/devices",) and not kwargs:
+            return pci_root
+        return real_path(*args, **kwargs)
+
+    monkeypatch.setattr(detect_mod, "Path", _fake_path)
     monkeypatch.setattr(detect_mod, "_IS_WINDOWS", False)
-    if clinfo_entries:
-        stdout = _fake_clinfo(clinfo_entries)
-        monkeypatch.setattr(
-            detect_mod.subprocess,
-            "run",
-            lambda *_a, **_kw: subprocess.CompletedProcess(["clinfo"], 0, stdout, ""),
-        )
-    else:
-        monkeypatch.setattr(
-            detect_mod.subprocess,
-            "run",
-            lambda *_a, **_kw: subprocess.CompletedProcess(["clinfo"], 1, "", ""),
-        )
+    monkeypatch.setattr(detect_mod.subprocess, "run", _fake_subprocess_run(clinfo_entries))
     with monkeypatch.context() as mp:
         mp.setattr(detect_mod.sys, "platform", "linux")
         return detect_mod.detect_gpus(enrich=True)
@@ -165,19 +179,7 @@ def _scan_windows_pc(
     monkeypatch.setattr(detect_mod, "_winreg_display_class_entries", lambda: entries)
     monkeypatch.setattr(detect_mod, "_enum_pci_locations", lambda: slots)
     monkeypatch.setattr(detect_mod, "_enrich_with_sycl_ls", lambda _g: None)
-    if clinfo_entries:
-        stdout = _fake_clinfo(clinfo_entries)
-        monkeypatch.setattr(
-            detect_mod.subprocess,
-            "run",
-            lambda *_a, **_kw: subprocess.CompletedProcess(["clinfo"], 0, stdout, ""),
-        )
-    else:
-        monkeypatch.setattr(
-            detect_mod.subprocess,
-            "run",
-            lambda *_a, **_kw: subprocess.CompletedProcess(["clinfo"], 1, "", ""),
-        )
+    monkeypatch.setattr(detect_mod.subprocess, "run", _fake_subprocess_run(clinfo_entries))
     with monkeypatch.context() as mp:
         mp.setattr(detect_mod.sys, "platform", "win32")
         return detect_mod.detect_gpus(enrich=True)
@@ -216,27 +218,22 @@ def _assert_pc_expectations(
     if pc == "b60_plus_igpu":
         if os_kind == "windows":
             assert [g.device_id for g in gpus] == [0xE211]
+        else:
+            assert [g.device_id for g in gpus] == [0x64A0, 0xE211]
+            assert gpus[0].vram_mb is None
         assert gpu.pci_slot == "0000:03:00.0"
         assert gpu.vram_mb == 24576
-        plan = _plan_for_enabled_gpu(
-            tmp_path,
-            monkeypatch,
-            cfg,
-            [(0, "Intel(R) Arc(TM) 140V Graphics", 8192), (1, "Intel(R) Arc(TM) Pro B60", 24576)],
-        )
+        devices = [(0, "Intel(R) Arc(TM) 140V Graphics", 8192), (1, "Intel(R) Arc(TM) Pro B60", 24576)]
+        plan = _plan_for_enabled_gpu(tmp_path, monkeypatch, cfg, devices)
         assert _device_flag(plan.argv) == "Vulkan1"
-        sycl_plan = _plan_for_enabled_gpu(
-            tmp_path,
-            monkeypatch,
-            cfg,
-            [(0, "Intel(R) Arc(TM) 140V Graphics", 8192), (1, "Intel(R) Arc(TM) Pro B60", 24576)],
-            backend="sycl",
-        )
-        expected_sel = "level_zero:0" if os_kind == "windows" else "level_zero:1"
-        assert sycl_plan.env["ONEAPI_DEVICE_SELECTOR"] == expected_sel
+        # _sycl_index_for resolves Pro B60 by name against each level_zero:N slot,
+        # even on Windows where _scan_windows dropped the iGPU (sycl_index=0).
+        sycl_plan = _plan_for_enabled_gpu(tmp_path, monkeypatch, cfg, devices, backend="sycl")
+        assert sycl_plan.env["ONEAPI_DEVICE_SELECTOR"] == "level_zero:1"
 
     elif pc == "b580_plus_nvidia":
         assert [g.device_id for g in gpus] == [0xE20B]
+        assert gpu.pci_slot == "0000:03:00.0"
         assert gpu.vram_mb == 12288
         plan = _plan_for_enabled_gpu(
             tmp_path,
@@ -251,24 +248,16 @@ def _assert_pc_expectations(
         assert [g.device_id for g in gpus] == [0x56A5, 0xE211]
         assert gpu.pci_slot == "0000:08:00.0"
         assert gpu.vram_mb == 24576
-        plan = _plan_for_enabled_gpu(
-            tmp_path,
-            monkeypatch,
-            cfg,
-            [(0, "Intel(R) Arc(TM) A380 Graphics", 6144), (1, "Intel(R) Arc(TM) Pro B60", 24576)],
-        )
+        devices = [(0, "Intel(R) Arc(TM) A380 Graphics", 6144), (1, "Intel(R) Arc(TM) Pro B60", 24576)]
+        plan = _plan_for_enabled_gpu(tmp_path, monkeypatch, cfg, devices)
         assert _device_flag(plan.argv) == "Vulkan1"
-        sycl_plan = _plan_for_enabled_gpu(
-            tmp_path,
-            monkeypatch,
-            cfg,
-            [(0, "Intel(R) Arc(TM) A380 Graphics", 6144), (1, "Intel(R) Arc(TM) Pro B60", 24576)],
-            backend="sycl",
-        )
+        sycl_plan = _plan_for_enabled_gpu(tmp_path, monkeypatch, cfg, devices, backend="sycl")
         assert sycl_plan.env["ONEAPI_DEVICE_SELECTOR"] == "level_zero:1"
 
     elif pc == "two_identical_b60s":
         assert [g.device_id for g in gpus] == [0xE211, 0xE211]
+        assert gpu.pci_slot == "0000:03:00.0"
+        assert gpu.vram_mb == 24576
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="arc_llama.launcher"):
             plan = _plan_for_enabled_gpu(
@@ -279,7 +268,10 @@ def _assert_pc_expectations(
             )
         # Ambiguous identical cards on Vulkan intentionally omit --device and warn.
         assert _device_flag(plan.argv) is None
-        assert any("Not passing --device" in rec.message for rec in caplog.records)
+        assert any(
+            rec.levelno == logging.WARNING and "Not passing --device" in rec.message
+            for rec in caplog.records
+        )
 
     elif pc == "a770_8gb_clinfo":
         assert len(gpus) == 1
@@ -309,6 +301,8 @@ def _assert_pc_expectations(
 
     elif pc == "laptop_only_igpu":
         assert len(gpus) == 1
+        assert gpus[0].device_id == 0x64A0
+        assert gpus[0].arch is Arch.LUNAR_LAKE
         assert gpus[0].pci_slot == "0000:00:02.0"
         assert any(n.startswith("OpenCL:") for n in gpus[0].notes)
         assert gpus[0].vram_mb is None
@@ -324,8 +318,11 @@ def _assert_pc_expectations(
 
     elif pc == "intel_no_driver":
         assert len(gpus) == 1
+        assert gpus[0].device_id == 0xE20B
+        assert gpu.vram_mb == 12288
         assert gpus[0].driver is None
-        assert any("driver" in n.lower() for n in gpus[0].notes)
+        expected_note = "no kernel driver" if os_kind == "linux" else "not found in registry"
+        assert any(expected_note in n.lower() for n in gpus[0].notes)
         plan = _plan_for_enabled_gpu(
             tmp_path,
             monkeypatch,
@@ -389,7 +386,7 @@ def test_virtual_pc_linux(
             None,
         ),
         "intel_no_driver": (
-            [{"slot": "0000:03:00.0", "device": 0xE20B, "driver": None, "vram_bytes": 12 * 1024**3}],
+            [{"slot": "0000:03:00.0", "device": 0xE20B, "driver": None, "vram_bytes": None}],
             None,
         ),
     }
