@@ -30,10 +30,12 @@ or `arc-llama doctor`.
 
 ### A llama.cpp runtime build is blocked
 
-> **Error:** `Known-bad runtime `
+> **Error:** `Known-bad runtime`
 
-**Fix:** Use the default pinned build (`arc-llama install-runtime`), or run
-`arc-llama runtime update` to install a verified release. See
+**Fix:** Use the default pinned build (`arc-llama install-runtime`, or
+`arc-llama install-runtime --backend sycl` / `arc-llama runtime update --runtime-version b12986`
+for Windows SYCL, since `runtime update` defaults to `latest`). On Linux or
+Vulkan, `arc-llama runtime update` installs the latest release. See
 [Builds Arc Llama won't install](usage.md#builds-arc-llama-wont-install) for the
 current block list.
 
@@ -43,9 +45,8 @@ current block list.
 
 **Fix:** Install Intel's oneAPI 2026.2 runtime libraries alongside any existing
 2026.1 install and point `paths.oneapi_setvars` in `config.toml` at 2026.2's
-`setvars.sh` (see [GPU setup](gpu-setup.md#sycl-runtime-for-llamacpp-b12395-linux)).
-On Windows, verify `paths.oneapi_setvars` points at your `setvars.bat` if oneAPI
-is installed in a custom directory, or use the default portable Vulkan runtime.
+`setvars.sh` (see [GPU setup](gpu-setup.md#sycl-runtime-for-llamacpp-b12395-linux)),
+or use the default portable Vulkan runtime.
 
 ## No card found
 
@@ -99,8 +100,10 @@ or the command printed by `arc-llama doctor`.
 
 > **Error:** `Windows SYCL release zips b12244 through b12299 fall back to CPU`
 
-**Fix:** Switch to a verified runtime with `arc-llama runtime update` (or
-`arc-llama install-runtime --backend vulkan` / default pinned build). Also note:
+**Fix:** Switch to the pinned Windows SYCL build (`arc-llama install-runtime --backend sycl`,
+currently `b12986`, or `arc-llama runtime update --runtime-version b12986`) or
+use `--backend vulkan` (bare `arc-llama runtime update` defaults to `latest`,
+which is currently blocked on Windows SYCL). Also note:
 - On **Linux SYCL**, the first request after a load compiles GPU kernels and
   takes roughly 20 seconds once; build with AOT or use Vulkan to avoid it (see
   [GPU setup](gpu-setup.md#first-request-is-slow-on-sycl-about-20-seconds)).
@@ -127,7 +130,7 @@ same folder, or remove the model registration and re-download it.
 
 ### Model load times out
 
-> **Error:** `timed out after`
+> **Error:** `s while loading`
 
 **Fix:** Raise `model_load_seconds` under `[server]` in `config.toml` (default
 `300.0`) when loading very large models or reading from a slow USB drive. See
@@ -144,20 +147,31 @@ See [B-Line](b-line.md) for memory requirements.
 
 > **Error:** `Windows SYCL b13039 and later crash MoE models during warmup`
 
-**Fix:** Roll back or switch away from blocked builds with
-`arc-llama runtime rollback` (or `arc-llama install-runtime --backend vulkan` to
-use the portable Vulkan runtime).
+**Fix:** Undo the last update with `arc-llama runtime rollback`, install the
+pinned Windows SYCL build (`arc-llama install-runtime --backend sycl`, currently
+`b12986`), or switch to portable Vulkan (`arc-llama install-runtime --backend vulkan`).
+If Windows oneAPI is installed in a custom location, point `paths.oneapi_setvars`
+at its `setvars.bat`.
 
 ## Page won't open
 
-### Another process already owns the port
+### Another process already owns the web UI port
 
-> **Error:** `Model port is already in use:`
+> **Error:** `Another program is already using port`
 
 **Fix:** Stop the existing `arc-llama serve` or login task (check
 `arc-llama autostart status` or disable it with `arc-llama autostart disable`),
-or start on another port with `arc-llama serve --port 11438`. On Windows, you
-can inspect listeners with `netstat -ano | findstr 11437`.
+or start on another port with `arc-llama start --port 11438` (or
+`arc-llama serve --port 11438`). On Windows, you can inspect listeners with
+`netstat -ano | findstr 11437`.
+
+### A model's backend port is already in use
+
+> **Error:** `Model port is already in use:`
+
+**Fix:** Stop the leftover process listening on the reported `host:port`, or
+change that model's `port` under `[[models]]` in `config.toml` (model ports
+default starting at `18080`).
 
 ### Browser requests from another website are refused
 
@@ -171,7 +185,7 @@ web app's origin to `ARC_LLAMA_CORS_ORIGINS` and restart Arc Llama (see
 
 ### Model or harness download does not fit on disk
 
-> **Error:** `Not enough disk space in `
+> **Error:** `Not enough disk space in`
 
 **Fix:** Free disk space, remove unused models or old runtimes
 (`arc-llama runtime clean`), or choose another folder in **Download folder on
@@ -179,7 +193,7 @@ this server** (or update `paths.models_dir` in `config.toml`).
 
 ### B-Line install does not fit on disk
 
-> **Error:** `Not enough disk space: this needs `
+> **Error:** `Not enough disk space: this needs`
 
 **Fix:** Free space on the disk holding `paths.models_dir` and `paths.state_dir`,
 or remove unused B-Line files with `arc-llama runtime remove bline`. See
