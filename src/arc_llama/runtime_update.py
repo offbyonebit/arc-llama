@@ -701,6 +701,12 @@ def update_runtime(
 
     history_path = _history_path(cfg)
     had_history = history_path.exists()
+    prev_history_bytes: bytes | None = None
+    if had_history:
+        try:
+            prev_history_bytes = history_path.read_bytes()
+        except OSError:
+            prev_history_bytes = None
     prev_history = read_history(cfg)
     old_backends = [(gpu, gpu.backend) for gpu in cfg.gpus if gpu.enabled]
     history = [
@@ -724,12 +730,20 @@ def update_runtime(
         for gpu, old_backend in old_backends:
             gpu.backend = old_backend
         try:
-            if had_history:
+            if prev_history_bytes is not None:
+                tmp = history_path.with_suffix(".tmp")
+                tmp.write_bytes(prev_history_bytes)
+                tmp.replace(history_path)
+            elif had_history:
                 _write_history(cfg, prev_history)
             else:
                 history_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as restore_exc:
+            log.warning(
+                "failed to restore runtime history %s after config save error: %s",
+                history_path,
+                restore_exc,
+            )
         raise
     from arc_llama.runtime_correctness import mark_runtime_changed
 

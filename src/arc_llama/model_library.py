@@ -360,7 +360,7 @@ def _option_file_bytes(name: str, sizes: dict[str, int]) -> tuple[list[str], int
         folder = str(Path(name).parent).replace("\\", "/")
         prefix = "" if folder == "." else folder + "/"
         shards = [prefix + p.name for p in gguf_shards(name)]
-    main_bytes = sum(sizes[s] for s in shards) if all(sizes.get(s) for s in shards) else 0
+    main_bytes = sum(sizes[s] for s in shards) if all(sizes.get(s, 0) > 0 for s in shards) else 0
     mmproj_file = pick_repo_mmproj(name, list(sizes))
     mmproj_bytes = sizes.get(mmproj_file, 0) if mmproj_file else 0
     return shards, main_bytes, mmproj_file, mmproj_bytes
@@ -370,15 +370,20 @@ def remember_repo_download_sizes(repo: str, files: list[tuple[str, int | None]])
     """Cache exact main+shard+mmproj byte totals from repo metadata for DownloadManager checks."""
     sizes = {name: int(size or 0) for name, size in files if name.lower().endswith(".gguf")}
     entries: dict[tuple[str, str], int] = {}
+    stale: list[tuple[str, str]] = []
     for name in sizes:
         if is_auxiliary_gguf(Path(name).name) or is_draft_gguf(name):
             continue
         _shards, main_bytes, mmproj_file, mmproj_bytes = _option_file_bytes(name, sizes)
         if main_bytes > 0 and (not mmproj_file or mmproj_bytes > 0):
             entries[(repo, name)] = main_bytes + mmproj_bytes
-    if not entries:
+        else:
+            stale.append((repo, name))
+    if not entries and not stale:
         return
     with _DOWNLOAD_SIZE_LOCK:
+        for key in stale:
+            _DOWNLOAD_SIZE_CACHE.pop(key, None)
         for key, value in entries.items():
             if key not in _DOWNLOAD_SIZE_CACHE and len(_DOWNLOAD_SIZE_CACHE) >= _DOWNLOAD_SIZE_CACHE_MAX:
                 _DOWNLOAD_SIZE_CACHE.pop(next(iter(_DOWNLOAD_SIZE_CACHE)))

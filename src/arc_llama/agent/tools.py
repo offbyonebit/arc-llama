@@ -376,8 +376,9 @@ def _normalize_segment(segment: str) -> str | None:
 
 _ENV_PREFIX_RE = re.compile(r"^\s*env(?:\s+|$)", re.IGNORECASE)
 _ENV_ASSIGN_RE = re.compile(
-    r'^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|\'([^\']*)\'|(\S*))(?:\s+|$)'
+    r'^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"\r\n]*)"|\'([^\'\r\n]*)\'|([^\s"\'&|]*))(?:\s+|$)'
 )
+_ENV_ASSIGN_HEAD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def _prepare_windows_command(command: str) -> str:
@@ -392,6 +393,8 @@ def _prepare_windows_command(command: str) -> str:
     while True:
         match = _ENV_ASSIGN_RE.match(rest)
         if match is None:
+            if _ENV_ASSIGN_HEAD_RE.match(rest):
+                return command
             break
         key = match.group(1)
         value = (
@@ -401,6 +404,8 @@ def _prepare_windows_command(command: str) -> str:
             if match.group(3) is not None
             else match.group(4) or ""
         )
+        if '"' in value or "\r" in value or "\n" in value:
+            return command
         assignments.append((key, value))
         rest = rest[match.end() :]
     if not rest.strip():
