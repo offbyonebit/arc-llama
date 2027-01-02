@@ -126,6 +126,212 @@ def container_engine_pids(ports: set[int]) -> set[int]:
     return pids
 
 
+_WINDOWS_ENGINE_NAMES = ("llama-server.exe", "xenithium-server.exe")
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _cmdline_has_port(args: list[str], port: int) -> bool:
+    port_str = str(port)
+    for idx, arg in enumerate(args):
+        if arg == "--port" and idx + 1 < len(args) and args[idx + 1] == port_str:
+            return True
+        if arg == f"--port={port_str}":
+            return True
+    return False
+
+
+def _match_engine_name(name: str) -> str | None:
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    if base in ("llama-server", "llama-server.exe") or base.startswith("llama-server"):
+        return "llama-server"
+    if base in ("xenithium-server", "xenithium-server.exe", "xenithium-serve"):
+        return "xenithium-server"
+    return None
+
+
+def _windows_process_image_name(pid: int) -> str | None:
+    """Return the executable path/name of *pid* on Windows, or None."""
+    import ctypes
+    from ctypes import wintypes
+
+    windll = getattr(ctypes, "windll", None)
+    kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
+    if kernel32 is not None:
+        try:
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPWSTR,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if handle:
+                try:
+                    size = wintypes.DWORD(32768)
+                    buf = ctypes.create_unicode_buffer(size.value)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        return buf.value
+                finally:
+                    kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+    import subprocess
+
+    try:
+        done = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in done.stdout.splitlines():
+        line = line.strip()
+        if line.startswith('"'):
+            return line.split('"', 2)[1]
+    return None
+
+
+def _windows_listening_pids_on_port(port: int) -> list[int]:
+    """Return Windows PIDs reported as ``LISTENING`` on *port* via ``netstat``."""
+    import subprocess
+
+    try:
+        done = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    suffix = f":{port}"
+    pids: list[int] = []
+    for line in done.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+            if parts[1].endswith(suffix) and parts[4].isdigit():
+                pid = int(parts[4])
+                if pid > 0 and pid not in pids:
+                    pids.append(pid)
+    return pids
+
+
+def find_leftover_engine_on_port(
+    port: int, *, managed_pids: set[int] | None = None
+) -> tuple[int, str] | None:
+    """Find an unmanaged ``llama-server`` or B-Line process holding *port*."""
+    ignored = managed_pids or set()
+    if port <= 0:
+        return None
+    if sys.platform == "linux":
+        try:
+            entries = list(_PROC_ROOT.iterdir())
+        except OSError:
+            return None
+        for entry in entries:
+            if not (entry.name.isascii() and entry.name.isdecimal()):
+                continue
+            pid = int(entry.name)
+            if pid in ignored:
+                continue
+            try:
+                comm = (entry / "comm").read_text(errors="replace").strip()
+                raw_args = (entry / "cmdline").read_text(errors="replace")
+            except OSError:
+                continue
+            args = [part for part in raw_args.split("\0") if part]
+            if not args or not _cmdline_has_port(args, port):
+                continue
+            matched = _match_engine_name(comm) or _match_engine_name(args[0])
+            if matched is not None:
+                return pid, matched
+        return None
+    if sys.platform == "win32":
+        for pid in _windows_listening_pids_on_port(port):
+            if pid in ignored:
+                continue
+            image = _windows_process_image_name(pid)
+            if not image:
+                continue
+            matched = _match_engine_name(image)
+            if matched is not None:
+                return pid, matched
+    return None
+
+
+def is_engine_pid(pid: int) -> bool:
+    """Return True when *pid* currently resolves to a ``llama-server`` or B-Line process."""
+    if pid <= 0:
+        return False
+    if sys.platform == "linux":
+        entry = _PROC_ROOT / str(pid)
+        try:
+            comm = (entry / "comm").read_text(errors="replace").strip()
+            raw_args = (entry / "cmdline").read_text(errors="replace")
+        except OSError:
+            return False
+        args = [part for part in raw_args.split("\0") if part]
+        return bool(_match_engine_name(comm) or (args and _match_engine_name(args[0])))
+    if sys.platform == "win32":
+        image = _windows_process_image_name(pid)
+        return bool(image and _match_engine_name(image))
+    return False
+
+
+def stop_leftover_engine(pid: int) -> bool:
+    """Stop *pid* only if it still resolves to an engine process. Return True if gone."""
+    import signal
+    import time
+
+    from arc_llama.process_tree import kill_process_tree
+
+    if not is_engine_pid(pid):
+        return False
+    kill_process_tree(pid)
+    if sys.platform == "win32":
+        return not is_engine_pid(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    # Fallback when a leftover wasn't a process-group leader.
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return True
+
+
 def drm_gpu_clients(
     pci_slot: str,
     ignored_pids: set[int] | None = None,

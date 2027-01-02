@@ -351,6 +351,156 @@ def _send_ctrl_c(pid: int) -> bool:
     return done.returncode == 0
 
 
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
+
+
+def _build_windows_job_api(kernel32: Any) -> tuple[Any, Any]:
+    """Define Win64-safe argtypes/restype and return ``(extended_limit_cls, info_class)``."""
+    from ctypes import wintypes
+
+    class _JobBasicLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JobExtendedLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JobBasicLimitInfo),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return _JobExtendedLimitInfo, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION
+
+
+def _create_kill_on_close_job(kernel32: Any) -> int | None:
+    """Create a Windows Job Object configured with ``KILL_ON_JOB_CLOSE``."""
+    ext_cls, info_class = _build_windows_job_api(kernel32)
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = ext_cls()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = kernel32.SetInformationJobObject(
+        job,
+        info_class,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    )
+    if not ok:
+        kernel32.CloseHandle(job)
+        return None
+    return int(job)
+
+
+def _assign_process_to_job(kernel32: Any, job: int, proc: Any) -> bool:
+    """Assign *proc* to *job*, preferring ``proc._handle`` when present."""
+    raw_handle = getattr(proc, "_handle", None)
+    owned_handle: int | None = None
+    try:
+        if raw_handle is not None:
+            proc_handle = int(raw_handle)
+        else:
+            pid = getattr(proc, "pid", None)
+            if not isinstance(pid, int) or pid <= 0:
+                return False
+            owned = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+            if not owned:
+                return False
+            owned_handle = int(owned)
+            proc_handle = owned_handle
+        return bool(kernel32.AssignProcessToJobObject(job, proc_handle))
+    finally:
+        if owned_handle is not None:
+            kernel32.CloseHandle(owned_handle)
+
+
+def _attach_kill_on_close_job(proc: Any, *, kernel32: Any | None = None) -> int | None:
+    """Attach a Windows subprocess to a kill-on-close Job Object; non-fatal on failure."""
+    if kernel32 is None:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        kernel32 = getattr(windll, "kernel32", None)
+    if kernel32 is None:
+        return None
+    job: int | None = None
+    try:
+        job = _create_kill_on_close_job(kernel32)
+        if job is None:
+            log.debug("Could not create Windows Job Object for pid=%s", getattr(proc, "pid", "?"))
+            return None
+        if not _assign_process_to_job(kernel32, job, proc):
+            log.debug("Could not assign pid=%s to Windows Job Object", getattr(proc, "pid", "?"))
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except (AttributeError, OSError, TypeError, ValueError):
+        if job is not None:
+            try:
+                kernel32.CloseHandle(job)
+            except (AttributeError, OSError):
+                pass
+        log.debug("Windows Job Object setup failed for pid=%s", getattr(proc, "pid", "?"), exc_info=True)
+        return None
+
+
+def _close_job_handle(job: int | None, *, kernel32: Any | None = None) -> None:
+    """Close a retained Windows Job Object handle after the child process has exited."""
+    if job is None:
+        return
+    if kernel32 is None:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return
+        kernel32 = getattr(windll, "kernel32", None)
+    if kernel32 is None:
+        return
+    try:
+        kernel32.CloseHandle(job)
+    except (AttributeError, OSError):
+        pass
+
+
 # Linux prctl(2) constant. We don't import a real binding — one syscall.
 _PR_SET_PDEATHSIG = 1
 
@@ -1154,6 +1304,7 @@ class LlamaServer:
         self._log_path: Path | None = None
         self._log_offset = 0  # where this run's output starts in the appended log
         self._log_lock = threading.Lock()
+        self._job_handle: int | None = None
         self._resident_lock: Any = None
         self._stop_lock = threading.RLock()
 
@@ -1231,6 +1382,8 @@ class LlamaServer:
             self._remove_key_file()
             self._release_resident_lock()
             raise
+        if _IS_WINDOWS and self.process is not None:
+            self._job_handle = _attach_kill_on_close_job(self.process)
         with self._log_lock:
             self._log_file = log_file
         self.started_at = time.time()
@@ -1683,6 +1836,10 @@ class LlamaServer:
                 log_file.close()
             except Exception:
                 pass
+        job = getattr(self, "_job_handle", None)
+        if job is not None:
+            self._job_handle = None
+            _close_job_handle(job)
         self._remove_key_file()
         self._release_resident_lock()
 

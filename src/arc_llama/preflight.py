@@ -146,7 +146,7 @@ def _check_runtime(command: str) -> None:
         )
 
 
-def _check_port(host: str, port: int) -> None:
+def _check_port(host: str, port: int, *, managed_pids: set[int] | None = None) -> None:
     bind_host = host
     if host in {"localhost", ""}:
         bind_host = "127.0.0.1"
@@ -172,6 +172,24 @@ def _check_port(host: str, port: int) -> None:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(sockaddr)
         except OSError as exc:
+            from arc_llama.gpu_ownership import find_leftover_engine_on_port
+
+            leftover = find_leftover_engine_on_port(port, managed_pids=managed_pids)
+            if leftover is not None:
+                pid, name = leftover
+                raise StartupFailureError(
+                    "port_in_use",
+                    f"Model port {host}:{port} is held by a leftover {name} process (PID {pid}).",
+                    f"Stop the leftover {name} process (PID {pid}) and retry.",
+                    details={
+                        "host": host,
+                        "port": port,
+                        "leftover_pid": pid,
+                        "leftover_name": name,
+                        "can_stop_leftover": True,
+                        "reason": str(exc),
+                    },
+                ) from exc
             raise StartupFailureError(
                 "port_in_use",
                 f"Model port is already in use: {host}:{port}.",
@@ -220,4 +238,4 @@ def preflight_launch(
     # after this preflight. External conflicts must not evict a healthy one.
     check_gpu_ownership(gpu.pci_slot, managed_pids)
     host = urlsplit(plan.backend_url).hostname or "127.0.0.1"
-    _check_port(host, model.port)
+    _check_port(host, model.port, managed_pids=managed_pids)

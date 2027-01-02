@@ -31,6 +31,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   `GET /v1/models/{id}` (supporting slash-containing model IDs), and `POST /v1/responses` streaming pass-through.
 
 ### Fixed
+- On Windows, model servers now run inside a kill-on-close Job Object so force-closing Arc Llama does not leave the
+  engine holding GPU memory, and port-in-use errors detect unmanaged leftover `llama-server`/B-Line processes by PID
+  with an admin endpoint to stop them.
 - Cancelling or timing out a helper install, stopping Arc Llama during an install, or hitting a LibreOffice/document
   conversion timeout now terminates the entire child process group so no background processes remain running.
 - Model server logs now rotate in place while running (keeping at most 3 backups instead of 4, copying to `.log.1` and
