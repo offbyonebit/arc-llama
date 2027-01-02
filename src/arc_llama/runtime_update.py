@@ -699,22 +699,38 @@ def update_runtime(
         result.status = "dry_run"
         return result
 
-    history = read_history(cfg)
-    history.append(
+    history_path = _history_path(cfg)
+    had_history = history_path.exists()
+    prev_history = read_history(cfg)
+    old_backends = [(gpu, gpu.backend) for gpu in cfg.gpus if gpu.enabled]
+    history = [
+        *prev_history,
         {
             "previous": previous,
             "previous_backend": previous_backend,
             "installed": str(candidate),
             "tag": installed.tag,
             "at": time.time(),
-        }
-    )
+        },
+    ]
     _write_history(cfg, history)
     cfg.paths.llama_server = str(candidate)
-    for gpu in cfg.gpus:
-        if gpu.enabled:
-            gpu.backend = backend
-    cfg.save(config_path)
+    for gpu, _old_backend in old_backends:
+        gpu.backend = backend
+    try:
+        cfg.save(config_path)
+    except BaseException:
+        cfg.paths.llama_server = previous
+        for gpu, old_backend in old_backends:
+            gpu.backend = old_backend
+        try:
+            if had_history:
+                _write_history(cfg, prev_history)
+            else:
+                history_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     from arc_llama.runtime_correctness import mark_runtime_changed
 
     mark_runtime_changed(cfg)

@@ -62,3 +62,98 @@ def test_m15_incomplete_or_unsized_split_is_unknown_and_not_cached() -> None:
     remember_repo_download_sizes(good_repo, good_files)
     assert cached_download_bytes(good_repo, g_opts[0].file) == 6 * gib
     _DOWNLOAD_SIZE_CACHE.pop((good_repo, g_opts[0].file), None)
+
+
+def test_m16_update_runtime_restores_history_and_cfg_on_save_error(
+    tmp_path: object, monkeypatch: object
+) -> None:
+    from pathlib import Path
+
+    import pytest
+
+    from arc_llama.config import Config, GPUConfig, PathsConfig
+    from arc_llama.runtime_update import (
+        _history_path,
+        _write_history,
+        read_history,
+        rollback_runtime,
+        update_runtime,
+    )
+    from arc_llama.server_caps import ServerCaps
+
+    root = Path(str(tmp_path))
+    old_bin = root / "old" / "llama-server"
+    new_bin = root / "new" / "llama-server"
+    old_bin.parent.mkdir(parents=True)
+    new_bin.parent.mkdir(parents=True)
+    old_bin.write_bytes(b"old")
+    new_bin.write_bytes(b"new")
+
+    class _Installed:
+        binary_path = str(new_bin)
+        tag = "b13000"
+
+    caps = ServerCaps(probed=True)
+
+    def _make_cfg(state_name: str) -> Config:
+        return Config(
+            paths=PathsConfig(llama_server=str(old_bin), state_dir=str(root / state_name)),
+            gpus=[
+                GPUConfig(
+                    pci_slot="0000:03:00.0",
+                    sycl_index=0,
+                    arch="battlemage",
+                    vram_mb=24576,
+                    enabled=True,
+                    backend="sycl",
+                )
+            ],
+        )
+
+    def _fail_save(self: Config, path: Path | None = None) -> None:
+        raise OSError("disk read-only")
+
+    mp: pytest.MonkeyPatch = monkeypatch  # type: ignore[assignment]
+    mp.setattr(Config, "save", _fail_save)
+
+    # Case 1: no prior history.json exists.
+    cfg1 = _make_cfg("state1")
+    with pytest.raises(OSError, match="disk read-only"):
+        update_runtime(
+            cfg1,
+            root / "config1.toml",
+            installer=lambda *_a, **_kw: _Installed(),
+            caps_probe=lambda _p: caps,
+            canary=False,
+        )
+    assert cfg1.paths.llama_server == str(old_bin)
+    assert cfg1.gpus[0].backend == "sycl"
+    assert not _history_path(cfg1).exists()
+    assert rollback_runtime(cfg1, root / "config1.toml") is None
+
+    # Case 2: prior rollback entry existed and must remain intact.
+    older_bin = root / "older" / "llama-server"
+    older_bin.parent.mkdir(parents=True)
+    older_bin.write_bytes(b"older")
+    cfg2 = _make_cfg("state2")
+    prior = [
+        {
+            "previous": str(older_bin),
+            "previous_backend": "vulkan",
+            "installed": str(old_bin),
+            "tag": "b12986",
+            "at": 1700000000.0,
+        }
+    ]
+    _write_history(cfg2, prior)
+    with pytest.raises(OSError, match="disk read-only"):
+        update_runtime(
+            cfg2,
+            root / "config2.toml",
+            installer=lambda *_a, **_kw: _Installed(),
+            caps_probe=lambda _p: caps,
+            canary=False,
+        )
+    assert cfg2.paths.llama_server == str(old_bin)
+    assert cfg2.gpus[0].backend == "sycl"
+    assert read_history(cfg2) == prior
