@@ -113,7 +113,12 @@
     async function processAttachment(a) {
       try {
         if (isImageFile(a.file)) {
-          if (!ctx.modelCanSeeImages(ctx.selectedModel)) throw new Error("This model cannot read images");
+          if (!ctx.modelCanSeeImages(ctx.selectedModel)) {
+            const msg = typeof ctx.imageUnsupportedMessage === "function"
+              ? ctx.imageUnsupportedMessage(ctx.selectedModel)
+              : "This model cannot read images";
+            throw new Error(msg);
+          }
           if (a.file.size > IMAGE_LIMIT_BYTES) throw new Error("Image is larger than 10 MB");
           a.image = await encodeImageForChat(a.file);
           a.text = "";
@@ -196,11 +201,22 @@
     function getFailedAttachments() {
       return attachments.filter(a => !a.processing && Boolean(a.error));
     }
+    const BASE_ACCEPT_TYPES = [".pdf", ".docx", ".xlsx", ".pptx", ...TEXT_EXTENSIONS, "text/plain", "application/pdf"];
+    let allowImages = true;
+    function syncAcceptAttribute() {
+      if (!ctx.pdfInput) return;
+      const list = allowImages ? [...BASE_ACCEPT_TYPES, "image/*"] : BASE_ACCEPT_TYPES;
+      ctx.pdfInput.accept = [...new Set(list)].join(",");
+    }
+    function setAcceptImages(allow) {
+      allowImages = allow !== false;
+      syncAcceptAttribute();
+    }
     let started = false;
     function start() {
       if (started) return;
       started = true;
-          if (ctx.pdfInput) ctx.pdfInput.accept = [...new Set([...ctx.pdfInput.accept.split(",").filter(Boolean), ".pdf", ...TEXT_EXTENSIONS, "text/plain", "application/pdf", "image/*"])].join(",");
+          syncAcceptAttribute();
           ctx.input?.addEventListener("paste", (event) => {
             const images = Array.from(event.clipboardData?.items || [])
               .filter(item => item.kind === "file" && item.type.startsWith("image/"))
@@ -215,6 +231,6 @@
           ctx.inputWrap?.addEventListener("dragleave", (e) => { e.preventDefault(); e.stopPropagation(); ctx.inputWrap.style.borderColor = ""; });
           ctx.inputWrap?.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); ctx.inputWrap.style.borderColor = ""; for (const file of Array.from(e.dataTransfer?.files || [])) addAttachment(file); });
     }
-    return { getItems: () => attachments.slice(), isTextFile, isPdfFile, generateAttachmentId, renderAttachments, addAttachment, isImageFile, processAttachment, removeAttachment, clearAttachments, buildAttachmentText, hasReadyAttachments, hasProcessingAttachments, hasFailedAttachments, getFailedAttachments, start };
+    return { getItems: () => attachments.slice(), isTextFile, isPdfFile, generateAttachmentId, renderAttachments, addAttachment, isImageFile, processAttachment, removeAttachment, clearAttachments, buildAttachmentText, hasReadyAttachments, hasProcessingAttachments, hasFailedAttachments, getFailedAttachments, setAcceptImages, start };
   };
 })(window);

@@ -978,6 +978,9 @@ def create_app(
                             if (srv and srv.is_running and srv.ready)
                             else None
                         ),
+                        "vision_supported": _effective_vision_supported(request.app, m),
+                        "bline_preset": m.bline_preset or None,
+                        "bline_vision_preset": bline_runtime.bline_vision_preset_info(m),
                         "engine_capabilities": engine_capabilities(m).to_dict(),
                     },
                 }
@@ -1260,11 +1263,14 @@ def create_app(
         if model is None:
             return JSONResponse({"error": "No local model metadata for that name"}, status_code=404)
         srv = request.app.state.router._servers.get(model.name)
-        rt_caps = (
-            getattr(srv, "runtime_caps", None)
-            if srv and getattr(srv, "is_running", False) and getattr(srv, "ready", False)
-            else None
-        )
+        if getattr(model, "engine", "") == "bline":
+            rt_caps = _bline_runtime_caps(request.app.state.router, model)
+        else:
+            rt_caps = (
+                getattr(srv, "runtime_caps", None)
+                if srv and getattr(srv, "is_running", False) and getattr(srv, "ready", False)
+                else None
+            )
         cache = getattr(request.app.state, "template_caps", None)
         return await asyncio.to_thread(
             _ollama_model_info,
@@ -1477,19 +1483,22 @@ def create_app(
                 raise HTTPException(status_code=400, detail="Documents work uses the built-in agent")
             doc_model, upstream_match = await _resolve_agent_model(request, model)
             if doc_model is not None:
-                has_vision = "vision" in model_capabilities(doc_model)
+                vision_state = _effective_vision_supported(request.app, doc_model)
+                has_vision = vision_state is not False
             elif upstream_match is not None:
                 has_vision = "vision" in (upstream_match.metadata.get("capabilities") or [])
             else:
                 has_vision = False
             if not has_vision:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
+                detail = (
+                    bline_runtime.bline_vision_disabled_message(doc_model)
+                    if doc_model is not None and getattr(doc_model, "engine", "") == "bline"
+                    else (
                         f"Documents work needs a model that can read images, and {model!r} cannot. "
                         "Choose a vision model (one with a vision projector)."
-                    ),
+                    )
                 )
+                raise HTTPException(status_code=400, detail=detail)
         tool_profile: dict[str, Any] | None = None
         profile_id = body.get("tool_profile_id")
         if profile_id is not None:
@@ -1667,9 +1676,12 @@ def create_app(
                         local_only=local_only, binary=cfg.agent.hermes_bin,
                     )
                 else:
-                    # Upstream models: unknown, so keep sending images as before.
+                    # Upstream or unprobed B-Line models: unknown, so keep sending images.
                     local_model, _upstream_match = await _resolve_agent_model(request, model)
-                    supports_vision = local_model is None or "vision" in model_capabilities(local_model)
+                    supports_vision = (
+                        local_model is None
+                        or _effective_vision_supported(request.app, local_model) is not False
+                    )
                     from arc_llama.agent.context import model_context_tokens
 
                     model_ctx = model_context_tokens(local_model)
@@ -2016,7 +2028,15 @@ def create_app(
                 {"id": "documents", "label": "Documents", "needs_vision": True},
             ],
             "vision_models": sorted(
-                {m.name for m in request.app.state.router.all_models() if "vision" in model_capabilities(m)}
+                {
+                    m.name
+                    for m in request.app.state.router.all_models()
+                    if "vision"
+                    in model_capabilities(
+                        m,
+                        runtime_caps=_bline_runtime_caps(request.app.state.router, m),
+                    )
+                }
                 | {
                     entry_id
                     for entry_id, u in _upstream_entry_ids(
@@ -2570,7 +2590,10 @@ def create_app(
                     "kv_class": m.kv_class,
                     "idle_unload_minutes": m.idle_unload_minutes,
                     "aliases": list(m.aliases),
-                    "capabilities": model_capabilities(m),
+                    "capabilities": model_capabilities(
+                        m,
+                        runtime_caps=_bline_runtime_caps(rt, m) if m.engine == "bline" else None,
+                    ),
                     "thinking_mode": _effective_thinking_mode(
                         request.app,
                         m,
@@ -2593,6 +2616,9 @@ def create_app(
                     "correctness_check": rt.correctness.warning(m.name) if hasattr(rt, "correctness") else None,
                     "engine": m.engine,
                     "engine_build": getattr(srv, "engine_build", None) if loaded else None,
+                    "vision_supported": _effective_vision_supported(request.app, m),
+                    "bline_preset": m.bline_preset or None,
+                    "bline_vision_preset": bline_runtime.bline_vision_preset_info(m),
                     "engine_capabilities": engine_capabilities(m).to_dict(),
                 }
             )
@@ -3023,6 +3049,27 @@ def create_app(
                 changed.append("llama_server")
             if "env" in body:
                 changed.append("env")
+            next_bline_preset = model.bline_preset
+            if "bline_preset" in body:
+                if model.engine != "bline":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="bline_preset can only be changed on B-Line models.",
+                    )
+                raw_preset = body["bline_preset"]
+                allowed_presets = bline_runtime.allowed_bline_presets(model)
+                if not allowed_presets:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No switchable presets are available for this B-Line model.",
+                    )
+                if not isinstance(raw_preset, str) or raw_preset not in allowed_presets:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"bline_preset must be one of {list(allowed_presets)}",
+                    )
+                next_bline_preset = raw_preset
+                changed.append("bline_preset")
             if "ctx" in body:
                 try:
                     ctx = int(body["ctx"])
@@ -3361,16 +3408,23 @@ def create_app(
             previous_recipe, previous_kv_class = model.recipe, model.kv_class
             previous_runtime = model.llama_server, model.env
             previous_idle = model.idle_unload_minutes
+            previous_bline_preset = model.bline_preset
             saved_settings = c.model_saved_settings.get(name)
             persist = body.get("persist", True) is not False
             if not persist and saved_settings is None:
-                c.model_saved_settings[name] = copy.deepcopy({
-                    "recipe": previous_recipe, "kv_class": previous_kv_class,
-                    "llama_server": model.llama_server, "env": model.env,
-                })
+                saved_entry = {
+                    "recipe": previous_recipe,
+                    "kv_class": previous_kv_class,
+                    "llama_server": model.llama_server,
+                    "env": model.env,
+                }
+                if model.engine == "bline":
+                    saved_entry["bline_preset"] = previous_bline_preset
+                c.model_saved_settings[name] = copy.deepcopy(saved_entry)
             model.recipe, model.kv_class = recipe, kv_class
             model.llama_server, model.env = runtime_binary, dict(runtime_env)
             model.idle_unload_minutes = idle_minutes
+            model.bline_preset = next_bline_preset
             try:
                 # Auto-tune trials send persist=false: only its final pick is saved.
                 if persist:
@@ -3387,6 +3441,7 @@ def create_app(
                 model.recipe, model.kv_class = previous_recipe, previous_kv_class
                 model.llama_server, model.env = previous_runtime
                 model.idle_unload_minutes = previous_idle
+                model.bline_preset = previous_bline_preset
                 if saved_settings is not None:
                     c.model_saved_settings[name] = saved_settings
                 log.warning("edit %s: persist failed: %s", name, e)
@@ -3395,10 +3450,19 @@ def create_app(
                     detail=f"Could not persist config; edit rolled back: {e}",
                 ) from e
             after_sig = launch_sig(name) if callable(launch_sig) else None
+            bline_preset_changed = next_bline_preset != previous_bline_preset
             resp_recipe = copy.deepcopy(recipe)
             resp_runtime = model.llama_server
             resp_env = dict(model.env)
             resp_kv_class = model.kv_class
+            resp_bline_preset = model.bline_preset
+        if bline_preset_changed:
+            bline_caps = getattr(rt, "bline_caps", None)
+            if bline_caps is not None:
+                await asyncio.to_thread(bline_caps.invalidate, name)
+            existing_srv = rt._servers.get(name)
+            if existing_srv is not None and hasattr(existing_srv, "bline_modalities"):
+                existing_srv.bline_modalities = None
         if before_sig is not None and after_sig is not None and before_sig == after_sig:
             rebuilt, was_running, reloading = False, False, False
         else:
@@ -3416,6 +3480,7 @@ def create_app(
             "llama_server": resp_runtime,
             "env": resp_env,
             "kv_class": resp_kv_class,
+            "bline_preset": resp_bline_preset or None,
             "stopped_running_instance": was_running,
             "rebuilt": rebuilt,
             "reloading": reloading,
@@ -3671,6 +3736,15 @@ def _ollama_model_info(
     runtime_caps: dict[str, bool] | None = None,
     template_caps_cache: Any = None,
 ) -> dict[str, Any]:
+    if getattr(model, "engine", "llama_cpp") == "bline":
+        caps = model_capabilities(model, runtime_caps=runtime_caps)
+        return {
+            "details": {"format": "bline"},
+            "model_info": {},
+            "capabilities": [
+                c for c in caps if c in {"completion", "embedding", "vision", "tools", "thinking"}
+            ],
+        }
     from arc_llama.gguf_meta import (
         detect_template_capabilities,
         detect_thinking_mode,
@@ -3733,6 +3807,9 @@ def _collect_ollama_tags_meta(models: list[Any]) -> dict[str, tuple[int, dict[st
     """Read local GGUF sizes and Ollama details off the event loop."""
     collected: dict[str, tuple[int, dict[str, Any]]] = {}
     for model in models:
+        if getattr(model, "engine", "llama_cpp") == "bline":
+            collected[model.name] = (0, {"format": "bline"})
+            continue
         try:
             size_bytes = int(gguf_total_bytes(model.path))
         except OSError:
@@ -4343,6 +4420,44 @@ async def _upstream_models(request: Request) -> list[Any]:
         return []
 
 
+def _modalities_include_vision(modalities: list[str] | None) -> bool:
+    if not modalities:
+        return False
+    return any(str(item).strip().lower() in {"image", "images", "vision"} for item in modalities)
+
+
+def _bline_runtime_caps(rt: Any, model: Any) -> dict[str, bool] | None:
+    if getattr(model, "engine", "") != "bline" or rt is None:
+        return None
+    srv = getattr(rt, "_servers", {}).get(model.name)
+    if srv and getattr(srv, "is_running", False) and getattr(srv, "ready", False):
+        live = getattr(srv, "bline_modalities", None)
+        if live is not None:
+            return {"vision": _modalities_include_vision(live)}
+    cache = getattr(rt, "bline_caps", None)
+    cfg = getattr(rt, "cfg", None)
+    if cache is not None and cfg is not None:
+        cur_build = (
+            getattr(srv, "engine_build", None)
+            if srv and getattr(srv, "is_running", False) and getattr(srv, "ready", False)
+            else None
+        )
+        cached = cache.get(cfg, model, engine_build=cur_build)
+        if cached is not None:
+            return {"vision": _modalities_include_vision(cached)}
+    return None
+
+
+def _effective_vision_supported(app_or_rt: Any, model: Any) -> bool | None:
+    """Return True/False when vision support is known, or None for unprobed B-Line models."""
+    if getattr(model, "engine", "") == "bline":
+        state = getattr(app_or_rt, "state", None)
+        rt = getattr(state, "router", None) if state is not None else app_or_rt
+        caps = _bline_runtime_caps(rt, model)
+        return caps["vision"] if isinstance(caps, dict) and "vision" in caps else None
+    return "vision" in model_capabilities(model)
+
+
 def model_capabilities(
     model: Any,
     *,
@@ -4350,13 +4465,16 @@ def model_capabilities(
     template_caps: tuple[bool, bool] | None = None,
 ) -> list[str]:
     """Capability tags advertised in /v1/models and used for validation."""
+    if getattr(model, "engine", "") == "bline":
+        caps = ["chat", "completion"]
+        if isinstance(runtime_caps, dict) and runtime_caps.get("vision") is True:
+            caps.append("vision")
+        return caps
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("reranking"):
         return ["rerank"]
     if recipe.get("embedding"):
         return ["embedding"]
-    if getattr(model, "engine", "") == "bline":
-        return ["chat", "completion"]
     caps = ["chat", "completion"]
     flags = [str(f) for f in recipe.get("extra_flags") or []]
     if recipe.get("mmproj") or any(f in ("--mmproj", "-mm") or f.startswith("--mmproj=") for f in flags):
@@ -4523,6 +4641,9 @@ def _effective_model_caps(
     file_exists: bool = True,
 ) -> tuple[list[str], bool | None]:
     """Return ``(capabilities, tools_supported)`` without blocking on disk/GGUF reads."""
+    if getattr(model, "engine", "") == "bline":
+        rt = getattr(app.state, "router", None)
+        return model_capabilities(model, runtime_caps=_bline_runtime_caps(rt, model)), None
     recipe = getattr(model, "recipe", None) or {}
     if recipe.get("embedding") or recipe.get("reranking"):
         return model_capabilities(model), False
@@ -4620,13 +4741,15 @@ async def _resolve_thinking_mode(app: Any, model: Any) -> str | None:
 
 def _check_local_capabilities(
     rt: Router, model_query: str, body: dict[str, Any], target_path: str
-) -> None:
+) -> bool:
+    """Validate local model capabilities before loading; return True if B-Line image sanitization is needed."""
     cfg = getattr(rt, "cfg", None)
     model = cfg.find_model(model_query) if cfg is not None and model_query else None
     if model is None:
-        return
-    caps = model_capabilities(model)
-    if target_path == "/v1/embeddings" and getattr(model, "engine", "") == "bline":
+        return False
+    is_bline = getattr(model, "engine", "") == "bline"
+    caps = model_capabilities(model, runtime_caps=_bline_runtime_caps(rt, model) if is_bline else None)
+    if target_path == "/v1/embeddings" and is_bline:
         raise HTTPException(status_code=400, detail=f"{model.name} runs on B-Line, which has no embeddings.")
     if target_path == "/v1/embeddings" and "embedding" not in caps:
         raise HTTPException(
@@ -4646,7 +4769,7 @@ def _check_local_capabilities(
                 "text completions."
             ),
         )
-    if getattr(model, "engine", "") == "bline" and bline_runtime.endless_schema(body):
+    if is_bline and bline_runtime.endless_schema(body):
         raise HTTPException(
             status_code=400, detail="A tool or answer format in this request only refers back to itself, so it can't be used."
         )
@@ -4658,6 +4781,20 @@ def _check_local_capabilities(
                 "recipe, or choose a reranker model."
             ),
         )
+    if is_bline:
+        if target_path == "/v1/chat/completions":
+            try:
+                has_bline_images = bline_runtime.check_bline_media_policy(body)
+            except bline_runtime.BLineMediaError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if has_bline_images:
+                if _effective_vision_supported(rt, model) is False:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=bline_runtime.bline_vision_disabled_message(model),
+                    )
+                return True
+        return False
     if target_path == "/v1/chat/completions" and request_has_images(body) and "vision" not in caps:
         raise HTTPException(
             status_code=400,
@@ -4666,6 +4803,7 @@ def _check_local_capabilities(
                 "(mmproj). Choose a vision-language model, or set mmproj in its recipe."
             ),
         )
+    return False
 
 
 async def _client_left(request: Request) -> None:
@@ -5044,7 +5182,21 @@ async def _forward(
 
     # Reject requests a local model cannot serve before loading it, so a
     # mistaken request never evicts a working model just to fail.
-    _check_local_capabilities(rt, model_query, body, target_path)
+    needs_bline_image_sanitize = _check_local_capabilities(rt, model_query, body, target_path)
+    if needs_bline_image_sanitize:
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    bline_runtime.sanitize_bline_images, body, timeout_seconds=5.0
+                ),
+                timeout=6.0,
+            )
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(
+                status_code=400, detail="Image took too long to process for B-Line."
+            ) from exc
+        except bline_runtime.BLineMediaError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Local model — router manages llama-server lifecycle. The in-flight count
     # spans the ENTIRE request lifetime from here until the forwarded response

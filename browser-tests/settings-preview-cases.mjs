@@ -161,3 +161,170 @@ export async function testBlineSettingsOnlyWorkingFields({page,origin}) {
   assert.match(detailsText, /B-Line's own settings\./);
   assert.doesNotMatch(detailsText, /Global default/);
 }
+
+export async function testBlineVisionCapabilitiesAndPresetToggle({ page, origin }) {
+  const png1px = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+    'base64',
+  );
+  const assistantReply = 'data: {"choices":[{"delta":{"content":"looks good"}}]}\n\ndata: [DONE]\n\n';
+  const blineCaps = {
+    engine: 'bline',
+    label: 'B-Line',
+    supports_tuning: false,
+    supports_benchmark_sweep: false,
+    supports_speculative: false,
+    supports_mtp_tuning: false,
+    supports_recipe_share: false,
+    supports_llama_settings: false,
+    supports_context_estimate: false,
+    editable_fields: ['env', 'idle_unload_minutes', 'bline_preset'],
+    no_tuning_reason: "B-Line sets itself up, so there's nothing to tune.",
+    settings_reason: 'B-Line sets itself up. Only its preset, idle time, and environment can be changed here.',
+    settings_hint: "Change context, KV cache, or engine flags in B-Line's own settings.",
+  };
+
+  let state = {
+    loaded: false,
+    vision_supported: null,
+    capabilities: ['chat', 'completion'],
+    bline_preset: 'qwen4-35b-a3b-24gb',
+    enabled: false,
+  };
+  const chatCalls = [];
+  const editCalls = [];
+
+  const currentVisionPreset = () => ({
+    preset: state.bline_preset,
+    default_preset: 'qwen4-35b-a3b-24gb',
+    vision_preset: 'qwen4-35b-a3b-24gb-vision',
+    enabled: state.enabled,
+    note: 'Uses about 0.9 GB more GPU memory (about 550 fewer experts on the card).',
+  });
+
+  await page.route('**/v1/models', route => route.fulfill(json({
+    object: 'list',
+    data: [{
+      id: 'bline-qwen4',
+      object: 'model',
+      owned_by: 'arc-llama',
+      metadata: {
+        loaded: state.loaded,
+        engine: 'bline',
+        engine_capabilities: blineCaps,
+        capabilities: state.capabilities,
+        vision_supported: state.vision_supported,
+        bline_preset: state.bline_preset,
+        bline_vision_preset: currentVisionPreset(),
+      },
+    }],
+  })));
+  await page.route('**/admin/status', route => route.fulfill(json({
+    ...ADMIN_STATUS,
+    models: [{
+      name: 'bline-qwen4',
+      display_name: 'Qwen4 (B-Line)',
+      path: '/models/bline/qwen4',
+      gpu_pci_slot: '0000:03:00.0',
+      port: 11440,
+      loaded: state.loaded,
+      state: state.loaded ? 'ready' : 'idle',
+      ctx: null,
+      idle_unload_minutes: 0,
+      env: {},
+      engine: 'bline',
+      engine_capabilities: blineCaps,
+      capabilities: state.capabilities,
+      vision_supported: state.vision_supported,
+      bline_preset: state.bline_preset,
+      bline_vision_preset: currentVisionPreset(),
+    }],
+  })));
+  await page.route('**/admin/load/bline-qwen4', route => {
+    state.loaded = true;
+    return route.fulfill(json({ status: 'loaded' }));
+  });
+  await page.route('**/v1/chat/completions', route => {
+    chatCalls.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: assistantReply });
+  });
+  await page.route('**/admin/models/bline-qwen4/edit', route => {
+    const body = route.request().postDataJSON();
+    editCalls.push(body);
+    if (body.bline_preset) {
+      state.bline_preset = body.bline_preset;
+      state.enabled = body.bline_preset === 'qwen4-35b-a3b-24gb-vision';
+    }
+    return route.fulfill(json({ reloading: false, bline_preset: state.bline_preset }));
+  });
+
+  await page.addInitScript(() => localStorage.setItem('arc-llama-token', 'browser-test-token'));
+
+  // 1. Unprobed B-Line allows attaching and sending an image.
+  await page.goto(`${origin}/chat?model=bline-qwen4`);
+  await page.waitForFunction(() => document.querySelector('#attach-button')?.dataset.visionState === 'unknown');
+  assert.match(await page.locator('#pdf-input').getAttribute('accept') || '', /image\/\*/);
+  await page.setInputFiles('#pdf-input', { name: 'probe.png', mimeType: 'image/png', buffer: png1px });
+  await page.waitForFunction(() => {
+    const chip = document.querySelector('.attachment-chip');
+    return chip && !chip.classList.contains('processing') && !chip.classList.contains('error');
+  });
+  await page.fill('#message-input', 'Check this image');
+  await page.press('#message-input', 'Enter');
+  await page.waitForSelector('.message.assistant .turn-action');
+  assert.equal(chatCalls.length, 1);
+  assert.ok(chatCalls[0].messages[0].content.some(p => p.type === 'image_url'));
+
+  // 2. Probed text-only B-Line disables image accept and explains the vision preset (no mmproj).
+  state = {
+    loaded: true,
+    vision_supported: false,
+    capabilities: ['chat', 'completion'],
+    bline_preset: 'qwen4-35b-a3b-24gb',
+    enabled: false,
+  };
+  await page.goto(`${origin}/chat?model=bline-qwen4`);
+  await page.waitForFunction(() => document.querySelector('#attach-button')?.dataset.visionState === 'no');
+  assert.doesNotMatch(await page.locator('#pdf-input').getAttribute('accept') || '', /image\/\*/);
+  assert.match(await page.locator('#attach-button').getAttribute('title') || '', /text only/i);
+  await page.setInputFiles('#pdf-input', { name: 'blocked.png', mimeType: 'image/png', buffer: png1px });
+  await page.locator('.attachment-chip.error').waitFor();
+  const errText = await page.locator('.attachment-chip.error .attachment-error').innerText();
+  assert.match(errText, /qwen4-35b-a3b-24gb-vision/);
+  assert.doesNotMatch(errText, /mmproj/i);
+  await page.click('.attachment-chip .remove');
+
+  // 3. Settings panel shows the vision preset switch and cost note and submits bline_preset.
+  await page.click('#settings-toggle');
+  await page.locator('#s-bline-vision').waitFor();
+  const note = await page.locator('#s-bline-vision-note').innerText();
+  assert.match(note, /0\.9 GB/);
+  assert.match(note, /550 fewer experts/);
+  await page.check('#s-bline-vision');
+  await page.click('#s-apply');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Saved.');
+  assert.equal(editCalls.length, 1);
+  assert.deepEqual(editCalls[0], { reload: true, bline_preset: 'qwen4-35b-a3b-24gb-vision' });
+
+  // 4. Probed vision-enabled B-Line accepts images and forwards them.
+  state = {
+    loaded: true,
+    vision_supported: true,
+    capabilities: ['chat', 'completion', 'vision'],
+    bline_preset: 'qwen4-35b-a3b-24gb-vision',
+    enabled: true,
+  };
+  await page.goto(`${origin}/chat?model=bline-qwen4`);
+  await page.waitForFunction(() => document.querySelector('#attach-button')?.dataset.visionState === 'yes');
+  assert.match(await page.locator('#pdf-input').getAttribute('accept') || '', /image\/\*/);
+  await page.setInputFiles('#pdf-input', { name: 'ok.png', mimeType: 'image/png', buffer: png1px });
+  await page.waitForFunction(() => {
+    const chip = document.querySelector('.attachment-chip');
+    return chip && !chip.classList.contains('processing') && !chip.classList.contains('error');
+  });
+  await page.fill('#message-input', 'Describe this');
+  await page.press('#message-input', 'Enter');
+  await page.waitForSelector('.message.assistant .turn-action');
+  assert.equal(chatCalls.length, 2);
+  assert.ok(chatCalls[1].messages[0].content.some(p => p.type === 'image_url'));
+}

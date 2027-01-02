@@ -94,7 +94,7 @@ def test_engine_capabilities_matrix() -> None:
     assert bline_caps.supports_recipe_share is False
     assert bline_caps.supports_llama_settings is False
     assert bline_caps.supports_context_estimate is False
-    assert bline_caps.editable_fields == ("env", "idle_unload_minutes")
+    assert bline_caps.editable_fields == ("env", "idle_unload_minutes", "bline_preset")
     assert bline_caps.no_tuning_reason == BLINE_NO_TUNING
     assert bline_caps.settings_reason == BLINE_SETTINGS_REASON
     assert bline_caps.settings_hint == BLINE_SETTINGS_HINT
@@ -326,6 +326,7 @@ def test_server_exposes_engine_capabilities_and_enforces_edit_allowlist(tmp_path
         assert admin_status["qwen4"]["engine_capabilities"]["editable_fields"] == [
             "env",
             "idle_unload_minutes",
+            "bline_preset",
         ]
 
         tune_status = {

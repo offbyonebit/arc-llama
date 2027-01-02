@@ -148,6 +148,8 @@ def test_what_we_offer_exists_in_the_bline_version_we_run() -> None:
         else:
             # The preset only counts when its own XEN_MODEL is the folder we mount.
             assert theirs["presets"][entry.preset] == f"~/models/{entry.folder}"
+            if entry.vision_preset:
+                assert theirs["presets"][entry.vision_preset] == f"~/models/{entry.folder}"
             assert listed["local_dir_name"] == entry.folder
             assert listed["drafter_repo"] == entry.parts["drafter"].repo
         for files in entry.parts.values():

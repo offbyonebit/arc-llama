@@ -27,8 +27,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from arc_llama.bline_runtime import BLineError, build_bline_launch_plan, docker_answers
-from arc_llama.config import Config, GPUConfig, ModelConfig
+from arc_llama.bline_runtime import (
+    BLineCapabilitiesCache,
+    BLineError,
+    build_bline_launch_plan,
+    docker_answers,
+)
+from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import (
     dflash_draft_kv_bytes,
@@ -634,6 +639,8 @@ class Router:
     def __init__(self, cfg: Config, log_dir: Path | None = None):
         self.cfg = cfg
         self.correctness = RuntimeCorrectness(cfg)
+        state_dir = Path(getattr(cfg.paths, "state_dir", None) or default_state_dir()).expanduser()
+        self.bline_caps = BLineCapabilitiesCache(state_dir)
         self.log_dir = log_dir
         self.resources: Any = None
         # Optional plugin_api.EventBus; set by the server lifespan.
@@ -1011,6 +1018,15 @@ class Router:
                     await target_srv.probe_runtime_caps()
                 if ready and target_model.engine == "bline" and hasattr(target_srv, "probe_engine_build"):
                     await target_srv.probe_engine_build()
+                    probed_mods = getattr(target_srv, "bline_modalities", None)
+                    if probed_mods is not None and hasattr(self, "bline_caps"):
+                        await asyncio.to_thread(
+                            self.bline_caps.record,
+                            self.cfg,
+                            target_model,
+                            probed_mods,
+                            engine_build=getattr(target_srv, "engine_build", None),
+                        )
                 if not ready:
                     tail = target_srv.tail_log(lines=40)
                     busy_line = (

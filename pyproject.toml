@@ -32,6 +32,7 @@ dependencies = [
     "huggingface-hub>=0.20",
     "gguf>=0.10",
     "pypdf>=5.0",
+    "pillow>=10.0",
     "python-multipart>=0.0.12",
 ]
 

@@ -361,6 +361,7 @@ function createDetails(model, gpu) {
       ]
     : [
         ["Engine", model.engine_capabilities?.label || model.engine],
+        ...(model.bline_preset ? [["Preset", model.bline_preset]] : []),
         ["GPU", gpu?.name || "Not assigned"],
         ["PCI slot", model.gpu_pci_slot || "Not set"],
         ["GPU memory", fmtGiB(gpu?.vram_mb)],
@@ -493,7 +494,7 @@ function createModelCard(model) {
 function renderModels() {
   const list = $("#model-list");
   const models = snapshot?.models || [];
-  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "startup_device_warning", "llama_server", "engine", "engine_capabilities"];
+  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "startup_device_warning", "llama_server", "engine", "engine_capabilities", "bline_preset", "capabilities"];
   const signature = JSON.stringify([selectedModel, models.map(model => fields.map(key => model[key])), (snapshot?.gpus || []).map(gpu => [gpu.pci_slot, gpu.name, gpu.sycl_index, gpu.vram_mb, gpu.backend])]);
   if (signature === renderedModelsSignature) return;
   list.replaceChildren();

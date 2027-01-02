@@ -12,7 +12,7 @@ from typing import Any
 
 BLINE_NO_TUNING = "B-Line sets itself up, so there's nothing to tune."
 BLINE_SETTINGS_REASON = (
-    "B-Line sets itself up. Only its idle time and environment can be changed here."
+    "B-Line sets itself up. Only its preset, idle time, and environment can be changed here."
 )
 BLINE_SETTINGS_HINT = "Change context, KV cache, or engine flags in B-Line's own settings."
 
@@ -76,7 +76,7 @@ _BLINE_CAPS = EngineCapabilities(
     supports_recipe_share=False,
     supports_llama_settings=False,
     supports_context_estimate=False,
-    editable_fields=("env", "idle_unload_minutes"),
+    editable_fields=("env", "idle_unload_minutes", "bline_preset"),
     no_tuning_reason=BLINE_NO_TUNING,
     settings_reason=BLINE_SETTINGS_REASON,
     settings_hint=BLINE_SETTINGS_HINT,
