@@ -88,13 +88,14 @@ def _bline_check(
     have = "max_tokens" in payload and payload["max_tokens"] is not None
     mt = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 0)
     if have and mt < 1:
-        return 400, {"error": {"message": "max_tokens must be at least 1", "type": "BadRequestError", "param": "max_tokens"}}
+        return 400, {"error": {"message": "max_tokens must be at least 1", "type": "BadRequestError", "param": "max_tokens", "code": 400}}
     if max_output_tokens > 0 and mt > max_output_tokens:
         return 400, {
             "error": {
                 "message": f"max_tokens {mt} is over the server limit of {max_output_tokens} tokens.",
                 "type": "BadRequestError",
                 "param": "max_tokens",
+                "code": 400,
             }
         }
     room = max_model_len - prompt_len
@@ -109,6 +110,7 @@ def _bline_check(
                 ),
                 "type": "BadRequestError",
                 "param": "max_tokens",
+                "code": 400,
             }
         }
     return 200, {

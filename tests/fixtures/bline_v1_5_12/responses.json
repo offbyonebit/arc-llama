@@ -1,0 +1,470 @@
+{
+  "bline_version": "v1.5.12",
+  "image_digest": "sha256:7dad4326f031e68b0ba0e4618669cf7fe6f32f78c396d42dfda411b5f73382ca",
+  "served_model_name": "qwen4-35b-a3b-24gb",
+  "context": 512,
+  "max_output_tokens": 128,
+  "slots": 2,
+  "responses": {
+    "health_no_auth": {
+      "status": 200,
+      "content_type": "",
+      "text": ""
+    },
+    "health_with_auth": {
+      "status": 200,
+      "content_type": "",
+      "text": ""
+    },
+    "models_no_auth": {
+      "status": 401,
+      "content_type": "application/json",
+      "json": {
+        "error": "Unauthorized"
+      }
+    },
+    "models_wrong_key": {
+      "status": 401,
+      "content_type": "application/json",
+      "json": {
+        "error": "Unauthorized"
+      }
+    },
+    "models_ok": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "object": "list",
+        "data": [
+          {
+            "id": "qwen4-35b-a3b-24gb",
+            "object": "model",
+            "created": 1798868477,
+            "owned_by": "xenithium",
+            "root": "qwen4-35b-a3b-24gb",
+            "parent": null,
+            "max_model_len": 512,
+            "max_output_tokens": 128,
+            "architecture": {
+              "input_modalities": [
+                "text"
+              ]
+            },
+            "reasoning_efforts": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "default_reasoning_effort": "high",
+            "slots": 2,
+            "kv_layout": "per_slot",
+            "kv_pool_tokens": 1024,
+            "build": "v1.5.12",
+            "oneapi": "2026.2.0",
+            "machine": {
+              "os": "Linux",
+              "kernel": "6.x",
+              "cpu": "Intel CPU",
+              "cpu_threads": 4,
+              "memory_gib": 16
+            }
+          }
+        ]
+      }
+    },
+    "models_ok_no_output_cap": {
+      "status": 200,
+      "json": {
+        "object": "list",
+        "data": [
+          {
+            "id": "qwen4-35b-a3b-24gb",
+            "object": "model",
+            "created": 1798868584,
+            "owned_by": "xenithium",
+            "root": "qwen4-35b-a3b-24gb",
+            "parent": null,
+            "max_model_len": 512,
+            "architecture": {
+              "input_modalities": [
+                "text"
+              ]
+            },
+            "reasoning_efforts": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "default_reasoning_effort": "high",
+            "slots": 2,
+            "kv_layout": "per_slot",
+            "kv_pool_tokens": 1024,
+            "build": "v1.5.12",
+            "oneapi": "2026.2.0",
+            "machine": {
+              "os": "Linux",
+              "kernel": "6.x",
+              "cpu": "Intel CPU",
+              "cpu_threads": 4,
+              "memory_gib": 16
+            }
+          }
+        ]
+      }
+    },
+    "model_single": {
+      "status": 200,
+      "json": {
+        "id": "qwen4-35b-a3b-24gb",
+        "object": "model",
+        "created": 1798868584,
+        "owned_by": "xenithium",
+        "root": "qwen4-35b-a3b-24gb",
+        "parent": null,
+        "max_model_len": 512,
+        "architecture": {
+          "input_modalities": [
+            "text"
+          ]
+        },
+        "reasoning_efforts": [
+          "off",
+          "low",
+          "high",
+          "xhigh"
+        ],
+        "default_reasoning_effort": "high",
+        "slots": 2,
+        "kv_layout": "per_slot",
+        "kv_pool_tokens": 1024,
+        "build": "v1.5.12",
+        "oneapi": "2026.2.0",
+        "machine": {
+          "os": "Linux",
+          "kernel": "6.x",
+          "cpu": "Intel CPU",
+          "cpu_threads": 4,
+          "memory_gib": 16
+        }
+      }
+    },
+    "chat_non_stream": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "id": "chatcmpl-dbb72ae29ee3367ca4bece563c93d49b",
+        "object": "chat.completion",
+        "created": 1798868477,
+        "model": "qwen4-35b-a3b-24gb",
+        "system_fingerprint": "fp_4c5bb6decdd0d99f",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "reasoning": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.",
+              "refusal": null,
+              "tool_calls": []
+            },
+            "logprobs": null,
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 25,
+          "total_tokens": 57,
+          "completion_tokens": 32,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    },
+    "chat_json_object": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "id": "chatcmpl-44142bc4553e6707e1f10de6df3f8f04",
+        "object": "chat.completion",
+        "created": 1798868478,
+        "model": "qwen4-35b-a3b-24gb",
+        "system_fingerprint": "fp_4c5bb6decdd0d99f",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "reasoning": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.",
+              "refusal": null,
+              "tool_calls": []
+            },
+            "logprobs": null,
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 25,
+          "total_tokens": 57,
+          "completion_tokens": 32,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    },
+    "chat_non_stream_extra": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "id": "chatcmpl-148203b3fec694b09a41a38602a98c49",
+        "object": "chat.completion",
+        "created": 1798868479,
+        "model": "qwen4-35b-a3b-24gb",
+        "system_fingerprint": "fp_4c5bb6decdd0d99f",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick",
+              "reasoning": null,
+              "refusal": null,
+              "tool_calls": []
+            },
+            "logprobs": null,
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 25,
+          "total_tokens": 49,
+          "completion_tokens": 24,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    },
+    "chat_stream_usage": {
+      "status": 200,
+      "content_type": "text/event-stream",
+      "lines": [
+        "data: {\"id\":\"chatcmpl-829905fb8783e6f37ca8d37528c7cc3a\",\"object\":\"chat.completion.chunk\",\"created\":1798868480,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_4c5bb6decdd0d99f\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}]}",
+        "",
+        "data: {\"id\":\"chatcmpl-829905fb8783e6f37ca8d37528c7cc3a\",\"object\":\"chat.completion.chunk\",\"created\":1798868480,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_4c5bb6decdd0d99f\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"The\"},\"logprobs\":null,\"finish_reason\":null}]}",
+        "",
+        "data: {\"id\":\"chatcmpl-829905fb8783e6f37ca8d37528c7cc3a\",\"object\":\"chat.completion.chunk\",\"created\":1798868480,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_4c5bb6decdd0d99f\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" quick\"},\"logprobs\":null,\"finish_reason\":null}]}",
+        "",
+        "data: {\"id\":\"chatcmpl-829905fb8783e6f37ca8d37528c7cc3a\",\"object\":\"chat.completion.chunk\",\"created\":1798868480,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_4c5bb6decdd0d99f\",\"choices\":[{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":\"length\"}]}",
+        "",
+        "data: {\"id\":\"chatcmpl-829905fb8783e6f37ca8d37528c7cc3a\",\"object\":\"chat.completion.chunk\",\"created\":1798868480,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_4c5bb6decdd0d99f\",\"choices\":[],\"usage\":{\"prompt_tokens\":26,\"total_tokens\":50,\"completion_tokens\":24,\"prompt_tokens_details\":{\"cached_tokens\":0}}}",
+        "",
+        "data: [DONE]",
+        ""
+      ]
+    },
+    "chat_stream_return_progress": {
+      "status": 200,
+      "content_type": "text/event-stream",
+      "lines": [
+        "data: {\"id\":\"chatcmpl-1a8a339cfb6a187c34fe3f223799df25\",\"object\":\"chat.completion.chunk\",\"created\":1798868584,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_3d4c11b700922640\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}]}",
+        "",
+        "data: {\"id\":\"chatcmpl-1a8a339cfb6a187c34fe3f223799df25\",\"object\":\"chat.completion.chunk\",\"created\":1798868584,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_3d4c11b700922640\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"The\"},\"logprobs\":null,\"finish_reason\":null}]}",
+        "",
+        "data: {\"id\":\"chatcmpl-1a8a339cfb6a187c34fe3f223799df25\",\"object\":\"chat.completion.chunk\",\"created\":1798868584,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_3d4c11b700922640\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" quick\"},\"logprobs\":null,\"finish_reason\":null}]}",
+        "",
+        "data: {\"id\":\"chatcmpl-1a8a339cfb6a187c34fe3f223799df25\",\"object\":\"chat.completion.chunk\",\"created\":1798868584,\"model\":\"qwen4-35b-a3b-24gb\",\"system_fingerprint\":\"fp_3d4c11b700922640\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" brown\"},\"logprobs\":null,\"finish_reason\":null}]}",
+        ""
+      ]
+    },
+    "chat_mid_stream_disconnect": {
+      "status": 200,
+      "chunks_before_abort": 2,
+      "health_after": 200
+    },
+    "chat_max_tokens_exceeds_ctx_no_cap": {
+      "status": 400,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "This model's maximum context length is 512 tokens. However, you requested 500 output tokens and your prompt contains 24 input tokens, for a total of 524 tokens.",
+          "type": "BadRequestError",
+          "param": "max_tokens",
+          "code": 400
+        }
+      }
+    },
+    "chat_prompt_too_long": {
+      "status": 400,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "This model's maximum context length is 512 tokens. However, you requested 16 output tokens and your prompt contains 1422 input tokens, for a total of 1438 tokens.",
+          "type": "BadRequestError",
+          "param": "max_tokens",
+          "code": 400
+        }
+      }
+    },
+    "chat_wrong_model": {
+      "status": 404,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "The model `nonexistent-model` does not exist.",
+          "type": "NotFoundError",
+          "param": "model",
+          "code": 404
+        }
+      }
+    },
+    "chat_no_auth": {
+      "status": 401,
+      "content_type": "application/json",
+      "json": {
+        "error": "Unauthorized"
+      }
+    },
+    "chat_wrong_key": {
+      "status": 401,
+      "content_type": "application/json",
+      "json": {
+        "error": "Unauthorized"
+      }
+    },
+    "messages_count_tokens_ok": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "input_tokens": 29
+      }
+    },
+    "messages_count_tokens_x_api_key": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "input_tokens": 29
+      }
+    },
+    "messages_count_tokens_tools": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "input_tokens": 158
+      }
+    },
+    "messages_count_tokens_thinking": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "input_tokens": 24
+      }
+    },
+    "messages_count_tokens_effort": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "input_tokens": 24
+      }
+    },
+    "messages_non_stream": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "id": "msg_08d6bbc0c90c1899e7cb6d63",
+        "type": "message",
+        "role": "assistant",
+        "model": "qwen4-35b-a3b-24gb",
+        "content": [],
+        "stop_reason": "max_tokens",
+        "stop_sequence": null,
+        "usage": {
+          "input_tokens": 28,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 24
+        }
+      }
+    },
+    "messages_overflow": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "id": "msg_5f2100ee8152dbcbb3969bfc",
+        "type": "message",
+        "role": "assistant",
+        "model": "qwen4-35b-a3b-24gb",
+        "content": [],
+        "stop_reason": "max_tokens",
+        "stop_sequence": null,
+        "usage": {
+          "input_tokens": 24,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 128
+        }
+      }
+    },
+    "messages_wrong_model": {
+      "status": 404,
+      "content_type": "application/json",
+      "json": {
+        "type": "error",
+        "error": {
+          "type": "not_found_error",
+          "message": "The model `nonexistent-model` does not exist."
+        }
+      }
+    },
+    "concurrent_chats": [
+      {
+        "status": 200,
+        "finish_reason": "length"
+      },
+      {
+        "status": 200,
+        "finish_reason": "length"
+      }
+    ],
+    "chat_max_tokens_999_exceeds_output_cap": {
+      "status": 400,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "max_tokens 999 is over the server limit of 128 tokens.",
+          "type": "BadRequestError",
+          "param": "max_tokens",
+          "code": 400
+        }
+      }
+    },
+    "chat_max_tokens_200_exceeds_output_cap": {
+      "status": 400,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "max_tokens 200 is over the server limit of 128 tokens.",
+          "type": "BadRequestError",
+          "param": "max_tokens",
+          "code": 400
+        }
+      }
+    },
+    "input_tokens_not_found": {
+      "status": 404,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "Not Found",
+          "type": "NotFoundError",
+          "param": null,
+          "code": 404
+        }
+      }
+    }
+  }
+}
