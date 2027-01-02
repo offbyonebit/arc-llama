@@ -121,6 +121,14 @@ async def test_bline_busy_card_log_fast_fails_for_desktop_without_long_wait(
         state["stopped"] += 1
         state["exit_code"] = -15
 
+    original_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "arc_llama.http_client.httpx.AsyncClient",
+        lambda **kwargs: original_async_client(
+            transport=httpx.MockTransport(lambda _req: (_ for _ in ()).throw(httpx.ConnectError("down"))),
+            **kwargs,
+        ),
+    )
     monkeypatch.setattr(srv, "astop", fake_astop)
     started = time.monotonic()
     with pytest.raises(StartupFailureError) as caught:
@@ -137,7 +145,6 @@ async def test_bline_busy_card_log_fast_fails_for_desktop_without_long_wait(
     assert "built-in graphics" in caught.value.action
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX helper script")
 async def test_bline_busy_card_log_fast_fails_on_exit_for_non_desktop_program(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -150,6 +157,8 @@ async def test_bline_busy_card_log_fast_fails_on_exit_for_non_desktop_program(
     script.write_text(
         "print('not started: its card(s) are open in another program', flush=True)\n"
     )
+    key_file = tmp_path / "bline.key"
+    key_file.write_text("secret-token")
     plan = LaunchPlan(
         argv=[sys.executable, str(script)],
         env={},
@@ -157,6 +166,8 @@ async def test_bline_busy_card_log_fast_fails_on_exit_for_non_desktop_program(
         health_url="http://127.0.0.1:18993/health",
         gpu_pci_slot=SLOT,
         accept_empty_health=True,
+        auth_token="secret-token",
+        key_file=key_file,
     )
     srv = LlamaServer(plan, "bline-qwen4")
     srv.start(log_dir=tmp_path / "logs")
@@ -167,6 +178,11 @@ async def test_bline_busy_card_log_fast_fails_on_exit_for_non_desktop_program(
     assert "PID 4242" in caught.value.message
     assert caught.value.details["reason"] == "gpu_open_in_other_program"
     assert caught.value.details["desktop"] is False
+    # Exited busy-card path must still reap process, close log FD, release lock, and delete key file.
+    assert srv.process is None
+    assert srv._log_file is None
+    assert srv._resident_lock is None
+    assert not key_file.exists()
 
 
 def test_busy_gpu_fallback_when_no_readable_proc_owner(
@@ -223,6 +239,7 @@ def _make_cfg(tmp_path: Path) -> tuple[Config, Path]:
     return cfg, cfg_path
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="B-Line only runs on Linux")
 async def test_router_evicts_own_llama_model_before_starting_bline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -286,6 +303,7 @@ async def test_router_evicts_own_llama_model_before_starting_bline(
     assert events == ["stop:llama", "start:qwen4"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="B-Line only runs on Linux")
 async def test_router_ensure_active_fast_fails_bline_busy_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -574,3 +592,285 @@ async def test_router_unload_gpu_isolation_busy_and_split_gpu(tmp_path: Path) ->
     assert fake_b.stopped == 0
     assert fake_b.is_running is True
     assert not rt._stopping
+
+
+async def test_bline_install_api_guards_preparing_and_removing_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, cfg_path = _make_cfg(tmp_path)
+    cfg.models = [cfg.models[0]]
+    release = bline.BLINE_RELEASES[0]
+    plan_data = {
+        "model": "qwen4-35b-a3b-24gb",
+        "display_name": "Qwen4",
+        "maker": bline.BLINE_AUTHOR,
+        "version": release.version,
+        "tried": release.tried,
+        "image": release.image,
+        "gpu_pci_slot": SLOT,
+        "updates": False,
+        "license": bline.BLINE_LICENSE,
+        "sources": [],
+        "folders": {},
+        "download_bytes": 1,
+        "free_bytes": 100,
+        "installed": False,
+        "problem": "",
+    }
+    monkeypatch.setattr("arc_llama.bline_runtime.refresh_releases", lambda *_a: None)
+    monkeypatch.setattr("arc_llama.bline_runtime.install_plan", lambda *_a, **_k: plan_data)
+
+    app = create_app(cfg, config_path=cfg_path)
+    headers = {"Authorization": "Bearer secret"}
+    entered = asyncio.Event()
+    release_unload = asyncio.Event()
+    unload_calls = 0
+
+    async def slow_unload(_slot: str) -> list[str]:
+        nonlocal unload_calls
+        unload_calls += 1
+        entered.set()
+        await release_unload.wait()
+        return ["llama"]
+
+    async with app.router.lifespan_context(app):
+        deadline = time.monotonic() + 2.0
+        while not (hasattr(app.state, "router") and hasattr(app.state, "bline_installer")):
+            assert time.monotonic() < deadline, "app lifespan did not initialize router/bline_installer"
+            await asyncio.sleep(0.01)
+        app.state.router.unload_gpu = slow_unload
+        app.state.bline_installer.start = lambda _entry, _img: None
+
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            first_task = asyncio.create_task(
+                client.post(
+                    "/admin/bline/install",
+                    headers=headers,
+                    json={"model": "qwen4-35b-a3b-24gb", "image": release.image},
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+            # While unload_gpu awaits, a second install and a remove must both refuse with 409.
+            dup = await client.post(
+                "/admin/bline/install",
+                headers=headers,
+                json={"model": "qwen4-35b-a3b-24gb", "image": release.image},
+            )
+            rem = await client.post("/admin/bline/remove", headers=headers)
+            assert dup.status_code == 409
+            assert rem.status_code == 409
+            assert unload_calls == 1
+
+            release_unload.set()
+            first = await first_task
+            assert first.status_code == 200
+            assert app.state.bline_installer.preparing is False
+
+            # Removing state refuses install without unloading any GPU.
+            app.state.bline_installer.removing = True
+            try:
+                blocked = await client.post(
+                    "/admin/bline/install",
+                    headers=headers,
+                    json={"model": "qwen4-35b-a3b-24gb", "image": release.image},
+                )
+                assert blocked.status_code == 409
+                assert unload_calls == 1
+            finally:
+                app.state.bline_installer.removing = False
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected"),
+    [
+        (409, {"detail": "Model busy now"}, "Model busy now"),
+        (409, {"error": {"message": "Nested busy"}}, "Nested busy"),
+        (409, ["unexpected"], "is busy and could not be stopped"),
+        (409, {"detail": {"not": "str"}}, "is busy and could not be stopped"),
+        (503, {"detail": "shutdown timeout"}, "shutdown timeout"),
+    ],
+)
+def test_cli_add_bline_unload_error_bodies_and_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    body: object,
+    expected: str,
+) -> None:
+    cfg, cfg_path = _make_cfg(tmp_path)
+    cfg.models = [cfg.models[0]]
+    cfg.save(cfg_path)
+    release = bline.BLINE_RELEASES[0]
+    seen_paths: list[str] = []
+    seen_auth: list[str | None] = []
+
+    monkeypatch.setattr("arc_llama.bline_runtime.refresh_releases", lambda *_a: None)
+    monkeypatch.setattr(
+        "arc_llama.bline_runtime.install_plan",
+        lambda *_a, **_k: {
+            "model": "qwen4-35b-a3b-24gb",
+            "display_name": "Qwen4",
+            "maker": bline.BLINE_AUTHOR,
+            "version": release.version,
+            "tried": release.tried,
+            "image": release.image,
+            "gpu_pci_slot": SLOT,
+            "updates": False,
+            "license": bline.BLINE_LICENSE,
+            "sources": [],
+            "folders": {"model": str(tmp_path / "m")},
+            "download_bytes": 0,
+            "free_bytes": 100 * 10**9,
+            "installed": False,
+            "problem": "",
+        },
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.raw_path.decode())
+        seen_auth.append(request.headers.get("authorization"))
+        if request.url.path == "/admin/status":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "m/drain",
+                            "loaded": False,
+                            "state": "draining",
+                            "gpu_pci_slot": "03:00.0",
+                        },
+                        {
+                            # Unregistered name that would substring-match "llama" via find_model()
+                            "name": "lla",
+                            "loaded": True,
+                            "state": "ready",
+                            "gpu_pci_slot": OTHER_SLOT,
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(status_code, json=body)
+
+    original_client = httpx.Client
+    monkeypatch.setattr(
+        "arc_llama.http_client.httpx.Client",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    monkeypatch.setattr("arc_llama.bline_runtime.install_bline", lambda *_a, **_k: None)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_mod.cli,
+        ["--config", str(cfg_path), "add", "--engine", "bline", "qwen4-35b-a3b-24gb", "--yes"],
+    )
+    assert res.exit_code == 1
+    assert expected in res.output
+    assert seen_paths == ["/admin/status", "/admin/stop/m%2Fdrain"]
+    assert all(a == "Bearer secret" for a in seen_auth)
+
+
+async def test_router_unload_gpu_edge_cases_and_partial_failure(tmp_path: Path) -> None:
+    gguf_a = tmp_path / "a.gguf"
+    gguf_b = tmp_path / "b.gguf"
+    gguf_a.write_bytes(b"GGUF" + bytes(64))
+    gguf_b.write_bytes(b"GGUF" + bytes(64))
+    cfg = Config(
+        gpus=[GPUConfig(pci_slot=SLOT, name="Arc B60", vram_mb=24382, sycl_index=0, arch="bmg")],
+        models=[
+            ModelConfig(name="first-model", path=str(gguf_a), port=18991, gpu_pci_slot=SLOT),
+            ModelConfig(name="second-model", path=str(gguf_b), port=18992, gpu_pci_slot=SLOT),
+        ],
+    )
+    cfg.paths.state_dir = str(tmp_path / "state")
+    rt = Router(cfg)
+
+    class _FakeSrv:
+        def __init__(self, plan: LaunchPlan, *, running: bool = True, fail: bool = False):
+            self.plan = plan
+            self.process = SimpleNamespace(pid=9100, poll=lambda: None if running else 0)
+            self.is_running = running
+            self.ready = running
+            self.fail = fail
+            self.stopped = 0
+
+        async def astop(self, **_k: object) -> None:
+            self.stopped += 1
+            if self.fail:
+                raise StartupFailureError("shutdown_timeout", "stuck", "wait")
+            self.is_running = False
+            self.ready = False
+            self.process = None
+
+    first = _FakeSrv(rt._servers["first-model"].plan, fail=True)
+    second = _FakeSrv(rt._servers["second-model"].plan, running=True)
+    # Already-exited process on SLOT is reaped without being reported in stopped list.
+    exited = _FakeSrv(
+        LaunchPlan(argv=["x"], env={}, backend_url="http://127.0.0.1:1", health_url="http://127.0.0.1:1/h", gpu_pci_slot=SLOT),
+        running=False,
+    )
+    # Unregistered server whose name is a substring of "first-model" uses its own plan slot (OTHER_SLOT).
+    unreg = _FakeSrv(
+        LaunchPlan(argv=["x"], env={}, backend_url="http://127.0.0.1:2", health_url="http://127.0.0.1:2/h", gpu_pci_slot=OTHER_SLOT),
+        running=True,
+    )
+    rt._servers["first-model"] = first  # type: ignore[assignment]
+    rt._servers["second-model"] = second  # type: ignore[assignment]
+    rt._servers["exited-model"] = exited  # type: ignore[assignment]
+    rt._servers["first"] = unreg  # type: ignore[assignment]
+
+    # force=True bypasses model_busy, continues after shutdown_timeout, reaps exited, leaves OTHER_SLOT alone.
+    rt.model_inflight["second-model"] = 2
+    with pytest.raises(StartupFailureError) as caught:
+        await rt.unload_gpu("03:00.0", force=True)
+    assert caught.value.category == "shutdown_timeout"
+    assert first.stopped == 1
+    assert second.stopped == 1
+    assert exited.stopped == 1
+    assert unreg.stopped == 0
+    assert not rt._stopping
+
+    # Reaping only an already-exited server returns [] rather than phantom stopped name.
+    exited2 = _FakeSrv(
+        LaunchPlan(argv=["x"], env={}, backend_url="http://127.0.0.1:3", health_url="http://127.0.0.1:3/h", gpu_pci_slot=SLOT),
+        running=False,
+    )
+    rt._servers = {"exited2": exited2}  # type: ignore[assignment]
+    assert await rt.unload_gpu(SLOT) == []
+    assert exited2.stopped == 1
+
+
+def test_gpu_ownership_priority_regex_and_non_linux_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert gpu_ownership.bline_card_busy_line("cards are open in another program") is not None
+    assert gpu_ownership.bline_card_busy_line("card is open in another program") is not None
+
+    # Non-Linux container_engine_pids returns empty set immediately.
+    monkeypatch.setattr(gpu_ownership.sys, "platform", "win32")
+    assert gpu_ownership.container_engine_pids({18990}) == set()
+
+    # Priority order: external engine > desktop > other; empty slot skips /proc scan.
+    monkeypatch.setattr(gpu_ownership.sys, "platform", "linux")
+    monkeypatch.setattr(gpu_ownership, "_PROC_ROOT", tmp_path)
+    _fake_proc(tmp_path, 5001, "blender", allocation="128 MiB")
+    _fake_proc(tmp_path, 5002, "gnome-shell", allocation="0 KiB")
+    _fake_proc(tmp_path, 5003, "llama-server", allocation="0 KiB")
+
+    err_engine = gpu_ownership.describe_busy_gpu_failure(SLOT)
+    assert err_engine.details["reason"] == "external_model_owner"
+    assert "llama-server" in err_engine.message
+
+    err_desktop = gpu_ownership.describe_busy_gpu_failure(SLOT, ignored_pids={5003})
+    assert err_desktop.details["reason"] == "desktop_using_gpu"
+    assert "gnome-shell" in err_desktop.message
+
+    err_other = gpu_ownership.describe_busy_gpu_failure(SLOT, ignored_pids={5002, 5003})
+    assert err_other.details["reason"] == "gpu_open_in_other_program"
+    assert "blender" in err_other.message
+
+    err_empty_slot = gpu_ownership.describe_busy_gpu_failure("")
+    assert err_empty_slot.details["reason"] == "gpu_open_in_other_program"
+    assert "the GPU" in err_empty_slot.message

@@ -1267,14 +1267,17 @@ class LlamaServer:
                 )
             await asyncio.sleep(0.25)
 
-    def _busy_gpu_failure(self, log_text: str) -> StartupFailureError | None:
+    def _busy_gpu_failure(self, log_text: str | None = None) -> StartupFailureError | None:
         if not (self.plan.container or self.plan.accept_empty_health):
             return None
-        busy_line = bline_card_busy_line(log_text)
+        busy_line = bline_card_busy_line(self.run_log() if log_text is None else log_text)
         if busy_line is None:
             return None
-        port = urlsplit(self.plan.backend_url).port
-        ignored = container_engine_pids({port}) if port else set()
+        ignored: set[int] = set()
+        if self.plan.gpu_pci_slot:
+            port = urlsplit(self.plan.backend_url).port
+            if port:
+                ignored = container_engine_pids({port})
         if self.process is not None and self.process.pid is not None:
             ignored.add(self.process.pid)
         return describe_busy_gpu_failure(
@@ -1299,8 +1302,10 @@ class LlamaServer:
         async with async_http_client(timeout=2.0) as client:
             while time.time() < deadline:
                 if not self.is_running:
-                    busy_exc = await asyncio.to_thread(self._busy_gpu_failure, self.run_log())
+                    busy_exc = await asyncio.to_thread(self._busy_gpu_failure)
                     if busy_exc is not None:
+                        with contextlib.suppress(Exception):
+                            await self.astop(drain_seconds=1.0)
                         raise busy_exc
                     log.warning("[%s] process exited before becoming healthy", self.name)
                     return False
@@ -1321,7 +1326,7 @@ class LlamaServer:
                 except Exception:
                     pass
                 if self.plan.container or self.plan.accept_empty_health:
-                    busy_exc = await asyncio.to_thread(self._busy_gpu_failure, self.run_log())
+                    busy_exc = await asyncio.to_thread(self._busy_gpu_failure)
                     if busy_exc is not None:
                         log.warning("[%s] %s", self.name, busy_exc.message)
                         with contextlib.suppress(Exception):

@@ -59,7 +59,7 @@ _DESKTOP_COMPOSITORS: frozenset[str] = frozenset(
 )
 
 _BLINE_CARD_BUSY_RE = re.compile(
-    r"(?:not started:\s*its\s+)?card(?:\(s\))?\s+(?:are|is)\s+open\s+in\s+another\s+program",
+    r"(?:not started:\s*its\s+)?card(?:\(s\)|s)?\s+(?:are|is)\s+open\s+in\s+another\s+program",
     re.IGNORECASE,
 )
 
@@ -100,7 +100,7 @@ def _process_service(process: Path) -> str | None:
         service = next(
             (
                 part
-                for part in (process / "cgroup").read_text().split("/")
+                for part in (process / "cgroup").read_text(errors="replace").split("/")
                 if part.strip().endswith(".service")
             ),
             None,
@@ -112,10 +112,12 @@ def _process_service(process: Path) -> str | None:
 
 def container_engine_pids(ports: set[int]) -> set[int]:
     """Processes of our own B-Line containers, told apart by the port they serve."""
+    if sys.platform != "linux" or not ports:
+        return set()
     pids = set()
-    for comm in _PROC_ROOT.glob("[0-9]*/comm") if ports else ():
+    for comm in _PROC_ROOT.glob("[0-9]*/comm"):
         try:
-            if comm.read_text().startswith(_ENGINES[1]):
+            if comm.read_text(errors="replace").startswith(_ENGINES[1]):
                 args = (comm.parent / "cmdline").read_text(errors="replace").split("\0")
                 if any(a == "--port" and b in map(str, ports) for a, b in zip(args, args[1:], strict=False)):
                     pids.add(int(comm.parent.name))
@@ -142,10 +144,10 @@ def drm_gpu_clients(
         return []
     clients: list[GpuClient] = []
     for process in processes:
-        if not process.name.isdecimal() or int(process.name) in ignored:
+        if not (process.name.isascii() and process.name.isdecimal()) or int(process.name) in ignored:
             continue
         try:
-            comm = (process / "comm").read_text().strip()
+            comm = (process / "comm").read_text(errors="replace").strip()
             is_engine = comm.startswith(_ENGINES)
             if engines_only and not is_engine:
                 continue
@@ -157,7 +159,7 @@ def drm_gpu_clients(
         allocated = False
         for handle in handles:
             try:
-                with handle.open() as stream:
+                with handle.open(errors="replace") as stream:
                     text = stream.read(16_384)
             except OSError:
                 continue

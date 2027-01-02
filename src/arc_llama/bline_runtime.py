@@ -821,6 +821,7 @@ class BLineInstaller:
         self._finish = finish
         self._install = install
         self._cancel = threading.Event()
+        self.preparing = False
         self.removing = False
         self._task: asyncio.Task[None] | None = None
         self.state: dict[str, Any] = {"status": "idle"}

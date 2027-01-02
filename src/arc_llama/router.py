@@ -1007,7 +1007,9 @@ class Router:
                 if not ready:
                     tail = target_srv.tail_log(lines=40)
                     busy_line = (
-                        bline_card_busy_line(target_srv.run_log())
+                        await asyncio.to_thread(
+                            lambda: bline_card_busy_line(target_srv.run_log())
+                        )
                         if target_model.engine == "bline"
                         else None
                     )
@@ -1132,7 +1134,7 @@ class Router:
                     # Retrieving it here only marks it observed; existing and
                     # later waiters still receive the same exception.
                     future.exception()
-                if target_srv.is_running:
+                if target_srv.is_running or getattr(target_srv, "process", None) is not None:
                     try:
                         await target_srv.astop()
                     except Exception:
@@ -1398,7 +1400,7 @@ class Router:
             for name, srv in self._servers.items():
                 if not (srv.is_running or srv.ready or getattr(srv, "process", None) is not None):
                     continue
-                model = self.cfg.find_model(name)
+                model = next((m for m in self.cfg.models if m.name == name), None)
                 if model is not None:
                     slots = {
                         _pci_slot(g.pci_slot)
@@ -1416,19 +1418,18 @@ class Router:
         targets = _models_on_gpu()
         if not force:
             self._refuse_if_busy([n for n in targets if self._servers[n].is_running])
-        stopped_loading_names = [
-            n
-            for n in targets
-            if n in self._loading_futures
-            and self._servers[n].is_running
-            and not self._servers[n].ready
-        ]
-        if stopped_loading_names:
-            await self._stop_loading(stopped_loading_names)
-        stopped: set[str] = set(stopped_loading_names)
+        stopped: set[str] = set()
+        for name in targets:
+            srv = self._servers[name]
+            if name in self._loading_futures and srv.is_running and not srv.ready:
+                if await self._stop_loading([name]):
+                    self.metrics["stops"] += 1
+                    self._emit("model_stopped", model=name, reason="gpu_unload")
+                    stopped.add(name)
         async with self._lock:
             running_targets = _models_on_gpu()
             self._stopping.update(running_targets)
+            first_failure: StartupFailureError | None = None
             try:
                 if not force:
                     self._refuse_if_busy([n for n in running_targets if self._servers[n].is_running])
@@ -1436,13 +1437,19 @@ class Router:
                     srv = self._servers[name]
                     self.watchdog.forget(name)
                     was_running = srv.is_running
-                    await srv.astop()
-                    if was_running:
-                        self.metrics["stops"] += 1
-                        self._emit("model_stopped", model=name, reason="gpu_unload")
-                    stopped.add(name)
+                    try:
+                        await srv.astop()
+                    except StartupFailureError as exc:
+                        first_failure = first_failure or exc
+                    else:
+                        if was_running:
+                            self.metrics["stops"] += 1
+                            self._emit("model_stopped", model=name, reason="gpu_unload")
+                            stopped.add(name)
             finally:
                 self._stopping.difference_update(running_targets)
+            if first_failure is not None:
+                raise first_failure
         return sorted(stopped)
 
     async def unload_idle(self, busy: Callable[[], bool]) -> int:

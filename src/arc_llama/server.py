@@ -1335,23 +1335,27 @@ def create_app(
         if plan["problem"]:
             raise HTTPException(status_code=409, detail=plan["problem"])
         installer: bline_runtime.BLineInstaller = request.app.state.bline_installer
-        if installer.running or installer.removing:
+        if installer.running or installer.preparing or installer.removing:
             raise HTTPException(
                 status_code=409,
                 detail="B-Line is being removed."
                 if installer.removing
                 else "B-Line is already being installed.",
             )
-        if plan.get("gpu_pci_slot"):
-            try:
-                await request.app.state.router.unload_gpu(plan["gpu_pci_slot"])
-            except StartupFailureError as exc:
-                raise HTTPException(status_code=exc.http_status, detail=exc.message) from exc
+        installer.preparing = True
         try:
-            installer.start(entry, plan["image"])
-        except BLineError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return installer.state
+            if plan.get("gpu_pci_slot"):
+                try:
+                    await request.app.state.router.unload_gpu(plan["gpu_pci_slot"])
+                except StartupFailureError as exc:
+                    raise HTTPException(status_code=exc.http_status, detail=exc.message) from exc
+            try:
+                installer.start(entry, plan["image"])
+            except BLineError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return installer.state
+        finally:
+            installer.preparing = False
 
     @app.post("/admin/bline/cancel")
     async def bline_cancel(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, bool]:
@@ -1361,7 +1365,7 @@ def create_app(
     async def bline_remove(request: Request, _auth: None = Depends(_require_admin)) -> dict[str, Any]:
         """Take B-Line itself off this PC, once no model needs it."""
         installer: bline_runtime.BLineInstaller = request.app.state.bline_installer
-        if installer.running or installer.removing:
+        if installer.running or installer.preparing or installer.removing:
             raise HTTPException(status_code=409, detail="B-Line is being installed or removed right now.")
         installer.removing = True
         try:

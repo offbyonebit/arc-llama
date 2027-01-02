@@ -483,61 +483,73 @@ def register_model_commands(
         headers = (
             {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
         )
-        try:
-            with sync_http_client(base_url, timeout=5.0, headers=headers) as client:
+        with sync_http_client(base_url, timeout=5.0, headers=headers) as client:
+            try:
                 status_resp = client.get(f"{base_url}/admin/status")
                 if status_resp.status_code != 200:
                     return
                 status_payload = status_resp.json()
-                if not isinstance(status_payload, dict):
-                    return
-                models = status_payload.get("models", [])
-                if not isinstance(models, list):
-                    return
-                target = _pci_slot(pci_slot)
-                to_stop: list[str] = []
-                for m in models:
-                    if not isinstance(m, dict):
-                        continue
-                    if not (m.get("loaded") or m.get("state") == "loading"):
-                        continue
-                    raw_name = m.get("name")
-                    if not raw_name:
-                        continue
-                    model_name = str(raw_name)
-                    slots: set[str] = set()
-                    if m.get("gpu_pci_slot"):
-                        slots.add(_pci_slot(str(m.get("gpu_pci_slot"))))
-                    cfg_model = cfg.find_model(model_name)
-                    if cfg_model is not None:
-                        for g in resolve_split_gpus(cfg, cfg_model) or []:
-                            if g.pci_slot:
-                                slots.add(_pci_slot(g.pci_slot))
-                        if cfg_model.gpu_pci_slot:
-                            slots.add(_pci_slot(cfg_model.gpu_pci_slot))
-                    if target in slots:
-                        to_stop.append(model_name)
-                for model_name in to_stop:
+            except (httpx.HTTPError, ValueError):
+                return
+            if not isinstance(status_payload, dict):
+                return
+            models = status_payload.get("models", [])
+            if not isinstance(models, list):
+                return
+            target = _pci_slot(pci_slot)
+            to_stop: list[str] = []
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                if not (m.get("loaded") or m.get("state") in {"loading", "draining"}):
+                    continue
+                raw_name = m.get("name")
+                if not raw_name:
+                    continue
+                model_name = str(raw_name)
+                slots: set[str] = set()
+                if m.get("gpu_pci_slot"):
+                    slots.add(_pci_slot(str(m.get("gpu_pci_slot"))))
+                cfg_model = next((item for item in cfg.models if item.name == model_name), None)
+                if cfg_model is not None:
+                    for g in resolve_split_gpus(cfg, cfg_model) or []:
+                        if g.pci_slot:
+                            slots.add(_pci_slot(g.pci_slot))
+                    if cfg_model.gpu_pci_slot:
+                        slots.add(_pci_slot(cfg_model.gpu_pci_slot))
+                if target in slots:
+                    to_stop.append(model_name)
+            for model_name in to_stop:
+                try:
                     stop_resp = client.post(
                         f"{base_url}/admin/stop/{quote(model_name, safe='')}",
                         timeout=65.0,
                     )
+                except httpx.HTTPError as exc:
+                    raise bline.BLineError(
+                        f"Could not stop {model_name} on GPU {pci_slot}: {exc}"
+                    ) from exc
+                if stop_resp.status_code != 200:
+                    detail = ""
+                    try:
+                        payload = stop_resp.json()
+                        if isinstance(payload, dict):
+                            raw_detail = payload.get("detail")
+                            error_obj = payload.get("error")
+                            if isinstance(raw_detail, str) and raw_detail.strip():
+                                detail = raw_detail.strip()
+                            elif isinstance(error_obj, dict) and isinstance(error_obj.get("message"), str):
+                                detail = error_obj["message"].strip()
+                    except ValueError:
+                        detail = stop_resp.text.strip()
                     if stop_resp.status_code == 409:
-                        detail = ""
-                        try:
-                            payload = stop_resp.json()
-                            detail = payload.get("detail") or (
-                                payload.get("error", {}).get("message")
-                                if isinstance(payload.get("error"), dict)
-                                else ""
-                            )
-                        except ValueError:
-                            detail = stop_resp.text.strip()
                         raise bline.BLineError(
                             detail or f"Model {model_name} is busy and could not be stopped."
                         )
-        except (httpx.HTTPError, ValueError):
-            return
+                    raise bline.BLineError(
+                        detail
+                        or f"Could not stop {model_name} on GPU {pci_slot} (HTTP {stop_resp.status_code})."
+                    )
 
     def _add_bline(
         cfg: Config, cfg_path: Path, source: str, name: str | None, drafter: Path | None,
