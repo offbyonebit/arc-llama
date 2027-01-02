@@ -34,7 +34,7 @@ def _strict_bline_app(monkeypatch: pytest.MonkeyPatch):
         body = json.loads(request.content) if request.content else None
         state["calls"].append((request.method, request.url.path, auth, body))
         if auth != f"Bearer {TOKEN}":
-            return httpx.Response(401, json={"error": {"message": "unauthorized"}})
+            return httpx.Response(401, json={"error": "Unauthorized"})
         if request.url.path == "/v1/models":
             if state["models_status"] != 200:
                 return httpx.Response(state["models_status"], json={"error": "boom"})
