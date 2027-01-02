@@ -297,7 +297,8 @@ async def test_measure_generation_summary_uses_depth_prompt_and_disables_cache(p
         else "Hello"
     )
     assert len(seen) == 2
-    assert all(req["prompt"] == expected and req["cache_prompt"] is False for req in seen)
+    assert len({req["prompt"] for req in seen}) == 2
+    assert all(req["prompt"].endswith(expected) and req["cache_prompt"] is False for req in seen)
     assert summary.tok_s == 42.0
 
 
