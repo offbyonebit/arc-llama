@@ -381,6 +381,17 @@ def test_edit_bline_preset_validation_rollback_invalidation_and_rebuild(
     with TestClient(app, client=("127.0.0.1", 5), base_url="http://127.0.0.1") as client:
         rt = app.state.router
         rt.bline_caps.record(cfg, cfg.models[0], ["text"], engine_build="v1.5.12")
+        if "qwen4" not in rt._servers:
+            rt._servers["qwen4"] = LlamaServer(
+                LaunchPlan(
+                    argv=["docker", "run", "bline"],
+                    env={},
+                    backend_url="http://127.0.0.1:18990",
+                    health_url="http://127.0.0.1:18990/health",
+                    gpu_pci_slot=SLOT,
+                ),
+                name="qwen4",
+            )
         rt._servers["qwen4"].bline_modalities = ["text"]
 
         # Reject on non-B-Line model.
