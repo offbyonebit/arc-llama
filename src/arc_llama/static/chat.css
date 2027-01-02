@@ -1628,7 +1628,10 @@ main { max-width: 768px; padding: 32px 24px; gap: 30px; }
 .code-block-wrapper .code-lang { border-bottom: 1px solid var(--border-subtle); color: var(--fg-mute); }
 .code-block-wrapper .copy-code-btn { border-color: transparent; background: transparent; color: var(--fg-dim); box-shadow: none; }
 .code-block-wrapper .copy-code-btn:hover { border-color: var(--border); background: #1a1a1c; color: var(--fg); }
-.code-block-wrapper .copy-code-btn.copy-failed {
+.code-block-wrapper .copy-code-btn.copy-failed,
+.paper .code-block-wrapper .copy-code-btn.copy-failed,
+.code-block-wrapper .copy-code-btn.copy-failed:hover:not(:disabled),
+.paper .code-block-wrapper .copy-code-btn.copy-failed:hover:not(:disabled) {
   width: auto;
   padding: 0 8px;
   font-size: 11px;

@@ -31,7 +31,9 @@
   }
 
   function opensInNewTab(url) {
-    return !url.startsWith("#") && !/^mailto:/i.test(url);
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    return Boolean(trimmed) && !trimmed.startsWith("#") && !/^mailto:/i.test(trimmed);
   }
 
   function link(href, title, text) {

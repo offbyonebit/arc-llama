@@ -325,6 +325,10 @@ def test_markdown_links_open_in_new_tab_except_anchors_and_mailto():
         mailto: safety.link('mailto:a@b.test', null, 'mail'),
         mailtoUpper: safety.link('MAILTO:a@b.test', null, 'MAIL'),
         unsafe: safety.link('javascript:alert(1)', null, 'bad'),
+        openNull: safety.opensInNewTab(null),
+        openTrimAnchor: safety.opensInNewTab('  #heading '),
+        openTrimMailto: safety.opensInNewTab('  MAILTO:a@b.test '),
+        openProto: safety.opensInNewTab('//other.site/path'),
       }};
       process.stdout.write(JSON.stringify(result));
     """
@@ -339,6 +343,10 @@ def test_markdown_links_open_in_new_tab_except_anchors_and_mailto():
     assert 'class="unsafe-link"' in result["unsafe"]
     assert "href=" not in result["unsafe"]
     assert "target=" not in result["unsafe"]
+    assert result["openNull"] is False
+    assert result["openTrimAnchor"] is False
+    assert result["openTrimMailto"] is False
+    assert result["openProto"] is True
 
 
 @pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")

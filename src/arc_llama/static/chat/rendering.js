@@ -21,16 +21,18 @@
       field.setAttribute("readonly", "");
       field.setAttribute("aria-hidden", "true");
       field.style.position = "fixed";
-      field.style.top = "-9999px";
-      field.style.left = "-9999px";
+      field.style.top = "0";
+      field.style.left = "0";
+      field.style.pointerEvents = "none";
+      field.style.fontSize = "16px";
       field.style.opacity = "0";
       document.body.appendChild(field);
-      field.select();
-      if (typeof field.setSelectionRange === "function") {
-        field.setSelectionRange(0, field.value.length);
-      }
       try {
-        if (!document.execCommand || !document.execCommand("copy")) {
+        field.select();
+        if (typeof field.setSelectionRange === "function") {
+          field.setSelectionRange(0, field.value.length);
+        }
+        if (typeof document.execCommand !== "function" || !document.execCommand("copy")) {
           throw new Error("Clipboard unavailable");
         }
       } finally {
@@ -75,19 +77,29 @@
     function attachCopyButtons(root) {
       for (const btn of root.querySelectorAll(".copy-code-btn")) {
         let resetTimer = null;
+        let seq = 0;
         btn.addEventListener("click", async () => {
           const code = btn.closest(".code-block-wrapper")?.querySelector("code");
           const text = code ? code.textContent : "";
-          if (resetTimer) clearTimeout(resetTimer);
+          const mine = ++seq;
+          if (resetTimer) { clearTimeout(resetTimer); resetTimer = null; }
+          let copied = false;
+          let err = null;
           try {
             await copyText(text);
+            copied = true;
+          } catch (e) {
+            err = e;
+          }
+          if (mine !== seq) return;
+          if (copied) {
             btn.classList.remove("copy-failed");
             btn.classList.add("copied");
             btn.title = "Copied";
             btn.setAttribute("aria-label", "Copied");
             btn.innerHTML = CHECK_ICON;
-          } catch (e) {
-            console.warn("Copy failed", e);
+          } else {
+            console.warn("Copy failed", err);
             btn.classList.remove("copied");
             btn.classList.add("copy-failed");
             btn.title = "Copy failed";
@@ -95,6 +107,7 @@
             btn.textContent = "Copy failed";
           }
           resetTimer = setTimeout(() => {
+            if (mine !== seq) return;
             resetTimer = null;
             btn.classList.remove("copied", "copy-failed");
             btn.title = "Copy";
@@ -141,16 +154,20 @@
         copy.textContent = "Copy";
         copy.setAttribute("aria-label", "Copy whole reply");
         let resetTimer = null;
+        let seq = 0;
         copy.addEventListener("click", async () => {
           const text = content.dataset.markdown ?? content.textContent ?? "";
-          if (resetTimer) clearTimeout(resetTimer);
+          const mine = ++seq;
+          if (resetTimer) { clearTimeout(resetTimer); resetTimer = null; }
+          let copied = false;
           try {
             await copyText(text);
-            copy.textContent = "Copied";
-          } catch (_) {
-            copy.textContent = "Copy failed";
-          }
+            copied = true;
+          } catch (_) {}
+          if (mine !== seq) return;
+          copy.textContent = copied ? "Copied" : "Copy failed";
           resetTimer = setTimeout(() => {
+            if (mine !== seq) return;
             resetTimer = null;
             copy.textContent = "Copy";
           }, 1500);

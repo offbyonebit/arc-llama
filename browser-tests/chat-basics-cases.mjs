@@ -93,17 +93,19 @@ export async function testPg29LinksAndCopy({ page, origin }) {
     'print("copy-me")',
     '```',
   ].join('\n');
-  const workAnswer = 'See [workext](https://example.com/work) and:\n\n```js\nconst x = 42;\n```';
+  const workAnswer = 'See [workext](https://example.com/work) and:\n\n```\nconst longLineOfCode = "no language header clearance check";\n```';
 
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
     window.__copyCalls = [];
     window.__execResult = true;
+    window.__execThrows = false;
     const realExec = document.execCommand?.bind(document);
     document.execCommand = cmd => {
       if (cmd === 'copy') {
         const active = document.activeElement;
         window.__copyCalls.push(active?.value ?? '');
+        if (window.__execThrows) throw new Error('execCommand exploded');
         return window.__execResult;
       }
       return realExec ? realExec(cmd) : false;
@@ -188,31 +190,98 @@ export async function testPg29LinksAndCopy({ page, origin }) {
   assert.equal(await page.evaluate(() => window.__copyCalls[1]), answerMd);
   assert.equal(await replyBtn.textContent(), 'Copied');
 
-  // 3. Rejecting Clipboard API + execCommand returning false shows "Copy failed" clearly.
+  // 3. Rejecting Clipboard API falls back to execCommand when execCommand returns true.
   await page.evaluate(() => {
-    window.__execResult = false;
+    window.__copyCalls = [];
+    window.__execResult = true;
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText: async () => { throw new Error('blocked'); } },
     });
   });
   await codeBtn.click();
-  await page.waitForFunction(() => document.querySelector('.message.assistant .copy-code-btn')?.textContent === 'Copy failed');
-  const failStyle = await codeBtn.evaluate(el => ({
-    failedClass: el.classList.contains('copy-failed'),
-    opacity: getComputedStyle(el).opacity,
-    width: el.getBoundingClientRect().width,
-    scrollWidth: el.scrollWidth,
-    clientWidth: el.clientWidth,
-  }));
-  assert.equal(failStyle.failedClass, true);
-  assert.equal(failStyle.opacity, '1');
-  assert.ok(failStyle.scrollWidth <= failStyle.clientWidth + 2, `Copy failed text clipped: ${JSON.stringify(failStyle)}`);
+  await page.waitForFunction(() => window.__copyCalls.length === 1);
+  assert.equal(await codeBtn.getAttribute('aria-label'), 'Copied');
 
+  // 4. Rejecting Clipboard API + execCommand returning false shows "Copy failed" clearly (incl. on hover in light & dark).
+  await page.evaluate(() => { window.__execResult = false; });
+  await codeBtn.click();
+  await page.waitForFunction(() => document.querySelector('.message.assistant .copy-code-btn')?.textContent === 'Copy failed');
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+    await codeBtn.hover();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('.message.assistant .copy-code-btn');
+      if (!el) return false;
+      const cs = getComputedStyle(el);
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--error)';
+      document.body.appendChild(probe);
+      const errColor = getComputedStyle(probe).color;
+      probe.remove();
+      return cs.color === errColor && cs.borderTopColor === errColor;
+    });
+    const failStyle = await codeBtn.evaluate(el => {
+      const cs = getComputedStyle(el);
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--error)';
+      document.body.appendChild(probe);
+      const errColor = getComputedStyle(probe).color;
+      probe.remove();
+      return {
+        failedClass: el.classList.contains('copy-failed'),
+        opacity: cs.opacity,
+        color: cs.color,
+        errColor,
+        borderColor: cs.borderTopColor,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      };
+    });
+    assert.equal(failStyle.failedClass, true, theme);
+    assert.equal(failStyle.opacity, '1', theme);
+    assert.equal(failStyle.color, failStyle.errColor, `${theme} hovered copy-failed color overridden`);
+    assert.equal(failStyle.borderColor, failStyle.errColor, `${theme} hovered copy-failed border overridden`);
+    assert.ok(failStyle.scrollWidth <= failStyle.clientWidth + 2, `${theme} Copy failed text clipped: ${JSON.stringify(failStyle)}`);
+  }
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+
+  // 5. execCommand throwing still removes temporary textarea and restores focus.
+  await page.evaluate(() => {
+    window.__execThrows = true;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+  });
+  await replyBtn.focus();
   await replyBtn.click();
   await page.waitForFunction(() => document.querySelector('.message.assistant .copy-reply')?.textContent === 'Copy failed');
+  assert.equal(await page.evaluate(() => document.querySelectorAll('textarea[readonly][aria-hidden="true"]').length), 0);
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('copy-reply')), true);
 
-  // 4. Work mode code copy and link target behavior (with missing clipboard fallback and failure state).
+  // 6. Rapid clicks ignore an older slower writeText rejection.
+  await page.evaluate(() => {
+    window.__execThrows = false;
+    window.__execResult = false;
+    let calls = 0;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: () => {
+          calls++;
+          if (calls === 1) return new Promise((_, reject) => { window.__rejectFirstCopy = () => reject(new Error('slow fail')); });
+          return Promise.resolve();
+        },
+      },
+    });
+  });
+  await replyBtn.click();
+  await replyBtn.click();
+  await page.waitForFunction(() => document.querySelector('.message.assistant .copy-reply')?.textContent === 'Copied');
+  await page.evaluate(() => window.__rejectFirstCopy());
+  await page.evaluate(() => new Promise(r => setTimeout(r, 20)));
+  assert.equal(await replyBtn.textContent(), 'Copied');
+
+  // 7. Work mode code copy (no language header) and link target behavior at narrow width.
+  await page.setViewportSize({ width: 320, height: 700 });
   await page.evaluate(() => {
     window.__copyCalls = [];
     window.__execResult = true;
@@ -235,10 +304,16 @@ export async function testPg29LinksAndCopy({ page, origin }) {
   const workCopyBtn = page.locator('#work-run .copy-code-btn').first();
   await workCopyBtn.click();
   await page.waitForFunction(() => window.__copyCalls.length === 1);
-  assert.equal(await page.evaluate(() => window.__copyCalls[0]), 'const x = 42;');
+  assert.equal(await page.evaluate(() => window.__copyCalls[0]), 'const longLineOfCode = "no language header clearance check";');
   assert.equal(await workCopyBtn.getAttribute('aria-label'), 'Copied');
 
   await page.evaluate(() => { window.__execResult = false; });
   await workCopyBtn.click();
   await page.waitForFunction(() => document.querySelector('#work-run .copy-code-btn')?.textContent === 'Copy failed');
+  const overlap = await page.evaluate(() => {
+    const btn = document.querySelector('#work-run .copy-code-btn').getBoundingClientRect();
+    const code = document.querySelector('#work-run .code-block-wrapper code').getBoundingClientRect();
+    return { btnBottom: btn.bottom, codeTop: code.top };
+  });
+  assert.ok(overlap.btnBottom <= overlap.codeTop + 1, `Work Copy failed pill overlaps code line 1: ${JSON.stringify(overlap)}`);
 }
