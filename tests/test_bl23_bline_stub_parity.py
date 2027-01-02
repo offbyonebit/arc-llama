@@ -27,9 +27,9 @@ def _load_fixture() -> dict[str, Any]:
 
 def test_fixture_matches_pinned_bline_release() -> None:
     fx = _load_fixture()
-    release = bline.BLINE_RELEASES[0]
-    assert fx["bline_version"] == release.version
-    assert release.image.endswith(fx["image_digest"])
+    matches = [rel for rel in bline.BLINE_RELEASES if rel.version == fx["bline_version"]]
+    assert len(matches) == 1
+    assert matches[0].image.endswith(f"@{fx['image_digest']}")
     assert fx["served_model_name"] == MODEL
 
 
@@ -72,19 +72,22 @@ def test_fixture_response_shapes_match_real_v1_5_12_stub() -> None:
     assert r["chat_stream_usage"]["status"] == 200
     stream_lines = r["chat_stream_usage"]["lines"]
     assert stream_lines[0].startswith("data: ")
-    assert '"reasoning":"The"' in stream_lines[2]
-    assert '"usage":' in stream_lines[-4]
+    assert json.loads(stream_lines[2].removeprefix("data: "))["choices"][0]["delta"]["reasoning"] == "The"
+    assert "usage" in json.loads(stream_lines[-4].removeprefix("data: "))
     assert stream_lines[-2] == "data: [DONE]"
     assert r["chat_stream_return_progress"]["status"] == 200
     assert r["chat_mid_stream_disconnect"]["health_after"] == 200
     assert [x["status"] for x in r["concurrent_chats"]] == [200, 200]
 
     # Error responses.
-    assert r["chat_max_tokens_exceeds_output_cap"]["status"] == 400
-    assert r["chat_max_tokens_exceeds_output_cap"]["json"]["error"]["code"] == 400
-    assert "over the server limit of 128 tokens" in r["chat_max_tokens_exceeds_output_cap"]["json"]["error"]["message"]
-    assert r["chat_max_tokens_exceeds_ctx_no_cap"]["status"] == 400
-    assert "maximum context length is 512 tokens" in r["chat_max_tokens_exceeds_ctx_no_cap"]["json"]["error"]["message"]
+    for key, needle in (
+        ("chat_max_tokens_999_exceeds_output_cap", "max_tokens 999 is over the server limit of 128 tokens"),
+        ("chat_max_tokens_200_exceeds_output_cap", "max_tokens 200 is over the server limit of 128 tokens"),
+        ("chat_max_tokens_exceeds_ctx_no_cap", "maximum context length is 512 tokens"),
+    ):
+        assert r[key]["status"] == 400
+        assert r[key]["json"]["error"]["code"] == 400
+        assert needle in r[key]["json"]["error"]["message"]
     assert r["chat_prompt_too_long"]["status"] == 400
     assert r["chat_wrong_model"]["status"] == 404
     assert r["chat_wrong_model"]["json"]["error"]["type"] == "NotFoundError"
@@ -92,7 +95,7 @@ def test_fixture_response_shapes_match_real_v1_5_12_stub() -> None:
     assert r["messages_wrong_model"]["json"]["error"]["type"] == "not_found_error"
 
     # Token count endpoints and Anthropic /v1/messages.
-    assert r["input_tokens_ok"]["status"] == 404
+    assert r["input_tokens_not_found"]["status"] == 404
     for key in (
         "messages_count_tokens_ok",
         "messages_count_tokens_x_api_key",
@@ -134,7 +137,7 @@ def _make_parity_app(
             key = "models_ok" if max_output_tokens > 0 else "models_ok_no_output_cap"
             return httpx.Response(200, json=fx[key]["json"])
         if request.url.path == "/v1/chat/completions/input_tokens":
-            return httpx.Response(404, json=fx["input_tokens_ok"]["json"])
+            return httpx.Response(404, json=fx["input_tokens_not_found"]["json"])
         if request.url.path == "/v1/messages/count_tokens":
             return httpx.Response(200, json=fx["messages_count_tokens_ok"]["json"])
         if request.url.path == "/v1/chat/completions":
@@ -146,7 +149,12 @@ def _make_parity_app(
                 return httpx.Response(400, json=fx["chat_prompt_too_long"]["json"])
             mt = int(body.get("max_tokens") or 0)
             if max_output_tokens > 0 and mt > max_output_tokens:
-                return httpx.Response(400, json=fx["chat_max_tokens_exceeds_output_cap"]["json"])
+                cap_key = (
+                    "chat_max_tokens_200_exceeds_output_cap"
+                    if mt == 200
+                    else "chat_max_tokens_999_exceeds_output_cap"
+                )
+                return httpx.Response(400, json=fx[cap_key]["json"])
             if max_output_tokens == 0 and mt + 24 > 512:
                 return httpx.Response(400, json=fx["chat_max_tokens_exceeds_ctx_no_cap"]["json"])
             if body.get("stream"):
@@ -156,8 +164,10 @@ def _make_parity_app(
                     headers={"content-type": "text/event-stream"},
                     stream=httpx.ByteStream(payload.encode("utf-8")),
                 )
+            if body.get("response_format") == {"type": "json_object"}:
+                return httpx.Response(200, json=fx["chat_json_object"]["json"])
             return httpx.Response(200, json=fx["chat_non_stream"]["json"])
-        return httpx.Response(404, json=fx["input_tokens_ok"]["json"])
+        return httpx.Response(404, json=fx["input_tokens_not_found"]["json"])
 
     real_async_client = httpx.AsyncClient
 
@@ -168,6 +178,8 @@ def _make_parity_app(
     fake_httpx = SimpleNamespace(
         AsyncClient=make_client,
         Client=httpx.Client,
+        Request=httpx.Request,
+        Response=httpx.Response,
         Timeout=httpx.Timeout,
         Limits=httpx.Limits,
         HTTPError=httpx.HTTPError,
@@ -214,7 +226,7 @@ def _make_parity_app(
         is_running=True,
         plan=plan,
         engine_build="v1.5.12",
-        bline_modalities={"image": False, "video": False, "audio": False},
+        bline_modalities=["text"],
     )
 
     class _Router:
@@ -273,7 +285,7 @@ def test_proxy_handles_real_v1_5_12_parity_cases(monkeypatch: pytest.MonkeyPatch
     tc, calls = _make_parity_app(monkeypatch, max_output_tokens=128)
     headers = {"Authorization": "Bearer admin"}
     with tc:
-        # 1. Non-stream chat mirrors reasoning -> reasoning_content (BL13).
+        # 1. Non-stream chat mirrors reasoning -> reasoning_content (BL13) and accepts json_object.
         res = tc.post(
             "/v1/chat/completions",
             headers=headers,
@@ -283,7 +295,19 @@ def test_proxy_handles_real_v1_5_12_parity_cases(monkeypatch: pytest.MonkeyPatch
         msg = res.json()["choices"][0]["message"]
         assert msg["reasoning_content"] == msg["reasoning"]
 
-        # 2. Overflow against --max-output-tokens clamps once to 128 and succeeds (BL04).
+        res_json = tc.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "return json"}],
+                "response_format": {"type": "json_object"},
+                "max_tokens": 32,
+            },
+        )
+        assert res_json.status_code == 200
+
+        # 2. Overflow against --max-output-tokens clamps once to 128 on non-stream and stream (BL04).
         calls.clear()
         res = tc.post(
             "/v1/chat/completions",
@@ -294,6 +318,16 @@ def test_proxy_handles_real_v1_5_12_parity_cases(monkeypatch: pytest.MonkeyPatch
         sent = [b["max_tokens"] for _m, p, b in calls if p == "/v1/chat/completions" and b is not None]
         assert sent == [999, 128]
 
+        calls.clear()
+        res_stream_clamp = tc.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 999, "stream": True},
+        )
+        assert res_stream_clamp.status_code == 200
+        sent_stream = [b["max_tokens"] for _m, p, b in calls if p == "/v1/chat/completions" and b is not None]
+        assert sent_stream == [999, 128]
+
         # 3. Streaming chat mirrors reasoning -> reasoning_content and ends with [DONE] (BL13).
         res = tc.post(
             "/v1/chat/completions",
@@ -301,8 +335,16 @@ def test_proxy_handles_real_v1_5_12_parity_cases(monkeypatch: pytest.MonkeyPatch
             json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 24, "stream": True},
         )
         assert res.status_code == 200
-        assert '"reasoning_content": "The"' in res.text
-        assert "data: [DONE]" in res.text
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in res.text.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        assert any(
+            ev.get("choices") and ev["choices"][0].get("delta", {}).get("reasoning_content") == "The"
+            for ev in events
+        )
+        assert "data: [DONE]" in res.text.splitlines()
 
         # 4. Too-long prompt fails once with 400 and never retries (BL04).
         calls.clear()
@@ -325,13 +367,16 @@ def test_proxy_handles_real_v1_5_12_parity_cases(monkeypatch: pytest.MonkeyPatch
         assert res.json() == {"input_tokens": 29}
         assert [p for _m, p, _b in calls] == ["/v1/messages/count_tokens"]
 
-        # 6. /v1/messages translates real reasoning output cleanly (BL04/BL13).
+        # 6. /v1/messages clamps overflow once and translates real reasoning output cleanly (BL04/BL13).
+        calls.clear()
         res = tc.post(
             "/v1/messages",
             headers=headers,
             json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 999},
         )
         assert res.status_code == 200
+        sent_msg = [b["max_tokens"] for _m, p, b in calls if p == "/v1/chat/completions" and b is not None]
+        assert sent_msg == [999, 128]
         assert res.json()["type"] == "message"
         assert res.json()["content"][0]["type"] == "thinking"
 
@@ -347,12 +392,14 @@ def test_proxy_handles_real_v1_5_12_parity_cases(monkeypatch: pytest.MonkeyPatch
         assert calls == []
 
         # 8. Unknown model returns 404 from Arc Llama's router without hitting B-Line.
+        calls.clear()
         res = tc.post(
             "/v1/chat/completions",
             headers=headers,
             json={"model": "nonexistent-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16},
         )
         assert res.status_code == 404
+        assert calls == []
 
 
 def test_proxy_clamps_context_overflow_without_output_cap_and_wraps_401(
@@ -378,7 +425,9 @@ def test_proxy_clamps_context_overflow_without_output_cap_and_wraps_401(
             json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16},
         )
         assert res.status_code == 401
-        assert res.json()["error"]["message"] == "Unauthorized"
+        err = res.json()["error"]
+        assert err["message"] == "Unauthorized"
+        assert err["type"] == "invalid_request_error"
 
     tc_404, _ = _make_parity_app(monkeypatch, max_output_tokens=128, wrong_model_backend=True)
     with tc_404:

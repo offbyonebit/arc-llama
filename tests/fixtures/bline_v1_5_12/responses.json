@@ -286,30 +286,6 @@
       "chunks_before_abort": 2,
       "health_after": 200
     },
-    "chat_max_tokens_exceeds_ctx": {
-      "status": 400,
-      "content_type": "application/json",
-      "json": {
-        "error": {
-          "message": "max_tokens 999 is over the server limit of 128 tokens.",
-          "type": "BadRequestError",
-          "param": "max_tokens",
-          "code": 400
-        }
-      }
-    },
-    "chat_max_tokens_exceeds_output_cap": {
-      "status": 400,
-      "content_type": "application/json",
-      "json": {
-        "error": {
-          "message": "max_tokens 200 is over the server limit of 128 tokens.",
-          "type": "BadRequestError",
-          "param": "max_tokens",
-          "code": 400
-        }
-      }
-    },
     "chat_max_tokens_exceeds_ctx_no_cap": {
       "status": 400,
       "content_type": "application/json",
@@ -358,18 +334,6 @@
       "content_type": "application/json",
       "json": {
         "error": "Unauthorized"
-      }
-    },
-    "input_tokens_ok": {
-      "status": 404,
-      "content_type": "application/json",
-      "json": {
-        "error": {
-          "message": "Not Found",
-          "type": "NotFoundError",
-          "param": null,
-          "code": 404
-        }
       }
     },
     "messages_count_tokens_ok": {
@@ -465,6 +429,42 @@
         "status": 200,
         "finish_reason": "length"
       }
-    ]
+    ],
+    "chat_max_tokens_999_exceeds_output_cap": {
+      "status": 400,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "max_tokens 999 is over the server limit of 128 tokens.",
+          "type": "BadRequestError",
+          "param": "max_tokens",
+          "code": 400
+        }
+      }
+    },
+    "chat_max_tokens_200_exceeds_output_cap": {
+      "status": 400,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "max_tokens 200 is over the server limit of 128 tokens.",
+          "type": "BadRequestError",
+          "param": "max_tokens",
+          "code": 400
+        }
+      }
+    },
+    "input_tokens_not_found": {
+      "status": 404,
+      "content_type": "application/json",
+      "json": {
+        "error": {
+          "message": "Not Found",
+          "type": "NotFoundError",
+          "param": null,
+          "code": 404
+        }
+      }
+    }
   }
 }
