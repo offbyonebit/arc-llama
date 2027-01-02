@@ -2483,6 +2483,7 @@ def create_app(
     async def admin_report_link(
         request: Request,
         kind: str = "issue",
+        model: str | None = None,
         _auth: None = Depends(_require_admin),
     ) -> dict:
         """Return a prefilled GitHub report link for the web UI's Report button.
@@ -2490,19 +2491,42 @@ def create_app(
         Built locally from config and the newest log; nothing is sent to
         GitHub. The browser opens the link and the user submits it themselves.
         """
+        from arc_llama.bline_support import BLINE_ISSUE_URL
         from arc_llama.issue_report import build_report_link, collect_context
 
         if kind not in {"issue", "discussion"}:
             raise HTTPException(status_code=400, detail="kind must be issue or discussion")
         c: Config = request.app.state.cfg
-        log_dir = getattr(request.app.state.router, "log_dir", None)
-        context = await asyncio.to_thread(collect_context, c, log_dir=log_dir)
+        router = getattr(request.app.state, "router", None)
+        log_dir = getattr(router, "log_dir", None)
+        servers = getattr(router, "_servers", None) or {}
+        live_bline_builds: dict[str, str] = {}
+        live_secrets: list[str] = []
+        if isinstance(servers, dict):
+            for name, srv in servers.items():
+                build = getattr(srv, "engine_build", None)
+                if isinstance(build, str) and build.strip():
+                    live_bline_builds[str(name)] = build.strip()
+                plan = getattr(srv, "plan", None)
+                token = getattr(plan, "auth_token", None) if plan is not None else None
+                if isinstance(token, str) and len(token) >= 4:
+                    live_secrets.append(token)
+        context = await asyncio.to_thread(
+            collect_context,
+            c,
+            log_dir=log_dir,
+            model=model,
+            live_bline_builds=live_bline_builds,
+            extra_secrets=live_secrets,
+        )
         link = build_report_link(context, kind=kind)
         return {
             "url": link.url,
             "kind": link.kind,
             "log_lines_included": link.log_lines_included,
             "trimmed": link.trimmed,
+            "bline_routing": list(context.routing_lines),
+            "bline_issue_url": BLINE_ISSUE_URL if context.routing_lines else None,
             "preview": {
                 "environment": context.environment_text(),
                 "gpu": context.gpu_text(),

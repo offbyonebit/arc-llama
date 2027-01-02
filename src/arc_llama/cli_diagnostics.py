@@ -67,6 +67,7 @@ def _render_nodes_accessible(dri_dir: Path = Path("/dev/dri")) -> tuple[bool | N
 
 
 def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> dict[str, Any]:
+    from arc_llama.bline_support import collect_bline_secrets
     from arc_llama.issue_report import redact
 
     sources = [os.environ, *(model.env for model in cfg.models)] if cfg else [os.environ]
@@ -74,13 +75,14 @@ def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> d
         value for source in sources for key, value in source.items()
         if re.search(r"key|token|secret|password|credential", key, re.I) and isinstance(value, str) and len(value) >= 8
     }
+    secret_values.update(collect_bline_secrets(cfg))
     if cfg:
         secret_values.update(value for value in (cfg.server.admin_token, cfg.file_admin_token)
                              if isinstance(value, str) and value)
 
     def clean(value: Any) -> Any:
         if isinstance(value, str):
-            value = redact(value).replace("$HOME", "~")
+            value = redact(value, extra_secrets=secret_values).replace("$HOME", "~")
             value = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", value)
             for secret in sorted(secret_values, key=len, reverse=True):
                 value = value.replace(secret, "[REDACTED]")
@@ -88,7 +90,7 @@ def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> d
         if isinstance(value, list):
             return [clean(item) for item in value]
         if isinstance(value, dict):
-            return {key: clean(item) for key, item in value.items()}
+            return {clean(str(key)): clean(item) for key, item in value.items()}
         return value
 
     data = clean({
@@ -638,6 +640,7 @@ def register_diagnostic_commands(
         help="Start a GitHub Discussion instead of an issue.",
     )
     @click.option("--title", default="", help="Short summary of the problem.")
+    @click.option("--model", "model_name", default=None, help="Include logs and version for this model.")
     @click.option(
         "--no-open",
         is_flag=True,
@@ -650,13 +653,20 @@ def register_diagnostic_commands(
         help="Print a plain hardware report to paste anywhere instead of opening GitHub.",
     )
     @click.pass_context
-    def report_cmd(ctx: click.Context, discussion: bool, title: str, no_open: bool, as_text: bool) -> None:
+    def report_cmd(
+        ctx: click.Context,
+        discussion: bool,
+        title: str,
+        model_name: str | None,
+        no_open: bool,
+        as_text: bool,
+    ) -> None:
         """Open a prefilled GitHub problem report in your browser.
 
         Version, OS, Python, GPU, driver stack, Mesa, RAM, the device
-        llama-server would use, and the end of the newest llama-server log are
-        filled in after removing home paths and tokens. Nothing is sent until
-        you review it and submit it on GitHub.
+        llama-server would use, and the end of the newest engine log are
+        filled in after removing home paths, private addresses, and tokens.
+        Nothing is sent until you review it and submit it on GitHub.
         """
         import webbrowser
 
@@ -671,13 +681,21 @@ def register_diagnostic_commands(
             gpus = detect_gpus(enrich=False)
         except Exception:
             gpus = []
-        context = collect_context(cfg, detected_gpus=gpus)
+        context = collect_context(
+            cfg,
+            detected_gpus=gpus,
+            model=model_name,
+            run_bline_doctor=True,
+        )
         context.hardware = hardware_lines(cfg)
         if as_text:
             click.echo(context.environment_text())
             click.echo(context.gpu_text())
             return
         link = build_report_link(context, kind="discussion" if discussion else "issue", title=title)
+        if context.routing_lines:
+            for line in context.routing_lines:
+                console.print(f"[dim]{escape(line)}[/dim]")
         if link.trimmed:
             console.print(
                 f"[dim]Kept the last {link.log_lines_included} log lines so the link "
