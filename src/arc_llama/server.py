@@ -350,7 +350,7 @@ def client_allowed(request: Request) -> bool:
     if store is None or not store:
         return True
     provided = _bearer(request)
-    if not provided and request.scope["path"] == "/v1/messages":
+    if not provided and request.scope["path"] in ("/v1/messages", "/v1/messages/count_tokens"):
         provided = request.headers.get("x-api-key", "").strip()
     if not provided:
         return False
@@ -700,7 +700,7 @@ def create_app(
         # Use the path the router sees; request.url also depends on client headers.
         path = request.scope["path"]
         if path.startswith(_CLIENT_PROTECTED_PREFIXES) and not client_allowed(request):
-            if path == "/v1/messages":
+            if path in ("/v1/messages", "/v1/messages/count_tokens"):
                 from arc_llama.messages_api import error_response
 
                 return error_response("An API key is required for remote access. Send x-api-key or Authorization: Bearer <key>.", 401)
@@ -939,11 +939,10 @@ def create_app(
         points = history.query(model, metric, days) if history is not None else []
         return {"bucket_seconds": 3600, "points": points}
 
-    @app.get("/v1/models")
-    async def list_models(request: Request) -> dict:
+    async def _list_model_entries(request: Request) -> list[dict[str, Any]]:
         rt: Router = request.app.state.router
         mgr: UpstreamManager = request.app.state.upstream_mgr
-        data = []
+        data: list[dict[str, Any]] = []
         file_cache = _get_model_file_cache(request.app)
         # Local models
         for m in rt.all_models():
@@ -1025,10 +1024,22 @@ def create_app(
                     },
                 }
             )
-        return {"object": "list", "data": data}
+        return data
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> dict:
+        return {"object": "list", "data": await _list_model_entries(request)}
+
+    @app.get("/v1/models/{model_id:path}")
+    async def get_model(model_id: str, request: Request) -> dict[str, Any]:
+        for entry in await _list_model_entries(request):
+            if entry["id"] == model_id:
+                return entry
+        raise HTTPException(status_code=404, detail=f"Unknown model: {model_id!r}")
 
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
+    @app.post("/v1/responses")
     async def chat_or_completions(request: Request):
         return await _proxy_post(request, request.url.path)
 
@@ -1042,6 +1053,51 @@ def create_app(
             request._body = json.dumps(payload).encode("utf-8")  # type: ignore[attr-defined]
             response = await _proxy_post(request, "/v1/chat/completions")
             return await from_openai(response, body["model"])
+        except HTTPException as exc:
+            return error_response(str(exc.detail), exc.status_code)
+
+    @app.post("/v1/messages/count_tokens")
+    async def messages_count_tokens(request: Request):
+        from arc_llama.api.context_budget import (
+            count_messages_input_tokens,
+            estimate_input_tokens,
+        )
+        from arc_llama.messages_api import error_response, to_openai
+
+        try:
+            body = await _read_json_body(request)
+            if not isinstance(body, dict):
+                return error_response("Request body must be a JSON object", 400)
+            body_for_count = body if "max_tokens" in body else {**body, "max_tokens": 1}
+            payload = await asyncio.to_thread(to_openai, body_for_count)
+            rt: Router = request.app.state.router
+            model = next(
+                (
+                    m
+                    for m in rt.all_models()
+                    if payload["model"] == m.name or payload["model"] in m.aliases
+                ),
+                None,
+            )
+            backend = rt._servers.get(model.name) if model is not None else None
+            if backend is not None and backend.is_running and backend.ready:
+                try:
+                    count = await asyncio.wait_for(
+                        count_messages_input_tokens(request, model, backend, payload),
+                        timeout=3.0,
+                    )
+                except (
+                    asyncio.TimeoutError,
+                    httpx.HTTPError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                ):
+                    count = estimate_input_tokens(payload)
+            else:
+                count = estimate_input_tokens(payload)
+            return JSONResponse({"input_tokens": int(count)})
         except HTTPException as exc:
             return error_response(str(exc.detail), exc.status_code)
 
@@ -5950,7 +6006,8 @@ async def _forward(
                     normalize_reasoning=(model.engine != "llama_cpp"),
                     strip_prompt_progress=not want_progress,
                 )
-                if upstream.status_code < 400
+                if target_path != "/v1/responses"
+                and upstream.status_code < 400
                 and (model.engine != "llama_cpp" or not want_progress)
                 else None
             )
@@ -5960,7 +6017,8 @@ async def _forward(
                 timings = getattr(rt, "timings", None)
                 try:
                     require_done = (
-                        upstream.status_code < 400
+                        target_path != "/v1/responses"
+                        and upstream.status_code < 400
                         and "text/event-stream" in upstream.headers.get("content-type", "")
                     )
                     iterator = _iter_sse_body(upstream, require_done=require_done).__aiter__()
