@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from rich.markup import escape
 
 try:
     from textual import on, work
@@ -258,9 +259,9 @@ class ArcLlamaTUI(App):
         for g in s.get("gpus", []):
             vram = "?" if g.get("vram_mb") is None else f"{g['vram_mb'] / 1024:.1f} GB"
             gpus.add_row(
-                g.get("pci_slot", "?"),
-                g.get("arch", "?"),
-                g.get("name") or "—",
+                escape(str(g.get("pci_slot", "?"))),
+                escape(str(g.get("arch", "?"))),
+                escape(str(g.get("name") or "—")),
                 f"level_zero:{g.get('sycl_index')}",
                 vram,
                 "yes" if g.get("enabled") else "no",
@@ -280,19 +281,19 @@ class ArcLlamaTUI(App):
                 tune_label = "FAILED"
             elif tune_state == "skipped":
                 tune_label = "SKIPPED"
-            status = "[b]LOADED[/]" if loaded else "[dim]idle[/]"
+            status = "[b]LOADED[/]" if loaded else "idle"
             kv = f"{m.get('cache_type_k') or '?'}/{m.get('cache_type_v') or '?'}"
             path = m.get("path") or "—"
             short = "/".join(Path(path).parts)[-50:]
             row_text = (
                 status,
-                tune_label,
-                m["name"],
-                m.get("gpu_pci_slot", "?"),
+                escape(str(tune_label)),
+                escape(str(m["name"])),
+                escape(str(m.get("gpu_pci_slot", "?"))),
                 str(m.get("port") or "?"),
                 str(m.get("ctx") or "?"),
-                kv,
-                short,
+                escape(kv),
+                escape(short),
             )
             if loaded:
                 models.add_row(*row_text)
@@ -310,8 +311,8 @@ class ArcLlamaTUI(App):
             last = u.get("last_fetch")
             last_str = "never" if last is None else f"{last:.0f}s ago"
             upstreams.add_row(
-                u.get("name", "?"),
-                u.get("url", "?"),
+                escape(str(u.get("name", "?"))),
+                escape(str(u.get("url", "?"))),
                 str(u.get("model_count", "?")),
                 last_str,
             )

@@ -112,3 +112,105 @@ def test_m33_upstreams_status_reports_elapsed_seconds(monkeypatch: pytest.Monkey
     monkeypatch.setattr(time, "monotonic", lambda: 689.0)
     by_name = {entry["name"]: entry for entry in mgr.upstreams_status()}
     assert by_name["local"]["last_fetch"] == 0.0
+
+
+async def test_m35_tui_escapes_rich_markup_in_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from rich.markup import render as render_markup
+    from textual.widgets import DataTable
+
+    from arc_llama import tui
+
+    payload = {
+        "server": {"host": "127.0.0.1", "port": 11437, "single_resident": False},
+        "gpus": [
+            {
+                "pci_slot": "0000:03:00.0[g]",
+                "arch": "bmg[/x]",
+                "name": "Arc [B60] Pro",
+                "sycl_index": 0,
+                "vram_mb": 24576,
+                "enabled": True,
+            }
+        ],
+        "models": [
+            {
+                "name": "model-[gguf][/x]",
+                "loaded": True,
+                "tune_state": "tuned",
+                "gpu_pci_slot": "0000:03:00.0",
+                "port": 11438,
+                "ctx": 8192,
+                "cache_type_k": "f16",
+                "cache_type_v": "q8_0",
+                "path": "/models/[gguf]/m[/x].gguf",
+            },
+            {
+                "name": "idle-[gguf][/x]",
+                "loaded": False,
+                "tune_state": "custom[/y]",
+                "gpu_pci_slot": "0000:03:00.0",
+                "port": 11439,
+                "ctx": 4096,
+                "cache_type_k": "q8_0",
+                "cache_type_v": "q8_0",
+                "path": "/models/idle-[gguf]/m[/x].gguf",
+            },
+        ],
+        "upstreams": [
+            {
+                "name": "up-[gguf][/x]",
+                "url": "http://host/[gguf]/[/x]",
+                "model_count": 2,
+                "last_fetch": 5.0,
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/admin/session-token":
+            return httpx.Response(200, json={"admin_token": "tok"})
+        return httpx.Response(200, json=payload)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        tui.httpx,
+        "AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    app = tui.ArcLlamaTUI("http://127.0.0.1:11437")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        gpus = app.query_one("#gpus", DataTable)
+        models = app.query_one("#models", DataTable)
+        upstreams = app.query_one("#upstreams", DataTable)
+
+        gpu_cells = [render_markup(str(c)).plain for c in gpus.get_row_at(0)]
+        assert gpu_cells[0] == "0000:03:00.0[g]"
+        assert gpu_cells[1] == "bmg[/x]"
+        assert gpu_cells[2] == "Arc [B60] Pro"
+
+        loaded_cells = [render_markup(str(c)).plain for c in models.get_row_at(0)]
+        assert loaded_cells[0] == "LOADED"
+        assert loaded_cells[2] == "model-[gguf][/x]"
+        assert "[gguf]" in loaded_cells[7]
+        assert "[/x]" in loaded_cells[7]
+
+        idle_cells = [render_markup(str(c)).plain for c in models.get_row_at(1)]
+        assert idle_cells[0] == "idle"
+        assert idle_cells[1] == "custom[/y]"
+        assert idle_cells[2] == "idle-[gguf][/x]"
+        assert "[gguf]" in idle_cells[7]
+        assert "[/x]" in idle_cells[7]
+        assert "[dim]" not in str(models.get_row_at(1)[0])[5:]
+
+        upstream_cells = [render_markup(str(c)).plain for c in upstreams.get_row_at(0)]
+        assert upstream_cells[0] == "up-[gguf][/x]"
+        assert upstream_cells[1] == "http://host/[gguf]/[/x]"
+        assert upstream_cells[3] == "5s ago"
+
+        models.move_cursor(row=0)
+        assert app._selected_model_name() == "model-[gguf][/x]"
+
