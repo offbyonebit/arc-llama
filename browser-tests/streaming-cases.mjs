@@ -143,15 +143,25 @@ export async function testBl12PromptProgress({ page, origin }) {
   await page.locator(".message.assistant .live-activity").filter({ hasText: "Generating" }).waitFor();
   await page.evaluate(() => window.__chatPush({
     choices: [{ finish_reason: null, index: 0, delta: { role: "assistant", content: null } }],
+    prompt_progress: { total: 0, cache: 0, processed: 0, time_ms: 1 },
+  }));
+  assert.match(await page.locator(".message.assistant .live-activity").last().innerText(), /Generating/);
+  await page.evaluate(() => window.__chatPush({
+    choices: [{ finish_reason: null, index: 0, delta: { role: "assistant", content: null } }],
+    prompt_progress: { total: 200, cache: 0, processed: 0, time_ms: 5 },
+  }));
+  await page.locator(".message.assistant .live-activity").filter({ hasText: "Reading your prompt, 0%" }).waitFor();
+  await page.evaluate(() => window.__chatPush({
+    choices: [{ finish_reason: null, index: 0, delta: { role: "assistant", content: null } }],
     prompt_progress: { total: 200, cache: 40, processed: 90, time_ms: 50 },
   }));
   await page.locator(".message.assistant .live-activity").filter({ hasText: "Reading your prompt, 45%" }).waitFor();
   assert.equal(await page.locator(".message.assistant .live-activity").last().getAttribute("data-phase"), "reading");
   await page.evaluate(() => window.__chatPush({
     choices: [{ finish_reason: null, index: 0, delta: { role: "assistant", content: null } }],
-    prompt_progress: { total: 200, cache: 40, processed: 180, time_ms: 90 },
+    prompt_progress: { total: 200, cache: 40, processed: 250, time_ms: 90 },
   }));
-  await page.locator(".message.assistant .live-activity").filter({ hasText: "Reading your prompt, 90%" }).waitFor();
+  await page.locator(".message.assistant .live-activity").filter({ hasText: "Reading your prompt, 100%" }).waitFor();
   await page.evaluate(() => window.__chatPush({ choices: [{ index: 0, delta: { content: "Answer one." } }] }));
   await page.locator(".message.assistant .live-activity").filter({ hasText: "Writing answer" }).waitFor();
   // Late progress event must not overwrite Writing answer once tokens started.
@@ -183,6 +193,12 @@ export async function testBl12PromptProgress({ page, origin }) {
   await page.locator(".message.assistant .live-activity").filter({ hasText: "Reading your prompt, 100%" }).waitFor();
   await page.evaluate(() => window.__chatPush({ choices: [{ index: 0, delta: { reasoning_content: "Checking" } }] }));
   await page.locator(".message.assistant .live-activity").filter({ hasText: "Thinking" }).waitFor();
+  // Late progress after Thinking token must not overwrite Thinking.
+  await page.evaluate(() => window.__chatPush({
+    choices: [],
+    prompt_progress: { total: 100, cache: 0, processed: 50, time_ms: 50 },
+  }));
+  assert.match(await page.locator(".message.assistant .live-activity").last().innerText(), /Thinking/);
   await page.evaluate(() => window.__chatPush({ choices: [{ index: 0, delta: { content: "Answer two." } }] }));
   await page.locator(".message.assistant .live-activity").filter({ hasText: "Writing answer" }).waitFor();
   await page.evaluate(() => {
@@ -217,11 +233,22 @@ export async function testBl12PromptProgress({ page, origin }) {
   const upstreamBody = await page.evaluate(() => window.__bl12Bodies.at(-1));
   assert.equal("return_progress" in upstreamBody, false, "upstream request must omit return_progress");
 
-  // 5. Invalid prompt_progress shapes rejected by createCompletionStream.
-  const errors = await page.evaluate(() => {
+  // 5. choices: null with valid prompt_progress is accepted; invalid shapes are rejected.
+  const shapeCheck = await page.evaluate(() => {
     const encoder = new TextEncoder();
-    const results = [];
-    for (const bad of [{ prompt_progress: "bad" }, { prompt_progress: { total: -1, processed: 0 } }]) {
+    const seen = [];
+    const ok = window.ArcChat.createCompletionStream(ev => seen.push(ev));
+    ok.push(encoder.encode('data: {"choices":null,"prompt_progress":{"total":10,"cache":0,"processed":5,"time_ms":2.5}}\n\n'));
+    const errors = [];
+    const badPayloads = [
+      { prompt_progress: "bad" },
+      { prompt_progress: { total: -1, processed: 0 } },
+      { prompt_progress: { total: 10, cache: -1 } },
+      { prompt_progress: { total: 10, processed: "5" } },
+      { prompt_progress: { total: 10, time_ms: -0.5 } },
+      { choices: "bad", prompt_progress: { total: 10, processed: 5 } },
+    ];
+    for (const bad of badPayloads) {
       let caught = "";
       try {
         const s = window.ArcChat.createCompletionStream(() => {});
@@ -229,9 +256,10 @@ export async function testBl12PromptProgress({ page, origin }) {
       } catch (e) {
         caught = String(e.message || e);
       }
-      results.push(caught);
+      errors.push(caught);
     }
-    return results;
+    return { seenCount: seen.length, errors };
   });
-  assert.ok(errors.every(msg => msg.includes("invalid completion event")), `expected invalid errors, got ${JSON.stringify(errors)}`);
+  assert.equal(shapeCheck.seenCount, 1);
+  assert.ok(shapeCheck.errors.every(msg => msg.includes("invalid completion event")), `expected invalid errors, got ${JSON.stringify(shapeCheck.errors)}`);
 }

@@ -37,7 +37,7 @@ window.ArcChat.createCompletionStream = function (onChunk) {
       }
     }
     if (chunk.choices == null && chunk.usage == null && chunk.prompt_progress == null) invalid();
-    if (chunk.choices !== undefined && !Array.isArray(chunk.choices)) invalid();
+    if (chunk.choices != null && !Array.isArray(chunk.choices)) invalid();
     for (const choice of chunk.choices || []) {
       if (!isObject(choice) || !optionalText(choice.finish_reason)) invalid();
       if (choice.index !== undefined && (!Number.isSafeInteger(choice.index) || choice.index < 0)) invalid();

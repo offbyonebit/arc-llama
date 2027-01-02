@@ -2086,6 +2086,7 @@ async function runSend() {
       err.responseText = t;
       throw err;
     }
+    let lastPromptPct = null;
     const stream = window.ArcChat.createCompletionStream(event => {
       if (event.choices?.[0]?.finish_reason != null) replyFinished = event.choices[0].finish_reason === "stop";
       if (event.usage) lastUsage = event.usage;
@@ -2098,8 +2099,11 @@ async function runSend() {
         const processed = event.prompt_progress.processed;
         if (typeof total === "number" && total > 0 && typeof processed === "number" && processed >= 0) {
           const pct = Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
-          live.dataset.phase = "reading";
-          liveLabel.textContent = `Reading your prompt, ${pct}%`;
+          if (pct !== lastPromptPct) {
+            lastPromptPct = pct;
+            live.dataset.phase = "reading";
+            liveLabel.textContent = `Reading your prompt, ${pct}%`;
+          }
         }
       }
       const delta = event.choices?.[0]?.delta;

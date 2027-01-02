@@ -318,10 +318,17 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
                         isinstance(c, dict)
                         and c.get("finish_reason") is None
                         and not c.get("text")
-                        and isinstance(c.get("delta") or {}, dict)
-                        and not any(
-                            (c.get("delta") or {}).get(k)
-                            for k in ("content", "reasoning_content", "reasoning", "tool_calls", "function_call")
+                        and not c.get("logprobs")
+                        and (
+                            "delta" not in c
+                            or c["delta"] is None
+                            or (
+                                isinstance(c["delta"], dict)
+                                and not any(
+                                    k != "role" and v not in (None, "")
+                                    for k, v in c["delta"].items()
+                                )
+                            )
                         )
                         for c in choices
                     ):

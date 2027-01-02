@@ -340,8 +340,10 @@ def test_unrequested_progress_stripped_and_not_forwarded(
     assert r_ns.status_code == 200
     if explicit_false:
         assert state["requests"][0]["return_progress"] is False
+        assert state["requests"][1]["return_progress"] is False
     else:
         assert "return_progress" not in state["requests"][0]
+        assert "return_progress" not in state["requests"][1]
     assert b"prompt_progress" not in r.content
     assert b"\n\n\n\n" not in r.content
     assert b"\r\n\r\n\r\n\r\n" not in r.content
@@ -379,40 +381,67 @@ def test_non_boolean_return_progress_rejected_400(
 def test_ollama_never_requests_or_leaks_progress(
     monkeypatch: pytest.MonkeyPatch, path: str, extra: dict[str, Any], stream: bool
 ) -> None:
-    non_stream = json.dumps(
+    base_ns = json.dumps(
+        {"choices": [{"index": 0, "message": {"role": "assistant", "content": "Ok"}, "finish_reason": "stop"}]}
+    ).encode()
+    progress_ns = json.dumps(
         {
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "Ok"}, "finish_reason": "stop"}],
             "prompt_progress": {"total": 20, "processed": 20},
         }
     ).encode()
-    chunks = [
-        _sse({"choices": [], "prompt_progress": {"total": 20, "processed": 10}}),
-        _sse({"choices": [{"index": 0, "delta": {"role": "assistant", "content": None}}], "prompt_progress": {"total": 20, "processed": 20}}),
+    base_chunks = [
         _sse({"choices": [{"index": 0, "delta": {"content": "Ok"}, "finish_reason": "stop"}]}),
         b"data: [DONE]\n\n",
     ]
-    app, state = _make_app(monkeypatch, engine="bline")
-    _install_fake_backend(monkeypatch, state, non_stream_bytes=non_stream, stream_chunks=chunks)
-    with TestClient(app) as client:
-        r = client.post(path, json={"model": "demo", "stream": stream, **extra})
-    assert r.status_code == 200
+    progress_chunks = [
+        _sse({"choices": [], "prompt_progress": {"total": 20, "processed": 10}}),
+        _sse({"choices": [{"index": 0, "delta": {"role": "assistant", "content": None}}], "prompt_progress": {"total": 20, "processed": 20}}),
+        *base_chunks,
+    ]
+    with monkeypatch.context() as mp:
+        app_base, state_base = _make_app(mp, engine="bline")
+        _install_fake_backend(mp, state_base, non_stream_bytes=base_ns, stream_chunks=base_chunks)
+        with TestClient(app_base) as client:
+            r_base = client.post(path, json={"model": "demo", "stream": stream, **extra})
+
+    with monkeypatch.context() as mp:
+        app, state = _make_app(mp, engine="bline")
+        _install_fake_backend(mp, state, non_stream_bytes=progress_ns, stream_chunks=progress_chunks)
+        with TestClient(app) as client:
+            r = client.post(path, json={"model": "demo", "stream": stream, **extra})
+    assert r_base.status_code == 200 and r.status_code == 200
     assert "return_progress" not in state["requests"][0]
     assert "prompt_progress" not in r.text
     if stream:
+        base_objs = [json.loads(line) for line in r_base.text.splitlines() if line.strip()]
         objs = [json.loads(line) for line in r.text.splitlines() if line.strip()]
+        for b_obj, p_obj in zip(base_objs, objs, strict=True):
+            assert {k: v for k, v in p_obj.items() if k != "created_at"} == {
+                k: v for k, v in b_obj.items() if k != "created_at"
+            }
         text = "".join(o.get("message", {}).get("content", "") + o.get("response", "") for o in objs)
         assert text == "Ok"
         assert objs[-1]["done"] is True
     else:
-        body = r.json()
-        assert (body.get("message", {}).get("content") or body.get("response")) == "Ok"
+        assert {k: v for k, v in r.json().items() if k != "created_at"} == {
+            k: v for k, v in r_base.json().items() if k != "created_at"
+        }
 
 
+@pytest.mark.parametrize("engine", ["llama_cpp", "bline"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_messages_api_never_requests_or_leaks_progress(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
+    monkeypatch: pytest.MonkeyPatch, engine: str, stream: bool
 ) -> None:
-    non_stream = json.dumps(
+    base_ns = json.dumps(
+        {
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+        }
+    ).encode()
+    progress_ns = json.dumps(
         {
             "id": "chatcmpl-1",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "Ok"}, "finish_reason": "stop"}],
@@ -420,35 +449,61 @@ def test_messages_api_never_requests_or_leaks_progress(
             "prompt_progress": {"total": 5, "processed": 5},
         }
     ).encode()
-    chunks = [
-        _sse({"id": "p1", "choices": [], "prompt_progress": {"total": 5, "processed": 2}}),
-        _sse({"id": "p2", "choices": [{"index": 0, "delta": {"role": "assistant", "content": None}}], "prompt_progress": {"total": 5, "processed": 5}}),
+    base_chunks = [
         _sse({"id": "c1", "choices": [{"index": 0, "delta": {"content": "Ok"}}]}),
         _sse({"id": "c2", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 1}}),
         b"data: [DONE]\n\n",
     ]
-    app, state = _make_app(monkeypatch, engine="bline")
-    _install_fake_backend(monkeypatch, state, non_stream_bytes=non_stream, stream_chunks=chunks)
-    with TestClient(app) as client:
-        r = client.post(
-            "/v1/messages",
-            json={
-                "model": "demo",
-                "max_tokens": 16,
-                "stream": stream,
-                "messages": [{"role": "user", "content": "hi"}],
-            },
-        )
-    assert r.status_code == 200
+    progress_chunks = [
+        _sse({"id": "p1", "choices": [], "prompt_progress": {"total": 5, "processed": 2}}),
+        _sse({"id": "p2", "choices": [{"index": 0, "delta": {"role": "assistant", "content": None}}], "prompt_progress": {"total": 5, "processed": 5}}),
+        *base_chunks,
+    ]
+    payload = {
+        "model": "demo",
+        "max_tokens": 16,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with monkeypatch.context() as mp:
+        app_base, state_base = _make_app(mp, engine=engine)
+        _install_fake_backend(mp, state_base, non_stream_bytes=base_ns, stream_chunks=base_chunks)
+        with TestClient(app_base) as client:
+            r_base = client.post("/v1/messages", json=payload)
+
+    with monkeypatch.context() as mp:
+        app, state = _make_app(mp, engine=engine)
+        _install_fake_backend(mp, state, non_stream_bytes=progress_ns, stream_chunks=progress_chunks)
+        with TestClient(app) as client:
+            r = client.post("/v1/messages", json=payload)
+    assert r_base.status_code == 200 and r.status_code == 200
     assert "return_progress" not in state["requests"][0]
     assert "prompt_progress" not in r.text
-    if stream:
-        assert "event: message_start" in r.text
-        assert '"id": "c1"' in r.text
-        assert '"id": "p1"' not in r.text
-        assert '"id": "p2"' not in r.text
-    else:
-        assert r.json()["content"][0]["text"] == "Ok"
+    assert r.text == r_base.text
+
+
+def test_messages_and_ollama_reject_return_progress_and_completions_strips_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, state = _make_app(monkeypatch)
+    _install_fake_backend(monkeypatch, state, non_stream_bytes=b'{"choices":[]}', stream_chunks=[])
+    with TestClient(app) as client:
+        assert client.post(
+            "/v1/messages",
+            json={"model": "demo", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}], "return_progress": True},
+        ).status_code == 400
+        assert client.post(
+            "/api/chat",
+            json={"model": "demo", "messages": [{"role": "user", "content": "hi"}], "return_progress": True},
+        ).status_code == 400
+        assert client.post(
+            "/api/generate",
+            json={"model": "demo", "prompt": "hi", "return_progress": True},
+        ).status_code == 400
+        assert state["requests"] == []
+        r_comp = client.post("/v1/completions", json={"model": "demo", "prompt": "hi", "return_progress": True})
+    assert r_comp.status_code == 200
+    assert "return_progress" not in state["requests"][0]
 
 
 def test_messages_api_from_openai_skips_progress_only_chunks_directly() -> None:
@@ -477,6 +532,21 @@ def test_messages_api_from_openai_skips_progress_only_chunks_directly() -> None:
     assert '"id": "c1"' in raw
 
 
+def test_messages_api_from_openai_keeps_malformed_falsy_non_dict_delta() -> None:
+    async def _run() -> list[bytes]:
+        async def _body() -> AsyncIterator[bytes]:
+            yield _sse({"id": "bad", "choices": [{"index": 0, "delta": []}], "prompt_progress": {"total": 10, "processed": 5}})
+            yield b"data: [DONE]\n\n"
+
+        resp = StreamingResponse(_body(), media_type="text/event-stream")
+        out = await messages_api.from_openai(resp, "demo")
+        assert isinstance(out, StreamingResponse)
+        return [chunk.encode() if isinstance(chunk, str) else bytes(chunk) async for chunk in out.body_iterator]
+
+    raw = b"".join(asyncio.run(_run())).decode()
+    assert "event: error" in raw
+
+
 def test_stream_metrics_ignores_prompt_progress_chunks_for_ttft() -> None:
     observer = StreamMetricsObserver()
     observer.feed(
@@ -493,5 +563,133 @@ def test_stream_metrics_ignores_prompt_progress_chunks_for_ttft() -> None:
         2.0,
     )
     assert observer.first_token_at is None
+    assert observer.last_token_at is None
+    assert observer.generation_tok_s is None
+    assert observer.estimated_generation_rate() is None
     observer.feed(_sse({"choices": [{"index": 0, "delta": {"content": "Hello"}}]}), 3.5)
     assert observer.first_token_at == 3.5
+    assert observer.last_token_at == 3.5
+
+
+def test_normalizer_handles_multiline_headers_cr_unicode_and_extra_fields() -> None:
+    norm = server_mod._ReasoningSSELineNormalizer(normalize_reasoning=True, strip_prompt_progress=True)
+    # Event metadata/comments preceding a dropped progress-only event must not bleed.
+    dropped_with_headers = (
+        b": keepalive\n"
+        b"event: progress\n"
+        b"id: 7\n"
+        b"retry: 1000\n"
+        b'data: {"choices": [],\n'
+        b'data: "prompt_progress": {"total": 10, "processed": 5}}\n\n'
+    )
+    unicode_progress = b'data: {"choices": null, "\\u0070rompt_progress": {"total": 10, "processed": 6}}\r'
+    empty_content_role = b'data: {"choices": [{"delta": {"role": "assistant", "content": ""}}], "prompt_progress": {"total": 10, "processed": 7}}\n\n'
+    kept_timings = b'data: {"choices": [], "timings": {"predicted_n": 1}, "prompt_progress": {"total": 10, "processed": 8}}\n\n'
+    kept_refusal = b'data: {"choices": [{"delta": {"refusal": "no"}}], "prompt_progress": {"total": 10, "processed": 8}}\n\n'
+    kept_literal = b'data: {"choices": [{"delta": {"content": "literal \\"prompt_progress\\""}}]}\n\n'
+    malformed = b'data: {"prompt_progress": broken\n\n'
+    mixed_multiline = (
+        b'event: msg\n'
+        b'data: {"choices": [{"delta": {"reasoning": "hmm"}}],\n'
+        b'data: "prompt_progress": {"total": 10, "processed": 10}}\n\n'
+    )
+    # Feed bare CR progress-only event terminated by CR+CR and trailing EOF CR.
+    out = b"".join([
+        norm.feed(dropped_with_headers),
+        norm.feed(unicode_progress + b"\r"),
+        norm.feed(empty_content_role),
+        norm.feed(kept_timings),
+        norm.feed(kept_refusal),
+        norm.feed(kept_literal),
+        norm.feed(malformed),
+        norm.feed(mixed_multiline),
+        norm.feed(b'data: {"choices": [], "prompt_progress": {"total": 1, "processed": 1}}\r'),
+        norm.flush(),
+    ])
+    assert b"event: progress" not in out
+    assert b"id: 7" not in out
+    assert b"retry: 1000" not in out
+    assert b": keepalive" not in out
+    assert b"\\u0070rompt_progress" not in out
+    assert b'"timings": {"predicted_n": 1}' in out
+    assert b'"refusal": "no"' in out
+    assert b'literal \\"prompt_progress\\"' in out
+    assert b'data: {"prompt_progress": broken\n\n' in out
+    assert b"event: msg\n" in out
+    assert b'"reasoning_content": "hmm"' in out
+    assert not out.endswith(b"\r")
+
+
+def test_bline_same_chunk_reasoning_and_progress_and_non_stream_requested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunk = {
+        "choices": [{"index": 0, "delta": {"reasoning": "think"}}],
+        "prompt_progress": {"total": 50, "processed": 25},
+    }
+    ns = json.dumps(
+        {
+            "choices": [{"index": 0, "message": {"role": "assistant", "reasoning": "think", "content": "ok"}, "finish_reason": "stop"}],
+            "prompt_progress": {"total": 50, "processed": 50},
+        }
+    ).encode()
+    app, state = _make_app(monkeypatch, engine="bline")
+    _install_fake_backend(
+        monkeypatch,
+        state,
+        non_stream_bytes=ns,
+        stream_chunks=[_sse(chunk), b"data: [DONE]\n\n"],
+    )
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/chat/completions",
+            json={"model": "demo", "messages": [{"role": "user", "content": "hi"}], "stream": True, "return_progress": True},
+        )
+        r_ns = client.post(
+            "/v1/chat/completions",
+            json={"model": "demo", "messages": [{"role": "user", "content": "hi"}], "stream": False, "return_progress": True},
+        )
+    ev = _parse_sse_events(r.content)[0]
+    assert ev["prompt_progress"] == {"total": 50, "processed": 25}
+    assert ev["choices"][0]["delta"]["reasoning_content"] == "think"
+    assert r_ns.json()["prompt_progress"] == {"total": 50, "processed": 50}
+    assert r_ns.json()["choices"][0]["message"]["reasoning_content"] == "think"
+
+
+@pytest.mark.parametrize("engine,upstream_mode", [("llama_cpp", False), ("bline", False), ("llama_cpp", True)])
+def test_stream_request_returning_200_json_strips_unrequested_progress(
+    monkeypatch: pytest.MonkeyPatch, engine: str, upstream_mode: bool
+) -> None:
+    json_body = json.dumps(
+        {
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "prompt_progress": {"total": 10, "processed": 10},
+        }
+    ).encode()
+    app, state = _make_app(monkeypatch, engine=engine, upstream_mode=upstream_mode)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        state["requests"].append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json", "content-length": str(len(json_body))},
+            stream=_SplitByteStream([json_body]),
+        )
+
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(_handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(*a, **{k: v for k, v in kw.items() if k != "trust_env"}, transport=transport),
+    )
+    with TestClient(app) as client:
+        if upstream_mode:
+            _install_upstream(app)
+        r = client.post(
+            "/v1/chat/completions",
+            json={"model": "demo", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        )
+    assert r.status_code == 200
+    assert "prompt_progress" not in r.json()
+    assert r.json()["choices"][0]["message"]["content"] == "hi"
