@@ -245,38 +245,24 @@ def register_performance_commands(
         )
         token = cfg.server.admin_token
         auth_headers = {"Authorization": f"Bearer {token}"} if token else None
+        build_out: list[str] | None = [] if model_cfg.engine != "llama_cpp" else None
+        depth_kwargs: dict[str, Any] = {
+            "gen_tokens": gen,
+            "headers": auth_headers,
+            "idle_unload_minutes": model_cfg.idle_unload_minutes,
+            "engine": model_cfg.engine,
+        }
+        if build_out is not None:
+            depth_kwargs["engine_build_out"] = build_out
         rows = asyncio.run(
             benchmark_mod.benchmark_depths(
-                url, model_cfg.name, runnable, gen_tokens=gen,
-                headers=auth_headers,
-                idle_unload_minutes=model_cfg.idle_unload_minutes,
-                engine=model_cfg.engine,
+                url,
+                model_cfg.name,
+                runnable,
+                **depth_kwargs,
             )
         )
-        engine_build: str | None = None
-        if model_cfg.engine != "llama_cpp":
-            try:
-                with sync_http_client(url, timeout=10, headers=auth_headers, httpx_module=httpx) as client:
-                    status_resp = client.get(f"{url}/admin/status")
-                    if status_resp.status_code == 200:
-                        for entry in status_resp.json().get("models", []):
-                            if entry.get("name") == model_cfg.name:
-                                raw_build = entry.get("engine_build")
-                                if isinstance(raw_build, str) and raw_build.strip():
-                                    engine_build = raw_build.strip()
-                                break
-                    if not engine_build:
-                        models_resp = client.get(f"{url}/v1/models")
-                        if models_resp.status_code == 200:
-                            for entry in models_resp.json().get("data", []):
-                                if entry.get("id") == model_cfg.name:
-                                    meta = entry.get("metadata")
-                                    raw_build = meta.get("engine_build") if isinstance(meta, dict) else None
-                                    if isinstance(raw_build, str) and raw_build.strip():
-                                        engine_build = raw_build.strip()
-                                    break
-            except (httpx.HTTPError, ValueError):
-                pass
+        engine_build = build_out[0] if build_out else None
         click.echo(
             "\n".join(
                 benchmark_mod.bench_lines(

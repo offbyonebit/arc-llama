@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import re
 import statistics
@@ -250,14 +251,12 @@ _PROSE_LEAD = (
 # ------------------------------------------------------------------
 
 
-def _salted_prompt(base: str, run_index: int, nonce: str, *, preserve_length: bool = False) -> str:
-    """Prepend a unique run prefix so prefix-caching engines cannot reuse prior runs."""
-    prefix = f"Run {nonce}-{run_index}: "
+def _salted_prompt(base: str, run_index: int, *, preserve_length: bool = False) -> str:
+    """Prepend a unique per-run prefix so prefix-caching engines cannot reuse prior runs."""
+    prefix = f"{uuid.uuid4().hex[:8]}-{run_index}: "
     if preserve_length and len(base) > len(prefix) + 16:
         return prefix + base[: len(base) - len(prefix)]
-    if base == "Hello":
-        return f"{prefix}{base}"
-    return f"Run {nonce}-{run_index}. {base}"
+    return f"{prefix}{base}"
 
 
 @dataclass(frozen=True)
@@ -283,11 +282,22 @@ class MeasurementSummary:
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
 
 
 def _cached_prompt_tokens(obj: dict[str, Any]) -> int:
@@ -463,7 +473,7 @@ async def _complete_stream(
                     content_chunks += 1
                 raw_usage = chunk.get("usage")
                 if isinstance(raw_usage, dict) and raw_usage:
-                    usage = raw_usage
+                    usage = {**usage, **raw_usage}
                 raw_timings = chunk.get("timings")
                 if not isinstance(raw_timings, dict) or not raw_timings:
                     raw_timings = usage.get("timings") if isinstance(usage, dict) else None
@@ -517,14 +527,13 @@ async def _measure_prompt_eval_summary(
     stream: bool = False,
 ) -> MeasurementSummary:
     base_prompt = _build_prompt(prompt_tokens)
-    nonce = uuid.uuid4().hex[:8]
     rates: list[float] = []
     elapsed: list[float] = []
     counts: list[int] = []
     any_estimated = False
     skipped_cached = 0
     for run_idx in range(repeats):
-        prompt = _salted_prompt(base_prompt, run_idx, nonce, preserve_length=True)
+        prompt = _salted_prompt(base_prompt, run_idx, preserve_length=True)
         if stream:
             m = await _complete_stream(
                 client, model, prompt, max_tokens=1, cache_prompt=False, is_chat=True
@@ -546,15 +555,26 @@ async def _measure_prompt_eval_summary(
             )
             skipped_cached += 1
             continue
-        t = obj.get("timings") or {}
+        raw_timings = obj.get("timings")
+        t = raw_timings if isinstance(raw_timings, dict) else {}
         exact_tokens = _measured_tokens(obj, "prompt_n", "prompt_tokens", prompt_tokens)
-        if t.get("prompt_per_second"):
-            tok_s = float(t["prompt_per_second"])
-            ms = float(t.get("prompt_ms", fallback_s * 1000))
-        else:
-            tok_s = exact_tokens / fallback_s if fallback_s > 0 else 0.0
+        exact_rate = _positive_float(t.get("prompt_per_second"))
+        if exact_rate is not None:
+            tok_s = exact_rate
+            exact_ms = _positive_float(t.get("prompt_ms"))
+            ms = exact_ms if exact_ms is not None else fallback_s * 1000
+        elif fallback_s > 0:
+            tok_s = exact_tokens / fallback_s
             ms = fallback_s * 1000
             any_estimated = True
+        else:
+            log.warning(
+                "skipping prompt-eval run %d/%d for %s (non-positive elapsed time)",
+                run_idx + 1,
+                repeats,
+                model,
+            )
+            continue
         rates.append(tok_s)
         elapsed.append(ms)
         counts.append(exact_tokens)
@@ -594,14 +614,14 @@ async def _measure_generation_summary(
         if prompt_tokens > 0
         else "Hello"
     )
-    nonce = uuid.uuid4().hex[:8]
     rates: list[float] = []
     elapsed: list[float] = []
     counts: list[int] = []
     any_estimated = False
     skipped_cached = 0
     for run_idx in range(repeats):
-        prompt = _salted_prompt(base, run_idx, nonce, preserve_length=False)
+        prompt = _salted_prompt(base, run_idx, preserve_length=False)
+        fallback_s: float | None
         if stream:
             m = await _complete_stream(
                 client,
@@ -613,7 +633,8 @@ async def _measure_generation_summary(
                 is_chat=False,
             )
             obj: dict[str, Any] = {"timings": m.timings, "usage": m.usage}
-            fallback_s = m.decode_s if (m.decode_s is not None and m.decode_s > 0) else m.wall
+            # Never fold prefill (m.wall) back into decode when chunk timing is absent.
+            fallback_s = m.decode_s
         else:
             # Use the raw completions endpoint: ignore_eos past a chat template's
             # EOS can produce output that /v1/chat/completions refuses to parse.
@@ -628,27 +649,37 @@ async def _measure_generation_summary(
                 is_chat=False,
             )
             fallback_s = wall
-        if prompt_tokens > 0:
-            cached = _cached_prompt_tokens(obj)
-            if cached > 0:
-                log.warning(
-                    "skipping cached generation run %d/%d for %s (%d cached tokens)",
-                    run_idx + 1,
-                    repeats,
-                    model,
-                    cached,
-                )
-                skipped_cached += 1
-                continue
-        t = obj.get("timings") or {}
+        cached = _cached_prompt_tokens(obj)
+        if cached > 0:
+            log.warning(
+                "skipping cached generation run %d/%d for %s (%d cached tokens)",
+                run_idx + 1,
+                repeats,
+                model,
+                cached,
+            )
+            skipped_cached += 1
+            continue
+        raw_timings = obj.get("timings")
+        t = raw_timings if isinstance(raw_timings, dict) else {}
         exact_tokens = _measured_tokens(obj, "predicted_n", "completion_tokens", gen_tokens)
-        if t.get("predicted_per_second"):
-            tok_s = float(t["predicted_per_second"])
-            ms = float(t.get("predicted_ms", fallback_s * 1000))
-        else:
-            tok_s = exact_tokens / fallback_s if fallback_s > 0 else 0.0
+        exact_rate = _positive_float(t.get("predicted_per_second"))
+        if exact_rate is not None:
+            tok_s = exact_rate
+            exact_ms = _positive_float(t.get("predicted_ms"))
+            ms = exact_ms if exact_ms is not None else (fallback_s or 0.0) * 1000
+        elif fallback_s is not None and fallback_s > 0:
+            tok_s = exact_tokens / fallback_s
             ms = fallback_s * 1000
             any_estimated = True
+        else:
+            log.warning(
+                "skipping generation run %d/%d for %s (decode duration unavailable)",
+                run_idx + 1,
+                repeats,
+                model,
+            )
+            continue
         rates.append(tok_s)
         elapsed.append(ms)
         counts.append(exact_tokens)
@@ -662,18 +693,22 @@ async def _warmup_probe(
     model: str,
     prompt_tokens: int = 32,
     gen_tokens: int = 8,
-) -> tuple[float, bool]:
-    """Run a tiny completion to warm the engine and detect whether it reports timings."""
+) -> tuple[float, bool | None]:
+    """Run a tiny completion to warm the engine and detect whether it reports timings.
+
+    Returns ``None`` for ``has_timings`` when warmup fails so a transient error
+    does not flip a llama.cpp engine into streamed fallback mode.
+    """
     t0 = time.perf_counter()
     prompt = _build_prompt(prompt_tokens)
-    has_timings = False
+    has_timings: bool | None = None
     try:
         _, obj = await _complete(client, model, prompt, max_tokens=gen_tokens)
         timings = obj.get("timings") if isinstance(obj, dict) else None
-        if isinstance(timings, dict):
-            has_timings = bool(
-                timings.get("prompt_per_second") or timings.get("predicted_per_second")
-            )
+        has_timings = isinstance(timings, dict) and (
+            _positive_float(timings.get("prompt_per_second")) is not None
+            or _positive_float(timings.get("predicted_per_second")) is not None
+        )
     except Exception as e:
         log.warning("warmup failed: %s", e)
     return time.perf_counter() - t0, has_timings
@@ -771,7 +806,7 @@ async def benchmark_model(
         # Warm-up (SYCL JIT) and probe whether the engine reports timings.
         log.info("warming up %s ...", model_name)
         result.jit_warmup_s, engine_has_timings = await _warmup_probe(client, model_name)
-        use_stream = (model.engine != "llama_cpp" or not engine_has_timings) and hasattr(
+        use_stream = (model.engine != "llama_cpp" or engine_has_timings is False) and hasattr(
             client, "stream"
         )
 
@@ -804,7 +839,9 @@ async def benchmark_model(
             result.generation_max_tok_s = generation_summary.maximum
 
         # Best-effort server status lookup for pid (VRAM readout) and engine build.
-        pid, engine_build = await _backend_status_info(client, model.name)
+        pid, engine_build = await _backend_status_info(
+            client, model.name, include_models_fallback=(model.engine != "llama_cpp")
+        )
         if model.engine != "llama_cpp":
             result.engine_build = engine_build
 
@@ -822,27 +859,52 @@ async def benchmark_model(
 
 
 async def _backend_status_info(
-    client: httpx.AsyncClient, model_name: str
+    client: httpx.AsyncClient,
+    model_name: str,
+    *,
+    include_models_fallback: bool = False,
 ) -> tuple[int | None, str | None]:
     """Ask the running arc-llama serve for a model's backend pid and probed engine build.
 
     Purely best-effort (feeds VRAM readout and non-llama.cpp build headers), so
-    any failure — including a client without /admin/status — returns (None, None).
+    any failure or unexpected JSON shape returns (None, None).
     """
+    pid: int | None = None
+    build: str | None = None
     try:
         r = await client.get("/admin/status")
-        if r.status_code != 200:
-            return None, None
-        for m in r.json().get("models", []):
-            if m.get("name") == model_name:
-                raw_pid = m.get("pid")
-                pid = int(raw_pid) if raw_pid else None
-                raw_build = m.get("engine_build")
-                build = raw_build.strip() if isinstance(raw_build, str) and raw_build.strip() else None
-                return pid, build
+        if r.status_code == 200:
+            payload = r.json()
+            models = payload.get("models") if isinstance(payload, dict) else None
+            if isinstance(models, list):
+                for m in models:
+                    if isinstance(m, dict) and m.get("name") == model_name:
+                        raw_pid = m.get("pid")
+                        if not isinstance(raw_pid, bool) and isinstance(raw_pid, (int, str)):
+                            pid = _positive_int(raw_pid)
+                        raw_build = m.get("engine_build")
+                        if isinstance(raw_build, str) and raw_build.strip():
+                            build = raw_build.strip()
+                        break
     except Exception:
-        return None, None
-    return None, None
+        pass
+    if not build and include_models_fallback:
+        try:
+            r = await client.get("/v1/models")
+            if r.status_code == 200:
+                payload = r.json()
+                items = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and item.get("id") == model_name:
+                            meta = item.get("metadata")
+                            raw_build = meta.get("engine_build") if isinstance(meta, dict) else None
+                            if isinstance(raw_build, str) and raw_build.strip():
+                                build = raw_build.strip()
+                            break
+        except Exception:
+            pass
+    return pid, build
 
 
 async def _backend_pid(client: httpx.AsyncClient, model_name: str) -> int | None:
@@ -1072,6 +1134,7 @@ async def benchmark_depths(
     headers: dict[str, str] | None = None,
     idle_unload_minutes: int = 0,
     engine: str = "llama_cpp",
+    engine_build_out: list[str] | None = None,
 ) -> list[DepthResult]:
     """Measure generation speed after prefilling ``depth`` tokens.
 
@@ -1087,18 +1150,19 @@ async def benchmark_depths(
     own = client is None
     http = client or async_http_client(base_url=server_url, timeout=900.0, headers=headers)
     results: list[DepthResult] = []
-    nonce = uuid.uuid4().hex[:8]
     try:
         async with hold_model(http, model_name, enabled=bool(idle_unload_minutes)):
             _, engine_has_timings = await _warmup_probe(http, model_name)
-            use_stream = (engine != "llama_cpp" or not engine_has_timings) and hasattr(
+            use_stream = (engine != "llama_cpp" or engine_has_timings is False) and hasattr(
                 http, "stream"
             )
             for idx, depth in enumerate(depths):
                 row = DepthResult(depth=depth)
                 base = _varied_prompt(depth, seed=depth) + _PROSE_LEAD if depth > 0 else "Hello"
-                prompt = _salted_prompt(base, idx, nonce, preserve_length=False)
+                prompt = _salted_prompt(base, idx, preserve_length=False)
                 try:
+                    fallback_pp: float | None = None
+                    fallback_tg: float | None = None
                     if use_stream:
                         m = await _complete_stream(
                             http,
@@ -1110,32 +1174,9 @@ async def benchmark_depths(
                             is_chat=False,
                         )
                         obj: dict[str, Any] = {"timings": m.timings, "usage": m.usage}
-                        timings = m.timings
-                        cached = _cached_prompt_tokens(obj)
-                        row.measured_depth = _measured_tokens(obj, "prompt_n", "prompt_tokens", depth)
-                        row.generated_tokens = _measured_tokens(
-                            obj, "predicted_n", "completion_tokens", gen_tokens
-                        )
-                        if depth > 0 and cached > 0:
-                            log.warning(
-                                "depth %d for %s reported %d cached prompt tokens; excluding prefill speed",
-                                depth,
-                                model_name,
-                                cached,
-                            )
-                            row.cached_prompt_tokens = cached
-                        elif timings.get("prompt_per_second"):
-                            row.prompt_eval_tok_s = float(timings["prompt_per_second"])
-                        elif m.ttft > 0 and row.measured_depth:
-                            row.prompt_eval_tok_s = row.measured_depth / m.ttft
-                            row.prompt_eval_estimated = True
-                        if timings.get("predicted_per_second"):
-                            row.generation_tok_s = float(timings["predicted_per_second"])
-                        elif row.generated_tokens:
-                            decode_t = m.decode_s if (m.decode_s is not None and m.decode_s > 0) else m.wall
-                            if decode_t > 0:
-                                row.generation_tok_s = row.generated_tokens / decode_t
-                                row.generation_estimated = True
+                        fallback_pp = m.ttft
+                        # Never fold prefill (m.wall) back into decode when chunk timing is absent.
+                        fallback_tg = m.decode_s
                     else:
                         wall, obj = await _complete(
                             http,
@@ -1146,34 +1187,46 @@ async def benchmark_depths(
                             cache_prompt=False,
                             is_chat=False,
                         )
-                        timings = obj.get("timings") or {}
-                        cached = _cached_prompt_tokens(obj)
-                        row.measured_depth = _measured_tokens(obj, "prompt_n", "prompt_tokens", depth)
-                        row.generated_tokens = _measured_tokens(
-                            obj, "predicted_n", "completion_tokens", gen_tokens
+                        fallback_tg = wall
+                    raw_timings = obj.get("timings")
+                    timings = raw_timings if isinstance(raw_timings, dict) else {}
+                    cached = _cached_prompt_tokens(obj)
+                    row.measured_depth = _measured_tokens(obj, "prompt_n", "prompt_tokens", depth)
+                    row.generated_tokens = _measured_tokens(
+                        obj, "predicted_n", "completion_tokens", gen_tokens
+                    )
+                    if depth > 0 and cached > 0:
+                        log.warning(
+                            "depth %d for %s reported %d cached prompt tokens; excluding prefill speed",
+                            depth,
+                            model_name,
+                            cached,
                         )
-                        if depth > 0 and cached > 0:
-                            log.warning(
-                                "depth %d for %s reported %d cached prompt tokens; excluding prefill speed",
-                                depth,
-                                model_name,
-                                cached,
-                            )
-                            row.cached_prompt_tokens = cached
-                        elif timings.get("prompt_per_second"):
-                            row.prompt_eval_tok_s = float(timings["prompt_per_second"])
-                        if timings.get("predicted_per_second"):
-                            row.generation_tok_s = float(timings["predicted_per_second"])
-                        elif wall > 0 and row.generated_tokens:
-                            # Without engine timings the wall clock includes the prefill,
-                            # so this understates decode speed; flagged in the table.
-                            row.generation_tok_s = row.generated_tokens / wall
-                            row.generation_estimated = True
+                        row.cached_prompt_tokens = cached
+                    else:
+                        exact_pp = _positive_float(timings.get("prompt_per_second"))
+                        if exact_pp is not None:
+                            row.prompt_eval_tok_s = exact_pp
+                        elif fallback_pp is not None and fallback_pp > 0 and row.measured_depth:
+                            row.prompt_eval_tok_s = row.measured_depth / fallback_pp
+                            row.prompt_eval_estimated = True
+                    exact_tg = _positive_float(timings.get("predicted_per_second"))
+                    if exact_tg is not None:
+                        row.generation_tok_s = exact_tg
+                    elif fallback_tg is not None and fallback_tg > 0 and row.generated_tokens:
+                        row.generation_tok_s = row.generated_tokens / fallback_tg
+                        row.generation_estimated = True
                 except Exception as exc:  # noqa: BLE001 - report per depth, keep going
                     row.error = str(exc)[:200]
                     results.append(row)
                     continue
                 results.append(row)
+            if engine != "llama_cpp" and engine_build_out is not None:
+                _, build = await _backend_status_info(
+                    http, model_name, include_models_fallback=True
+                )
+                if build:
+                    engine_build_out.append(build)
             return results
     finally:
         if own:
@@ -1286,8 +1339,8 @@ def print_sweep_table(results: list[BenchmarkResult]) -> None:
         table.add_row(
             str(r.ctx),
             f"{r.cache_type_k}/{r.cache_type_v}",
-            _fmt_speed(r.prompt_eval_tok_s),
-            _fmt_speed(r.generation_tok_s),
+            _fmt_speed(r.prompt_eval_tok_s, estimated=r.prompt_eval_estimated),
+            _fmt_speed(r.generation_tok_s, estimated=r.generation_estimated),
             _fmt_vram(r.vram_used_mb, r.vram_total_mb),
             fit,
         )
