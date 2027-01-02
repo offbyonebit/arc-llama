@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import time
 from typing import Any
 
 import httpx
@@ -17,6 +18,7 @@ _BUDGET_PATHS = {
     "/tokenize",
     "/v1/models",
     "/v1/messages/count_tokens",
+    "/v1/chat/completions/input_tokens",
 }
 
 
@@ -277,6 +279,17 @@ def _estimate(messages: list[dict[str, Any]], tools: Any) -> int:
     return math.ceil(size / 4)
 
 
+def is_backend_resident(rt: Any, model: Any, backend: Any) -> bool:
+    """Return True when *backend* is loaded, ready, current, and not being unloaded."""
+    return bool(
+        backend is not None
+        and backend.is_running
+        and backend.ready
+        and rt._servers.get(model.name) is backend
+        and model.name not in getattr(rt, "_stopping", ())
+    )
+
+
 async def _native_budget(
     request: Request, model: Any, backend: Any, body: dict[str, Any]
 ) -> tuple[int, int]:
@@ -285,11 +298,7 @@ async def _native_budget(
 
     # Admission prevents counting against a backend being evicted for exclusive work.
     async def count() -> tuple[int, int]:
-        if (
-            not backend.is_running
-            or not backend.ready
-            or rt._servers.get(model.name) is not backend
-        ):
+        if not is_backend_resident(rt, model, backend):
             raise ValueError("not resident")
         rt.inflight += 1
         rt.acquire_model(model.name)
@@ -354,46 +363,113 @@ def _has_media_parts(messages: list[Any]) -> bool:
     )
 
 
+async def _legacy_llama_count(
+    client: httpx.AsyncClient, url: str, body: dict[str, Any], headers: dict[str, str]
+) -> int:
+    template_payload: dict[str, Any] = {
+        k: body[k]
+        for k in ("messages", "tools", "tool_choice", "chat_template_kwargs")
+        if k in body
+    }
+    if isinstance(body.get("reasoning_effort"), str):
+        template_payload["reasoning_effort"] = body["reasoning_effort"]
+    formatted = await client.post(url + "/apply-template", json=template_payload, headers=headers)
+    formatted.raise_for_status()
+    prompt = formatted.json().get("prompt")
+    if not isinstance(prompt, str):
+        raise ValueError("runtime did not return a template")
+    tokenized = await client.post(
+        url + "/tokenize",
+        json={"content": prompt, "add_special": True, "parse_special": True},
+        headers=headers,
+    )
+    tokenized.raise_for_status()
+    tokens = tokenized.json().get("tokens")
+    if not isinstance(tokens, list) or any(type(t) is not int for t in tokens):
+        raise ValueError("runtime did not return token ids")
+    return len(tokens)
+
+
 async def count_messages_input_tokens(
-    request: Request, model: Any, backend: Any, body: dict[str, Any]
+    request: Request,
+    model: Any,
+    backend: Any,
+    body: dict[str, Any],
+    *,
+    anthropic_body: dict[str, Any] | None = None,
 ) -> int:
     """Count input tokens for a translated OpenAI chat payload without loading a model."""
     rt = request.app.state.router
     resources = getattr(request.app.state, "resources", None)
+    deadline = time.monotonic() + 2.5
 
-    async def count() -> int | None:
-        if (
-            not backend.is_running
-            or not backend.ready
-            or rt._servers.get(model.name) is not backend
-        ):
+    def _remaining_timeout() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            raise asyncio.TimeoutError("token count budget expired")
+        return min(2.5, remaining)
+
+    async def count() -> int:
+        if not is_backend_resident(rt, model, backend):
             raise ValueError("not resident")
+        token = getattr(getattr(backend, "plan", None), "auth_token", None)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        url = backend.plan.backend_url
+        has_media = _has_media_parts(body.get("messages") or [])
+        if getattr(model, "engine", "llama_cpp") == "bline":
+            if has_media:
+                return estimate_input_tokens(body)
         rt.inflight += 1
         rt.acquire_model(model.name)
         try:
             from arc_llama.http_client import async_http_client
 
-            count_payload: dict[str, Any] = {
-                k: body[k]
-                for k in (
-                    "model",
-                    "messages",
-                    "tools",
-                    "tool_choice",
-                    "chat_template_kwargs",
-                    "reasoning_effort",
-                )
-                if k in body
-            }
             async with async_http_client(
-                timeout=2.5, follow_redirects=False, httpx_module=httpx
+                timeout=_remaining_timeout(), follow_redirects=False, httpx_module=httpx
             ) as client:
+                if getattr(model, "engine", "llama_cpp") == "bline":
+                    bline_payload = (
+                        anthropic_body
+                        if anthropic_body is not None
+                        else _to_anthropic_count_payload(str(model.name), body)
+                    )
+                    resp = await client.post(
+                        url + "/v1/messages/count_tokens",
+                        json=bline_payload,
+                        headers=headers,
+                        timeout=_remaining_timeout(),
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    input_tokens = data.get("input_tokens") if isinstance(data, dict) else None
+                    if type(input_tokens) is not int or input_tokens < 0:
+                        raise ValueError("B-Line did not return input_tokens")
+                    return input_tokens
+
+                count_payload: dict[str, Any] = {
+                    k: body[k]
+                    for k in (
+                        "model",
+                        "messages",
+                        "tools",
+                        "tool_choice",
+                        "parallel_tool_calls",
+                        "response_format",
+                        "chat_template_kwargs",
+                        "reasoning_effort",
+                    )
+                    if k in body
+                }
                 resp = await client.post(
-                    backend.plan.backend_url + "/v1/chat/completions/input_tokens",
+                    url + "/v1/chat/completions/input_tokens",
                     json=count_payload,
+                    headers=headers,
+                    timeout=_remaining_timeout(),
                 )
                 if resp.status_code in (404, 501):
-                    return None
+                    if has_media:
+                        return estimate_input_tokens(body)
+                    return await _legacy_llama_count(client, url, body, headers)
                 resp.raise_for_status()
                 data = resp.json()
                 if not isinstance(data, dict):
@@ -410,22 +486,10 @@ async def count_messages_input_tokens(
             rt.inflight -= 1
             rt.release_model(model.name)
 
-    if getattr(model, "engine", "llama_cpp") == "bline":
-        if _has_media_parts(body.get("messages") or []):
-            return estimate_input_tokens(body)
-        tokens, _ctx = await _native_budget(request, model, backend, body)
-        return tokens
     if resources is None:
-        counted = await count()
-    else:
-        async with resources.acquire("context-budget", exclusive=False):
-            counted = await count()
-    if counted is not None:
-        return counted
-    if not _has_media_parts(body.get("messages") or []):
-        tokens, _ctx = await _native_budget(request, model, backend, body)
-        return tokens
-    return estimate_input_tokens(body)
+        return await count()
+    async with resources.acquire("context-budget", exclusive=False):
+        return await count()
 
 
 def register_context_budget_route(app: FastAPI) -> None:
@@ -502,7 +566,7 @@ def register_context_budget_route(app: FastAPI) -> None:
         )
         if has_media:
             reason = "Image/audio tokens are estimated; the runtime tokenizer counts text only."
-        elif backend is not None and backend.is_running and backend.ready:
+        elif model is not None and is_backend_resident(rt, model, backend):
 
             async def assess() -> tuple[int, int]:
                 async with slots:

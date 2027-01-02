@@ -92,7 +92,7 @@ async def test_chat_keeps_what_it_builds_its_retry_card_from(monkeypatch):
 async def test_other_pages_and_unknown_paths(monkeypatch):
     async with running(monkeypatch) as run:
         assert (await run.client.get("/admin/nope")).json() == {"detail": "Not Found"}
-        unknown = await run.client.post("/v1/responses", json={})
+        unknown = await run.client.post("/v1/does-not-exist", json={})
         assert unknown.status_code in (404, 405)
         assert message("openai", unknown) == unknown.json()["detail"]
         assert message("claude", await run.client.get(PATHS["claude"]))

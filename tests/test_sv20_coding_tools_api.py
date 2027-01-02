@@ -270,3 +270,233 @@ async def test_responses_stream_allows_ending_without_done_marker(tmp_path, monk
                 )
                 assert r_chat.status_code == 200
                 assert "inference_interrupted" in r_chat.text
+
+
+async def test_count_tokens_edge_cases(tmp_path):
+    cfg = _make_cfg(tmp_path, model_name="local")
+    app = create_app(cfg, plugins=[])
+    store = ApiKeyStore.for_state_dir(tmp_path)
+    _, key = store.create("cli")
+    calls: list[tuple[str, dict, str | None]] = []
+    mode = "501"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else {}
+        calls.append((req.url.path, body, req.headers.get("authorization")))
+        if req.url.path == "/v1/chat/completions/input_tokens":
+            if mode == "native":
+                return httpx.Response(200, json={"input_tokens": 91})
+            return httpx.Response(501, json={"error": "not implemented"})
+        if req.url.path == "/apply-template":
+            return httpx.Response(200, json={"prompt": "<s>prompt"})
+        if req.url.path == "/tokenize":
+            return httpx.Response(200, json={"tokens": [1, 2, 3]})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def mock_client(*args, **kwargs):
+        kwargs.setdefault("transport", transport)
+        return real_async_client(*args, **kwargs)
+
+    with patch("arc_llama.http_client.httpx.AsyncClient", side_effect=mock_client):
+        async with app.router.lifespan_context(app):
+            await app.state.started.wait()
+            app.state.api_keys = store
+            rt = app.state.router
+            rt._servers["local"] = _FakeBackend()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app, client=("192.168.1.50", 9000)),
+                base_url="http://test",
+            ) as ac:
+                base_body = {
+                    "model": "local",
+                    "max_tokens": None,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"name": "t1", "input_schema": {"type": "object", "properties": {}}}],
+                }
+                # Invalid x-api-key -> 401 Anthropic shape.
+                r_bad_key = await ac.post(
+                    "/v1/messages/count_tokens",
+                    json=base_body,
+                    headers={"x-api-key": "wrong"},
+                )
+                assert r_bad_key.status_code == 401
+                assert r_bad_key.json()["type"] == "error"
+
+                # 501 fallback tries input_tokens first, then /apply-template (with tools) + /tokenize.
+                r_501 = await ac.post(
+                    "/v1/messages/count_tokens",
+                    json=base_body,
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                assert r_501.status_code == 200
+                assert r_501.json() == {"input_tokens": 3}
+                assert [c[0] for c in calls] == [
+                    "/v1/chat/completions/input_tokens",
+                    "/apply-template",
+                    "/tokenize",
+                ]
+                assert calls[1][1]["tools"][0]["function"]["name"] == "t1"
+
+                # Image request uses native count when available, else estimates without /tokenize.
+                img_body = {
+                    "model": "local",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "describe"},
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+                                },
+                            ],
+                        }
+                    ],
+                }
+                calls.clear()
+                mode = "native"
+                r_img_native = await ac.post(
+                    "/v1/messages/count_tokens", json=img_body, headers={"x-api-key": key}
+                )
+                assert r_img_native.status_code == 200
+                assert r_img_native.json() == {"input_tokens": 91}
+
+                calls.clear()
+                mode = "501"
+                r_img_est = await ac.post(
+                    "/v1/messages/count_tokens", json=img_body, headers={"x-api-key": key}
+                )
+                assert r_img_est.status_code == 200
+                assert r_img_est.json()["input_tokens"] > 100
+                assert [c[0] for c in calls] == ["/v1/chat/completions/input_tokens"]
+
+                # Stopping model must not be probed; returns estimate directly.
+                calls.clear()
+                rt._stopping.add("local")
+                try:
+                    r_stop = await ac.post(
+                        "/v1/messages/count_tokens", json=base_body, headers={"x-api-key": key}
+                    )
+                finally:
+                    rt._stopping.discard("local")
+                assert r_stop.status_code == 200
+                assert r_stop.json()["input_tokens"] > 0
+                assert calls == []
+
+                # Unsupported document URL returns 400 in Anthropic error shape.
+                r_doc_bad = await ac.post(
+                    "/v1/messages/count_tokens",
+                    json={
+                        "model": "local",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "document",
+                                        "source": {"type": "url", "url": "https://example.com/a.pdf"},
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    headers={"x-api-key": key},
+                )
+                assert r_doc_bad.status_code == 400
+                assert r_doc_bad.json()["type"] == "error"
+
+
+async def test_bline_count_tokens_preserves_thinking_and_skips_models_call(tmp_path):
+    cfg = _make_cfg(tmp_path, model_name="bline-model")
+    cfg.models[0].engine = "bline"
+    app = create_app(cfg, plugins=[])
+    calls: list[tuple[str, dict, str | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else {}
+        calls.append((req.url.path, body, req.headers.get("authorization")))
+        if req.url.path == "/v1/messages/count_tokens":
+            return httpx.Response(200, json={"input_tokens": 123})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def mock_client(*args, **kwargs):
+        kwargs.setdefault("transport", transport)
+        return real_async_client(*args, **kwargs)
+
+    with patch("arc_llama.http_client.httpx.AsyncClient", side_effect=mock_client):
+        async with app.router.lifespan_context(app):
+            await app.state.started.wait()
+            app.state.api_keys = None
+            rt = app.state.router
+            backend = _FakeBackend()
+            backend.plan.auth_token = "secret-bline"
+            rt._servers["bline-model"] = backend
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app, client=("127.0.0.1", 1234)),
+                base_url="http://test",
+            ) as ac:
+                r = await ac.post(
+                    "/v1/messages/count_tokens",
+                    json={
+                        "model": "short-alias",
+                        "max_tokens": 64,
+                        "thinking": {"type": "enabled", "budget_tokens": 2048},
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+                                    {"type": "text", "text": "hello"},
+                                ],
+                            },
+                            {"role": "user", "content": "next"},
+                        ],
+                    },
+                )
+                assert r.status_code == 200
+                assert r.json() == {"input_tokens": 123}
+                assert [c[0] for c in calls] == ["/v1/messages/count_tokens"]
+                sent_path, sent_body, sent_auth = calls[0]
+                assert sent_path == "/v1/messages/count_tokens"
+                assert sent_auth == "Bearer secret-bline"
+                assert sent_body["model"] == "bline-model"
+                assert "max_tokens" not in sent_body
+                assert sent_body["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+                assert sent_body["messages"][1]["content"][0]["type"] == "thinking"
+
+
+async def test_responses_rejects_embedding_and_x_api_key(tmp_path):
+    cfg = _make_cfg(tmp_path, model_name="embed-model")
+    cfg.models[0].recipe = {"embedding": True}
+    app = create_app(cfg, plugins=[])
+    store = ApiKeyStore.for_state_dir(tmp_path)
+    _, key = store.create("cli")
+    async with app.router.lifespan_context(app):
+        await app.state.started.wait()
+        app.state.api_keys = store
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app, client=("192.168.1.50", 9000)),
+            base_url="http://test",
+        ) as ac:
+            r_unauth = await ac.post(
+                "/v1/responses",
+                json={"model": "embed-model", "input": "hi"},
+                headers={"x-api-key": key},
+            )
+            assert r_unauth.status_code == 401
+            assert "error" in r_unauth.json()
+
+            r_embed = await ac.post(
+                "/v1/responses",
+                json={"model": "embed-model", "input": "hi"},
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            assert r_embed.status_code == 400
+            assert "embedding" in r_embed.json()["error"]["message"].lower()

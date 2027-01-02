@@ -1061,29 +1061,39 @@ def create_app(
         from arc_llama.api.context_budget import (
             count_messages_input_tokens,
             estimate_input_tokens,
+            is_backend_resident,
         )
-        from arc_llama.messages_api import error_response, to_openai
+        from arc_llama.messages_api import error_response, normalize_documents, to_openai
 
         try:
             body = await _read_json_body(request)
-            if not isinstance(body, dict):
-                return error_response("Request body must be a JSON object", 400)
-            body_for_count = body if "max_tokens" in body else {**body, "max_tokens": 1}
-            payload = await asyncio.to_thread(to_openai, body_for_count)
+
+            def _prepare() -> tuple[dict[str, Any], dict[str, Any]]:
+                normalized = normalize_documents(body)
+                # Counting ignores output limit, so substitute 1 even when omitted or null.
+                for_count = (
+                    {**normalized, "max_tokens": 1}
+                    if normalized.get("max_tokens") is None
+                    else normalized
+                )
+                return normalized, to_openai(for_count)
+
+            normalized, payload = await asyncio.to_thread(_prepare)
             rt: Router = request.app.state.router
-            model = next(
-                (
-                    m
-                    for m in rt.all_models()
-                    if payload["model"] == m.name or payload["model"] in m.aliases
-                ),
-                None,
-            )
+            model = _find_local_exact(rt, payload["model"])
             backend = rt._servers.get(model.name) if model is not None else None
-            if backend is not None and backend.is_running and backend.ready:
+            if model is not None and is_backend_resident(rt, model, backend):
                 try:
+                    anthropic_body = None
+                    if getattr(model, "engine", "llama_cpp") == "bline":
+                        anthropic_body = {
+                            k: v for k, v in normalized.items() if k != "max_tokens"
+                        }
+                        anthropic_body["model"] = model.name
                     count = await asyncio.wait_for(
-                        count_messages_input_tokens(request, model, backend, payload),
+                        count_messages_input_tokens(
+                            request, model, backend, payload, anthropic_body=anthropic_body
+                        ),
                         timeout=3.0,
                     )
                 except (
@@ -5133,7 +5143,7 @@ def _check_local_capabilities(
                 "recipe, or choose an embedding model."
             ),
         )
-    if target_path in ("/v1/chat/completions", "/v1/completions") and "chat" not in caps:
+    if target_path in ("/v1/chat/completions", "/v1/completions", "/v1/responses") and "chat" not in caps:
         role_label = "reranker" if "rerank" in caps else "embedding"
         article = "a" if role_label == "reranker" else "an"
         raise HTTPException(
@@ -5652,7 +5662,7 @@ async def _forward(
                 _ReasoningSSELineNormalizer(
                     normalize_reasoning=True, strip_prompt_progress=not want_progress
                 )
-                if upstream_resp.status_code < 400
+                if upstream_resp.status_code < 400 and target_path != "/v1/responses"
                 else None
             )
 
@@ -5720,7 +5730,7 @@ async def _forward(
                 await upstream_resp.aclose()
             finally:
                 await upstream_client.aclose()
-        if upstream_resp.status_code < 400:
+        if upstream_resp.status_code < 400 and target_path != "/v1/responses":
             if not want_progress:
                 content = _strip_prompt_progress_bytes(content)
             content = _normalize_reasoning_bytes(content)
