@@ -261,15 +261,31 @@ def _run(ctx: _Context, args: list[str], *, cwd: Path | None = None, env: dict[s
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
     deadline = time.monotonic() + COMMAND_TIMEOUT
-    while proc.poll() is None:
-        if ctx.cancel.is_set() or time.monotonic() > deadline:
+    stopped = False
+    try:
+        while proc.poll() is None:
+            if ctx.cancel.is_set() or time.monotonic() > deadline:
+                stopped = True
+                _stop_process(proc)
+                reader.join(5)
+                if ctx.cancel.is_set():
+                    raise InstallCancelledError("Install cancelled.")
+                raise HarnessInstallError(
+                    f"{step} took longer than {int(COMMAND_TIMEOUT)} s and was stopped."
+                )
+            time.sleep(0.2)
+    except BaseException:
+        if not stopped:
             _stop_process(proc)
             reader.join(5)
-            if ctx.cancel.is_set():
-                raise InstallCancelledError("Install cancelled.")
-            raise HarnessInstallError(f"{step} took longer than {int(COMMAND_TIMEOUT)} s and was stopped.")
-        time.sleep(0.2)
-    reader.join(5)
+        raise
+    finally:
+        reader.join(5)
+        if proc.stdout is not None and not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
     if proc.returncode != 0:
         tail = next((line for line in reversed(lines) if line.strip()), "no output")
         raise HarnessInstallError(f"{step} failed (exit {proc.returncode}): {tail[:300]}")
@@ -279,7 +295,10 @@ def _stop_process(proc: Any) -> None:
     """Stop an install command and whatever it started.
 
     On Windows ``kill()`` ends only the top process, so children such as uv's build backend could keep
-    files in the install folder open; ``taskkill /T`` ends the whole tree first."""
+    files in the install folder open; ``taskkill /T`` ends the whole tree first. On POSIX we signal
+    the child's own process group directly (never ``os.getpgid``)."""
+    from arc_llama.process_tree import kill_process_tree
+
     pid = getattr(proc, "pid", None)
     if sys.platform == "win32" and isinstance(pid, int):
         try:
@@ -287,7 +306,12 @@ def _stop_process(proc: Any) -> None:
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
             pass
-    proc.kill()
+    elif isinstance(pid, int) and pid > 0:
+        kill_process_tree(pid, proc=proc)
+    try:
+        proc.kill()
+    except OSError:
+        pass
     proc.wait()
 
 
@@ -336,6 +360,8 @@ def _check_space(path: Path, need: int) -> None:
 def _default_runner(*args: Any, **kwargs: Any) -> subprocess.Popen:
     if sys.platform == "win32":
         kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)  # type: ignore[attr-defined]
+    else:
+        kwargs.setdefault("start_new_session", True)
     return subprocess.Popen(*args, **kwargs)
 
 
@@ -700,6 +726,7 @@ class HarnessInstallManager:
         self.installer = installer
         self.jobs: dict[str, InstallJob] = {}
         self._cancel: dict[str, threading.Event] = {}
+        self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
 
     def active(self) -> InstallJob | None:
@@ -718,7 +745,11 @@ class HarnessInstallManager:
             job = InstallJob(id=uuid.uuid4().hex[:12], harness=name, version=version)
             self.jobs[job.id] = job
             self._cancel[job.id] = threading.Event()
-        threading.Thread(target=self._run, args=(job,), name=f"harness-install-{name}", daemon=True).start()
+            thread = threading.Thread(
+                target=self._run, args=(job,), name=f"harness-install-{name}", daemon=True
+            )
+            self._threads[job.id] = thread
+        thread.start()
         return job
 
     def cancel(self, job_id: str) -> bool:
@@ -728,6 +759,21 @@ class HarnessInstallManager:
             return False
         event.set()
         return True
+
+    async def shutdown(self, timeout: float = 5.0) -> None:
+        """Cancel any active install and wait briefly for its process group to exit."""
+        import asyncio
+
+        with self._lock:
+            active_ids = [
+                jid for jid, job in self.jobs.items() if job.status in ("queued", "running")
+            ]
+            threads = [self._threads[jid] for jid in active_ids if jid in self._threads]
+        for jid in active_ids:
+            self.cancel(jid)
+        for thread in threads:
+            if thread.is_alive():
+                await asyncio.to_thread(thread.join, timeout)
 
     def _run(self, job: InstallJob) -> None:
         job.status = "running"
@@ -753,3 +799,5 @@ class HarnessInstallManager:
             job.status, job.installed_version, job.tested = "done", result.version, result.tested
         finally:
             job.finished_at = time.time()
+            with self._lock:
+                self._threads.pop(job.id, None)

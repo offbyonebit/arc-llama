@@ -502,14 +502,29 @@ def test_stopping_a_command_on_windows_ends_its_whole_process_tree(monkeypatch):
     assert seen == [["taskkill", "/F", "/T", "/PID", "4242"]] and proc._code == -9
 
 
-def test_stopping_a_command_elsewhere_only_kills_it(monkeypatch):
+def test_stopping_a_command_elsewhere_kills_its_process_group(monkeypatch):
+    import os
+    import signal
+
+    import arc_llama.process_tree as pt
+
     seen: list = []
+    kills: list = []
     monkeypatch.setattr(hi.sys, "platform", "linux")
+    monkeypatch.setattr(pt.sys, "platform", "linux")
     monkeypatch.setattr(hi.subprocess, "run", lambda args, **kw: seen.append(args))
+
+    def fake_killpg(pid, sig):
+        kills.append((pid, sig))
+        if sig == 0:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", fake_killpg)
     proc = FakeProc(["uv", "sync"])
     proc.pid = 4242
     hi._stop_process(proc)
     assert seen == [] and proc._code == -9
+    assert (4242, signal.SIGTERM) in kills
 
 
 def test_cli_remove_in_use_prints_the_reason_not_a_traceback(cfg, monkeypatch):
