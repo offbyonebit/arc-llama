@@ -123,12 +123,13 @@ not establish validation for every driver, model, or later release.
 
 | GPU | Platform | Backend | Recorded validation |
 | --- | --- | --- | --- |
-| Arc Pro B60 (24 GiB) | Linux | Vulkan and SYCL | [Native release validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-linux-2026-10-03.md) |
-| Alchemist (A-series) | Linux / Windows | Vulkan / SYCL | Hardware reports [requested](https://github.com/offbyonebit/arc-llama/issues/71) |
-| Lunar Lake (integrated) | Linux / Windows | Vulkan / SYCL | Detected, not tuned for yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
-| Arc Pro B60 (24 GiB) | Windows 11 | Vulkan | [Native Windows validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-windows-2026-10-22.md) |
+| Arc Pro B60 (24 GiB) | Linux | Vulkan and SYCL | Tested — [Native release validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-linux-2026-10-03.md) |
+| Arc Pro B60 (24 GiB) | Windows 11 | Vulkan | Tested — [Native Windows validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-windows-2026-10-22.md) |
+| Other Battlemage discrete (B570, B580, Pro B50, Pro B65, Pro B70) | Linux / Windows | Vulkan / SYCL | Not tested yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
+| Alchemist (A-series) | Linux / Windows | Vulkan / SYCL | Not tested yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
+| Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake) | Linux / Windows | Vulkan / SYCL | Detected, not tuned for yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
 
-Alchemist discrete cards stay outside the [compatibility
+Other Battlemage discrete cards and Alchemist discrete cards stay outside the [compatibility
 contract](https://github.com/offbyonebit/arc-llama/blob/main/docs/compatibility.md) until a native result is recorded.
 Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake, etc.) are detected
 when no discrete Arc card is present, but are not tuned for yet.

@@ -249,9 +249,11 @@ The check never rolls back automatically. Set `runtime_self_check = false` in
 `[server]` to disable these prompts (default `true`). Results are saved in the
 state directory; these simple checks are not a general model-quality test.
 
-## Starting at Windows login
+<a name="starting-at-windows-login"></a>
+## Starting at login
 
-Use the current Python environment and config to register login startup:
+Use the current Python environment and config to register login startup (Task
+Scheduler on Windows, `systemd --user` on Linux):
 
 ```bash
 arc-llama autostart enable
@@ -259,18 +261,22 @@ arc-llama autostart status
 arc-llama autostart disable
 ```
 
-The task starts `serve` at your next login for your user, with no elevated run
-level or password. `--config PATH` before `autostart` selects another config;
-each user/config pair has its own task. Status shows the registered command.
-Disable removes only this command's task; a server already running continues
-until stopped. Task Scheduler keeps the startup command inspectable without a
-Startup-folder shortcut.
+On Windows, the task starts `serve` at your next login for your user, with no
+elevated run level or password. `--config PATH` before `autostart` selects
+another config; each user/config pair has its own task. Status shows the
+registered command. Disable removes only this command's task; a server already
+running continues until stopped. Task Scheduler keeps the startup command
+inspectable without a Startup-folder shortcut.
 
-Startup prefers the current environment's `pythonw.exe`. If it is absent,
+Windows startup prefers the current environment's `pythonw.exe`. If it is absent,
 Windows PowerShell starts the same Python with a hidden window and waits for
 the server. Output goes to the log path printed by enable, under the state
 directory's `autostart` folder. Relative paths use the config folder when it
-exists. On Linux these commands print the `arc-llama systemd` alternative.
+exists.
+
+On Linux, `autostart` writes and manages `~/.config/systemd/user/arc-llama.service`
+(or the active `XDG_CONFIG_HOME` systemd user unit path). Use `arc-llama systemd`
+to print or write a unit file with a custom service name or description.
 
 ## Keeping long chats usable
 
@@ -290,10 +296,12 @@ start a new chat.
 ## Context budgets and interrupted answers
 
 The chat meter includes the reply token limit (1024 by default). Change it in
-**Settings → Chat preset → Reply token limit**. For a resident local text model,
-Arc Llama applies its chat template and tokenizer and reads its actual per-slot
-context, including parallel inference limits. An exact over-budget request offers
-compaction or settings changes before generation. The saved transcript stays intact.
+**Settings → Chat preset → Reply token limit**. For a resident local text model
+(llama.cpp via `/props`, `/apply-template` and `/tokenize`; B-Line via
+`/v1/models` and `/v1/messages/count_tokens`), Arc Llama reads its actual
+per-slot context, including parallel inference limits.
+An exact over-budget request offers compaction or settings changes before
+generation. The saved transcript stays intact.
 Upstream models, images, unloaded models, and runtimes without counting endpoints
 show an explicitly approximate budget; image token costs depend on the projector.
 Counting never loads a model or sends chat text to an external upstream.
@@ -406,14 +414,14 @@ one hour, further automatic recovery pauses until you explicitly stop and load
 the model (or restart Arc Llama). Recovery failures and the pause reason appear
 on the model card. Set `[server] watchdog = false` in config and restart Arc
 Llama to disable all watchdog probes and restarts. Recovery history is local to
-the running router, not persisted across restarts. Long-running B60 soak tests
-on Linux and Windows are still required before shipping this feature.
+the running router, not persisted across restarts. Watchdog recovery is covered
+by automated tests; long-running B60 soak results are not yet recorded.
 
 ## Uninstalling
 
 1. Stop any running `arc-llama` server and disable login startup if you turned it on:
    - **Windows:** `arc-llama autostart disable`
-   - **Linux:** `systemctl --user disable --now arc-llama.service` (then remove `~/.config/systemd/user/arc-llama.service` and run `systemctl --user daemon-reload`)
+   - **Linux:** `arc-llama autostart disable` (or `systemctl --user disable --now arc-llama.service`, then remove `~/.config/systemd/user/arc-llama.service` and run `systemctl --user daemon-reload`)
 2. Remove the package:
    - **pipx:** `pipx uninstall arc-llama`
    - **uv:** `uv tool uninstall arc-llama`

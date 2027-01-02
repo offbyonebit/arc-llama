@@ -143,7 +143,7 @@ file merely to meet a line-count target.
   prove that an installed package works offline.
 - [1.0 plan](1.0-plan.md) owns core release scope and gates.
   [Readiness audit](1.0-readiness-audit.md) records supporting findings.
-- [Repository boundary](../LOCAL_REPO_BOUNDARIES.md) keeps the vision companion
-  outside this checkout. [Plugins](plugins.md) describes its integration boundary.
+- The vision companion lives in a separate repository outside this checkout;
+  [Plugins](plugins.md) describes its integration boundary.
 - A configured GPU, a unit-test pass, and browser fixture results are not a
   supported-hardware certification. Record actual inference evidence separately.
