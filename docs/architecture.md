@@ -141,8 +141,8 @@ file merely to meet a line-count target.
 - Build a wheel after adding or moving frontend assets and verify every locally
   referenced script is included. A source-checkout browser pass alone does not
   prove that an installed package works offline.
-- [1.0 plan](1.0-plan.md) owns core release scope and gates.
-  [Readiness audit](1.0-readiness-audit.md) records supporting findings.
+- [1.0 plan](history/1.0-plan.md) owns core release scope and gates.
+  [Readiness audit](history/1.0-readiness-audit.md) records supporting findings.
 - The vision companion lives in a separate repository outside this checkout;
   [Plugins](plugins.md) describes its integration boundary.
 - A configured GPU, a unit-test pass, and browser fixture results are not a

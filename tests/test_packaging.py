@@ -40,15 +40,22 @@ def test_sdist_excludes_local_notes_and_validation_artefacts():
     for path in (
         "CLAUDE.md",
         "LOCAL_REPO_BOUNDARIES.md",
-        "docs/release-validation-windows-2026-10-22/windows-ui-first-failure.png",
-        "docs/release-validation-linux-2026-10-03.md",
-        "docs/release-readiness-1.1.md",
+        "docs/history/release-validation-windows-2026-10-22/windows-ui-first-failure.png",
+        "docs/history/release-validation-linux-2026-10-03.md",
+        "docs/history/release-readiness-1.1.md",
         "docs/showcase/images/01-models.png",
         "docs/showcase/cover.png",
         ".venv-test/bin/python",
     ):
         assert _excluded(path, patterns), path
-    for path in ("src/arc_llama/server.py", "README.md", "docs/testing.md", "tests/test_packaging.py"):
+    for path in (
+        "src/arc_llama/server.py",
+        "README.md",
+        "docs/README.md",
+        "docs/troubleshooting.md",
+        "docs/testing.md",
+        "tests/test_packaging.py",
+    ):
         assert not _excluded(path, patterns), path
 
 

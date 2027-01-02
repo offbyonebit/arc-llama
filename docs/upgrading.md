@@ -41,7 +41,7 @@ either way. Moving between them:
 - pauses a job whose model call was cut off by the restart, for manual resume; that call is never
   replayed.
 
-The rehearsal results are in `docs/release-readiness-1.1.md`.
+The rehearsal results are in `docs/history/release-readiness-1.1.md`.
 
 ## Rolling back to an older version
 
@@ -144,7 +144,7 @@ with owner-only permissions; `cp -a` keeps them.
 From 1.1 on, Arc Llama keeps settings it does not recognise: a config written by a later version
 keeps those settings when an older 1.1+ version saves it, so rolling back from future releases does
 not lose them. For the historical 1.0 → 1.1 → 1.0 → 1.1 rehearsal record, see
-`docs/release-readiness-1.1.md`.
+`docs/history/release-readiness-1.1.md`.
 
 ## Checking it yourself
 
