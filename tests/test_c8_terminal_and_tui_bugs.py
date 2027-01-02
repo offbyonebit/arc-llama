@@ -267,7 +267,7 @@ async def test_m35_tui_escapes_rich_markup_and_preserves_backslashes(
             {
                 "name": "idle-[gguf][/x]",
                 "loaded": False,
-                "tune_state": "custom[/y]",
+                "tune_state": "custom[/y]\\",
                 "gpu_pci_slot": "0000:03:00.0",
                 "port": 11439,
                 "ctx": 4096,
@@ -326,13 +326,13 @@ async def test_m35_tui_escapes_rich_markup_and_preserves_backslashes(
         assert loaded_row[1].plain == "TUNED"
         assert loaded_row[2].plain == "model-[gguf][/x]"
         assert "[gguf]" in loaded_row[7].plain
-        assert loaded_row[7].plain.endswith("foo\\")
-        assert not loaded_row[7].plain.endswith("foo\\\\")
+        assert loaded_row[7].plain == "/".join(Path("C:\\models\\[gguf]\\foo\\").parts)[-50:]
+        assert not loaded_row[7].plain.endswith("\\\\")
 
         idle_row = models.get_row_at(1)
         assert all(isinstance(c, Text) and c.style == "dim" for c in idle_row)
         assert idle_row[0].plain == "idle"
-        assert idle_row[1].plain == "custom[/y]"
+        assert idle_row[1].plain == "custom[/y]\\"
         assert idle_row[2].plain == "idle-[gguf][/x]"
         assert "[gguf]" in idle_row[7].plain
         assert "[/x]" in idle_row[7].plain
@@ -375,7 +375,7 @@ async def test_l19_agent_tui_renders_own_markup_and_preserves_literal_text(
 ) -> None:
     from textual.widgets import Input, Label, RichLog, Static
 
-    root = tmp_path / "proj[/etc/passwd]"
+    root = tmp_path / "proj[b]tag[gguf]"
     root.mkdir(parents=True)
     chats = ChatStore(tmp_path / "chats")
     checkpoints = CheckpointStore(tmp_path / "checkpoints")
@@ -408,7 +408,8 @@ async def test_l19_agent_tui_renders_own_markup_and_preserves_literal_text(
         root_label = app.query_one("#root-label", Static)
         folder_label = app.query_one("#folder-label", Static)
         assert model_label.render().plain == "Model: m[gguf][/x]"
-        assert "[/etc/passwd]" in root_label.render().plain
+        assert root_label.render().plain == f"Root: {root}"
+        assert "[b]tag[gguf]" in root_label.render().plain
         assert folder_label.render().plain == "Folder: f[/x]"
 
         chat_log = app.query_one("#chat-log", RichLog)
