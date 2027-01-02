@@ -31,6 +31,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   `GET /v1/models/{id}` (supporting slash-containing model IDs), and `POST /v1/responses` streaming pass-through.
 
 ### Fixed
+- Model server logs now rotate in place while running (keeping at most 3 backups instead of 4, copying to `.log.1` and
+  truncating through the open handle with no zero-byte gap), the Windows login log rotates on startup, and log tails
+  read only the end of the file with bounded memory.
 - `/v1/messages` now ignores harmless unknown client extras (while still rejecting `thread`, `mcp_servers`, and `container`),
   passes assistant `thinking` blocks as `reasoning_content`, drops `redacted_thinking`, folds mid-history `system` messages
   into user turns, returns thinking blocks in both non-streaming and streaming replies without doubling `reasoning_content`

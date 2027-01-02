@@ -404,10 +404,22 @@ def _preexec_isolate_and_pdeathsig() -> None:
         pass
 
 
+def _shift_log_backups(log_path: Path) -> None:
+    """Shift historic log backups so at most ``_LOG_BACKUPS`` copies remain."""
+    for i in range(_LOG_BACKUPS - 1, 0, -1):
+        src = log_path.parent / f"{log_path.name}.{i}"
+        dst = log_path.parent / f"{log_path.name}.{i + 1}"
+        if src.exists():
+            try:
+                src.replace(dst)
+            except OSError:
+                pass
+
+
 def _rotate_log(log_path: Path) -> None:
     """Rotate an existing log file so it doesn't grow unbounded.
 
-    Keeps up to ``_LOG_BACKUPS`` historic files (``.log.1``, ``.log.2``, ...).
+    Keeps up to ``_LOG_BACKUPS`` historic files (``.log.1`` .. ``.log.N``).
     """
     if not log_path.exists():
         return
@@ -416,18 +428,53 @@ def _rotate_log(log_path: Path) -> None:
             return
     except OSError:
         return
-    for i in range(_LOG_BACKUPS, 0, -1):
-        src = log_path.parent / f"{log_path.name}.{i}"
-        dst = log_path.parent / f"{log_path.name}.{i + 1}"
-        if src.exists():
-            try:
-                src.replace(dst)
-            except OSError:
-                pass
+    if _LOG_BACKUPS <= 0:
+        try:
+            log_path.unlink()
+        except OSError:
+            pass
+        return
+    _shift_log_backups(log_path)
     try:
         log_path.replace(log_path.parent / f"{log_path.name}.1")
     except OSError:
         pass
+
+
+_TAIL_CHUNK_BYTES = 64 * 1024
+
+
+def read_tail_lines(path: Path, lines: int, *, max_bytes: int = 1024 * 1024) -> list[str]:
+    """Read the last *lines* lines of *path* with bounded memory."""
+    if lines <= 0 or max_bytes <= 0:
+        return []
+    try:
+        if path.is_symlink() or not path.is_file():
+            return []
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            chunks: list[bytes] = []
+            read_total = 0
+            newline_count = 0
+            while pos > 0 and read_total < max_bytes and newline_count < lines + 2:
+                step = min(_TAIL_CHUNK_BYTES, pos, max_bytes - read_total)
+                pos -= step
+                fh.seek(pos)
+                data = fh.read(step)
+                if not data:
+                    break
+                chunks.append(data)
+                read_total += len(data)
+                newline_count += data.count(b"\n")
+    except OSError:
+        return []
+    buf = b"".join(reversed(chunks))
+    if pos > 0:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            buf = buf[nl + 1 :]
+    return buf.decode("utf-8", errors="replace").splitlines()[-lines:]
 
 
 def is_health_response_ok(
@@ -1106,6 +1153,7 @@ class LlamaServer:
         self._log_file: Any = None  # file handle opened in start(), closed in stop()
         self._log_path: Path | None = None
         self._log_offset = 0  # where this run's output starts in the appended log
+        self._log_lock = threading.Lock()
         self._resident_lock: Any = None
         self._stop_lock = threading.RLock()
 
@@ -1183,7 +1231,8 @@ class LlamaServer:
             self._remove_key_file()
             self._release_resident_lock()
             raise
-        self._log_file = log_file
+        with self._log_lock:
+            self._log_file = log_file
         self.started_at = time.time()
 
     def clear_leftover(self) -> None:
@@ -1375,8 +1424,16 @@ class LlamaServer:
         if self._log_path is None:
             return
         try:
-            with open(self._log_path, "rb") as fh:
-                fh.seek(self._log_offset)
+            lock = getattr(self, "_log_lock", None)
+            with lock if lock is not None else contextlib.nullcontext():
+                log_path = self._log_path
+                offset = self._log_offset
+            if log_path is None:
+                return
+            with open(log_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(0 if offset > size else offset)
                 text = fh.read().decode("utf-8", errors="replace")
             summary = startup_device_summary(text)
             if _requests_cpu_only(self.plan.argv):
@@ -1422,27 +1479,83 @@ class LlamaServer:
             self.startup_device_warning = warning
             log.warning("[%s] %s. It will be slow; see %s", self.name, warning, self._log_path)
 
+    def rotate_log_if_needed(self) -> bool:
+        """Copy-truncate the active log in place once it reaches ``_MAX_LOG_BYTES``.
+
+        Uses the already-open append handle so Windows doesn't restore the old
+        file size and POSIX writers keep appending from offset 0 without a
+        zero-byte hole.
+        """
+        lock = getattr(self, "_log_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            log_file = self._log_file
+            log_path = self._log_path
+            if log_file is None or getattr(log_file, "closed", False) or log_path is None:
+                return False
+            try:
+                size = log_path.stat().st_size
+            except OSError:
+                return False
+            if size < _MAX_LOG_BYTES:
+                return False
+            if _LOG_BACKUPS > 0:
+                _shift_log_backups(log_path)
+                tmp_path = log_path.parent / f"{log_path.name}.1.tmp"
+                dest_path = log_path.parent / f"{log_path.name}.1"
+                try:
+                    remaining = size
+                    with open(log_path, "rb") as src, open(tmp_path, "wb") as dst:
+                        while remaining > 0:
+                            chunk = src.read(min(_TAIL_CHUNK_BYTES, remaining))
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            remaining -= len(chunk)
+                    tmp_path.replace(dest_path)
+                except OSError:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    log.warning(
+                        "[%s] failed to copy log backup before rotation", self.name, exc_info=True
+                    )
+                    return False
+            try:
+                log_file.seek(0)
+                log_file.truncate(0)
+                log_file.flush()
+            except (OSError, ValueError):
+                log.warning("[%s] failed to truncate active log handle", self.name, exc_info=True)
+                return False
+            self._log_offset = 0
+            return True
+
     def run_log(self) -> str:
         """This run's llama-server output; the log file is appended across runs."""
-        if self._log_path is None:
+        lock = getattr(self, "_log_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            log_path = self._log_path
+            offset = self._log_offset
+        if log_path is None:
             return ""
         try:
-            with open(self._log_path, "rb") as fh:
-                fh.seek(self._log_offset)
+            with open(log_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(0 if offset > size else offset)
                 return fh.read().decode("utf-8", errors="replace")
         except OSError:
             return ""
 
     def tail_log(self, lines: int = 50) -> str:
         """Return the last *lines* of the llama-server log, if any."""
-        if self._log_path is None:
+        lock = getattr(self, "_log_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            log_path = self._log_path
+        if log_path is None:
             return ""
-        try:
-            text = self._log_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
-        all_lines = text.splitlines()
-        return "\n".join(all_lines[-lines:])
+        return "\n".join(read_tail_lines(log_path, lines))
 
     @property
     def log_path(self) -> Path | None:
@@ -1558,12 +1671,15 @@ class LlamaServer:
         self.runtime_caps = None
         self.engine_build = None
         self.bline_modalities = None
-        if self._log_file is not None:
+        lock = getattr(self, "_log_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            log_file = self._log_file
+            self._log_file = None
+        if log_file is not None:
             try:
-                self._log_file.close()
+                log_file.close()
             except Exception:
                 pass
-            self._log_file = None
         self._remove_key_file()
         self._release_resident_lock()
 

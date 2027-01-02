@@ -553,6 +553,10 @@ def create_app(
             while True:
                 await asyncio.sleep(15)
                 try:
+                    await asyncio.to_thread(app.state.router.rotate_logs)
+                except Exception:
+                    log.exception("log rotation check failed")
+                try:
                     if any(m.idle_unload_minutes for m in cfg.models):
                         await app.state.router.unload_idle(lambda: _idle_busy(app))
                 except Exception:
