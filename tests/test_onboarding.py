@@ -293,13 +293,14 @@ async def test_pause_after_download_keeps_verified_files_and_resume_does_not_red
     setup,
 ):
     manager, installer, download, _ = setup
-    original = download.side_effect
+    original_on_registered = manager.downloads.on_registered
 
-    def pause_at_download(*args, **kw):
+    async def pause_after_register(path: Path) -> list[str]:
+        names = await original_on_registered(path)
         manager.pause()
-        return original(*args, **kw)
+        return names
 
-    download.side_effect = pause_at_download
+    manager.downloads.on_registered = pause_after_register
     manager.start("catalog-large")
     await finish(manager)
     assert manager.phase == "paused" and manager.model == "starter"
