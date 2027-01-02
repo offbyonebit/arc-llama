@@ -29,7 +29,14 @@ window.ArcChat.createCompletionStream = function (onChunk) {
         if (chunk.usage[key] != null && (!Number.isSafeInteger(chunk.usage[key]) || chunk.usage[key] < 0)) invalid();
       }
     }
-    if (chunk.choices == null && chunk.usage == null) invalid();
+    if (chunk.prompt_progress != null) {
+      if (!isObject(chunk.prompt_progress)) invalid();
+      for (const key of ["total", "cache", "processed", "time_ms"]) {
+        const v = chunk.prompt_progress[key];
+        if (v != null && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) invalid();
+      }
+    }
+    if (chunk.choices == null && chunk.usage == null && chunk.prompt_progress == null) invalid();
     if (chunk.choices !== undefined && !Array.isArray(chunk.choices)) invalid();
     for (const choice of chunk.choices || []) {
       if (!isObject(choice) || !optionalText(choice.finish_reason)) invalid();

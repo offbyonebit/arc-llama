@@ -310,10 +310,25 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
                     raise ValueError(str(error.get("message", error) if isinstance(error, dict) else error))
                 if obj.get("usage"):
                     usage = _usage(obj)
+                choices = obj.get("choices") or []
+                if "prompt_progress" in obj and not obj.get("usage"):
+                    if not choices:
+                        continue
+                    if all(
+                        isinstance(c, dict)
+                        and c.get("finish_reason") is None
+                        and not c.get("text")
+                        and isinstance(c.get("delta") or {}, dict)
+                        and not any(
+                            (c.get("delta") or {}).get(k)
+                            for k in ("content", "reasoning_content", "reasoning", "tool_calls", "function_call")
+                        )
+                        for c in choices
+                    ):
+                        continue
                 if not started:
                     started = True
                     yield _event("message_start", message=_envelope(obj, model))
-                choices = obj.get("choices") or []
                 if not choices:
                     continue
                 choice = choices[0]
