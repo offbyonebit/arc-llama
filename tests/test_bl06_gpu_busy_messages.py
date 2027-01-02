@@ -148,19 +148,21 @@ async def test_bline_busy_card_log_fast_fails_for_desktop_without_long_wait(
 async def test_bline_busy_card_log_fast_fails_on_exit_for_non_desktop_program(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from arc_llama import launcher as launcher_mod
+
     proc_root = tmp_path / "proc"
     _fake_proc(proc_root, 4242, "blender", allocation="512 MiB")
     monkeypatch.setattr(gpu_ownership.sys, "platform", "linux")
     monkeypatch.setattr(gpu_ownership, "_PROC_ROOT", proc_root)
 
-    script = tmp_path / "fake_bline_exit.py"
-    script.write_text(
-        "print('not started: its card(s) are open in another program', flush=True)\n"
-    )
+    log_path = tmp_path / "logs" / "bline-qwen4.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("not started: its card(s) are open in another program\n", encoding="utf-8")
+    lock_path = tmp_path / "bline.lock"
     key_file = tmp_path / "bline.key"
-    key_file.write_text("secret-token")
+    key_file.write_text("secret-token", encoding="utf-8")
     plan = LaunchPlan(
-        argv=[sys.executable, str(script)],
+        argv=["docker", "run", "bline"],
         env={},
         backend_url="http://127.0.0.1:18993",
         health_url="http://127.0.0.1:18993/health",
@@ -168,9 +170,25 @@ async def test_bline_busy_card_log_fast_fails_on_exit_for_non_desktop_program(
         accept_empty_health=True,
         auth_token="secret-token",
         key_file=key_file,
+        resident_lock_path=lock_path,
     )
     srv = LlamaServer(plan, "bline-qwen4")
-    srv.start(log_dir=tmp_path / "logs")
+    srv.process = SimpleNamespace(pid=4299, poll=lambda: 1)  # type: ignore[assignment]
+    srv.started_at = time.time()
+    srv._log_path = log_path
+    srv._log_offset = 0
+    srv._log_file = log_path.open("a", encoding="utf-8")
+    srv._resident_lock = launcher_mod._acquire_resident_lock(lock_path)
+
+    original_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "arc_llama.http_client.httpx.AsyncClient",
+        lambda **kwargs: original_async_client(
+            transport=httpx.MockTransport(lambda _req: (_ for _ in ()).throw(httpx.ConnectError("down"))),
+            **kwargs,
+        ),
+    )
+
     with pytest.raises(StartupFailureError) as caught:
         await srv.wait_ready(timeout=10.0)
     assert caught.value.category == "gpu_unavailable"
@@ -183,6 +201,11 @@ async def test_bline_busy_card_log_fast_fails_on_exit_for_non_desktop_program(
     assert srv._log_file is None
     assert srv._resident_lock is None
     assert not key_file.exists()
+    reacquired = launcher_mod._acquire_resident_lock(lock_path)
+    try:
+        assert reacquired is not None
+    finally:
+        launcher_mod._release_lock_file(reacquired)
 
 
 def test_busy_gpu_fallback_when_no_readable_proc_owner(
