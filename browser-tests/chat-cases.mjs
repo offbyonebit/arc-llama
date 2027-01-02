@@ -2328,8 +2328,10 @@ export async function testPg17ChatLiveModelsAndConnection({ page, origin }) {
   modelsPayload = modelsPayload.filter(m => m.id !== "qwen");
   await page.evaluate(() => fetchStatus());
   await page.waitForFunction(() => !document.getElementById("model-change-notice").hidden);
-  if (!(await page.textContent("#model-change-notice"))?.includes("qwen") || (await page.inputValue("#message-input")) !== "Phone draft") {
-    throw new Error("phone removal notice or draft preservation failed");
+  const phoneNotice = await page.textContent("#model-change-notice");
+  const phoneDraft = await page.inputValue("#message-input");
+  if (!phoneNotice?.includes("qwen") || phoneDraft !== "Phone draft") {
+    throw new Error(`phone removal notice or draft preservation failed: notice=${JSON.stringify(phoneNotice)} draft=${JSON.stringify(phoneDraft)}`);
   }
   modelsMode = "401";
   const p401 = page.evaluate(() => fetchStatus());

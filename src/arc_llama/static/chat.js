@@ -2945,14 +2945,17 @@ function clearDraft() {
 }
 function restoreDraft() {
   try {
+    if (input.value) return;
     const draft = sessionStorage.getItem(DRAFT_KEY);
-    input.value = draft || "";
+    if (!draft) return;
+    input.value = draft;
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 96) + "px";
   } catch (_) {}
 }
 
 (async function init() {
+  restoreDraft();
   takeKeyFromLink();
   const startedFromModelLink = !!new URLSearchParams(window.location.search).get("model");
   if (startedFromModelLink) rememberActiveChat(null);
@@ -2980,7 +2983,6 @@ function restoreDraft() {
   if (previousChatId && !currentChatId) {
     await loadChat(previousChatId, { silentMissing: true });
   }
-  restoreDraft();
   window.ArcFirstAnswer?.begin({ input, selectedModel });
   statusPoller = setInterval(() => { if (!document.hidden && !statusPollInFlight) fetchStatus(); }, 3000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && !statusPollInFlight) fetchStatus(); });
