@@ -189,3 +189,46 @@ def test_m28_prepare_windows_command_preserves_paths_and_quotes(monkeypatch: obj
     assert tools._prepare_windows_command("env FOO=1") == "env FOO=1"
     assert tools._prepare_windows_command("envfoo bar") == "envfoo bar"
     assert tools._prepare_windows_command("echo hi") == "echo hi"
+
+
+def test_m29_libreoffice_profile_uses_encoded_file_uri(
+    tmp_path: object, monkeypatch: object
+) -> None:
+    from pathlib import Path
+
+    import pytest
+
+    from arc_llama.agent import documents
+
+    root = Path(str(tmp_path))
+    mp: pytest.MonkeyPatch = monkeypatch  # type: ignore[assignment]
+    mp.setattr(documents.shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None)
+
+    for folder_name, expected_token in (
+        ("temp with space", "temp%20with%20space"),
+        ("temp#hash", "temp%23hash"),
+    ):
+        workdir = root / folder_name
+        workdir.mkdir()
+        source = workdir / "deck.pptx"
+        source.write_bytes(b"pptx")
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(
+            cmd: list[str],
+            _seen: list[list[str]] = seen_cmds,
+            _wd: Path = workdir,
+            **_kwargs: object,
+        ) -> None:
+            _seen.append(cmd)
+            (_wd / "deck.pdf").write_bytes(b"%PDF-1.4")
+
+        mp.setattr(documents.subprocess, "run", fake_run)
+        out = documents._to_pdf(source, workdir)
+        assert out == workdir / "deck.pdf"
+        assert len(seen_cmds) == 1
+        user_install = seen_cmds[0][1]
+        assert user_install.startswith("-env:UserInstallation=file://")
+        assert expected_token in user_install
+        assert " " not in user_install
+        assert "#" not in user_install

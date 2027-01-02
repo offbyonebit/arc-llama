@@ -361,7 +361,7 @@ def _to_pdf(source: Path, workdir: Path) -> Path:
         raise ToolError("Viewing Excel or PowerPoint pages needs LibreOffice (soffice) on the PATH.")
     # A private profile keeps this from touching or waiting on the user's own LibreOffice.
     cmd = [
-        office, f"-env:UserInstallation=file://{workdir}/profile", "--headless",
+        office, f"-env:UserInstallation={(workdir.resolve() / 'profile').as_uri()}", "--headless",
         "--convert-to", "pdf", "--outdir", str(workdir), str(source),
     ]
     try:
