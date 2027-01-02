@@ -537,14 +537,17 @@ def register_diagnostic_commands(
             from arc_llama.runtime_correctness import read_checks
 
             for name, record in read_checks(cfg).items():
-                if record.get("status") == "warning" and cfg.find_model(name) is not None:
+                model_cfg = next((m for m in cfg.models if m.name == name), None)
+                if record.get("status") == "warning" and model_cfg is not None:
+                    is_bline = model_cfg.engine == "bline" or record.get("engine") == "bline"
                     detail = f"{name} on {record.get('build', 'build not reported')}: {record.get('detail', '')}"
-                    hint = (
-                        "Model remains available."
-                        if record.get("kind") == "new_model"
-                        else "Model remains available. Consider arc-llama runtime rollback."
-                    )
-                    console.print(f"    [yellow]runtime self-check: {detail}[/yellow]")
+                    if record.get("kind") == "new_model":
+                        hint = "Model remains available."
+                    elif is_bline:
+                        hint = "Model remains available. Consider updating or reinstalling B-Line."
+                    else:
+                        hint = "Model remains available. Consider arc-llama runtime rollback."
+                    console.print(f"    [yellow]runtime self-check: {escape(detail)}[/yellow]")
                     report.add(f"runtime_correctness_{name}", False, detail, severity="warn", hint=hint)
 
         console.print("\n  config:")
