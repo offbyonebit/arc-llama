@@ -274,9 +274,15 @@ class ArcLlamaTUI(App):
         models.clear()
         for m in s.get("models", []):
             loaded = bool(m.get("loaded"))
+            caps = m.get("engine_capabilities") or {}
+            supports_tuning = caps.get(
+                "supports_tuning", m.get("engine", "llama_cpp") == "llama_cpp"
+            )
             tune_state = m.get("tune_state") or "untuned"
             tune_label = tune_state
-            if tune_state == "tuned":
+            if not supports_tuning:
+                tune_label = "n/a"
+            elif tune_state == "tuned":
                 tune_label = "TUNED"
             elif tune_state == "failed":
                 tune_label = "FAILED"
@@ -423,6 +429,15 @@ class ArcLlamaTUI(App):
         try:
             model = self._last_status["models"][models.cursor_row]
         except (IndexError, KeyError):
+            return
+        caps = model.get("engine_capabilities") or {}
+        supports_llama = caps.get(
+            "supports_llama_settings", model.get("engine", "llama_cpp") == "llama_cpp"
+        )
+        if not supports_llama:
+            bar = self.query_one("#status-bar", StatusBar)
+            reason = caps.get("settings_reason") or "This engine manages its own launch settings."
+            bar.update_status(self._last_status.get("server"), escape(str(reason)))
             return
 
         def _after(result: dict | None) -> None:

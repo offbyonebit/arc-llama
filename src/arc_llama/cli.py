@@ -516,7 +516,19 @@ def _print_tune_status_table(cfg: Config) -> None:
     table.add_column("Tuned at")
     table.add_column("Fingerprint")
     table.add_column("Error")
+    from arc_llama.engines import engine_capabilities
+
     for m in cfg.models:
+        caps = engine_capabilities(m)
+        if not caps.supports_tuning:
+            table.add_row(
+                m.name,
+                f"n/a ({caps.label})",
+                "",
+                "",
+                caps.no_tuning_reason[:60],
+            )
+            continue
         tuned_at = ""
         if m.tuned_at:
             from datetime import datetime, timezone
@@ -1550,6 +1562,12 @@ def _emit_recipe_submission(ctx: click.Context, cfg: Any, report: Any) -> None:
 
     m = cfg.find_model(report.model)
     if m is None:
+        return
+    from arc_llama.engines import engine_capabilities
+
+    engine_caps = engine_capabilities(m)
+    if not engine_caps.supports_recipe_share:
+        console.print(f"[yellow]{engine_caps.no_tuning_reason}[/yellow]")
         return
     gpu = cfg.find_gpu(m.gpu_pci_slot)
     model_class = getattr(m, "kv_class", "default") or "default"

@@ -28,6 +28,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from arc_llama.engines import engine_capabilities
 from arc_llama.network_info import own_url
 
 if TYPE_CHECKING:
@@ -214,7 +215,7 @@ def reset_tuned_state_if_stale(
     startup even when auto-tuning is off. The tuned values stay in place until
     a new sweep succeeds. An upstream model is always left untouched.
     """
-    if not cfg.tune.retune_on_fingerprint_change:
+    if not cfg.tune.retune_on_fingerprint_change or not engine_capabilities(model).supports_tuning:
         return
     from arc_llama import workload
 
@@ -348,7 +349,7 @@ class Autotuner:
         model is treated as if its use_count were already high enough.
         """
         m = self.cfg.find_model(model_name)
-        if m is None or m.tune_state == "failed":
+        if m is None or m.tune_state == "failed" or not engine_capabilities(m).supports_tuning:
             return False
         self._use_counts[model_name] = max(
             self._use_counts.get(model_name, 0),
@@ -455,7 +456,7 @@ class Autotuner:
         for m in self.cfg.models:
             if self.cfg.find_gpu(m.gpu_pci_slot) is None:
                 continue
-            if m.tune_state == "failed" or m.engine != "llama_cpp":
+            if m.tune_state == "failed" or not engine_capabilities(m).supports_tuning:
                 continue
             if self._use_count(m.name) < self.cfg.tune.min_uses:
                 continue
@@ -508,6 +509,9 @@ class Autotuner:
                     log.warning("autotune: save after skip failed: %s", exc)
 
     async def _run_sweep(self, model: ModelConfig) -> None:
+        if not engine_capabilities(model).supports_tuning:
+            log.info("autotune: skipping %s (%s)", model.name, engine_capabilities(model).no_tuning_reason)
+            return
         from arc_llama import workload
         from arc_llama.tune import tune_model as _tune_model
 

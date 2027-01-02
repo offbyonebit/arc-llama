@@ -98,6 +98,11 @@ def mtp_state(original: dict[str, Any], length: int, confidence: float) -> dict[
 
 
 def validate_mtp(model: ModelConfig, caps: ServerCaps) -> None:
+    from arc_llama.engines import engine_capabilities
+
+    engine_caps = engine_capabilities(model)
+    if not engine_caps.supports_mtp_tuning:
+        raise ValueError(engine_caps.no_tuning_reason)
     if not (caps.probed and caps.supports_mtp and caps.supports_draft_confidence):
         raise ValueError("MTP tuning requires a probed build with draft-mtp and confidence support")
     recipe = model.recipe

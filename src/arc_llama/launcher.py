@@ -765,6 +765,16 @@ def probe_model_caps(
 ) -> ServerCaps:
     """Use the same executable and custom environment as this model's launch."""
     from arc_llama import server_caps
+    from arc_llama.engines import engine_capabilities
+
+    engine_caps = engine_capabilities(model)
+    if not engine_caps.supports_llama_settings:
+        return server_caps.ServerCaps(
+            supports_flash_attn=False,
+            flash_attn_takes_value=False,
+            probed=False,
+            probe_error=engine_caps.no_tuning_reason,
+        )
 
     probe = (
         probe_server_caps

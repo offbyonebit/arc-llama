@@ -10,8 +10,8 @@ from typing import Any
 
 import click
 
-from arc_llama.bline_runtime import NO_TUNING
 from arc_llama.cli_support import unknown_model_message
+from arc_llama.engines import engine_capabilities
 
 
 def register_performance_commands(
@@ -149,6 +149,22 @@ def register_performance_commands(
                     benchmark_mod.print_depth_table(model, rows, skipped)
                 return 1 if all(r.error for r in rows) else 0
             if ctx_values or kv_values:
+                engine_caps = engine_capabilities(model_cfg)
+                if not engine_caps.supports_benchmark_sweep:
+                    if as_json:
+                        results = await benchmark_mod.benchmark_sweep(
+                            url,
+                            model,
+                            ctx_values=ctx_values or [0],
+                            kv_types=kv_values or ["?"],
+                            prompt_tokens=prompt_tokens,
+                            gen_tokens=gen_tokens,
+                            cfg=cfg,
+                        )
+                        click.echo(json.dumps([r.to_dict() for r in results], indent=2))
+                    else:
+                        console.print(f"[red]{engine_caps.no_tuning_reason}[/red]")
+                    return 1
                 recipe = model_cfg.recipe or {}
                 results = await benchmark_mod.benchmark_sweep(
                     url,
@@ -329,10 +345,23 @@ def register_performance_commands(
 
         try:
             if all_models:
-                model_names = [m.name for m in cfg.models if m.engine == "llama_cpp"]
+                model_names = [
+                    m.name for m in cfg.models if engine_capabilities(m).supports_tuning
+                ]
+                skipped_non_tunable = [
+                    m for m in cfg.models if not engine_capabilities(m).supports_tuning
+                ]
                 if not model_names:
-                    console.print("[yellow]No models registered.[/yellow]")
+                    if skipped_non_tunable:
+                        names = ", ".join(m.name for m in skipped_non_tunable)
+                        reason = engine_capabilities(skipped_non_tunable[0]).no_tuning_reason
+                        console.print(f"[yellow]Skipped {names}: {reason}[/yellow]")
+                    else:
+                        console.print("[yellow]No models registered.[/yellow]")
                     sys.exit(0)
+                if skipped_non_tunable and not as_json:
+                    names = ", ".join(m.name for m in skipped_non_tunable)
+                    console.print(f"[dim]Skipping non-tunable model(s): {names}[/dim]")
 
                 def on_start(name: str, i: int, total: int) -> None:
                     console.print(f"[bold]\\[{i}/{total}] tuning {name}[/bold]")
@@ -505,8 +534,17 @@ def register_performance_commands(
         target = cfg.find_model(model)
         if target is None:
             raise click.ClickException(unknown_model_message(cfg, model))
-        if target.engine == "bline":
-            raise click.ClickException(NO_TUNING)
+        target_caps = engine_capabilities(target)
+        if not target_caps.supports_speculative:
+            raise click.ClickException(target_caps.no_tuning_reason)
+        if draft_name:
+            draft_model = cfg.find_model(draft_name)
+            if draft_model is not None and not engine_capabilities(draft_model).supports_speculative:
+                draft_label = engine_capabilities(draft_model).label
+                raise click.ClickException(
+                    f"Draft model {draft_name!r} uses {draft_label}; "
+                    "llama.cpp speculation requires a llama.cpp draft model."
+                )
         caps = probe_model_caps(cfg, target)
         if tune_mtp:
             from dataclasses import asdict

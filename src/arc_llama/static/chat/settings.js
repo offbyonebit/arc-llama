@@ -99,6 +99,11 @@
       });
     }
 
+    function supportsLlamaSettings(m) {
+      if (!m) return true;
+      if (m.engine_capabilities) return m.engine_capabilities.supports_llama_settings !== false;
+      return !m.engine || m.engine === "llama_cpp";
+    }
     // A status poll passes { poll: true }. It used to rebuild the open panel
     // every 3 seconds, closing "Runtime for this model" and discarding preset
     // text typed but not yet saved once focus moved away.
@@ -109,7 +114,7 @@
         if (!m?.loaded) reloadNotice();
         else if (pendingReloadModel === ctx.selectedModel) reloadNotice("Saved launch settings take effect on the next load.", true);
       }
-      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes"].map(k => m[k])]);
+      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes", "engine", "engine_capabilities"].map(k => m[k])]);
       if (poll && signature === renderedSettingsSignature) {
         const fitLine = ctx.$("#s-fit");
         if (fitLine && !settingsDirty) fitLine.textContent = vramFitText(m || {});
@@ -131,6 +136,40 @@
       ctx.sModelName.textContent = ctx.selectedModel || "Not selected";
       if (!m || (m.owned_by && m.owned_by.startsWith("upstream:"))) {
         ctx.sFields.innerHTML = '<div class="s-upstream">Settings not available for upstream models.</div>';
+        return;
+      }
+      if (!supportsLlamaSettings(m)) {
+        const caps = m.engine_capabilities || {};
+        const noteText = [caps.settings_reason, caps.settings_hint].filter(Boolean).join(" ")
+          || "This engine manages its own launch settings. Only idle time and environment can be changed here. Change other options in the engine's own settings.";
+        ctx.sFields.innerHTML = `
+          <div class="s-note s-engine-note" id="s-engine-note" role="note"></div>
+          <div class="s-field"><label for="s-idle">Unload after idle minutes</label>
+            <input id="s-idle" type="number" min="0" max="10080" value="${m.idle_unload_minutes ?? 0}">
+            <div class="s-note">0 keeps the model loaded; otherwise free its VRAM after this many idle minutes and reload on your next message.</div></div>
+          <details class="s-runtime" open><summary>Environment for this model</summary>
+            <div class="s-field"><label for="s-runtime-env">Runtime environment <small>env</small></label><div class="s-hint">One literal KEY=value per line, applied only to this model.</div>
+              <textarea id="s-runtime-env" rows="4" spellcheck="false" placeholder="KEY=value, one per line"></textarea></div>
+            <div class="s-note">Applies only to this model. Values are literal; no shell expansion.</div>
+          </details>
+          <button class="s-apply" id="s-apply">Apply</button>
+          <div id="s-reload-note" class="s-note" role="status" hidden></div><button id="s-reload-now" type="button" class="s-apply" hidden>Reload now</button>
+        `;
+        ctx.$("#s-engine-note").textContent = noteText;
+        ctx.$("#s-runtime-env").value = Object.entries(m.env || {}).map(([key, value]) => `${key}=${value}`).join("\n");
+        ctx.$("#s-apply").addEventListener("click", applySettings);
+        ctx.$("#s-reload-now").addEventListener("click", reloadNow);
+        if (m.loaded && pendingReloadModel === ctx.selectedModel)
+          reloadNotice("Saved launch settings take effect on the next load.", true);
+        ctx.sFields.querySelectorAll("input, select, textarea").forEach((field) => {
+          const markDirty = () => {
+            settingsDirty = true;
+            if (field.id) dirtyFields.add(field.id);
+            reloadNotice(ctx.models.find(model => model.id === ctx.selectedModel)?.loaded ? "Apply restarts this loaded model with the new launch settings." : "");
+          };
+          field.addEventListener("input", markDirty);
+          field.addEventListener("change", markDirty);
+        });
         return;
       }
       const contextTokens = m.ctx        ?? 32768;
@@ -183,9 +222,10 @@
         const markDirty = () => {
           settingsDirty = true;
           if (field.id) dirtyFields.add(field.id);
-          ctx.$("#s-fit").textContent = "Unsaved settings. Checking memory fit before Apply.";
+          const fitLine = ctx.$("#s-fit");
+          if (fitLine) fitLine.textContent = "Unsaved settings. Checking memory fit before Apply.";
           reloadNotice(ctx.models.find(model => model.id === ctx.selectedModel)?.loaded ? "Apply restarts this loaded model with the new launch settings." : "");
-          if (["s-ctx", "s-ctk", "s-ctv", "s-par", "s-kvc"].includes(field.id)) previewFit();
+          if (supportsLlamaSettings(m) && ["s-ctx", "s-ctk", "s-ctv", "s-par", "s-kvc"].includes(field.id)) previewFit();
         };
         field.addEventListener("input", markDirty);
         field.addEventListener("change", markDirty);

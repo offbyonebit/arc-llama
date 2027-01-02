@@ -49,6 +49,10 @@ def _weight_mb(model: ModelConfig) -> int:
 
 def discover_drafts(cfg: Config, target: ModelConfig) -> list[DraftCandidate]:
     """Return conservative same-family draft candidates, smallest first."""
+    from arc_llama.engines import engine_capabilities
+
+    if not engine_capabilities(target).supports_speculative:
+        return []
     gpu = cfg.find_gpu(target.gpu_pci_slot)
     family = _family(target)
     recipe = target.launch_recipe()
@@ -63,6 +67,8 @@ def discover_drafts(cfg: Config, target: ModelConfig) -> list[DraftCandidate]:
     result: list[DraftCandidate] = []
     for candidate in cfg.models:
         if candidate.name == target.name:
+            continue
+        if not engine_capabilities(candidate).supports_speculative:
             continue
         candidate_family = _family(candidate)
         weight_mb = _weight_mb(candidate)

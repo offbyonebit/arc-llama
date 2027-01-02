@@ -94,6 +94,7 @@ from arc_llama.benchmark import BENCHMARK_HEADER
 from arc_llama.bline_runtime import BLineError
 from arc_llama.chat_store import Chat, ChatMessage, ChatStore, validate_compaction
 from arc_llama.config import Config, default_config_path, load_config
+from arc_llama.engines import engine_capabilities
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import gguf_total_bytes, read_gguf_meta
 from arc_llama.harness_install import (
@@ -971,6 +972,8 @@ def create_app(
                             file_exists=file_info.exists,
                         ),
                         "ctx": (m.recipe or {}).get("ctx"),
+                        "engine": m.engine,
+                        "engine_capabilities": engine_capabilities(m).to_dict(),
                     },
                 }
             )
@@ -2567,6 +2570,8 @@ def create_app(
                     "tune_fingerprint": m.tune_fingerprint,
                     "vram_estimate": fit_info,
                     "correctness_check": rt.correctness.warning(m.name) if hasattr(rt, "correctness") else None,
+                    "engine": m.engine,
+                    "engine_capabilities": engine_capabilities(m).to_dict(),
                 }
             )
         gpus = [
@@ -2833,6 +2838,9 @@ def create_app(
             "models": [
                 {
                     "name": m.name,
+                    "engine": m.engine,
+                    "supports_tuning": engine_capabilities(m).supports_tuning,
+                    "no_tuning_reason": engine_capabilities(m).no_tuning_reason,
                     "tune_state": m.tune_state,
                     "tuned_at": m.tuned_at,
                     "tune_error": m.tune_error,
@@ -2852,8 +2860,9 @@ def create_app(
         if m is None:
             raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
         tuner = getattr(request.app.state, "tuner", None)
-        if m.engine == "bline":
-            raise HTTPException(status_code=400, detail=bline_runtime.NO_TUNING)
+        engine_caps = engine_capabilities(m)
+        if not engine_caps.supports_tuning:
+            raise HTTPException(status_code=400, detail=engine_caps.no_tuning_reason)
         if tuner is None:
             raise HTTPException(status_code=503, detail="Auto-tuner is not running")
         ok = tuner.queue_now(name)
@@ -3305,10 +3314,13 @@ def create_app(
                 changed.append("split_mode")
             if not changed:
                 raise HTTPException(status_code=400, detail="no recognised fields to edit")
-            if model.engine == "bline" and set(changed) - {"env", "idle_unload_minutes"}:
+            engine_caps = engine_capabilities(model)
+            if not engine_caps.supports_llama_settings and set(changed) - set(
+                engine_caps.editable_fields
+            ):
                 raise HTTPException(
                     status_code=400,
-                    detail="B-Line sets itself up. Only its idle time and environment can be changed here.",
+                    detail=engine_caps.settings_reason,
                 )
             if is_preview:
                 # Validate through the same edit path, then estimate a copy without saving or stopping.

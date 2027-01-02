@@ -913,6 +913,8 @@ async function fetchModels() {
       m.capabilities = m.metadata?.capabilities || [];
       m.loaded = !!m.metadata?.loaded;
       m.thinkingMode = m.metadata?.thinking_mode ?? null;
+      m.engine = m.metadata?.engine || "llama_cpp";
+      m.engine_capabilities = m.metadata?.engine_capabilities || null;
     }
     models = local;
     renderModelPicker();
@@ -1079,6 +1081,8 @@ async function fetchStatus() {
         m.llama_server = s.llama_server || "";
         m.effective_llama_server = s.effective_llama_server || "";
         m.env = s.env || {};
+        if (Object.hasOwn(s, "engine")) m.engine = s.engine || "llama_cpp";
+        if (Object.hasOwn(s, "engine_capabilities")) m.engine_capabilities = s.engine_capabilities || null;
         m.startup_device_warning = s.startup_device_warning || null;
         if (!m.startup_device_warning) {
           for (const key of shownDeviceWarnings) {

@@ -631,6 +631,22 @@ async def benchmark_sweep(
             )
         ]
 
+    from arc_llama.engines import engine_capabilities
+
+    engine_caps = engine_capabilities(model)
+    if not engine_caps.supports_benchmark_sweep:
+        return [
+            BenchmarkResult(
+                model=model_name,
+                ctx=0,
+                cache_type_k="?",
+                cache_type_v="?",
+                prompt_tokens=prompt_tokens,
+                gen_tokens=gen_tokens,
+                error=engine_caps.no_tuning_reason,
+            )
+        ]
+
     original_recipe = dict(model.recipe or {})
     results: list[BenchmarkResult] = []
 

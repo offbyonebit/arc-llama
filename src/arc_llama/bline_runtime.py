@@ -32,6 +32,7 @@ import httpx
 
 from arc_llama.arch import Arch
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
+from arc_llama.engines import BLINE_NO_TUNING
 from arc_llama.gpu_ownership import container_engine_pids
 from arc_llama.harness_install import HarnessInstallError, InstallCancelledError, _Context, _run
 from arc_llama.models import _next_free_port
@@ -48,7 +49,7 @@ BLINE_LICENSE = "Apache-2.0"
 BLINE_ATTRIBUTION = (
     f"B-Line by {BLINE_AUTHOR} ({BLINE_UPSTREAM_REPO}, {BLINE_LICENSE}), built on Niluthon's Xenithium."
 )
-NO_TUNING = "B-Line sets itself up, so there's nothing to tune."
+NO_TUNING = BLINE_NO_TUNING
 
 _LOW_RAM_BELOW_GIB = 56.0  # B-Line says 40; launcher.py also wants 12 GiB kept free while a model loads
 CHECKED_FILES = "bline-checked.json"
