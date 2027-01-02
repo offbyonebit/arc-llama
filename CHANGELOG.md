@@ -29,6 +29,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- Applying model settings that reload the model now finishes with `"Loaded with the new settings."` or shows the
+  reload failure reason with a `"Go back to the old settings"` button that restores the last running settings and reloads.
 - Links in answers now open in a new tab (keeping `#` anchors and `mailto:` links in place), and code copy buttons
   in Chat and Work use the same fallback when the Clipboard API is unavailable or blocked and show `"Copy failed"` if copying fails.
 - Long thinking and long answers no longer slow down the chat page while streaming: thinking and answer text are

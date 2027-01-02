@@ -328,3 +328,191 @@ export async function testBlineVisionCapabilitiesAndPresetToggle({ page, origin 
   assert.equal(chatCalls.length, 2);
   assert.ok(chatCalls[1].messages[0].content.some(p => p.type === 'image_url'));
 }
+
+export async function testPg26SettingsReloadOutcomeAndRevert({ page, origin }) {
+  let state = {
+    loaded: true,
+    state: 'ready',
+    ctx: 8192,
+    cache_type_k: 'q8_0',
+    cache_type_v: 'q8_0',
+    parallel: 1,
+    reloading: false,
+    reload_error: null,
+    can_revert_settings: false,
+  };
+  let lastGood = { ctx: 8192, cache_type_k: 'q8_0', cache_type_v: 'q8_0', parallel: 1 };
+  let releaseDelayedStatus = null;
+  let onDelayedStatusStarted = null;
+  let delayNextStatus = false;
+  let revertRecipe = null;
+  const calls = [];
+  await page.route('**/v1/models', route => route.fulfill(json({
+    ...MODELS,
+    data: MODELS.data.map(m => m.id === 'qwen'
+      ? { ...m, metadata: { ...m.metadata, loaded: state.loaded, ctx: state.ctx } }
+      : m),
+  })));
+  await page.route('**/admin/status', async route => {
+    const payload = {
+      ...ADMIN_STATUS,
+      models: ADMIN_STATUS.models.map(m => m.name === 'qwen' ? {
+        ...m,
+        loaded: state.loaded,
+        state: state.state,
+        ctx: state.ctx,
+        cache_type_k: state.cache_type_k,
+        cache_type_v: state.cache_type_v,
+        parallel: state.parallel,
+        reloading: state.reloading,
+        reload_error: state.reload_error,
+        can_revert_settings: state.can_revert_settings,
+      } : m),
+    };
+    if (delayNextStatus) {
+      delayNextStatus = false;
+      const waitGate = new Promise(resolve => { releaseDelayedStatus = resolve; });
+      if (onDelayedStatusStarted) { onDelayedStatusStarted(); onDelayedStatusStarted = null; }
+      await waitGate;
+    }
+    return route.fulfill(json(payload));
+  });
+  await page.route('**/admin/models/qwen/edit', route => {
+    const body = route.request().postDataJSON();
+    calls.push({ action: body.preview ? 'preview' : 'edit', body });
+    if (body.preview) return route.fulfill(json({ preview: true, vram_estimate: { estimated_mb: 7000, headroom_mb: 17576, fit: true } }));
+    if (body.ctx != null) state.ctx = body.ctx;
+    if (body.cache_type_k) state.cache_type_k = body.cache_type_k;
+    state.loaded = false;
+    state.state = 'loading';
+    state.reloading = true;
+    state.reload_error = null;
+    state.can_revert_settings = false;
+    return route.fulfill(json({ reloading: true }));
+  });
+  await page.route('**/admin/models/qwen/revert', route => {
+    calls.push({ action: 'revert' });
+    const recipe = revertRecipe ?? { ctx: lastGood.ctx, cache_type_k: lastGood.cache_type_k, cache_type_v: lastGood.cache_type_v, parallel: lastGood.parallel };
+    state = {
+      ...state,
+      ctx: recipe.ctx ?? null,
+      cache_type_k: recipe.cache_type_k ?? null,
+      cache_type_v: recipe.cache_type_v ?? null,
+      parallel: recipe.parallel ?? null,
+      loaded: false,
+      state: 'loading',
+      reloading: true,
+      reload_error: null,
+      can_revert_settings: false,
+    };
+    return route.fulfill(json({
+      reverted: true,
+      reloading: true,
+      recipe,
+      kv_class: 'default',
+      llama_server: '',
+      env: {},
+      idle_unload_minutes: 0,
+      bline_preset: null,
+    }));
+  });
+
+  await openChat(page, origin);
+  await page.click('#settings-toggle');
+  await page.locator('#s-ctx').waitFor();
+
+  // 1. Apply change while loaded -> stale in-flight poll completing after Apply is ignored -> next poll shows success.
+  delayNextStatus = true;
+  const delayedStarted = new Promise(resolve => { onDelayedStatusStarted = resolve; });
+  const stalePoll = page.evaluate(() => fetchStatus());
+  await delayedStarted;
+  await page.selectOption('#s-ctk', 'q4_0');
+  await page.click('#s-apply');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Saved. Reloading the model...');
+  if (releaseDelayedStatus) { releaseDelayedStatus(); releaseDelayedStatus = null; }
+  await stalePoll;
+  // Stale poll (which captured loaded=true, reloading=false before Apply) must NOT end reloading state.
+  assert.equal(await page.locator('#s-feedback').innerText(), 'Saved. Reloading the model...');
+  assert.equal(await page.locator('#s-revert').isVisible(), false);
+
+  // Switch models mid-reload and back: reload progress is preserved.
+  await page.click('#settings-toggle');
+  await choosePaperModel(page, 'gemma');
+  await page.click('#settings-toggle');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === '');
+  await page.click('#settings-toggle');
+  await choosePaperModel(page, 'qwen');
+  await page.click('#settings-toggle');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Saved. Reloading the model...');
+
+  state = { ...state, loaded: true, state: 'ready', reloading: false, reload_error: null, can_revert_settings: false };
+  lastGood = { ctx: 8192, cache_type_k: 'q4_0', cache_type_v: 'q8_0', parallel: 1 };
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Loaded with the new settings.');
+
+  // 2. Two consecutive failed edits -> keeps revert button and shows latest failure reason.
+  await page.fill('#s-ctx', '131072');
+  await page.click('#s-apply');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Saved. Reloading the model...');
+  state = { ...state, loaded: false, state: 'idle', reloading: false, reload_error: 'Out of GPU memory', can_revert_settings: true };
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Reload failed: Out of GPU memory');
+  assert.equal(await page.locator('#s-revert').isVisible(), true);
+  assert.equal(await page.locator('#s-revert').innerText(), 'Go back to the old settings');
+
+  await page.fill('#s-ctx', '98304');
+  await page.click('#s-apply');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Saved. Reloading the model...');
+  state = { ...state, loaded: false, state: 'idle', reloading: false, reload_error: 'Context too large', can_revert_settings: true };
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Reload failed: Context too large');
+  assert.equal(await page.locator('#s-revert').isVisible(), true);
+
+  // Validation error while reload_error is active keeps error color and is not clobbered by status poll.
+  await page.fill('#s-rbudget', '-5');
+  await page.click('#s-apply');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent.includes('Thinking budget'));
+  const valColor = await page.locator('#s-feedback').evaluate(el => el.style.color);
+  assert.match(valColor, /error|#e8b0b0/);
+  await page.evaluate(() => fetchStatus());
+  assert.match(await page.locator('#s-feedback').innerText(), /Thinking budget/);
+  await page.fill('#s-rbudget', '');
+
+  // 3. Revert with focus staying inside #s-revert still updates inputs.
+  const editsBeforeRevert = calls.filter(c => c.action === 'edit').length;
+  await page.focus('#s-revert');
+  await page.click('#s-revert');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Reverted. Reloading the model...');
+  assert.equal(calls.filter(c => c.action === 'revert').length, 1);
+  assert.equal(calls.filter(c => c.action === 'edit').length, editsBeforeRevert);
+  assert.equal(await page.inputValue('#s-ctx'), '8192');
+  assert.equal(await page.inputValue('#s-ctk'), 'q4_0');
+
+  state = { ...state, loaded: true, state: 'ready', reloading: false, reload_error: null, can_revert_settings: false };
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Loaded with the old settings.');
+  assert.equal(await page.locator('#s-revert').isVisible(), false);
+
+  // 4. External clear of reload_error clears the error banner on poll.
+  state = { ...state, loaded: false, state: 'idle', reloading: false, reload_error: 'External failure', can_revert_settings: true };
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Reload failed: External failure');
+  state = { ...state, loaded: true, state: 'ready', reloading: false, reload_error: null, can_revert_settings: false };
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === '');
+  assert.equal(await page.locator('#s-revert').isVisible(), false);
+
+  // 5. Empty-recipe revert restores defaults cleanly via Object.hasOwn when server sends null fields.
+  await page.fill('#s-ctx', '65536');
+  await page.click('#s-apply');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Saved. Reloading the model...');
+  state = { ...state, loaded: false, state: 'idle', reloading: false, reload_error: 'OOM', can_revert_settings: true };
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.querySelector('#s-revert')?.hidden === false);
+  revertRecipe = {};
+  await page.click('#s-revert');
+  await page.waitForFunction(() => document.querySelector('#s-feedback')?.textContent === 'Reverted. Reloading the model...');
+  assert.equal(await page.inputValue('#s-ctx'), '32768');
+  assert.equal(await page.inputValue('#s-ctk'), 'q8_0');
+  assert.equal(await page.inputValue('#s-ctv'), 'q8_0');
+}
