@@ -32,6 +32,8 @@ except ImportError as e:  # pragma: no cover
         f"arcllama requires textual. Install with: {install_command('tui')}"
     ) from e
 
+from rich.markup import escape
+
 from arc_llama.agent.checkpoints import CheckpointStore
 from arc_llama.agent.interactive import InteractiveAgent
 from arc_llama.agent.mcp_client import MCPClientManager
@@ -83,10 +85,11 @@ class ConfirmToolScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label(f"Allow tool call: {self.tool}", classes="title")
+            yield Label(f"Allow tool call: {self.tool}", classes="title", markup=False)
             yield Static(
                 json.dumps(self.arguments, indent=2, ensure_ascii=False),
                 classes="args",
+                markup=False,
             )
             with Horizontal():
                 yield Button("Approve", id="approve", variant="primary")
@@ -133,7 +136,7 @@ class ApprovePlanScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Label("Approve plan", classes="title")
-            yield Static(self.plan_text, classes="plan")
+            yield Static(self.plan_text, classes="plan", markup=False)
             with Horizontal():
                 yield Button("Approve", id="approve", variant="primary")
                 yield Button("Deny", id="deny")
@@ -214,12 +217,12 @@ class AgentApp(App):
     def compose(self) -> ComposeResult:
         with Vertical():
             with Horizontal(id="header"):
-                yield Static(f"Model: {self.model}", id="model-label")
-                yield Static(f"Root: {self.root}", id="root-label")
-                yield Static(f"Folder: {self.folder or 'default'}", id="folder-label")
+                yield Static(f"Model: {self.model}", id="model-label", markup=False)
+                yield Static(f"Root: {self.root}", id="root-label", markup=False)
+                yield Static(f"Folder: {self.folder or 'default'}", id="folder-label", markup=False)
                 yield Checkbox("Auto-confirm", id="auto-confirm", value=False)
                 yield Checkbox("Plan mode", id="plan-mode", value=False)
-            yield RichLog(id="chat-log", wrap=True, highlight=True)
+            yield RichLog(id="chat-log", wrap=True, highlight=True, markup=True)
             with Horizontal(id="input-row"):
                 yield Input(placeholder="Type a task and press Enter...", id="chat-input")
                 yield Button("Send", id="send-btn", variant="primary")
@@ -254,7 +257,7 @@ class AgentApp(App):
         if not text:
             return
         self.chat_input.value = ""
-        self._write(f"[b]You:[/b] {text}")
+        self._write(f"[b]You:[/b] {escape(text)}")
         self.run_agent_turn(text)
 
     @on(Checkbox.Changed, "#auto-confirm")
@@ -274,30 +277,30 @@ class AgentApp(App):
         event = message.event
         t = event.get("type")
         if t == "status":
-            self._write(f"[dim]# {event.get('message', '')}[/dim]")
+            self._write(f"[dim]# {escape(str(event.get('message', '')))}[/dim]")
         elif t == "plan":
             self._write("[b cyan]Plan[/b cyan]")
-            self._write(event.get("content", ""))
+            self._write(escape(str(event.get("content", ""))))
         elif t == "assistant":
             content = event.get("content", "")
             if content:
-                self._write(f"[b]Agent:[/b] {content}")
+                self._write(f"[b]Agent:[/b] {escape(str(content))}")
         elif t == "tool_call":
-            name = event.get("name", "tool")
-            args = event.get("arguments", {})
+            name = escape(str(event.get("name", "tool")))
+            args = escape(json.dumps(event.get("arguments", {}), indent=2, ensure_ascii=False))
             self._write(f"[b yellow]▶ {name}[/b yellow]")
-            self._write(f"[dim]{json.dumps(args, indent=2, ensure_ascii=False)}[/dim]")
+            self._write(f"[dim]{args}[/dim]")
         elif t == "tool_result":
-            name = event.get("name", "tool")
+            name = escape(str(event.get("name", "tool")))
             if event.get("error"):
                 self._write(f"[b red]✗ {name} failed[/b red]")
             else:
                 self._write(f"[b green]✓ {name} done[/b green]")
-            self._write(f"[dim]{event.get('content', '')}[/dim]")
+            self._write(f"[dim]{escape(str(event.get('content', '')))}[/dim]")
         elif t == "checkpoint":
-            self._write(f"[dim]Checkpoint saved: {event.get('id', '')}[/dim]")
+            self._write(f"[dim]Checkpoint saved: {escape(str(event.get('id', '')))}[/dim]")
         elif t == "error":
-            self._write(f"[b red]Error: {event.get('message', '')}[/b red]")
+            self._write(f"[b red]Error: {escape(str(event.get('message', '')))}[/b red]")
         elif t == "done":
             self._write("[dim]Done.[/dim]")
 

@@ -214,3 +214,111 @@ async def test_m35_tui_escapes_rich_markup_in_tables(monkeypatch: pytest.MonkeyP
         models.move_cursor(row=0)
         assert app._selected_model_name() == "model-[gguf][/x]"
 
+
+async def test_l19_agent_tui_renders_own_markup_and_escapes_untrusted_text(
+    tmp_path: Path,
+) -> None:
+    from textual.widgets import Input, Label, RichLog, Static
+
+    from arc_llama.agent_tui import ApprovePlanScreen, ConfirmToolScreen
+
+    root = tmp_path / "proj[/etc/passwd]"
+    root.mkdir(parents=True)
+    chats = ChatStore(tmp_path / "chats")
+    checkpoints = CheckpointStore(tmp_path / "checkpoints")
+    app = AgentApp(
+        base_url="http://test",
+        model="m[gguf][/x]",
+        root=root,
+        folder="f[/x]",
+        chat_store=chats,
+        checkpoint_store=checkpoints,
+    )
+
+    class _NoopAgent:
+        auto_confirm = False
+        plan_mode = False
+
+        async def chat(self, text: str, confirm_callback: Any = None, plan_callback: Any = None):
+            if False:
+                yield {}
+
+        async def close(self) -> None:
+            pass
+
+    app.agent = _NoopAgent()  # type: ignore[assignment]
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        model_label = app.query_one("#model-label", Static)
+        root_label = app.query_one("#root-label", Static)
+        folder_label = app.query_one("#folder-label", Static)
+        assert model_label.render().plain == "Model: m[gguf][/x]"
+        assert "[/etc/passwd]" in root_label.render().plain
+        assert folder_label.render().plain == "Folder: f[/x]"
+
+        chat_log = app.query_one("#chat-log", RichLog)
+        assert chat_log.markup is True
+
+        # Submit text with both valid-looking and broken Rich tags.
+        inp = app.query_one("#chat-input", Input)
+        inp.value = "[b]literal[/b] [/path]"
+        app._submit()
+        await pilot.pause()
+
+        events = [
+            {"type": "status", "message": "st[gguf][/etc/passwd]"},
+            {"type": "plan", "content": "pl[b]tag[/b][/x]"},
+            {"type": "assistant", "content": "as[gguf][/etc/passwd]"},
+            {"type": "tool_call", "name": "t[/x]", "arguments": {"k": "[b]v[/b][/y]"}},
+            {"type": "tool_result", "name": "t[/x]", "error": False, "content": "ok[/z][gguf]"},
+            {"type": "tool_result", "name": "t2[/x]", "error": True, "content": "bad[/w]"},
+            {"type": "checkpoint", "id": "cp[/x]"},
+            {"type": "error", "message": "err[/etc/passwd]"},
+            {"type": "done"},
+        ]
+        for ev in events:
+            app.post_message(AgentEvent(ev, chat_id=app.session_chat.id))
+        await pilot.pause()
+
+        rendered_lines = [line.text for line in chat_log.lines]
+        joined = "\n".join(rendered_lines)
+        # Own markup tags were parsed (not printed literally).
+        assert "[b]You:[/b]" not in joined
+        assert "[b]arcllama[/b]" not in joined
+        assert "[b cyan]Plan[/b cyan]" not in joined
+        assert "[dim]Done.[/dim]" not in joined
+        # Untrusted text kept its literal brackets intact.
+        assert "You: [b]literal[/b] [/path]" in joined
+        assert "st[gguf][/etc/passwd]" in joined
+        assert "pl[b]tag[/b][/x]" in joined
+        assert "as[gguf][/etc/passwd]" in joined
+        assert "▶ t[/x]" in joined
+        assert "[b]v[/b][/y]" in joined
+        assert "✓ t[/x] done" in joined
+        assert "ok[/z][gguf]" in joined
+        assert "✗ t2[/x] failed" in joined
+        assert "bad[/w]" in joined
+        assert "Checkpoint saved: cp[/x]" in joined
+        assert "Error: err[/etc/passwd]" in joined
+
+        # Verify modal screens disable markup parsing on untrusted widgets.
+        confirm_screen = ConfirmToolScreen("rm[/x]", {"path": "/tmp/[gguf][/etc/passwd]"})
+        await app.push_screen(confirm_screen)
+        await pilot.pause()
+        confirm_title = confirm_screen.query_one(".title", Label)
+        confirm_args = confirm_screen.query_one(".args", Static)
+        assert confirm_title._render_markup is False
+        assert confirm_args._render_markup is False
+        assert "[/x]" in confirm_title.render().plain
+        assert "[/etc/passwd]" in confirm_args.render().plain
+        await app.pop_screen()
+
+        plan_screen = ApprovePlanScreen("step [b]1[/b] [/etc/passwd]")
+        await app.push_screen(plan_screen)
+        await pilot.pause()
+        plan_widget = plan_screen.query_one(".plan", Static)
+        assert plan_widget._render_markup is False
+        assert "[b]1[/b] [/etc/passwd]" in plan_widget.render().plain
+        await app.pop_screen()
