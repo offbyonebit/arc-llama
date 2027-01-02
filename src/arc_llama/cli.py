@@ -42,8 +42,19 @@ from rich.table import Table
 from arc_llama import __version__
 from arc_llama import benchmark as benchmark_mod
 from arc_llama.arch import Arch, Backend, aot_arch_for
-from arc_llama.autostart import register_autostart_commands
-from arc_llama.binary import detect_backends, detect_llama_server_backend
+from arc_llama.autostart import (
+    LINGER_HINT,
+    SYSTEMD_DESCRIPTION,
+    SYSTEMD_SERVICE_NAME,
+    build_systemd_unit,
+    register_autostart_commands,
+    systemd_unit_dir,
+)
+from arc_llama.binary import (
+    detect_backends,
+    detect_llama_server_backend,
+    verify_intel_gpu_visible,
+)
 from arc_llama.cli_agent import register_agent_commands
 from arc_llama.cli_diagnostics import register_diagnostic_commands
 from arc_llama.cli_harness import register_harness_commands
@@ -61,7 +72,15 @@ from arc_llama.config import (
     init_config_from_detection,
     load_config,
 )
-from arc_llama.detect import DetectedGPU, detect_gpus
+from arc_llama.detect import (
+    WSL_INSTALL_ON_WINDOWS_HINT,
+    DetectedGPU,
+    detect_gpus,
+    integrated_gpu_notice,
+    is_wsl,
+    only_integrated_gpus,
+)
+from arc_llama.gguf_meta import gguf_total_bytes
 from arc_llama.models import (
     add_local_model,
     download_from_hf,
@@ -392,10 +411,16 @@ def init(
                 "[yellow]No Intel GPUs detected. Check the Intel graphics driver "
                 "and Windows Device Manager, then run `arc-llama doctor`.[/yellow]"
             )
+        elif is_wsl():
+            console.print("[red]No Intel GPUs detected.[/red]")
+            console.print(WSL_INSTALL_ON_WINDOWS_HINT)
+            console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
         else:
             console.print("[red]No Intel GPUs detected.[/red]")
             console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
         sys.exit(2)
+    if only_integrated_gpus(gpus):
+        console.print(integrated_gpu_notice(gpus), style="yellow", markup=False)
     kept_runtime = _configured_runtime(previous) if previous is not None else None
     server_path = _resolve_llama_server(
         llama_server, str(kept_runtime) if kept_runtime is not None else None
@@ -495,7 +520,19 @@ def _print_tune_status_table(cfg: Config) -> None:
     table.add_column("Tuned at")
     table.add_column("Fingerprint")
     table.add_column("Error")
+    from arc_llama.engines import engine_capabilities
+
     for m in cfg.models:
+        caps = engine_capabilities(m)
+        if not caps.supports_tuning:
+            table.add_row(
+                m.name,
+                f"n/a ({caps.label})",
+                "",
+                "",
+                caps.no_tuning_reason[:60],
+            )
+            continue
         tuned_at = ""
         if m.tuned_at:
             from datetime import datetime, timezone
@@ -548,14 +585,15 @@ def _print_serve_banner(cfg: Config) -> None:
                     a = Arch(gpu.arch) if gpu.arch else None
                 except ValueError:
                     a = None
-                if a == Arch.BATTLEMAGE:
-                    aot = "bmg-g21"
-                elif a == Arch.ALCHEMIST:
+                # Battlemage spans multiple chips (bmg-g21, bmg-g31) that cannot
+                # be distinguished safely from configured VRAM alone, so drop the
+                # AOT target hint when the live PCI slot is unavailable.
+                if a == Arch.ALCHEMIST:
                     aot = "acm-g10"
             if aot is not None:
-                parts.append(f"JIT cold-start ~20s (AOT: -DGGML_SYCL_DEVICE_ARCH={aot})")
+                parts.append(f"first/uncached JIT launch ~20s (AOT: -DGGML_SYCL_DEVICE_ARCH={aot})")
             else:
-                parts.append("JIT cold-start")
+                parts.append("first/uncached JIT launch")
         console.print("  " + " · ".join(parts))
     for m in cfg.models:
         recipe = m.recipe or {}
@@ -583,11 +621,17 @@ def _bootstrap_run_config(config_path: Path) -> Config:
     created = not config_path.exists()
     cfg = load_config(config_path)
     if cfg.gpus:
+        if only_integrated_gpus(cfg.gpus):
+            console.print(integrated_gpu_notice(cfg.gpus), style="yellow", markup=False)
         return cfg
 
     console.print("[bold blue]1/4[/bold blue] Detecting Intel Arc hardware ...")
     detected = detect_gpus()
     if not detected:
+        if is_wsl():
+            raise click.ClickException(
+                f"No Intel Arc GPU was detected. {WSL_INSTALL_ON_WINDOWS_HINT}"
+            )
         raise click.ClickException(
             "No Intel Arc GPU was detected. Run `arc-llama doctor` for driver, "
             "permissions, and ReBAR guidance."
@@ -601,6 +645,8 @@ def _bootstrap_run_config(config_path: Path) -> Config:
     _save_or_die(cfg, config_path)
     names = ", ".join(g.name or g.pci_slot for g in cfg.gpus if g.enabled)
     console.print(f"  [green]ready[/green] {names} · config {config_path}")
+    if only_integrated_gpus(cfg.gpus):
+        console.print(integrated_gpu_notice(cfg.gpus), style="yellow", markup=False)
     return cfg
 
 
@@ -729,7 +775,8 @@ def _choose_registered_model(models: list[ModelConfig]) -> ModelConfig | None:
     for index, model in enumerate(models, start=1):
         path = Path(model.path).expanduser()
         try:
-            size = f" · {path.stat().st_size / (1024**3):.1f} GiB"
+            path.stat()
+            size = f" · {gguf_total_bytes(path) / (1024**3):.1f} GiB"
         except OSError:
             size = ""
         console.print(f"  {index}. {model.display_name or model.name}{size}")
@@ -856,7 +903,9 @@ def _print_run_readiness(cfg: Config, model: ModelConfig) -> bool:
         logging.getLogger("arc_llama.cli").debug("VRAM readiness estimate failed: %s", exc)
 
     try:
-        file_gib = Path(model.path).stat().st_size / (1024**3)
+        model_path = Path(model.path)
+        model_path.stat()
+        file_gib = gguf_total_bytes(model_path) / (1024**3)
     except OSError as exc:
         raise click.ClickException(f"Model file is not readable: {model.path}") from exc
     kv = (
@@ -953,7 +1002,7 @@ def run_cmd(
     console.print(
         f"  [dim]{_backend_choice_message(backend, available_backends, selected_backend)}[/dim]"
     )
-    _ensure_run_runtime(
+    runtime_path = _ensure_run_runtime(
         cfg,
         config_path,
         current=current_runtime,
@@ -964,6 +1013,23 @@ def run_cmd(
         may_install=install_runtime,
     )
     selected_gpu = _run_gpu(cfg, gpu_pci_slot)
+    probe_env: dict[str, str] | None = None
+    if selected_backend == Backend.SYCL.value:
+        from arc_llama.binary import sycl_probe_env
+
+        probe_env = sycl_probe_env(
+            cfg.find_gpu(selected_gpu),
+            oneapi_setvars=cfg.paths.oneapi_setvars,
+        )
+    try:
+        verify_intel_gpu_visible(
+            runtime_path,
+            selected_backend,
+            env=probe_env,
+            before_download=True,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     model = _prepare_run_model(
         cfg,
         config_path,
@@ -1074,6 +1140,17 @@ def setup_cmd(
     )
 
 
+def _load_toml_readonly(path: Path) -> dict[str, Any]:
+    """Read TOML without persisting tokens or modifying the file."""
+    import sys
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+    return tomllib.loads(path.read_text(encoding="utf-8-sig"))  # type: ignore[no-any-return]
+
+
 def _detect_missing_gpus(cfg: Config) -> None:
     """Fill an empty GPU list from hardware detection, as on a fresh home."""
     if not cfg.gpus:
@@ -1082,6 +1159,22 @@ def _detect_missing_gpus(cfg: Config) -> None:
             cfg.gpus = init_config_from_detection(detected).gpus
         except Exception as exc:
             console.print(f"[yellow]Hardware detection needs attention: {exc}[/yellow]")
+
+
+def _warn_gpu_changes(cfg: Config) -> None:
+    """Warn if configured GPUs are missing, swapped, or moved without blocking startup."""
+    if not cfg.gpus:
+        return
+    try:
+        from arc_llama.gpu_refresh import detect_gpu_changes
+
+        detected = detect_gpus(enrich=False)
+        report = detect_gpu_changes(cfg.gpus, detected)
+        if report.has_warnings:
+            for line in report.warning_lines():
+                console.print(line, style="yellow", markup=False)
+    except Exception:  # noqa: BLE001 - best-effort startup check
+        pass
 
 
 @cli.command("start")
@@ -1095,9 +1188,60 @@ def start(ctx: click.Context, port: int | None, open_browser: bool) -> None:
     the browser. Existing configuration and model choices are preserved.
     """
     path = ctx.obj["config_path"]
+    from arc_llama.browser_launch import probe_local_port
+
+    peek_port = 11437
+    peek_has_models = False
+    if path.exists():
+        try:
+            raw = _load_toml_readonly(path)
+            server_tbl = raw.get("server")
+            if isinstance(server_tbl, dict) and isinstance(server_tbl.get("port"), int):
+                peek_port = server_tbl["port"]
+            models_list = raw.get("models")
+            peek_has_models = isinstance(models_list, list) and bool(models_list)
+        except Exception:  # noqa: BLE001 - fall back to load_config validation when port is free
+            pass
+    target_port = port or peek_port
+    port_state = probe_local_port(target_port)
+    if port_state == "arc_llama":
+        browser_path = "/chat" if peek_has_models else "/"
+        url = f"http://127.0.0.1:{target_port}{browser_path}"
+        console.print(f"Arc Llama is already running at {url}", markup=False)
+        if open_browser:
+            import webbrowser
+
+            try:
+                if not webbrowser.open(url, new=2):
+                    console.print(f"Open {url} manually.", markup=False)
+            except Exception:  # noqa: BLE001
+                console.print(f"Open {url} manually.", markup=False)
+        return
+    if port_state == "other":
+        alt_port = target_port + 1 if target_port < 65535 else 11438
+        raise click.ClickException(
+            f"Another program is already using port {target_port}. "
+            f"Run: arc-llama start --port {alt_port}"
+        )
     cfg = load_config(path)
+    had_gpus = bool(cfg.gpus)
     _detect_missing_gpus(cfg)
+    if had_gpus:
+        _warn_gpu_changes(cfg)
     _save_or_die(cfg, path)
+    if cfg.paths.llama_server and (
+        not cfg.models
+        or any(m.engine == "llama_cpp" and not m.llama_server for m in cfg.models)
+    ):
+        llama_server = shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server
+        resolved = Path(llama_server).expanduser()
+        if resolved.is_file():
+            from arc_llama.runtime import check_windows_runtime_dlls
+
+            dll_error = check_windows_runtime_dlls(resolved)
+            if dll_error:
+                console.print(dll_error, markup=False, style="red")
+                sys.exit(1)
     browser_path = "/chat" if cfg.models else "/"
     url = f"http://127.0.0.1:{port or cfg.server.port}{browser_path}"
     console.print(f"[bold]Open Arc Llama:[/bold] [cyan]{url}[/cyan]")
@@ -1174,7 +1318,9 @@ def serve(
 ) -> None:
     """Run the OpenAI-compatible router."""
     cfg = load_config(ctx.obj["config_path"])
-    if not cfg.gpus and not ctx.obj.get("guided_start"):
+    if cfg.gpus and not ctx.obj.get("guided_start"):
+        _warn_gpu_changes(cfg)
+    elif not cfg.gpus and not ctx.obj.get("guided_start"):
         _detect_missing_gpus(cfg)
         if cfg.gpus:
             _save_or_die(cfg, ctx.obj["config_path"])
@@ -1197,6 +1343,9 @@ def serve(
         cfg.server.admin_token = admin_token
     if auto_tune is not None:
         cfg.tune.auto = auto_tune
+    if cfg.disk_base is not None:
+        # Overrides are not this process's edits: later saves keep the file's values.
+        cfg.disk_base = cfg.to_toml_dict()
     if check_updates is not None:
         from arc_llama.update_notice import RUN_SWITCH
 
@@ -1218,6 +1367,8 @@ def serve(
             (to_save.server.host, to_save.server.port, to_save.agent.profile,
              to_save.server.admin_token, to_save.tune.auto) = saved_overridable
             _save_or_die(to_save, ctx.obj["config_path"])
+            if cfg.disk_base is not None and to_save.disk_base is not None:
+                cfg.disk_base["models"] = to_save.disk_base["models"]
             console.print(
                 f"[green]Auto-registered {len(added)} new model(s):[/green] "
                 + ", ".join(m.name for m in added)
@@ -1233,17 +1384,23 @@ def serve(
         if guided:
             # `start` already printed the address; the browser offers the
             # download, so CLI registration hints would contradict it.
-            console.print(
-                "[yellow]No models yet — open the address above and choose "
-                "[bold]Download and start[/bold].[/yellow]"
-            )
+            if any(g.enabled for g in cfg.gpus):
+                console.print(
+                    "[yellow]No models yet — open the address above and choose "
+                    "[bold]Download and start[/bold].[/yellow]"
+                )
+            else:
+                console.print(
+                    "[yellow]No Intel GPU detected yet — open the address above to "
+                    "check hardware and setup status.[/yellow]"
+                )
         else:
             console.print(
                 "[yellow]No models registered yet — run `arc-llama start` for "
                 f"guided setup, drop a GGUF in {cfg.paths.models_dir}, or run "
                 "`arc-llama add`.[/yellow]"
             )
-    if not guided and any(not m.llama_server for m in cfg.models):
+    if not guided and any(m.engine == "llama_cpp" and not m.llama_server for m in cfg.models):
         from arc_llama.onboarding import runtime_path
 
         if runtime_path(cfg) is None:
@@ -1414,6 +1571,12 @@ def _emit_recipe_submission(ctx: click.Context, cfg: Any, report: Any) -> None:
     m = cfg.find_model(report.model)
     if m is None:
         return
+    from arc_llama.engines import engine_capabilities
+
+    engine_caps = engine_capabilities(m)
+    if not engine_caps.supports_recipe_share:
+        console.print(f"[yellow]{engine_caps.no_tuning_reason}[/yellow]")
+        return
     gpu = cfg.find_gpu(m.gpu_pci_slot)
     model_class = getattr(m, "kv_class", "default") or "default"
     fp = share_fingerprint(
@@ -1514,7 +1677,12 @@ _runtime_command_exports = register_runtime_commands(
 )
 runtime_group = _runtime_command_exports["runtime_group"]
 register_harness_commands(cli, console=console, load_config=lambda path: load_config(path))
-register_autostart_commands(cli, is_windows=lambda: _IS_WINDOWS)
+def _systemd_executable() -> str:
+    arc = shutil.which("arc-llama")
+    return arc if arc else str(Path(sys.argv[0]).resolve())
+
+
+register_autostart_commands(cli, is_windows=lambda: _IS_WINDOWS, executable=_systemd_executable)
 _installed_runtimes = _runtime_command_exports["_installed_runtimes"]
 runtime_list_cmd = _runtime_command_exports["runtime_list_cmd"]
 runtime_use_cmd = _runtime_command_exports["runtime_use_cmd"]
@@ -1549,35 +1717,21 @@ def mtp_info_cmd(path: Path) -> None:
 
 
 @cli.command("systemd")
-@click.option("--service-name", default="arc-llama.service", help="Filename for the written user service (default: arc-llama.service).")
-@click.option("--description", default="arc-llama OpenAI-compatible router", help="Description shown for the systemd service.")
-@click.option("--write", is_flag=True, help="Write the unit to ~/.config/systemd/user/")
-def systemd_unit(service_name: str, description: str, write: bool) -> None:
+@click.option("--service-name", default=SYSTEMD_SERVICE_NAME, help="Filename for the written user service (default: arc-llama.service).")
+@click.option("--description", default=SYSTEMD_DESCRIPTION, help="Description shown for the systemd service.")
+@click.option("--write", is_flag=True, help="Write the unit to the systemd user unit directory.")
+@click.pass_context
+def systemd_unit(ctx: click.Context, service_name: str, description: str, write: bool) -> None:
     """Print (or write) a systemd --user unit for `arc-llama serve`."""
     if _IS_WINDOWS:
         console.print("[red]systemd is not available on Windows.[/red]")
         sys.exit(1)
-    arc = shutil.which("arc-llama")
-    if not arc:
-        arc = str(Path(sys.argv[0]).resolve())
-    arc = '"' + arc.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
-    unit = f"""[Unit]
-Description={description}
-After=network.target
-
-[Service]
-Type=simple
-ExecStart={arc} serve
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-"""
+    config_path = Path(ctx.obj["config_path"]).expanduser().resolve()
+    unit = build_systemd_unit(_systemd_executable(), config_path, description=description)
     if not write:
         click.echo(unit)
         return
-    target = Path.home() / ".config" / "systemd" / "user" / service_name
+    target = systemd_unit_dir() / service_name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(unit, encoding="utf-8")
     console.print(f"[green]Wrote {target}[/green]")
@@ -1585,6 +1739,7 @@ WantedBy=default.target
         "Enable with: [bold]systemctl --user daemon-reload && "
         f"systemctl --user enable --now {service_name}[/bold]"
     )
+    console.print(LINGER_HINT, soft_wrap=True)
 
 
 # ===========================================================================
@@ -1644,7 +1799,7 @@ def arcllama_main(
             config=cfg,
         )
     except SystemExit as e:
-        console.print(f"[red]{e}[/red]")
+        console.print(str(e), style="red", markup=False)
         sys.exit(1)
 
 
@@ -1668,7 +1823,7 @@ def tui_cmd(ctx: click.Context, server_url: str | None) -> None:
         from arc_llama.tui import run_tui
     except SystemExit as e:
         # The tui module raises SystemExit if textual is missing; surface its message.
-        console.print(f"[red]{e}[/red]")
+        console.print(str(e), style="red", markup=False)
         sys.exit(1)
     run_tui(server_url)
 

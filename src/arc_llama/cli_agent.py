@@ -9,10 +9,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import click
-import httpx
 from rich.console import Console
 
+from arc_llama.agent.context import DEFAULT_CONTEXT_TOKENS, model_context_tokens
 from arc_llama.config import Config, load_config
+from arc_llama.network_info import own_url
 
 
 def register_agent_commands(cli: click.Group, *, console: Console) -> None:
@@ -75,7 +76,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
                 console.print(f"[red]✗ {name} failed[/red]")
             else:
                 console.print(f"[green]✓ {name} done[/green]")
-            console.print(f"[dim]{content}[/dim]")
+            console.print(content, style="dim", markup=False)
         elif t == "confirm_required":
             console.print(
                 f"[yellow]⚠ Confirmation required for {event.get('tool', 'tool')}[/yellow]"
@@ -83,7 +84,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         elif t == "checkpoint":
             console.print(f"[dim]Checkpoint saved: {event.get('id', '')}[/dim]")
         elif t == "error":
-            console.print(f"[red]Error: {event.get('message', '')}[/red]")
+            console.print(f"Error: {event.get('message', '')}", style="red", markup=False)
         elif t == "done":
             console.print("[green]Agent finished.[/green]")
 
@@ -133,10 +134,13 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
 
         cfg = load_config(ctx.obj["config_path"])
         if base_url is None:
-            base_url = f"http://{cfg.server.host}:{cfg.server.port}"
+            base_url = own_url(cfg.server)
+
+        from arc_llama.http_client import sync_http_client
 
         try:
-            health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)
+            with sync_http_client(base_url, timeout=5.0) as client:
+                health = client.get(f"{base_url.rstrip('/')}/health")
             health.raise_for_status()
         except Exception as e:
             console.print(f"[red]Cannot reach arc-llama server at {base_url}: {e}[/red]")
@@ -147,8 +151,10 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         state_dir = _state_dir_from_config(cfg)
         chat_store = ChatStore(state_dir / "chats" if state_dir else Path(".arc_llama_chats"))
         checkpoint_store = CheckpointStore(
-            state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints")
+            state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints"),
+            state_dir=state_dir,
         )
+        checkpoint_store.cleanup()
 
         title = task.strip().split("\n")[0][:80] or "Agent task"
         agent_chat = chat_store.create(str(uuid.uuid4()), title, folder=folder)
@@ -161,6 +167,8 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
 
         async def plan_callback(plan_text: str) -> bool:
             return await _prompt_yes_no("Approve plan? [y/n] ")
+
+        model_ctx = model_context_tokens(cfg.find_model(model))
 
         async def run() -> None:
             async with _agent_tool_context(cfg, profile):
@@ -177,6 +185,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
                     checkpoint_store=checkpoint_store,
                     max_turns=max_turns,
                     chat_store=chat_store,
+                    context_tokens=model_ctx,
                 ):
                     _render_agent_event(event)
                     if event.get("type") == "assistant" and event.get("content"):
@@ -254,10 +263,13 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
 
         cfg = load_config(ctx.obj["config_path"])
         if base_url is None:
-            base_url = f"http://{cfg.server.host}:{cfg.server.port}"
+            base_url = own_url(cfg.server)
+
+        from arc_llama.http_client import sync_http_client
 
         try:
-            health = httpx.get(f"{base_url.rstrip('/')}/health", timeout=5.0)
+            with sync_http_client(base_url, timeout=5.0) as client:
+                health = client.get(f"{base_url.rstrip('/')}/health")
             health.raise_for_status()
         except Exception as e:
             console.print(f"[red]Cannot reach arc-llama server at {base_url}: {e}[/red]")
@@ -268,11 +280,15 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
         state_dir = _state_dir_from_config(cfg)
         chat_store = ChatStore(state_dir / "chats" if state_dir else Path(".arc_llama_chats"))
         checkpoint_store = CheckpointStore(
-            state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints")
+            state_dir / "checkpoints" if state_dir else Path(".arc_llama_checkpoints"),
+            state_dir=state_dir,
         )
+        checkpoint_store.cleanup()
 
         session_chat = chat_store.create(str(uuid.uuid4()), "CLI session", folder=folder)
         run_id = str(uuid.uuid4())
+
+        model_ctx = model_context_tokens(cfg.find_model(model))
 
         agent = InteractiveAgent(
             model=model,
@@ -284,6 +300,7 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
             chat_store=chat_store,
             checkpoint_store=checkpoint_store,
             run_id=run_id,
+            context_tokens=model_ctx,
         )
 
         settings = {
@@ -373,11 +390,16 @@ def register_agent_commands(cli: click.Group, *, console: Console) -> None:
                                 chat_store=chat_store,
                                 checkpoint_store=checkpoint_store,
                                 run_id=str(uuid.uuid4()),
+                                context_tokens=agent.context_tokens,
                             )
                             console.print("[dim]Started a new session chat.[/dim]")
                             continue
                         if command.startswith("model "):
                             agent.model = command[6:].strip() or agent.model
+                            sw_ctx = model_context_tokens(cfg.find_model(agent.model))
+                            agent.context_tokens = (
+                                sw_ctx if sw_ctx is not None else DEFAULT_CONTEXT_TOKENS
+                            )
                             console.print(f"[dim]model = {agent.model}[/dim]")
                             continue
                         if command.startswith("root "):

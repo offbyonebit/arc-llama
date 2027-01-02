@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -28,6 +29,7 @@ from arc_llama.server import create_app
 from arc_llama.tune import tune_model
 
 SLOT = "0000:03:00.0"
+NEWEST = bline.BLINE_RELEASES[0]
 LINUX = pytest.mark.skipif(sys.platform != "linux", reason="B-Line only runs on Linux")
 
 
@@ -39,7 +41,7 @@ def make_cfg(tmp_path: Path) -> Config:
     cfg.paths.state_dir = str(tmp_path / "state")
     cfg.paths.models_dir = str(tmp_path / "models")
     cfg.server.admin_token = "secret"
-    cfg.bline.image = bline.BLINE_IMAGE
+    cfg.bline.image = NEWEST.image
     cfg.models = [
         ModelConfig(name="qwen4", path=str(tmp_path / "pack"), drafter_path=str(tmp_path / "drafter"), port=18990,
                     gpu_pci_slot=SLOT, engine="bline", bline_preset="qwen4-35b-a3b-24gb", aliases=["q"]),
@@ -91,8 +93,8 @@ def test_the_container_is_pinned_closed_in_and_text_only(cfg: Config) -> None:
     model.env = {"HF_TOKEN": "hush", "XEN_VISION": "1", "XEN_SLOTS": "2"}
     plan = build_plan(cfg, model, cfg.gpus[0])
     line = " ".join(plan.argv)
-    assert plan.argv[plan.argv.index("scripts/start-server.sh") - 1] == bline.BLINE_IMAGE
-    for part in ("--pull=never", "--init", "--rm", "--cap-drop ALL", "no-new-privileges:true",
+    assert plan.argv[plan.argv.index("scripts/start-server.sh") - 1] == NEWEST.image
+    for part in ("--pull=never", "--init", "--rm", "--cap-drop ALL", "no-new-privileges:true", "--ulimit core=0",
                  "-p 127.0.0.1:18990:18990", "--api-key-file /run/xen/api-key", ":/run/xen/api-key:ro"):
         assert part in line
     env = _env(plan.argv)
@@ -117,6 +119,26 @@ def test_a_small_pc_gets_the_low_memory_settings_unless_the_model_says_otherwise
 
 
 @LINUX
+def test_glimmer_starts_with_our_settings_for_its_card(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    glimmer = next(m for m in bline.BLINE_MODELS if m.settings)
+    model, gpu = cfg.models[0], cfg.gpus[0]
+    qwen4 = _env(build_plan(cfg, model, gpu).argv)
+    assert qwen4["XEN_MODEL_ENV"] and not set(glimmer.settings) & set(qwen4)
+    model.bline_preset = glimmer.preset
+    plan = build_plan(cfg, model, gpu)
+    env = _env(plan.argv)
+    assert env["XEN_MODEL_ENV"] == ""  # no preset of theirs may change what we picked
+    assert env.items() >= glimmer.settings.items() and env["XEN_DRAFTER_TREE_WIDE"] == "15"
+    assert env["XEN_VISION"] == "0" and "scripts/start-server.sh" in plan.argv
+    assert f"{model.path}:/models/models/{glimmer.folder}:ro" in plan.argv
+    gpu.vram_mb = 32_624
+    model.env = {"XEN_SLOTS": "2", "XEN_VISION": "1"}
+    monkeypatch.setattr("arc_llama.bline_runtime._host_ram_gib", lambda: 31.0)
+    env = _env(build_plan(cfg, model, gpu).argv)
+    assert (env["XEN_DRAFTER_TREE_WIDE"], env["XEN_SLOTS"], env["XEN_VISION"]) == ("23", None, "0")
+
+
+@LINUX
 def test_two_arc_llamas_never_share_a_container_name(cfg: Config, tmp_path: Path) -> None:
     first = build_plan(cfg, cfg.models[0], cfg.gpus[0]).container
     cfg.paths.state_dir = str(tmp_path / "test-copy")
@@ -125,7 +147,8 @@ def test_two_arc_llamas_never_share_a_container_name(cfg: Config, tmp_path: Path
 
 @LINUX
 @pytest.mark.parametrize(("change", "says"), [
-    (lambda c: setattr(c.bline, "image", "ghcr.io/nxtlvlyt/b-line:latest"), "isn't installed yet"),
+    (lambda c: setattr(c.bline, "image", "ghcr.io/nxtlvlyt/b-line:latest"), "isn't one Arc Llama has tried"),
+    (lambda c: setattr(c.bline, "image", NEWEST.image[:-4] + "0000"), "isn't one Arc Llama has tried"),
     (lambda c: setattr(c.bline, "image", ""), "isn't installed yet"),
     (lambda c: setattr(c.models[0], "bline_preset", "../../etc/x"), "no settings named"),
 ])
@@ -166,8 +189,8 @@ def test_the_key_file_is_private_and_replaces_the_folder_docker_leaves(tmp_path:
 
 @LINUX
 @pytest.mark.parametrize(
-    "scenario", ["reload", "switch", "crash", "stop-while-loading", "died-while-loading", "two-copies",
-                 "docker-down", "docker-hangs", "delete", "website"]
+    "scenario", ["reload", "switch", "two-models", "crash", "stop-while-loading", "died-while-loading", "two-copies",
+                 "docker-down", "docker-hangs", "delete", "website", "changed-file", "withdrawn", "watchdog"]
 )
 def test_real_starts_and_stops(tmp_path: Path, scenario: str) -> None:
     if scenario == "died-while-loading" and shutil.which("pgrep") is None:
@@ -206,7 +229,7 @@ async def test_a_missing_docker_is_named_and_installing_it_is_enough(
 @LINUX
 def test_preflight_wants_the_model_folder(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("arc_llama.preflight._check_runtime", lambda *_a: None)
-    monkeypatch.setattr("arc_llama.preflight._check_port", lambda *_a: None)
+    monkeypatch.setattr("arc_llama.preflight._check_port", lambda *_a, **_k: None)
     model, gpu = cfg.models[0], cfg.gpus[0]
     plan = build_plan(cfg, model, gpu)
     preflight_launch(model, gpu, plan)
@@ -263,7 +286,7 @@ def test_the_page_gets_plain_sentences_for_tune_and_edit(cfg: Config, tmp_path: 
         assert vector.status_code == 400 and "no embeddings" in vector.json()["detail"]
         listed = {m["id"]: m for m in client.get("/v1/models").json()["data"]}
         assert "embedding" not in str(listed["qwen4"])
-        assert "embedding" in str(listed["llama"])
+        assert listed["llama"]["metadata"]["capabilities"] == ["chat", "completion"]
 
 
 def test_delete_takes_the_model_and_its_drafter_and_nothing_else(cfg: Config, tmp_path: Path) -> None:
@@ -350,6 +373,63 @@ def test_trees_and_a_hundred_large_tools_are_fine() -> None:
     assert not any(bline.endless_schema(body) for body in _asks(TREE))
     assert not bline.endless_schema({"tools": tools})
     assert not bline.endless_schema({"messages": [{"role": "user", "content": "hi"}], "tools": None})
+
+
+def _nested_types(depth: int) -> dict:
+    schema: dict = {}
+    for _ in range(depth):
+        schema = {"type": [schema, {}]}
+    return schema
+
+
+def _loop(name: str) -> dict:
+    return {"$defs": {name: {"$ref": f"#/$defs/{name}"}}, "type": "object", "properties": {"x": {"$ref": f"#/$defs/{name}"}}}
+
+
+def _tool(schema: dict, **around: object) -> dict:
+    return {"type": "function", "function": {"name": "t", "parameters": schema}, **around}
+
+
+FINE = {"$defs": {"a": {"type": "string"}, "b": {"type": "string"}}}
+
+
+@pytest.mark.parametrize("body", [
+    {"tools": [_tool(_loop("a/b"))]},
+    {"tools": [_tool(_loop("a~1b"))]},
+    {"tools": [_tool(_loop("a"), items=1)]},
+    {"tools": [_tool({"$defs": {"a": {"$ref": "#/$defs/b"}}}), _tool({"$defs": {"b": {"$ref": "#/$defs/a"}}})], "tool_choice": "required"},
+    {"guided_json": '{"$defs": {"a": {}, "a": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"}'},
+    {"guided_json": "[" * 100_000},
+    {"tools": [_tool({"$defs": {"a": {"$ref": "#/$defs/b"}}}), _tool({"$defs": {"b": {"$ref": "#/$defs/a"}}}, input_schema=FINE),
+               {"function": {"parameters": FINE}}], "functions": [{"parameters": FINE}], "tool_choice": "required"},
+    {"guided_json": r'{"$ref": "#/$defs/\ud801", "$defs": {"\ud800": {"$ref": "#/$defs/\ud801"}}}'},
+    {"guided_json": {"type": ["object"] * 8, "properties": {"a": {"type": "string"}}}},
+    {"tools": [_tool({"$defs": {"x": {}}, "anyOf": [{"$ref": "#/$defs/x"}] * 800}),
+               _tool({"$defs": {"x": {"anyOf": [{"type": "string"}] * 600}}})], "tool_choice": "required"},
+], ids=["slash in a name", "tilde in a name", "junk around it", "split over two tools", "a key twice", "too deep to read",
+        "split, with a decoy", "half a character", "a type many times", "wide once merged"])
+def test_a_loop_cant_hide_behind_how_bline_reads_a_schema(body: dict) -> None:
+    assert bline.endless_schema(body)
+
+
+@pytest.mark.parametrize("schema", [
+    {"$defs": {"wide": {"anyOf": [1] * 200_000}}, "prefixItems": [{"$ref": "#/$defs/wide"}] * 1000},
+    {"$defs": {"x": {}}, "prefixItems": [{"$ref": "#" + "/a" * 200_000}] * 1000},
+    _nested_types(3000),
+], ids=["wide", "long ref", "nested types"])
+def test_the_check_itself_stays_quick(schema: dict) -> None:
+    began = time.monotonic()
+    bline.endless_schema({"guided_json": schema})
+    assert time.monotonic() - began < 2
+
+
+def test_a_chain_of_names_is_fine() -> None:
+    chain = {"$defs": {f"d{i}": {"$ref": f"#/$defs/d{i + 1}"} for i in range(50)} | {"d50": {"type": "string"}}, "$ref": "#/$defs/d0"}
+    assert not any(bline.endless_schema(body) for body in _asks(chain))
+
+
+def test_an_object_in_between_is_enough() -> None:
+    assert not any(bline.endless_schema(body) for body in _asks({"type": "object", "additionalProperties": {"$ref": "#"}}))
 
 
 def test_only_bline_turns_an_endless_schema_down(cfg: Config) -> None:

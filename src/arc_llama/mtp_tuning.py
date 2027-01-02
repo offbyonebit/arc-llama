@@ -98,6 +98,11 @@ def mtp_state(original: dict[str, Any], length: int, confidence: float) -> dict[
 
 
 def validate_mtp(model: ModelConfig, caps: ServerCaps) -> None:
+    from arc_llama.engines import engine_capabilities
+
+    engine_caps = engine_capabilities(model)
+    if not engine_caps.supports_mtp_tuning:
+        raise ValueError(engine_caps.no_tuning_reason)
     if not (caps.probed and caps.supports_mtp and caps.supports_draft_confidence):
         raise ValueError("MTP tuning requires a probed build with draft-mtp and confidence support")
     recipe = model.recipe
@@ -269,8 +274,10 @@ async def tune_mtp(
             client, model.name, repeats=repeats, gen_tokens=gen_tokens, prompt=prompt
         )
 
+    from arc_llama.http_client import async_http_client
+
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=600, headers=headers) as client,
+        async_http_client(base_url=server_url, timeout=600, headers=headers) as client,
         hold_model(client, model.name, enabled=bool(model.idle_unload_minutes)),
     ):
         # Fail before any edits when the service is still starting or unreachable.

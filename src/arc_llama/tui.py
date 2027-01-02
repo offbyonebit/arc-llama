@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from rich.markup import escape
+from rich.text import Text
 
 try:
     from textual import on, work
@@ -26,8 +28,10 @@ try:
     from textual.screen import ModalScreen
     from textual.widgets import Button, DataTable, Footer, Input, Label, Select, Static
 except ImportError as e:  # pragma: no cover
+    from arc_llama.install_hint import install_command
+
     raise SystemExit(
-        "arc-llama TUI requires textual. Install with: pip install 'arc-llama[tui]'"
+        f"arc-llama TUI requires textual. Install with: {install_command('tui')}"
     ) from e
 
 
@@ -77,7 +81,7 @@ class EditRecipeScreen(ModalScreen[dict | None]):
     def compose(self) -> ComposeResult:
         m = self.model
         with Vertical():
-            yield Label(f"Edit recipe — {m['name']}", classes="title")
+            yield Label(f"Edit recipe — {m['name']}", classes="title", markup=False)
             yield Label("Context length (tokens)", classes="field")
             yield Input(value=str(m.get("ctx") or 8192), id="ctx", type="integer")
             yield Label("KV cache type — keys", classes="field")
@@ -130,7 +134,7 @@ class StatusBar(Static):
         if server is None:
             self.update(f"[b]arc-llama[/b]   [dim]disconnected[/dim]   {last}")
             return
-        host = f"{server.get('host')}:{server.get('port')}"
+        host = escape(f"{server.get('host')}:{server.get('port')}")
         policy = "single-resident" if server.get("single_resident") else "multi-resident"
         self.update(f"[b]arc-llama[/b]   {host}   [dim]·[/dim]   {policy}   [dim]·[/dim]   {last}")
 
@@ -188,7 +192,9 @@ class ArcLlamaTUI(App):
         yield Footer()
 
     async def on_mount(self) -> None:
-        self._client = httpx.AsyncClient(base_url=self.server_url, timeout=10.0)
+        from arc_llama.http_client import async_http_client
+
+        self._client = async_http_client(base_url=self.server_url, timeout=10.0)
         await self._configure_admin_auth()
         gpus = self.query_one("#gpus", DataTable)
         gpus.add_columns("PCI", "Arch", "Name", "SYCL", "VRAM", "Enabled")
@@ -254,12 +260,12 @@ class ArcLlamaTUI(App):
         for g in s.get("gpus", []):
             vram = "?" if g.get("vram_mb") is None else f"{g['vram_mb'] / 1024:.1f} GB"
             gpus.add_row(
-                g.get("pci_slot", "?"),
-                g.get("arch", "?"),
-                g.get("name") or "—",
-                f"level_zero:{g.get('sycl_index')}",
-                vram,
-                "yes" if g.get("enabled") else "no",
+                Text(str(g.get("pci_slot", "?"))),
+                Text(str(g.get("arch", "?"))),
+                Text(str(g.get("name") or "—")),
+                Text(f"level_zero:{g.get('sycl_index')}"),
+                Text(vram),
+                Text("yes" if g.get("enabled") else "no"),
             )
 
         models = self.query_one("#models", DataTable)
@@ -268,32 +274,46 @@ class ArcLlamaTUI(App):
         models.clear()
         for m in s.get("models", []):
             loaded = bool(m.get("loaded"))
+            caps = m.get("engine_capabilities") or {}
+            supports_tuning = caps.get(
+                "supports_tuning", m.get("engine", "llama_cpp") == "llama_cpp"
+            )
             tune_state = m.get("tune_state") or "untuned"
             tune_label = tune_state
-            if tune_state == "tuned":
+            if not supports_tuning:
+                tune_label = "n/a"
+            elif tune_state == "tuned":
                 tune_label = "TUNED"
             elif tune_state == "failed":
                 tune_label = "FAILED"
             elif tune_state == "skipped":
                 tune_label = "SKIPPED"
-            status = "[b]LOADED[/]" if loaded else "[dim]idle[/]"
             kv = f"{m.get('cache_type_k') or '?'}/{m.get('cache_type_v') or '?'}"
             path = m.get("path") or "—"
             short = "/".join(Path(path).parts)[-50:]
-            row_text = (
-                status,
-                tune_label,
-                m["name"],
-                m.get("gpu_pci_slot", "?"),
-                str(m.get("port") or "?"),
-                str(m.get("ctx") or "?"),
-                kv,
-                short,
-            )
             if loaded:
-                models.add_row(*row_text)
+                models.add_row(
+                    Text("LOADED", style="bold"),
+                    Text(str(tune_label)),
+                    Text(str(m["name"])),
+                    Text(str(m.get("gpu_pci_slot", "?"))),
+                    Text(str(m.get("port") or "?")),
+                    Text(str(m.get("ctx") or "?")),
+                    Text(kv),
+                    Text(short),
+                )
             else:
-                models.add_row(*[f"[dim]{c}[/]" for c in row_text])
+                idle_cells = (
+                    "idle",
+                    tune_label,
+                    m["name"],
+                    m.get("gpu_pci_slot", "?"),
+                    m.get("port") or "?",
+                    m.get("ctx") or "?",
+                    kv,
+                    short,
+                )
+                models.add_row(*[Text(str(c), style="dim") for c in idle_cells])
         if prev_cursor is not None and models.row_count > 0:
             try:
                 models.move_cursor(row=min(prev_cursor, models.row_count - 1))
@@ -306,10 +326,10 @@ class ArcLlamaTUI(App):
             last = u.get("last_fetch")
             last_str = "never" if last is None else f"{last:.0f}s ago"
             upstreams.add_row(
-                u.get("name", "?"),
-                u.get("url", "?"),
-                str(u.get("model_count", "?")),
-                last_str,
+                Text(str(u.get("name", "?"))),
+                Text(str(u.get("url", "?"))),
+                Text(str(u.get("model_count", "?"))),
+                Text(last_str),
             )
 
     # ------------------------------------------------------------------
@@ -344,13 +364,13 @@ class ArcLlamaTUI(App):
             j = r.json()
             added = j.get("added") or []
             msg = f"scanned {j.get('found', 0)} GGUF(s); registered {len(added)} new" + (
-                f": {', '.join(added)}" if added else ""
+                f": {', '.join(escape(str(a)) for a in added)}" if added else ""
             )
             bar.update_status(self._last_status.get("server") if self._last_status else None, msg)
         except httpx.HTTPError as e:
             bar.update_status(
                 self._last_status.get("server") if self._last_status else None,
-                f"[#d29922]scan failed: {e}[/]",
+                f"[#d29922]scan failed: {escape(str(e))}[/]",
             )
             return
         await self._refresh()
@@ -362,7 +382,8 @@ class ArcLlamaTUI(App):
             return
         bar = self.query_one("#status-bar", StatusBar)
         bar.update_status(
-            self._last_status.get("server") if self._last_status else None, f"loading {name}…"
+            self._last_status.get("server") if self._last_status else None,
+            f"loading {escape(name)}…",
         )
         try:
             r = await self._client.post(f"/admin/load/{name}", timeout=330.0)
@@ -370,7 +391,7 @@ class ArcLlamaTUI(App):
         except httpx.HTTPError as e:
             bar.update_status(
                 self._last_status.get("server") if self._last_status else None,
-                f"[#d29922]load {name} failed: {e}[/]",
+                f"[#d29922]load {escape(name)} failed: {escape(str(e))}[/]",
             )
             return
         await self._refresh()
@@ -409,6 +430,15 @@ class ArcLlamaTUI(App):
             model = self._last_status["models"][models.cursor_row]
         except (IndexError, KeyError):
             return
+        caps = model.get("engine_capabilities") or {}
+        supports_llama = caps.get(
+            "supports_llama_settings", model.get("engine", "llama_cpp") == "llama_cpp"
+        )
+        if not supports_llama:
+            bar = self.query_one("#status-bar", StatusBar)
+            reason = caps.get("settings_reason") or "This engine manages its own launch settings."
+            bar.update_status(self._last_status.get("server"), escape(str(reason)))
+            return
 
         def _after(result: dict | None) -> None:
             if result is None:
@@ -431,9 +461,12 @@ class ArcLlamaTUI(App):
             )
             r.raise_for_status()
         except httpx.HTTPError as e:
-            bar.update_status(srv_info, f"[#d29922]edit {name} failed: {e}[/]")
+            bar.update_status(
+                srv_info,
+                f"[#d29922]edit {escape(name)} failed: {escape(str(e))}[/]",
+            )
             return
-        msg = f"updated {name}"
+        msg = f"updated {escape(name)}"
         if was_loaded:
             msg += " (was running — reloading)"
         bar.update_status(srv_info, msg)

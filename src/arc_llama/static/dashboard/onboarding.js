@@ -31,15 +31,15 @@ window.ArcDashboard.createOnboardingController = function ({ document: doc, requ
       searching: "Searching the current public model catalog…",
       no_match: "No suitable starter found in the current catalog search. Retry, compare models in Discover, or scan for an existing download.",
       unavailable: "The public model catalog is unavailable. Check your connection and retry, or use Discover.",
-      integrated: "Integrated Intel GPUs aren't supported yet, so there's no starter model for this one. Arc Llama is tuned for Arc A-series and B-series cards. You can still pick a model in Discover.",
+      integrated: "Arc Llama isn't tuned for integrated Intel GPUs yet (it targets Arc A-series and B-series cards), so there's no starter model for this one. You can still pick a small model manually in Discover.",
     };
     $("hardware").textContent = gpu
-      ? `Your device: ${gpu.name || gpu.pci_slot}${gpu.vram_mb ? ` · ${size(gpu.vram_mb)}` : data.discovery?.status === "integrated" ? " · integrated GPU (not supported yet)" : " · memory capacity unavailable"}`
+      ? `Your device: ${gpu.name || gpu.pci_slot}${gpu.vram_mb ? ` · ${size(gpu.vram_mb)}` : data.discovery?.status === "integrated" ? " · integrated GPU (not tuned for yet)" : " · memory capacity unavailable"}`
       : "No Intel GPU is configured yet.";
     $("model").textContent = starter ? starter.name : discovering ? "Finding a model for your card…" : "Choose a model";
     $("description").textContent = starter
       ? `A chat model from the current public catalog. Download: approximately ${size(starter.size_mb)}. Estimated to fit with conversation memory; actual use varies. Ranked by catalog popularity and estimated fit, not benchmarked quality.`
-      : discoveryLabels[data.discovery?.status] || "Run arc-llama doctor to check drivers and permissions. If GPU memory is unknown, use Discover to compare models.";
+      : discoveryLabels[data.discovery?.status] || data.wsl_hint || "Run arc-llama doctor to check drivers and permissions. If GPU memory is unknown, use Discover to compare models.";
     const source = $("source"); source.hidden = !starter;
     if (starter) { source.href = starter.source; source.textContent = `Model details · License: ${starter.license || "Not stated"}`; }
     const phase = data.phase;

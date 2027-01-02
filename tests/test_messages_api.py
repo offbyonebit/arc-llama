@@ -195,7 +195,16 @@ async def test_x_api_key_same_rules_as_bearer(upstream_app, tmp_path):
 
 async def test_invalid_requests_and_upstream_errors(upstream_app):
     app, state = upstream_app
-    for fields in ({"max_tokens": True}, {"messages": []}, {"system": [{"type": "image"}]}, {"messages": [{"role": "user", "content": [{"type": "document"}]}]}, {"thinking": {"type": "unsupported"}}, {"context_management": {"edits": ["change history"]}}):
+    for fields in (
+        {"max_tokens": True},
+        {"messages": []},
+        {"system": [{"type": "image"}]},
+        {"messages": [{"role": "user", "content": [{"type": "document"}]}]},
+        {"thinking": {"type": "unsupported"}},
+        {"thread": {"id": "t1"}},
+        {"mcp_servers": [{"name": "s"}]},
+        {"container": "c1"},
+    ):
         result = await call(app, request(**fields))
         assert result.status_code == 400
         assert result.json()["type"] == "error"
@@ -298,3 +307,287 @@ async def test_stream_request_http_error_retains_status_and_closes(upstream_app)
     assert result.status_code == 429
     assert result.json() == {"type": "error", "error": {"type": "rate_limit_error", "message": "rate limited"}}
     assert state.closed == state.clients_closed == 1
+
+
+async def test_unknown_extras_ignored_and_logged_once(upstream_app, caplog, monkeypatch):
+    import logging
+
+    import arc_llama.messages_api as mapi
+
+    monkeypatch.setattr(mapi, "_LOGGED_UNKNOWN_FIELDS", set())
+    app, state = upstream_app
+    extras = {
+        "context_management": {"edits": ["compact"]},
+        "diagnostics": {"trace": True},
+        "fallbacks": ["other"],
+        "safeguards": {"mode": "auto"},
+        "output_config": {"effort": "medium", "task_budget": {"tokens": 500}},
+    }
+    with caplog.at_level(logging.INFO, logger="arc_llama.messages_api"):
+        r1 = await call(app, request(**extras))
+        r2 = await call(app, request(**extras))
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert state.bodies[0]["reasoning_effort"] == "medium"
+    for key in ("context_management", "diagnostics", "fallbacks", "safeguards"):
+        assert key not in state.bodies[0]
+    info_msgs = [rec.message for rec in caplog.records if "Ignoring unsupported" in rec.message]
+    assert len(info_msgs) == 5
+
+
+def test_thinking_history_and_mid_history_system_folding():
+    body = request(
+        system="Top system",
+        messages=[
+            {"role": "user", "content": "First"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "step 1", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "secret"},
+                    {"type": "text", "text": "Answer 1"},
+                ],
+            },
+            {"role": "system", "content": "   "},
+            {"role": "system", "content": "Mid note"},
+            {"role": "user", "content": "Second"},
+            {"role": "system", "content": "Trailing note"},
+        ],
+    )
+    out = to_openai(body)
+    assert out["messages"][0] == {"role": "system", "content": "Top system"}
+    assert out["messages"][2]["reasoning_content"] == "step 1"
+    assert out["messages"][2]["content"] == [{"type": "text", "text": "Answer 1"}]
+    assert out["messages"][3] == {
+        "role": "user",
+        "content": [{"type": "text", "text": "Mid note"}, {"type": "text", "text": "Second"}],
+    }
+    assert out["messages"][4] == {
+        "role": "user",
+        "content": [{"type": "text", "text": "Trailing note"}],
+    }
+    # Thinking-only assistant message is preserved.
+    only_think = to_openai(
+        request(messages=[{"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm"}]}])
+    )
+    assert only_think["messages"] == [{"role": "assistant", "content": None, "reasoning_content": "hmm"}]
+
+
+async def test_thinking_output_non_streaming_and_no_bline_doubling(upstream_app):
+    app, state = upstream_app
+    # Both reasoning_content and reasoning present (B-Line BL13): must NOT double.
+    state.response = answer(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "thought text",
+                    "reasoning": "thought text",
+                    "content": "final text",
+                },
+                "finish_reason": "stop",
+            }
+        ]
+    )
+    data = (await call(app, request())).json()
+    assert data["content"] == [
+        {"type": "thinking", "thinking": "thought text", "signature": ""},
+        {"type": "text", "text": "final text"},
+    ]
+
+    # Thinking-only reply fallback via reasoning field (reasoning_content missing).
+    state.response = answer(
+        choices=[
+            {
+                "message": {"role": "assistant", "reasoning": "only thought", "content": ""},
+                "finish_reason": "length",
+            }
+        ]
+    )
+    data2 = (await call(app, request())).json()
+    assert data2["content"] == [{"type": "thinking", "thinking": "only thought", "signature": ""}]
+    assert data2["stop_reason"] == "max_tokens"
+
+
+async def test_thinking_output_streaming_block_sequence(upstream_app):
+    app, state = upstream_app
+    state.chunks = [
+        sse({"choices": [{"delta": {"reasoning_content": "plan ", "reasoning": "plan "}}]}),
+        sse({"choices": [{"delta": {"reasoning": "more"}}]}),
+        sse({"choices": [{"delta": {"content": "Hi"}}]}),
+        sse({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        b"data: [DONE]\n\n",
+    ]
+    data = events((await call(app, request(stream=True))).text)
+    assert data[1] == {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "thinking", "thinking": ""},
+    }
+    assert data[2] == {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "thinking_delta", "thinking": "plan "},
+    }
+    assert data[3] == {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "thinking_delta", "thinking": "more"},
+    }
+    assert data[4] == {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "signature_delta", "signature": ""},
+    }
+    assert data[5] == {"type": "content_block_stop", "index": 0}
+    assert data[6] == {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {"type": "text", "text": ""},
+    }
+    assert data[7] == {
+        "type": "content_block_delta",
+        "index": 1,
+        "delta": {"type": "text_delta", "text": "Hi"},
+    }
+    assert data[8] == {"type": "content_block_stop", "index": 1}
+    assert data[-1]["type"] == "message_stop"
+
+
+async def test_document_blocks_text_pdf_tool_result_and_errors(upstream_app, monkeypatch):
+    import base64
+    import sys
+    import types
+
+    app, state = upstream_app
+    pdf_b64 = base64.b64encode(b"%PDF-1.4 fake").decode("ascii")
+    pages_holder = ["Extracted PDF text"]
+
+    class FakePage:
+        def __init__(self, text):
+            self._text = text
+
+        def extract_text(self):
+            return self._text
+
+    class FakeReader:
+        def __init__(self, _stream):
+            self.pages = [FakePage(t) for t in pages_holder]
+
+    fake_pypdf = types.ModuleType("pypdf")
+    fake_pypdf.PdfReader = FakeReader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdf", fake_pypdf)
+
+    r_ok = await call(
+        app,
+        request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "Notes",
+                            "source": {"type": "text", "media_type": "text/plain", "data": "Plain doc"},
+                        },
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64},
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [
+                                {
+                                    "type": "document",
+                                    "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64},
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ]
+        ),
+    )
+    assert r_ok.status_code == 200
+    sent_msgs = state.bodies[0]["messages"]
+    assert sent_msgs[0] == {"role": "tool", "tool_call_id": "t1", "content": "Extracted PDF text"}
+    assert sent_msgs[1]["content"] == [
+        {"type": "text", "text": "[Document: Notes]\nPlain doc"},
+        {"type": "text", "text": "Extracted PDF text"},
+    ]
+
+    # URL and file ID documents return 400.
+    for src in ({"type": "url", "url": "https://example.com/a.pdf"}, {"type": "file", "file_id": "f1"}):
+        r_bad = await call(
+            app,
+            request(messages=[{"role": "user", "content": [{"type": "document", "source": src}]}]),
+        )
+        assert r_bad.status_code == 400
+        assert "not supported" in r_bad.json()["error"]["message"]
+
+    # Image-only scanned PDF returns 422 with invalid_request_error and a clear message.
+    pages_holder[:] = ["   "]
+    wrapped_pdf_b64 = pdf_b64[:8] + "\n" + pdf_b64[8:]
+    r_scan = await call(
+        app,
+        request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": wrapped_pdf_b64},
+                        }
+                    ],
+                }
+            ]
+        ),
+    )
+    assert r_scan.status_code == 422
+    assert r_scan.json()["error"]["type"] == "invalid_request_error"
+    assert "pictures only" in r_scan.json()["error"]["message"]
+
+    # Newline-wrapped base64 PDF with text decodes cleanly.
+    pages_holder[:] = ["Wrapped PDF text"]
+    r_wrap = await call(
+        app,
+        request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": wrapped_pdf_b64},
+                        }
+                    ],
+                }
+            ]
+        ),
+    )
+    assert r_wrap.status_code == 200
+    assert state.bodies[-1]["messages"][0]["content"] == [{"type": "text", "text": "Wrapped PDF text"}]
+
+    # Oversized base64 document is rejected with 413 before decoding.
+    from arc_llama import messages_api as mapi
+
+    monkeypatch.setattr(mapi, "MAX_PDF_BYTES", 6)
+    r_big = await call(
+        app,
+        request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": "A" * 40},
+                        }
+                    ],
+                }
+            ]
+        ),
+    )
+    assert r_big.status_code == 413
+    assert r_big.json()["error"]["type"] == "request_too_large"

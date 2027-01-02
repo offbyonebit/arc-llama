@@ -34,8 +34,9 @@ interfaces. It is not a second feature roadmap.
 The router serialises swaps with an `asyncio.Lock`, so concurrent requests for
 the same model fan out to one warm backend. Health is polled at
 `{backend_url}/health`; cold-start budget is 300 s by default to absorb the
-SYCL JIT recompile that plain `llama.cpp` pays on each fresh launch (see
-[GPU setup](gpu-setup.md) to remove it with an AOT build).
+SYCL JIT compile that plain `llama.cpp` can pay on a first launch or when
+kernels aren't cached (see [GPU setup](gpu-setup.md) to avoid it with an
+AOT build).
 
 ## Entry points and feature owners
 
@@ -140,9 +141,9 @@ file merely to meet a line-count target.
 - Build a wheel after adding or moving frontend assets and verify every locally
   referenced script is included. A source-checkout browser pass alone does not
   prove that an installed package works offline.
-- [1.0 plan](1.0-plan.md) owns core release scope and gates.
-  [Readiness audit](1.0-readiness-audit.md) records supporting findings.
-- [Repository boundary](../LOCAL_REPO_BOUNDARIES.md) keeps the vision companion
-  outside this checkout. [Plugins](plugins.md) describes its integration boundary.
+- [1.0 plan](history/1.0-plan.md) owns core release scope and gates.
+  [Readiness audit](history/1.0-readiness-audit.md) records supporting findings.
+- The vision companion lives in a separate repository outside this checkout;
+  [Plugins](plugins.md) describes its integration boundary.
 - A configured GPU, a unit-test pass, and browser fixture results are not a
   supported-hardware certification. Record actual inference evidence separately.

@@ -86,18 +86,32 @@ class TestApplyLaunchPolicy:
         assert argv[fa[0] + 1] == "on"
 
     def test_sycl_leaves_explicit_fa_off_alone(self):
-        # SYCL does not force FA; leave user flags alone.
-        recipe = LaunchRecipe(
+        # Quantized V cache requires flash-attn on every backend, so FA-off flags
+        # in extra_flags are stripped on SYCL too.
+        quant_recipe = LaunchRecipe(
             cache_type_v=KVCacheType.Q8_0,
             extra_flags=["--flash-attn", "off"],
         )
-        out = apply_launch_policy(
-            recipe,
+        quant_out = apply_launch_policy(
+            quant_recipe,
             arch=Arch.BATTLEMAGE,
             backend=Backend.SYCL,
             model_path="/m.gguf",
         )
-        assert out.extra_flags == ["--flash-attn", "off"]
+        assert quant_out.extra_flags == []
+
+        # With an f16 V cache, SYCL leaves explicit FA-off alone.
+        f16_recipe = LaunchRecipe(
+            cache_type_v=KVCacheType.F16,
+            extra_flags=["--flash-attn", "off"],
+        )
+        f16_out = apply_launch_policy(
+            f16_recipe,
+            arch=Arch.BATTLEMAGE,
+            backend=Backend.SYCL,
+            model_path="/m.gguf",
+        )
+        assert f16_out.extra_flags == ["--flash-attn", "off"]
 
     @pytest.mark.parametrize("backend", [Backend.SYCL, Backend.VULKAN])
     def test_quantized_v_with_fa_off_field_never_launches_fa_off(self, backend):

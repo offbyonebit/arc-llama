@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from arc_llama.arch import Arch, Backend
+from arc_llama.arch import Backend
 from arc_llama.binary import detect_backends
 from arc_llama.config import Config, GPUConfig
+from arc_llama.detect import WSL_INSTALL_ON_WINDOWS_HINT, is_integrated_gpu, is_wsl
 from arc_llama.failures import StartupFailureError
 from arc_llama.model_library import (
     DownloadJob,
@@ -150,9 +151,10 @@ class FirstAnswerSetup:
         self.discovery_error = None
         gpu = enabled_gpu(self.cfg)
         if not gpu or not gpu.vram_mb:
-            # Integrated GPUs (Lunar Lake, or no Arc ID match) report no VRAM and
-            # aren't tuned for; say so instead of "memory capacity unavailable".
-            integrated = gpu is not None and gpu.arch in (Arch.LUNAR_LAKE.value, Arch.UNKNOWN.value)
+            # Integrated GPUs (Lunar/Panther/Wildcat Lake, or slot 0000:00:02.0)
+            # report no VRAM and aren't tuned for; say so instead of "memory
+            # capacity unavailable" without misclassifying unknown discrete cards.
+            integrated = gpu is not None and is_integrated_gpu(gpu.arch, gpu.pci_slot)
             self.discovery_status = "integrated" if integrated else "hardware"
             self.discovery_at = time.monotonic()
             return
@@ -214,6 +216,9 @@ class FirstAnswerSetup:
             "download": self.download.public() if self.download else None,
             "chat_url": f"/chat?model={quote(self.model, safe='')}&welcome=1"
             if self.model
+            else None,
+            "wsl_hint": WSL_INSTALL_ON_WINDOWS_HINT
+            if (gpu is None and is_wsl())
             else None,
         }
 
@@ -337,7 +342,23 @@ class FirstAnswerSetup:
                         return
                     self._check_gpu()
                     self.phase = "checking"
-                    await check_runtime(starter, self.cfg.paths.llama_server)
+                    gpu = enabled_gpu(self.cfg)
+                    backend_name = gpu.backend if gpu else Backend.VULKAN.value
+                    probe_env: dict[str, str] | None = None
+                    if gpu is not None and backend_name == Backend.SYCL.value:
+                        from arc_llama.binary import sycl_probe_env
+
+                        probe_env = await asyncio.to_thread(
+                            sycl_probe_env,
+                            gpu,
+                            oneapi_setvars=self.cfg.paths.oneapi_setvars,
+                        )
+                    await check_runtime(
+                        starter,
+                        self.cfg.paths.llama_server,
+                        backend=backend_name,
+                        env=probe_env,
+                    )
                     if self._paused():
                         return
                     self._check_gpu()

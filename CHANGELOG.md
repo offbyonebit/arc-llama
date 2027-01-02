@@ -5,6 +5,166 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
+## [Unreleased]
+
+### Changed
+- License switched from MIT to Apache-2.0 starting in 1.4. Releases 1.3.2 and older stay under MIT.
+- When a chat interrupts auto-tune, the model is loaded again with its old settings right away, so
+  the next message doesn't wait for it. Auto-tune then leaves that model alone for 30 minutes, then
+  2 hours, then 12 hours. "Tune now" doesn't wait.
+- On laptops with only integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake, etc.),
+  Windows and Linux detection now reports them with VRAM left empty (ignoring shared-memory
+  sizes reported by the registry or `clinfo`) instead of saying no Intel GPU was found or
+  listing shared RAM as dedicated VRAM. `init`, `run`, `doctor`, and the setup page explain
+  that integrated GPUs aren't tuned for yet and how to pick a small model manually.
+
+### Added
+- B-Line warns on Linux kernel 7.0 (`doctor` and install plan) about Battlemage
+  `UR_RESULT_ERROR_DEVICE_LOST` resets, explains that crash when seen in B-Line's log, and stops
+  automatic restarts after the second consecutive `DEVICE_LOST` crash.
+- Arc Pro B65 and B70 detection with the `bmg-g31` build target and 32 GB VRAM size.
+- Panther Lake and Wildcat Lake integrated GPU detection with conservative defaults.
+- Muse Glimmer 1.5 30B as a second model for [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, next to
+  Qwen4 35B on the Discover page, or with `arc-llama add muse-glimmer-1.5-30b-24gb --engine bline`. It needs a 24 GB
+  Battlemage card, 16 GB of memory and about 43 GB of disk space on Linux with Docker. See `docs/b-line.md`.
+- **Update B-Line** and **Remove B-Line** on the Discover page, also as `arc-llama install-runtime --engine bline` and
+  `arc-llama runtime remove bline`. Only versions that were tried with Arc Llama are offered or started, from a signed
+  list that can grow without a new Arc Llama.
+- Hardening for B-Line: model files that changed are checked again before a start, tool and answer formats are read more
+  strictly, and the question before an install says more.
+- `arc-llama runtime remove TAG`, `arc-llama runtime clean`, runtime sizes, and a System page Remove
+  button with confirmation. Keeps the current, rollback, model-pinned, and running-server runtimes,
+  only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
+- Added `POST /v1/messages/count_tokens` (with `x-api-key` support and estimate fallback without loading unloaded models),
+  `GET /v1/models/{id}` (supporting slash-containing model IDs), and `POST /v1/responses` streaming pass-through.
+
+### Fixed
+- Auto-tune now re-measures close wins (within 20%) with forced reloads of both settings, compares medians against a
+  5% minimum real gain, and reports `"no real difference, kept yours"` instead of adopting run-to-run noise.
+- On Windows, model servers now run inside a kill-on-close Job Object so force-closing Arc Llama does not leave the
+  engine holding GPU memory, and port-in-use errors detect unmanaged leftover `llama-server`/B-Line processes by PID
+  with an admin endpoint to stop them.
+- Cancelling or timing out a helper install, stopping Arc Llama during an install, or hitting a LibreOffice/document
+  conversion timeout now terminates the entire child process group so no background processes remain running.
+- Model server logs now rotate in place while running (keeping at most 3 backups instead of 4, copying to `.log.1` and
+  truncating through the open handle with no zero-byte gap), the Windows login log rotates on startup, and log tails
+  read only the end of the file with bounded memory.
+- `/v1/messages` now ignores harmless unknown client extras (while still rejecting `thread`, `mcp_servers`, and `container`),
+  passes assistant `thinking` blocks as `reasoning_content`, drops `redacted_thinking`, folds mid-history `system` messages
+  into user turns, returns thinking blocks in both non-streaming and streaming replies without doubling `reasoning_content`
+  and `reasoning`, and extracts text from inline text or base64 PDF `document` blocks (including inside `tool_result`).
+- In Work, each tool approval now has its own ID so a failed Allow/Don't Allow click comes back with the error for retry,
+  an expired approval says the agent stopped waiting with a Close button, a late duplicate click cannot approve a later
+  command, and deleting a saved Work session asks for confirmation and reports failures (including `deleted: false`).
+- Applying model settings that reload the model now finishes with `"Loaded with the new settings."` or shows the
+  reload failure reason with a `"Go back to the old settings"` button that restores the last running settings and reloads.
+- Links in answers now open in a new tab (keeping `#` anchors and `mailto:` links in place), and code copy buttons
+  in Chat and Work use the same fallback when the Clipboard API is unavailable or blocked and show `"Copy failed"` if copying fails.
+- Long thinking and long answers no longer slow down the chat page while streaming: thinking and answer text are
+  tracked incrementally and painted once per frame, with a synchronous final render on completion, Stop, or error.
+- Apps now show the real reason when a request fails, such as "Unknown model" or "too big", instead of a blank or
+  "undefined": `/v1` errors have OpenAI's `error.message`, `type` and `code` (`detail` stays where it was),
+  `/v1/messages` errors have Anthropic's shape, and Ollama's `/api` errors are plain text.
+- Coding tools and other apps with streaming on no longer sit in silence while a model loads, a request waits its turn
+  or a long prompt is read: after 15 quiet seconds Arc Llama starts the answer and sends a small "still working" line
+  every 15 seconds (Anthropic's `ping` for Claude Code, also during a long tool call). An error after that point comes
+  inside the stream, because the 200 is already out. Ollama's stream has no such line, so nothing changes there.
+- When an app hangs up or gives up on an answer, the model stops writing at once, also without streaming and before
+  the first word, so the next request doesn't wait behind an answer nobody reads. A model that was loading for it
+  keeps loading.
+- An answer without streaming that takes too long, or an engine that stops halfway, now gives a clear 504 or 502
+  instead of a bare 500. The limit is now `inference_first_response_seconds` (600 by default, 0 means no limit), so if
+  you lowered that setting, raise it again when long answers without streaming get cut off.
+- Importing from Ollama on Linux now checks standard system model folders (`/usr/share/ollama/.ollama/models`,
+  `/var/lib/ollama/.ollama/models`, `/var/lib/ollama/models`, `/var/lib/ollama`, `/var/snap/ollama/common/models`),
+  handles locked folders without crashing, and gives group-appropriate permission hints or `--root` guidance.
+- `arc-llama systemd` and Linux `arc-llama autostart enable|status|disable` now pass and quote `--config`,
+  check `systemctl --user show -p UnitPath` before using `$XDG_CONFIG_HOME`, mention `loginctl enable-linger`,
+  and only modify or remove Arc Llama-managed unit files.
+- When no Intel Arc GPU is detected inside WSL, `init`, `run`, `doctor`, and the setup page now hint to install
+  Arc Llama on Windows and explain how to reach it (`networkingMode=mirrored` or `serve --lan`).
+- Four dashboard message bugs: redraw model cards when `correctness_check` changes, report delete failures and
+  leftover files in Disk usage, show clean chat imports as a system note instead of an error, and show `SYCL device`
+  only for SYCL cards (otherwise `Backend: Vulkan`, omitted for custom `llama_server`).
+- Chat image attachments are now resized in the browser to at most 2048 px (JPEG, or PNG when transparent,
+  converting WebP as well), and token budget requests send empty `image_url` placeholders while staying estimated.
+- Odd inputs (non-finite/huge numbers such as `Infinity` and `10**400`, non-ASCII tokens, invalid UTF-8 JSON bodies,
+  and stray or malformed session files) now return clear 4xx responses (or skip/log the bad session file) instead of 500s.
+- Broken, slow, or missing-package MCP servers no longer block or crash Arc Llama startup: each starts in a
+  background owner task and appears on the System page with its error and a Retry button.
+- The weekly published-wheel smoke workflow now covers Windows and Python 3.10/3.14 (removing the 3.11+
+  `hashlib.file_digest` call), and CI checks all browser and static JS/MJS scripts with a glob loop.
+- Saving settings no longer undoes changes made to `config.toml` while Arc Llama was running: edits
+  by hand, a runtime update, a model added from another terminal, or a finished `arc-llama tune`.
+  Options given to `serve` or `start` for one run are no longer saved either.
+- An upstream that is switched off no longer adds 5 seconds to every message. Only the first try after
+  start is waited for. A model that is new on an upstream is found right away.
+- Two upstreams without a name keep their own addresses and models when the config is saved.
+- In LAN mode on Windows, auto-tune, the built-in agent and `arc-llama agent` reach Arc Llama again.
+- A model you add gets a context that passes Arc Llama's own memory check, counting its vision file,
+  a draft model and the SYCL buffer. If the vision file leaves no room on the card, it stays in
+  normal RAM (images are slower). A refused load now names the largest context that would fit.
+- Context memory sizing for Muse Glimmer and Flint now accounts for their sliding-window layers.
+- Unknown GPU `arch` values in `config.toml` now fall back to `unknown` instead of stopping the app,
+  while keeping the original value when saved.
+- Changing one model setting in the web panel now keeps `parallel`, `idle_unload_minutes`, and any
+  other untouched settings instead of resetting them to defaults. Clicking Apply with no changes
+  now says "Nothing to change." without sending a request.
+- Split GGUF models now count every shard across sizes, draft pairing (including split drafters),
+  missing-model pruning, and auto-tune fingerprints.
+- VRAM checks now count standalone DFlash drafter weights and KV cache, MTP tuning prompt files
+  accept UTF-8 BOMs and report invalid UTF-8 clearly (and fdinfo reads tolerate non-UTF-8 bytes),
+  and the serve banner no longer guesses `bmg-g21` for unknown Battlemage GPUs.
+- On Windows with Vulkan, Arc Llama now defaults `GGML_VK_KEEPALIVE=30` (unless already set) to
+  help prevent the Intel driver from evicting idle models off the GPU when no display is attached.
+- `restore_checkpoint` now restores file by file instead of deleting top-level folders, keeping
+  nested skipped folders (`build`, `node_modules`, `.git`), files listed in the manifest but not
+  copied, and Arc Llama's own state folder intact, and reports which folders were left untouched.
+- Agent checkpoints now copy symlinks without following them, skip files over 50 MB (reporting
+  them and keeping them intact on restore), enforce a 500 MB global cap without deleting the copy
+  just made, clean up old snapshots across all runs at startup, remove partial copies on failure,
+  create snapshots off the main event loop, and ignore non-numeric entries when listing a run.
+- First-run setup, `arc-llama setup`, and `arc-llama run` now check that the runtime can see an
+  Intel GPU before downloading model weights, and point to the right Vulkan driver package
+  (Ubuntu/Debian, Fedora, Arch, Windows) or Linux `/dev/dri/renderD*` permissions when missing.
+  Probe crashes, timeouts, or unrecognized output do not block setup.
+- `arc-llama serve`, and the service that runs it, now start on a PC that only has B-Line models.
+  They used to stop with "llama-server binary not found".
+- When multiple Intel Arc GPUs are detected during initial setup, Arc Llama now enables the
+  Battlemage or Alchemist card with the most VRAM (ties go to the first slot). Existing configs
+  are unchanged.
+- Requests to Arc Llama, local model servers, Ollama, and OpenCode on this computer now bypass
+  system proxy settings (and OpenCode receives loopback hosts in `NO_PROXY` alongside any
+  existing entries), while keeping proxies for internet downloads and remote hosts.
+- Stopping a Work task, losing its connection, or reopening a session no longer discards the
+  change list and Undo backup: the server sends the run ID as the first stream event, closes the
+  runner and saves the change summary on stop or disconnect, exposes `GET /v1/agent/{run_id}/changes`,
+  refreshes Undo availability when reopening a session, and warns before closing the page while a
+  task is running.
+- On a remote browser's first visit without a saved API key, concurrent requests that receive `401`
+  now wait for the same key prompt and retry once each, so the model list loads without needing a
+  page reload.
+- In Work, a failed Undo request no longer hides the Undo button permanently; it shows the error
+  alongside Undo so you can retry (including after a reload). Reloading right after a successful Undo
+  now reports that files were restored instead of claiming the backup is gone.
+- System readiness now displays the enabled GPU instead of always showing the first detected card
+  when that card is turned off.
+- The built-in agent now runs synchronous tools and shell commands off the event loop, decodes
+  command output as UTF-8 with replacement, kills the entire command process group on timeout,
+  Stop, or Ctrl+C, and lets in-flight file edits finish on Stop so Undo captures them.
+- The runtime update canary now adds extra load time based on total model size (all split GGUF
+  shards at 50 MiB/s) on top of `server.model_load_seconds` when no explicit timeout is given.
+- Non-llama.cpp engines that send token counts now show an estimated `~` decode speed (timed from
+  first token, kept separate from exact `timings` measurements, and omitted when a reply arrives
+  all at once). Engines without token counts show no speed, and estimated context counts show `~`.
+- When a model loads on the CPU or the wrong GPU, `/admin/status`, the model card, model details,
+  and Chat (once per load) now show the warning with a next step (`System` or `arc-llama doctor`).
+  Models explicitly configured with `n_gpu_layers = 0` are not warned, and the warning clears on
+  the next clean load.
+- Linux install docs now lead with `pipx install arc-llama` and `uv tool install arc-llama` (with
+  distro install commands for `pipx`/`uv`, PATH help, and extras/upgrade commands), keeping `pip`
+  inside a venv as the third option.
+
 ## [1.3.2] - 2026-12-28
 
 Security fixes, and B-Line as a second engine on Linux. **Update if other devices can reach

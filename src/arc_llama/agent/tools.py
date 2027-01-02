@@ -10,14 +10,18 @@ code.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import io
 import json
+import logging
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +29,20 @@ from typing import Any
 import httpx
 
 from arc_llama.agent import landlock
+from arc_llama.agent.context import (
+    DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    cap_tool_output,
+    format_http_error,
+)
+from arc_llama.process_tree import (
+    force_kill_process_tree as _force_kill_process_tree,
+)
+from arc_llama.process_tree import (
+    kill_process_tree as _kill_process_tree,
+)
+from arc_llama.process_tree import (
+    process_group_kwargs as _process_group_kwargs,
+)
 
 GIT_MUTATION_COMMANDS = frozenset(
     {
@@ -188,17 +206,37 @@ class ToolRegistry:
             return ToolResult(f"Unknown tool: {name}", error=True)
 
         try:
-            result = tool.handler(arguments, ctx)
             if tool.is_async:
-                result = await result
+                result = await tool.handler(arguments, ctx)
+            else:
+                result = await asyncio.to_thread(tool.handler, arguments, ctx)
         except ToolError as e:
             return ToolResult(str(e.message), error=True)
         except Exception as e:
             return ToolResult(f"Error executing {name}: {e}", error=True)
 
         if isinstance(result, ToolResult):
+            if len(result.content) > DEFAULT_MAX_TOOL_OUTPUT_CHARS:
+                capped = cap_tool_output(
+                    result.content,
+                    max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                    hint="Use read_file with start_line/line_count or narrow the command to see the rest.",
+                )
+                return ToolResult(
+                    content=capped,
+                    error=result.error,
+                    checkpoint_id=result.checkpoint_id,
+                    images=result.images,
+                )
             return result
-        return ToolResult(str(result))
+        text = str(result)
+        if len(text) > DEFAULT_MAX_TOOL_OUTPUT_CHARS:
+            text = cap_tool_output(
+                text,
+                max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                hint="Use read_file with start_line/line_count or narrow the command to see the rest.",
+            )
+        return ToolResult(text)
 
 
 # ---------------------------------------------------------------------------
@@ -346,28 +384,46 @@ def _normalize_segment(segment: str) -> str | None:
     return " ".join(tokens).lower()
 
 
+_ENV_PREFIX_RE = re.compile(r"^\s*env(?:\s+|$)", re.IGNORECASE)
+_ENV_ASSIGN_RE = re.compile(
+    r'^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"\r\n]*)"|\'([^\'\r\n]*)\'|([^\s"\'&|]*))(?:\s+|$)'
+)
+_ENV_ASSIGN_HEAD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _prepare_windows_command(command: str) -> str:
-    """Translate the portable env wrapper for the Windows shell."""
+    """Translate the portable env wrapper for the Windows shell without mangling paths or quotes."""
     if sys.platform != "win32":
         return command
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
+    prefix = _ENV_PREFIX_RE.match(command)
+    if prefix is None:
         return command
-    if not tokens or tokens[0].lower() != "env":
+    rest = command[prefix.end() :]
+    assignments: list[tuple[str, str]] = []
+    while True:
+        match = _ENV_ASSIGN_RE.match(rest)
+        if match is None:
+            if _ENV_ASSIGN_HEAD_RE.match(rest):
+                return command
+            break
+        key = match.group(1)
+        value = (
+            match.group(2)
+            if match.group(2) is not None
+            else match.group(3)
+            if match.group(3) is not None
+            else match.group(4) or ""
+        )
+        if '"' in value or "\r" in value or "\n" in value:
+            return command
+        assignments.append((key, value))
+        rest = rest[match.end() :]
+    if not rest.strip():
         return command
-    assignments: list[str] = []
-    index = 1
-    while index < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]):
-        assignments.append(tokens[index])
-        index += 1
-    if index == len(tokens):
-        return command
-    wrapped = subprocess.list2cmdline(tokens[index:])
     if not assignments:
-        return wrapped
-    setters = " && ".join(f'set "{assignment}"' for assignment in assignments)
-    return f"{setters} && {wrapped}"
+        return rest
+    setters = " && ".join(f'set "{key}={value}"' for key, value in assignments)
+    return f"{setters} && {rest}"
 
 
 def _ensure_checkpoint(ctx: ToolContext) -> str | None:
@@ -392,8 +448,173 @@ def _ensure_checkpoint(ctx: ToolContext) -> str | None:
     return cp.id
 
 
-def read_file(path: str, root: Path) -> ToolResult:
-    """Read the contents of a single file."""
+def _append_skipped_note(
+    content: str, checkpoint_id: str | None, skipped_files: list[str]
+) -> str:
+    if not skipped_files:
+        return content
+    return (
+        f"{content}\nNote: checkpoint {checkpoint_id} skipped large file(s): "
+        f"{', '.join(skipped_files)} (left untouched on restore)."
+    )
+
+
+async def _ensure_checkpoint_async(ctx: ToolContext) -> tuple[str | None, list[str]]:
+    """Create a checkpoint off the event loop before the first mutation in a run."""
+    if ctx.checkpoint_store is None or ctx.run_id is None:
+        return None, []
+    key = "checkpoint_id"
+    checkpoint_id = ctx.extra.get(key)
+    if checkpoint_id:
+        return checkpoint_id, []
+
+    from arc_llama.agent.checkpoints import CheckpointStore
+
+    if not isinstance(ctx.checkpoint_store, CheckpointStore):
+        return None, []
+
+    cp = await asyncio.to_thread(ctx.checkpoint_store.create, ctx.run_id, ctx.root)
+    ctx.extra[key] = cp.id
+    return cp.id, cp.skipped_files
+
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+def _fit_sliced_lines(
+    lines: list[str],
+    first: int,
+    end: int,
+    total_lines: int,
+    total_chars: int,
+    path: str,
+    line_count: int | None,
+    max_chars: int,
+) -> ToolResult:
+    if max_chars <= 0:
+        return ToolResult("")
+    selected = lines[first - 1 : end]
+    next_hint_count = line_count if line_count is not None else 200
+
+    def _make_footer(shown_end: int, shown_len: int) -> str:
+        omitted = total_chars - shown_len
+        next_line = shown_end + 1
+        if shown_end < total_lines:
+            return (
+                f"[Showing lines {first}-{shown_end} of {total_lines} "
+                f"({omitted} chars omitted). "
+                f"Call read_file(path={path!r}, start_line={next_line}, "
+                f"line_count={next_hint_count}) to read the rest.]"
+            )
+        return (
+            f"[Showing lines {first}-{shown_end} of {total_lines} "
+            f"({omitted} chars omitted).]"
+        )
+
+    first_line_text = selected[0]
+    probe_footer = _make_footer(first, min(len(first_line_text), max_chars))
+    if len(probe_footer) >= max_chars:
+        return ToolResult(probe_footer[:max_chars])
+    avail = max_chars - len(probe_footer) - 1
+    if len(first_line_text) > avail:
+        # Single line exceeds budget: emit partial slice of that line plus footer.
+        def _make_partial_footer(shown_len: int) -> str:
+            omitted = total_chars - shown_len
+            if total_lines > first:
+                return (
+                    f"[Showing lines {first}-{first} of {total_lines} "
+                    f"(partial line; {omitted} chars omitted). "
+                    f"Call read_file(path={path!r}, start_line={first + 1}, "
+                    f"line_count={next_hint_count}) to read the rest.]"
+                )
+            return (
+                f"[Showing lines {first}-{first} of {total_lines} "
+                f"(partial line; {omitted} chars omitted).]"
+            )
+
+        shown_budget = max(0, avail)
+        shown = first_line_text[:shown_budget]
+        footer = ""
+        for _ in range(3):
+            footer = _make_partial_footer(len(shown))
+            if len(footer) >= max_chars:
+                return ToolResult(footer[:max_chars])
+            next_budget = max(0, max_chars - len(footer) - 1)
+            if len(shown) <= next_budget and next_budget == shown_budget:
+                break
+            shown_budget = next_budget
+            shown = first_line_text[:shown_budget]
+        footer = _make_partial_footer(len(shown))
+        if len(shown) + 1 + len(footer) > max_chars:
+            shown = first_line_text[: max(0, max_chars - len(footer) - 1)]
+            footer = _make_partial_footer(len(shown))
+        if len(shown) + 1 + len(footer) > max_chars:
+            return ToolResult(footer[:max_chars])
+        return ToolResult(f"{shown}\n{footer}" if shown else footer[:max_chars])
+
+    kept = 0
+    running = 0
+    for ln in selected:
+        if running + len(ln) > max_chars:
+            break
+        running += len(ln)
+        kept += 1
+    while kept > 1:
+        shown = "".join(selected[:kept])
+        shown_end = first + kept - 1
+        footer = _make_footer(shown_end, len(shown))
+        joiner = "" if shown.endswith("\n") else "\n"
+        candidate = f"{shown}{joiner}{footer}"
+        if len(candidate) <= max_chars:
+            return ToolResult(candidate)
+        overflow = len(candidate) - max_chars
+        avg_line = max(1, running // kept)
+        drop = max(1, (overflow + avg_line - 1) // avg_line)
+        kept = max(1, kept - drop)
+        running = sum(len(ln) for ln in selected[:kept])
+
+    shown = selected[0]
+    footer = _make_footer(first, len(shown))
+    joiner = "" if shown.endswith("\n") else "\n"
+    candidate = f"{shown}{joiner}{footer}"
+    if len(candidate) <= max_chars:
+        return ToolResult(candidate)
+    # Trim a partial slice (e.g. CR-terminated line whose joiner added 1 char) instead of dropping it.
+    partial_budget = max(0, max_chars - len(footer) - 1)
+    if partial_budget > 0:
+        partial = shown[:partial_budget]
+        partial_footer = _make_footer(first, len(partial))
+        partial_cand = f"{partial}\n{partial_footer}"
+        if len(partial_cand) <= max_chars:
+            return ToolResult(partial_cand)
+    return ToolResult(footer[:max_chars])
+
+
+_UNIVERSAL_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+
+
+def read_file(
+    path: str,
+    root: Path,
+    start_line: int | None = None,
+    line_count: int | None = None,
+    *,
+    max_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+) -> ToolResult:
+    """Read the contents (or a 1-based line slice) of a single file."""
+    if start_line is not None:
+        try:
+            start_line = _validate_positive_int(start_line, "start_line")
+        except ValueError as e:
+            return ToolResult(f"Error: {e}", error=True)
+    if line_count is not None:
+        try:
+            line_count = _validate_positive_int(line_count, "line_count")
+        except ValueError as e:
+            return ToolResult(f"Error: {e}", error=True)
     try:
         target = _resolve_path(path, root)
     except ToolError as e:
@@ -406,7 +627,119 @@ def read_file(path: str, root: Path) -> ToolResult:
         text = target.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return ToolResult(f"Error reading {path}: {e}", error=True)
-    return ToolResult(text)
+
+    if start_line is None and line_count is None and len(text) <= max_chars:
+        return ToolResult(text)
+
+    lines = _UNIVERSAL_LINE_RE.findall(text)
+    total_lines = len(lines)
+    total_chars = len(text)
+    if total_lines == 0:
+        if start_line is not None and start_line > 1:
+            return ToolResult(
+                f"Error: start_line {start_line} is past the end of empty file {path}.",
+                error=True,
+            )
+        return ToolResult("")
+
+    first = start_line if start_line is not None else 1
+    if first > total_lines:
+        return ToolResult(
+            f"Error: start_line {first} is past the end of {path} ({total_lines} lines).",
+            error=True,
+        )
+    end = total_lines if line_count is None else min(total_lines, first + line_count - 1)
+    joined = "".join(lines[first - 1 : end])
+
+    if len(joined) <= max_chars:
+        if end < total_lines:
+            omitted = total_chars - len(joined)
+            next_hint_count = line_count if line_count is not None else 200
+            footer = (
+                f"[Showing lines {first}-{end} of {total_lines} "
+                f"({omitted} chars omitted). "
+                f"Call read_file(path={path!r}, start_line={end + 1}, "
+                f"line_count={next_hint_count}) to read the rest.]"
+            )
+            joiner = "" if (not joined or joined.endswith("\n")) else "\n"
+            candidate = f"{joined}{joiner}{footer}"
+            if len(candidate) <= max_chars:
+                return ToolResult(candidate)
+            return _fit_sliced_lines(
+                lines, first, end, total_lines, total_chars, path, line_count, max_chars
+            )
+        return ToolResult(joined)
+
+    return _fit_sliced_lines(
+        lines, first, end, total_lines, total_chars, path, line_count, max_chars
+    )
+
+
+def patch_file_bytes(
+    target: Path,
+    old_string: str,
+    new_string: str,
+    *,
+    replace_all: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[bytes, int]:
+    """Apply a surgical search/replace edit preserving original encoding and line endings.
+
+    Returns ``(updated_bytes, replacement_count)``. Raises ``ValueError`` with a
+    plain-text explanation if the edit cannot be matched or encoded losslessly.
+    """
+    if not old_string:
+        raise ValueError("old_string must not be empty")
+    raw = target.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+        encoding = "utf-8"
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+        encoding = "latin-1"
+
+    if encoding != "utf-8" and "\ufffd" in old_string:
+        raise ValueError(
+            "old_string contains replacement characters that cannot match a non-UTF-8 file"
+        )
+
+    eol = "\r\n" if "\r\n" in text else "\n"
+    old_match = old_string
+    new_match = new_string
+    if eol == "\r\n":
+        if old_match not in text and "\n" in old_match:
+            candidate = old_match.replace("\r\n", "\n").replace("\n", "\r\n")
+            if candidate in text:
+                old_match = candidate
+        if "\n" in new_match and "\r\n" not in new_match:
+            new_match = new_match.replace("\n", "\r\n")
+
+    if old_match not in text:
+        raise ValueError(f"old_string not found in {target.name}")
+
+    count = text.count(old_match)
+    if not replace_all and count > 1:
+        raise ValueError(
+            f"old_string occurs {count} times in {target.name}; "
+            "set replace_all=true to replace all occurrences"
+        )
+
+    updated = (
+        text.replace(old_match, new_match)
+        if replace_all
+        else text.replace(old_match, new_match, 1)
+    )
+    try:
+        out_bytes = updated.encode(encoding)
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"new_string contains characters that cannot be encoded in {encoding}"
+        ) from exc
+
+    if max_bytes is not None and len(out_bytes) > max_bytes:
+        raise ValueError(f"Patched file exceeds the size limit ({max_bytes} bytes)")
+
+    return out_bytes, count if replace_all else 1
 
 
 def apply_patch(
@@ -426,52 +759,51 @@ def apply_patch(
     if target.is_dir():
         return ToolResult(f"Error: {path} is a directory", error=True)
     try:
-        text = target.read_text(encoding="utf-8", errors="replace")
+        out_bytes, replaced = patch_file_bytes(
+            target, old_string, new_string, replace_all=replace_all
+        )
+    except ValueError as e:
+        return ToolResult(f"Error: {e}", error=True)
     except OSError as e:
         return ToolResult(f"Error reading {path}: {e}", error=True)
 
-    if old_string not in text:
-        return ToolResult(
-            f"Error: old_string not found in {path}",
-            error=True,
-        )
-
-    count = text.count(old_string)
-    if not replace_all and count > 1:
-        return ToolResult(
-            f"Error: old_string occurs {count} times in {path}; "
-            "set replace_all=true to replace all occurrences",
-            error=True,
-        )
-
-    new_text = (
-        text.replace(old_string, new_string)
-        if replace_all
-        else text.replace(old_string, new_string, 1)
-    )
-
     try:
-        target.write_text(new_text, encoding="utf-8")
+        target.write_bytes(out_bytes)
     except OSError as e:
         return ToolResult(f"Error writing {path}: {e}", error=True)
 
-    replaced = count if replace_all else 1
     return ToolResult(f"Patched {path} ({replaced} replacement(s))")
 
 
 @tool(
     name="read_file",
-    description="Read the contents of a single file relative to the project root.",
+    description=(
+        "Read the contents of a single file relative to the project root. "
+        "Large files are truncated; pass start_line and line_count to read a section."
+    ),
     parameters={
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Relative path to the file."},
+            "start_line": {
+                "type": "integer",
+                "description": "Optional 1-based line number to start reading from.",
+            },
+            "line_count": {
+                "type": "integer",
+                "description": "Optional maximum number of lines to read.",
+            },
         },
         "required": ["path"],
     },
 )
 def _read_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    return read_file(arguments.get("path", ""), ctx.root)
+    return read_file(
+        arguments.get("path", ""),
+        ctx.root,
+        start_line=arguments.get("start_line"),
+        line_count=arguments.get("line_count"),
+    )
 
 
 def read_multiple_files(paths: list[str], root: Path) -> ToolResult:
@@ -482,7 +814,13 @@ def read_multiple_files(paths: list[str], root: Path) -> ToolResult:
         header = f"===== {p} ====="
         parts.append(header)
         parts.append(res.content)
-    return ToolResult("\n\n".join(parts))
+    return ToolResult(
+        cap_tool_output(
+            "\n\n".join(parts),
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            hint="Call read_file on individual paths with start_line/line_count to read more.",
+        )
+    )
 
 
 @tool(
@@ -523,7 +861,15 @@ async def read_pdf(path: str, root: Path, client: httpx.AsyncClient) -> ToolResu
         response = await client.post("/admin/parse-pdf", files=files)
         response.raise_for_status()
         data = response.json()
-        return ToolResult(data.get("text", ""))
+        return ToolResult(
+            cap_tool_output(
+                data.get("text", ""),
+                max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                hint="PDF text was truncated to fit context.",
+            )
+        )
+    except httpx.HTTPStatusError as e:
+        return ToolResult(f"Error calling PDF parser: {format_http_error(e.response)}", error=True)
     except httpx.HTTPError as e:
         return ToolResult(f"Error calling PDF parser: {e}", error=True)
     except Exception as e:
@@ -559,6 +905,22 @@ def write_file(path: str, content: str, root: Path) -> ToolResult:
     return ToolResult(f"Wrote {path}")
 
 
+async def _run_edit_in_thread(fn: Any, *args: Any) -> Any:
+    """Run a file edit off the event loop; if cancelled, wait for completion first."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        if not task.cancelled():
+            task.exception()
+        raise asyncio.CancelledError
+    return task.result()
+
+
 @tool(
     name="write_file",
     description="Write text to a file. Creates parent directories if needed.",
@@ -572,15 +934,16 @@ def write_file(path: str, content: str, root: Path) -> ToolResult:
     },
     requires_confirmation=True,
 )
-def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    checkpoint_id = _ensure_checkpoint(ctx)
-    result = write_file(
+async def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
+    result = await _run_edit_in_thread(
+        write_file,
         arguments.get("path", ""),
         arguments.get("content", ""),
         ctx.root,
     )
     return ToolResult(
-        content=result.content,
+        content=_append_skipped_note(result.content, checkpoint_id, skipped_files),
         error=result.error,
         checkpoint_id=checkpoint_id,
     )
@@ -611,9 +974,10 @@ def _write_file_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     },
     requires_confirmation=True,
 )
-def _apply_patch_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    checkpoint_id = _ensure_checkpoint(ctx)
-    result = apply_patch(
+async def _apply_patch_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
+    result = await _run_edit_in_thread(
+        apply_patch,
         arguments.get("path", ""),
         arguments.get("old_string", ""),
         arguments.get("new_string", ""),
@@ -621,7 +985,7 @@ def _apply_patch_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult
         bool(arguments.get("replace_all", False)),
     )
     return ToolResult(
-        content=result.content,
+        content=_append_skipped_note(result.content, checkpoint_id, skipped_files),
         error=result.error,
         checkpoint_id=checkpoint_id,
     )
@@ -642,7 +1006,13 @@ def list_directory(path: str, root: Path) -> ToolResult:
     for entry in entries:
         marker = "D" if entry.is_dir() else "F"
         lines.append(f"{marker} {entry.name}")
-    return ToolResult("\n".join(lines) if lines else "(empty directory)")
+    return ToolResult(
+        cap_tool_output(
+            "\n".join(lines) if lines else "(empty directory)",
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            hint="List a specific subdirectory or narrow with search_files.",
+        )
+    )
 
 
 @tool(
@@ -659,14 +1029,41 @@ def _list_directory_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolRes
     return list_directory(arguments.get("path", "."), ctx.root)
 
 
-def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
-    """Run a shell command with *root* as the working directory."""
-    bad_prefix = _git_mutation_prefix(command)
-    if bad_prefix:
-        return ToolResult(
-            f"Error: git history-mutating command '{bad_prefix}' is not allowed.",
-            error=True,
-        )
+def _format_command_result(
+    stdout: str,
+    stderr: str,
+    returncode: int | None,
+    *,
+    sandboxed: bool,
+) -> ToolResult:
+    output = ""
+    if stdout:
+        output += stdout
+    if stderr:
+        if output:
+            output += "\n"
+        output += f"[stderr]\n{stderr}"
+    if returncode != 0:
+        output += f"\n[exit code {returncode}]"
+        lowered = output.lower()
+        if sandboxed and ("permission denied" in lowered or "read-only file system" in lowered):
+            output += "\n[sandbox: commands can only write inside the project folder, temp folders and the user cache folder]"
+    if not sandboxed and landlock.status() == "unavailable":
+        output += "\n" + landlock.UNAVAILABLE_NOTE
+    return ToolResult(
+        cap_tool_output(
+            output.strip(),
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            keep_tail=True,
+            hint="Narrow the command (e.g. head/tail/grep or target one test) to see the omitted part.",
+        ),
+        error=returncode != 0,
+    )
+
+
+def _prepare_command_invocation(
+    command: str, root: Path
+) -> tuple[str | list[str], bool, bool, dict[str, str]]:
     env = os.environ.copy()
     if sys.platform != "win32":
         env.update({"PS1": "", "TERM": "dumb"})
@@ -675,39 +1072,222 @@ def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
     sandboxed = sys.platform != "win32" and landlock.enabled()
     if sandboxed:
         shell_command, use_shell = landlock.wrap(["/bin/sh", "-c", command], root), False
+    return shell_command, use_shell, sandboxed, env
+
+
+def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
+    """Run a shell command with *root* as the working directory."""
+    bad_prefix = _git_mutation_prefix(command)
+    if bad_prefix:
+        return ToolResult(
+            f"Error: git history-mutating command '{bad_prefix}' is not allowed.",
+            error=True,
+        )
+    shell_command, use_shell, sandboxed, env = _prepare_command_invocation(command, root)
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             shell_command,
             shell=use_shell,
             cwd=root,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
             env=env,
-        )
-    except subprocess.TimeoutExpired:
-        return ToolResult(
-            f"Error: command timed out after {timeout}s: {command}",
-            error=True,
+            **_process_group_kwargs(),
         )
     except OSError as e:
         return ToolResult(f"Error running command: {e}", error=True)
 
-    output = ""
-    if result.stdout:
-        output += result.stdout
-    if result.stderr:
-        if output:
-            output += "\n"
-        output += f"[stderr]\n{result.stderr}"
-    if result.returncode != 0:
-        output += f"\n[exit code {result.returncode}]"
-        lowered = output.lower()
-        if sandboxed and ("permission denied" in lowered or "read-only file system" in lowered):
-            output += "\n[sandbox: commands can only write inside the project folder, temp folders and the user cache folder]"
-    if not sandboxed and landlock.status() == "unavailable":
-        output += "\n" + landlock.UNAVAILABLE_NOTE
-    return ToolResult(output.strip(), error=result.returncode != 0)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc.pid, proc=proc)
+        try:
+            proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            _force_kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        return ToolResult(
+            f"Error: command timed out after {timeout}s: {command}",
+            error=True,
+        )
+    except KeyboardInterrupt:
+        try:
+            _kill_process_tree(proc.pid, proc=proc)
+            proc.communicate(timeout=1.0)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            _force_kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.communicate(timeout=1.0)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        raise
+
+    return _format_command_result(stdout, stderr, proc.returncode, sandboxed=sandboxed)
+
+
+async def _kill_and_reap_async(proc: asyncio.subprocess.Process) -> None:
+    group_alive = sys.platform != "win32"
+    try:
+        if sys.platform == "win32":
+            await asyncio.to_thread(_kill_process_tree, proc.pid)
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                group_alive = False
+            if group_alive:
+                deadline = time.monotonic() + 0.3
+                if proc.returncode is None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=remaining)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        pass
+                while True:
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except ProcessLookupError:
+                        group_alive = False
+                        break
+                    except (PermissionError, OSError):
+                        group_alive = False
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(0.02)
+                if group_alive:
+                    _force_kill_process_tree(proc.pid)
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
+            if sys.platform == "win32":
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+            elif group_alive:
+                _force_kill_process_tree(proc.pid)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError):
+                pass
+    except asyncio.CancelledError:
+        if sys.platform != "win32" and group_alive:
+            _force_kill_process_tree(proc.pid)
+        raise
+    finally:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.feed_eof()
+
+
+async def run_command_async(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
+    """Run a shell command asynchronously without blocking the event loop."""
+    bad_prefix = _git_mutation_prefix(command)
+    if bad_prefix:
+        return ToolResult(
+            f"Error: git history-mutating command '{bad_prefix}' is not allowed.",
+            error=True,
+        )
+    shell_command, use_shell, sandboxed, env = _prepare_command_invocation(command, root)
+    if use_shell:
+        assert isinstance(shell_command, str)
+        spawn_coro = asyncio.create_subprocess_shell(
+            shell_command,
+            cwd=root,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            **_process_group_kwargs(),
+        )
+    else:
+        assert isinstance(shell_command, list)
+        spawn_coro = asyncio.create_subprocess_exec(
+            *shell_command,
+            cwd=root,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            **_process_group_kwargs(),
+        )
+
+    spawn_task = asyncio.create_task(spawn_coro)
+    cancelled_during_spawn = False
+    try:
+        while not spawn_task.done():
+            try:
+                await asyncio.shield(spawn_task)
+            except asyncio.CancelledError:
+                cancelled_during_spawn = True
+        proc = spawn_task.result()
+    except OSError as e:
+        if cancelled_during_spawn:
+            raise asyncio.CancelledError from e
+        return ToolResult(f"Error running command: {e}", error=True)
+    except Exception as e:
+        if cancelled_during_spawn:
+            raise asyncio.CancelledError from e
+        raise
+
+    async def _cancel_cleanup() -> None:
+        task = asyncio.create_task(_kill_and_reap_async(proc))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if sys.platform != "win32":
+                    _force_kill_process_tree(proc.pid)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logging.getLogger(__name__).warning(
+                    "agent: command cleanup failed for pid %s: %r", proc.pid, exc
+                )
+
+    if cancelled_during_spawn:
+        await _cancel_cleanup()
+        raise asyncio.CancelledError
+
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        await _kill_and_reap_async(proc)
+        return ToolResult(
+            f"Error: command timed out after {timeout}s: {command}",
+            error=True,
+        )
+    except asyncio.CancelledError:
+        await _cancel_cleanup()
+        raise
+
+    return _format_command_result(
+        stdout_b.decode("utf-8", errors="replace"),
+        stderr_b.decode("utf-8", errors="replace"),
+        proc.returncode,
+        sandboxed=sandboxed,
+    )
 
 
 @tool(
@@ -722,8 +1302,8 @@ def run_command(command: str, root: Path, timeout: float = 60.0) -> ToolResult:
     },
     requires_confirmation=True,
 )
-def _run_command_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    return run_command(arguments.get("command", ""), ctx.root)
+async def _run_command_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    return await run_command_async(arguments.get("command", ""), ctx.root)
 
 
 def search_files(pattern: str, root: Path, path_glob: str = "*") -> ToolResult:
@@ -753,7 +1333,13 @@ def search_files(pattern: str, root: Path, path_glob: str = "*") -> ToolResult:
         return ToolResult(f"Error searching files: {e}", error=True)
     if not matches:
         return ToolResult(f"No matches for '{pattern}'")
-    return ToolResult("\n".join(matches[:200]))
+    return ToolResult(
+        cap_tool_output(
+            "\n".join(matches[:200]),
+            max_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            hint="Narrow pattern or path_glob to see fewer matches.",
+        )
+    )
 
 
 @tool(
@@ -919,6 +1505,7 @@ def _list_checkpoints_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolR
             "id": cp.id,
             "created_at": cp.created_at,
             "files": cp.files,
+            **({"skipped_files": cp.skipped_files} if cp.skipped_files else {}),
         }
         for cp in checkpoints
     ]
@@ -950,11 +1537,15 @@ def _restore_checkpoint_tool(arguments: dict[str, Any], ctx: ToolContext) -> Too
 
     checkpoint_id = arguments.get("checkpoint_id", "")
     try:
-        ctx.checkpoint_store.restore(ctx.run_id, checkpoint_id, ctx.root)
+        skipped = ctx.checkpoint_store.restore(ctx.run_id, checkpoint_id, ctx.root)
     except FileNotFoundError as e:
         return ToolResult(str(e), error=True)
     except Exception as e:
         return ToolResult(f"Error restoring checkpoint: {e}", error=True)
+    if skipped:
+        return ToolResult(
+            f"Restored checkpoint {checkpoint_id}. Left untouched: {', '.join(skipped)}"
+        )
     return ToolResult(f"Restored checkpoint {checkpoint_id}")
 
 

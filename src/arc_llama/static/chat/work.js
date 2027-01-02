@@ -163,6 +163,14 @@
     return !(p === f || p.startsWith(f + "/"));
   }
 
+  function turnKey(r, current) {
+    const open = (x) => (x && !x.answered ? [1, !!x.closed, x.failed || "", x.approval_id || "", !!x.showCommand] : 0);
+    const c = r.changes;
+    return JSON.stringify([current, r.status, r.task, r.error, (r.warnings || []).length, r.suggest, !!r.showSteps, !!r.showEarlier, r.endedAt, r.generationTokS,
+      r.steps.map((x) => x.state + (x.open ? "+" : "")).join(","), r.answer.length, r.answer.length ? r.answer[r.answer.length - 1].length : 0,
+      open(r.pending), open(r.question), c ? [c.files?.length, !!c.undoable, !!c.reopened, !!c.truncated, !!c.reviewing, !!c.undoing, c.undone?.text, c.undoError, Object.keys(c.reviews || {}).length] : null]);
+  }
+
   // A short title from the first sentence; whatever is left becomes the subtitle.
   function splitTask(task) {
     const text = String(task || "").trim();
@@ -251,21 +259,39 @@
       refreshWorkContext();
     }
 
+    let noToolsIds = new Set();
+
     // Starting on a model that is not in memory makes the server swap models, which is slow
     // and evicts whatever else is loaded. Default to a loaded model; say so when it isn't.
     async function preferLoadedModel() {
+      const target = $("#work-model");
+      if (target && !target.options.length) {
+        modelNote();
+        return;
+      }
       if (Date.now() - loadedAt > 15000) {
         loadedAt = Date.now();
         try {
           const r = await ctx.request("/v1/models");
           if (r.ok) {
             const data = await r.json();
-            loadedIds = new Set((data.data || []).filter((m) => m.metadata && m.metadata.loaded).map((m) => m.id));
+            const list = data.data || [];
+            loadedIds = new Set(list.filter((m) => m.metadata && m.metadata.loaded).map((m) => m.id));
             loadedKnown = true;
+            const seenIds = new Set();
+            for (const m of list) {
+              seenIds.add(m.id);
+              if (m.metadata && Object.prototype.hasOwnProperty.call(m.metadata, "tools_supported")) {
+                if (m.metadata.tools_supported === false) noToolsIds.add(m.id);
+                else noToolsIds.delete(m.id);
+              }
+            }
+            for (const id of Array.from(noToolsIds)) {
+              if (!seenIds.has(id)) noToolsIds.delete(id);
+            }
           }
         } catch (_) { /* keep the previous answer */ }
       }
-      const target = $("#work-model");
       if (!modelPicked && !recall(MODEL_KEY) && loadedKnown && loadedIds.size && !loadedIds.has(target.value)) {
         const loaded = Array.from(target.options).find((o) => loadedIds.has(o.value));
         if (loaded) target.value = loaded.value;
@@ -274,9 +300,19 @@
     }
 
     function modelNote() {
+      const toolsWarn = $("#work-tools-warn");
+      const value = $("#work-model").value;
+      if (toolsWarn) {
+        if (value && noToolsIds.has(value)) {
+          toolsWarn.textContent = `${value} does not report tool-calling support, so Work agents may fail or be unable to edit files and run commands. Choose a model with tool support for best results.`;
+          toolsWarn.hidden = false;
+        } else {
+          toolsWarn.textContent = "";
+          toolsWarn.hidden = true;
+        }
+      }
       const hint = $("#work-hint");
       if (!hint || hint.classList.contains("error")) return;
-      const value = $("#work-model").value;
       const parts = [];
       if (value && loadedKnown && !loadedIds.has(value)) parts.push(`${value} is not loaded yet, so starting will load it first. This can take a while.`);
       const selectedHarness = info?.harnesses?.find(h => h.id === $("#work-harness").value);
@@ -428,28 +464,46 @@
     }
 
     function approvalSheet(pending, step) {
-      const d = describeApproval(pending.tool, step && step.human, run && run.folder);
-      const answered = pending.answered;
+      const target = pending;
+      const d = describeApproval(target.tool, step && step.human, run && run.folder);
+      const locked = target.answered || target.closed;
       const code = (step && (step.human.command || (["tool", "web"].includes(step.human.kind) ? step.human.detail : "")))
-        || (pending.arguments && pending.arguments.patterns && pending.arguments.patterns.join("\n")) || "";
+        || (target.arguments && target.arguments.patterns && target.arguments.patterns.join("\n")) || "";
       const sheet = el("div", { class: "work-sheet", role: "alertdialog", "aria-label": d.title },
         el("h2", {}, d.title),
         el("p", {}, d.body),
         run && run.auto ? el("p", { class: "work-auto-note" }, "Auto-approve is on, but this can do real damage, so it still asks.") : null);
       if (d.outside && d.detail) sheet.append(el("pre", { class: "work-code" }, d.detail));
       if (d.file && !d.outside) sheet.append(el("div", { class: "work-file" }, el("span", { class: "work-file-icon", "aria-hidden": "true" }, "▤"), el("div", {}, el("b", {}, d.file), el("span", {}, "In your project folder"))));
-      if (code && (d.showCommand || pending.showCommand)) sheet.append(el("pre", { class: "work-code" }, code));
+      if (code && (d.showCommand || target.showCommand)) sheet.append(el("pre", { class: "work-code" }, code));
+      if (target.failed) sheet.append(el("p", { class: "work-error", role: "alert" }, target.failed));
+      if (target.closed) {
+        sheet.append(el("div", { class: "work-actions" },
+          el("button", { class: "work-btn", type: "button", onclick: () => { target.answered = true; render(); } }, "Close")));
+        return sheet;
+      }
       const decide = (approved) => {
-        pending.answered = true;
+        target.answered = true;
+        target.failed = "";
         render();
-        ctx.request(`/v1/agent/${encodeURIComponent(pending.run_id || run.id)}/confirm`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approved }),
-        }).catch(() => {});
+        const fail = (text, closed = false) => {
+          target.answered = false;
+          target.closed = closed;
+          target.failed = text;
+          render();
+        };
+        const payload = target.approval_id ? { approved, approval_id: target.approval_id } : { approved };
+        ctx.request(`/v1/agent/${encodeURIComponent(target.run_id || run.id)}/confirm`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        }).then((r) => {
+          if (r.status === 404) fail("The agent stopped waiting for this approval.", true);
+          else if (!r.ok) fail(`Your decision was not accepted (error ${r.status}). Try again.`);
+        }).catch(() => fail("Your decision could not be sent. Check the connection and try again."));
       };
       sheet.append(el("div", { class: "work-actions" },
-        el("button", { class: "work-btn", type: "button", "data-focus-key": "deny", disabled: answered, onclick: () => decide(false) }, "Don’t Allow"),
-        el("button", { class: "work-btn primary", type: "button", "data-focus-key": "allow", disabled: answered, onclick: () => decide(true) }, "Allow"),
-        code && !d.showCommand ? el("button", { class: "work-link", type: "button", "data-focus-key": "command", onclick: () => { pending.showCommand = !pending.showCommand; render(); } }, pending.showCommand ? "Hide command" : "Show command") : null));
+        el("button", { class: "work-btn", type: "button", "data-focus-key": "deny", disabled: locked, onclick: () => decide(false) }, "Don’t Allow"),
+        el("button", { class: "work-btn primary", type: "button", "data-focus-key": "allow", disabled: locked, onclick: () => decide(true) }, "Allow"),
+        code && !d.showCommand ? el("button", { class: "work-link", type: "button", "data-focus-key": "command", onclick: () => { target.showCommand = !target.showCommand; render(); } }, target.showCommand ? "Hide command" : "Show command") : null));
       return sheet;
     }
 
@@ -568,7 +622,8 @@
       if (!undone) {
         actions.append(el("button", { class: "work-btn", type: "button", onclick: () => review(changes) }, changes.reviewing ? "Hide review" : "Review"));
         if (changes.undoable) actions.append(el("button", { class: "work-btn", type: "button", disabled: changes.undoing, onclick: () => undo(changes) }, changes.undoing ? "Undoing…" : "Undo"));
-        else actions.append(el("span", { class: "work-note" }, changes.reopened ? "Undo is only offered right after a task runs." : "Undo is unavailable for this run (project too large or a file was too big to keep)."));
+        else actions.append(el("span", { class: "work-note" }, changes.reopened ? "Undo is no longer available for this run (its backup is no longer on the server)." : "Undo is unavailable for this run (project too large or a file was too big to keep)."));
+        if (changes.undoError) actions.append(el("span", { class: "work-note work-undo-error", role: "alert" }, changes.undoError));
       } else {
         actions.append(el("span", { class: "work-note" }, undone.text));
       }
@@ -609,13 +664,6 @@
     // Rebuilding all of them on every update made long sessions lag behind the stream.
     let drawnTurns = new Map();
     const drawnSteps = new WeakMap();   // run -> { key, node, observer }: the step list, kept while its steps are unchanged
-    function turnKey(r, current) {
-      const open = (x) => (x && !x.answered ? 1 : 0);
-      const c = r.changes;
-      return JSON.stringify([current, r.status, r.task, r.error, (r.warnings || []).length, r.suggest, !!r.showSteps, !!r.showEarlier, r.endedAt, r.generationTokS,
-        r.steps.map((x) => x.state + (x.open ? "+" : "")).join(","), r.answer.length, r.answer.length ? r.answer[r.answer.length - 1].length : 0,
-        open(r.pending), open(r.question), c ? [c.files?.length, !!c.reviewing, !!c.undoing, c.undone?.text, Object.keys(c.reviews || {}).length] : null]);
-    }
     function draw() {
       const host = $("#work-run");
       const intro = $("#work-intro");
@@ -629,11 +677,14 @@
       const speed = $("#work-speed");
       if (speed) {
         const measured = measuredSpeed(run?.generationTokS);
-        const label = measured || "N/A tok/s";
+        const isEst = !!(measured && run?.generationTokSEstimated);
+        const label = measured ? (isEst ? `~${measured}` : measured) : "N/A tok/s";
         if (speed.textContent !== label) speed.textContent = label;
         speed.title = measured
-          ? `Latest measured model call${run?.model ? ` (${run.model})` : ""}; excludes loading, prompt processing, tools, and approvals. Updates when the backend reports generation timing.`
-          : "Waiting for backend generation timing. No speed is estimated from response text or total task duration.";
+          ? isEst
+            ? `Estimated speed${run?.model ? ` (${run.model})` : ""} from usage.completion_tokens over wall-clock time from first token; backend omitted timings.`
+            : `Latest measured model call${run?.model ? ` (${run.model})` : ""}; excludes loading, prompt processing, tools, and approvals. Updates when the backend reports generation timing.`
+          : "Waiting for backend generation timing or streaming usage. No speed is guessed from SSE chunk counts.";
       }
       updateActivity(busy);
       currentEyebrow = null;
@@ -658,13 +709,13 @@
       placeChildren(host, runs.map((r) => next.get(r).node));
       for (const r of drawnTurns.keys()) if (!next.has(r)) forgetSteps(r);
       drawnTurns = next;
-      window.ArcPaper?.workState({ pending: (!!run?.pending && !run.pending.answered) || (!!run?.question && !run.question.answered && !run.question.closed), result: host.querySelector(".work-turn:last-child .work-result"), recentTasks: $("#work-recent") });
+      window.ArcPaper?.workState({ pending: (!!run?.pending && !run.pending.answered && !run.pending.closed) || (!!run?.question && !run.question.answered && !run.question.closed), result: host.querySelector(".work-turn:last-child .work-result"), recentTasks: $("#work-recent") });
     }
 
     function updateActivity(busy) {
       const activity = $("#work-activity");
       if (activity) {
-        const waiting = busy && run.pending && !run.pending.answered;
+        const waiting = busy && run.pending && !run.pending.answered && !run.pending.closed;
         const asking = busy && run.question && !run.question.answered && !run.question.closed;
         const phases = { starting: "Starting agent", generating: "Generating", thinking: "Thinking", answering: "Writing answer", tools: "Running tools", waiting: "Waiting for approval", asking: "Waiting for your answer" };
         const phase = waiting ? "waiting" : asking ? "asking" : run?.activity || "starting";
@@ -1093,16 +1144,17 @@
     let sessionId = null, sessionOrigin = "", saving = Promise.resolve();
     const newSessionId = () => "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
     function sessionPayload() {
-      const plain = JSON.parse(JSON.stringify(runs, (key, value) => (key === "pending" || key === "question" || key === "undoing" ? undefined : value)));
+      const plain = JSON.parse(JSON.stringify(runs, (key, value) => (key === "pending" || key === "question" || key === "undoing" || key === "undoError" ? undefined : value)));
       for (const r of plain) if (r.status === "running") { r.status = "stopped"; r.error = r.error || "This task was interrupted when the page closed."; }
       const first = runs[0] ? splitTask(runs[0].task).title : "Untitled";
       const last = runs[runs.length - 1] || {};
       return { title: first, folder: last.folder || "", model: last.model || "", harness: last.harness || "", origin: sessionOrigin, compacted, profileId, runs: plain };
     }
     function persist() {
-      if (!sessionId || !runs.length) return;
+      if (!sessionId || !runs.length) return Promise.resolve();
       const id = sessionId, body = JSON.stringify(sessionPayload());
       saving = saving.then(() => ctx.request(`/v1/agent/sessions/${encodeURIComponent(id)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body })).catch(() => {});
+      return saving;
     }
     const ago = (seconds) => {
       const d = Math.max(0, Date.now() / 1000 - seconds);
@@ -1158,12 +1210,62 @@
             item.updated ? el("time", { datetime: new Date(item.updated * 1000).toISOString(), title: new Date(item.updated * 1000).toLocaleString() }, sessionDate(item.updated)) : null),
           el("span", {}, `${item.harness === "opencode" ? "OpenCode · " : item.harness === "hermes" ? "Hermes · " : ""}${item.native ? "Harness history · " : item.origin ? "Work copy · " : ""}${baseName(item.folder) || "project"} · ${item.tasks} task${item.tasks === 1 ? "" : "s"} · ${expanded ? new Date(item.updated * 1000).toLocaleString() : ago(item.updated)}`));
         open.addEventListener("click", () => openSession(item.id));
+        const showWarning = (msg) => {
+          warning.textContent = msg;
+          warning.hidden = !msg;
+          box.hidden = !sessions.length && !msg;
+        };
         const remove = el("button", { type: "button", class: "work-recent-remove", "aria-label": `Delete ${item.title}`, title: "Delete" }, "×");
-        remove.addEventListener("click", async () => {
-          try { await ctx.request(`/v1/agent/sessions/${encodeURIComponent(item.id)}`, { method: "DELETE" }); } catch (_) {}
-          loadRecent();
-        });
         const row = el("div", { class: "work-recent-row", "data-session-id": item.id }, open, item.native ? null : remove);
+        remove.addEventListener("click", () => {
+          if (row.querySelector(".work-delete-confirm")) return;
+          const yes = el("button", { type: "button", class: "work-delete-yes" }, "Delete");
+          const cancel = el("button", { type: "button", class: "work-delete-cancel" }, "Cancel");
+          const confirm = el("div", { class: "work-delete-confirm", role: "group", "aria-label": `Delete ${item.title}?` },
+            el("span", {}, "Delete?"), yes, cancel);
+          const close = () => {
+            confirm.remove();
+            row.classList.remove("confirming-delete");
+            remove.disabled = false;
+            remove.focus();
+          };
+          cancel.addEventListener("click", close);
+          confirm.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape" || yes.disabled) return;
+            event.stopPropagation();
+            event.preventDefault();
+            close();
+          });
+          yes.addEventListener("click", async () => {
+            yes.disabled = cancel.disabled = true;
+            try {
+              const r = await ctx.request(`/v1/agent/sessions/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+              const data = await r.json().catch(() => null);
+              if (!r.ok) {
+                const detail = data && typeof data.detail === "string" ? ` ${data.detail}` : ` (error ${r.status})`;
+                showWarning(`Could not delete this session.${detail}`);
+                yes.disabled = cancel.disabled = false;
+                cancel.focus();
+                return;
+              }
+              if (!data || data.deleted !== true) {
+                showWarning("Could not delete this session. Try again.");
+                yes.disabled = cancel.disabled = false;
+                cancel.focus();
+                return;
+              }
+              loadRecent();
+            } catch (_) {
+              showWarning("Could not delete this session. Check the connection and try again.");
+              yes.disabled = cancel.disabled = false;
+              cancel.focus();
+            }
+          });
+          row.append(confirm);
+          row.classList.add("confirming-delete");
+          remove.disabled = true;
+          cancel.focus();
+        });
         const related = includeRelated ? item.harness_history || [] : [];
         if (!related.length) return row;
         return el("div", { class: "work-linked-session" }, row,
@@ -1192,8 +1294,8 @@
         }
         const record = await r.json();
         runs = (record.runs || []).map((x) => {
-          // Undo needs the files kept in memory right after a run, so it is only offered then.
-          if (x.changes) x.changes = { ...x.changes, undoable: false, reopened: true };
+          // Assume saved backups may be gone until the server confirms they are still held.
+          if (x.changes && !x.changes.undone) x.changes = { ...x.changes, undoable: false, reopened: true };
           return { ...x, pending: null, question: null, showSteps: false };
         });
         run = runs[runs.length - 1] || null;
@@ -1213,6 +1315,13 @@
         window.dispatchEvent(new Event("arc-paper-work-mode"));
         if (record.native) notice(`Opened ${record.harness === "opencode" ? "OpenCode" : "Hermes"} text history. Follow-ups save a Work copy using your selected local model; the original session stays in its harness.${record.folder ? "" : " Choose a project folder to continue."}`);
         $("#work-task").focus();
+        const openedSession = sessionId, openedRuns = runs;
+        const refreshTargets = openedRuns.filter((r) => (r.id || r.changes?.run_id) && !r.changes?.undone);
+        if (refreshTargets.length) {
+          Promise.all(refreshTargets.map((r) => fetchRunChanges(r))).then((updated) => {
+            if (updated.some(Boolean) && sessionId === openedSession && runs === openedRuns) { render(); persist(); }
+          });
+        }
       } catch (e) {
         problem(`Could not reopen that session: ${e.message}`);
       }
@@ -1320,26 +1429,68 @@
       if (changes.reviewing) window.ArcPaper?.openReview($("#work-run .work-turn:last-child .work-result"));
     }
 
+    function undoneText(data) {
+      const n = (data.restored || []).length, k = (data.skipped || []).length;
+      return `Undone: ${n} file${n === 1 ? "" : "s"} restored.` + (k ? ` ${k} left alone because you changed ${k === 1 ? "it" : "them"} since.` : "");
+    }
+
     async function undo(changes) {
       changes.undoing = true;
+      delete changes.undoError;
       render();
       try {
         const r = await ctx.request(`/v1/agent/${encodeURIComponent(changes.run_id)}/undo`, { method: "POST" });
         const data = await r.json();
         if (!r.ok) throw new Error(data.detail || "Undo failed");
-        const n = data.restored.length, k = data.skipped.length;
-        changes.undone = { text: `Undone: ${n} file${n === 1 ? "" : "s"} restored.` + (k ? ` ${k} left alone because you changed ${k === 1 ? "it" : "them"} since.` : "") };
+        changes.undone = { text: undoneText(data) };
       } catch (e) {
-        changes.undone = { text: "Couldn’t undo: " + (e.message || e) };
+        changes.undoError = "Couldn’t undo: " + (e.message || e);
       }
       changes.undoing = false;
-      persist();
       render();
+      await persist();
+    }
+
+    async function fetchRunChanges(target) {
+      const runId = target && (target.id || target.changes?.run_id);
+      if (!runId || target.changes?.undone) return false;
+      try {
+        const r = await ctx.request(`/v1/agent/${encodeURIComponent(runId)}/changes`);
+        if (!r.ok) return false;
+        const data = await r.json();
+        if (data.undone === true) {
+          target.changes = {
+            ...(target.changes || { type: "changes", files: [] }),
+            run_id: data.run_id || runId,
+            undoable: false,
+            reopened: false,
+            undone: { text: undoneText(data) },
+          };
+          delete target.changes.undoError;
+          return true;
+        }
+        if (!data.files || !data.files.length) return false;
+        const prev = target.changes;
+        target.changes = {
+          type: "changes",
+          ...data,
+          run_id: data.run_id || runId,
+          reopened: false,
+          ...(prev?.reviewing ? { reviewing: true } : {}),
+          ...(prev?.reviews ? { reviews: prev.reviews } : {}),
+        };
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
 
     function handle(event) {
       const step = (id) => run.steps.find((s) => s.id === id);
       switch (event.type) {
+        case "run":
+          if (event.run_id) { run.id = event.run_id; persist(); }
+          break;
         case "activity": {
           if (["generating", "thinking", "answering"].includes(event.phase)) {
             run.activity = event.phase;
@@ -1355,7 +1506,10 @@
           break;
         }
         case "performance": {
-          if (Number.isFinite(event.generation_tok_s) && event.generation_tok_s > 0) run.generationTokS = event.generation_tok_s;
+          if (Number.isFinite(event.generation_tok_s) && event.generation_tok_s > 0) {
+            run.generationTokS = event.generation_tok_s;
+            run.generationTokSEstimated = event.estimated === true;
+          }
           break;
         }
         case "usage": {
@@ -1375,7 +1529,7 @@
         case "confirm_required": {
           const waiting = [...run.steps].reverse().find((s) => s.state === "running");
           if (waiting) waiting.state = "waiting";
-          run.pending = { ...event, stepId: waiting ? waiting.id : null, run_id: event.run_id || run.id, answered: false };
+          run.pending = { ...event, stepId: waiting ? waiting.id : null, run_id: event.run_id || run.id, approval_id: event.approval_id || null, answered: false, failed: "", closed: false };
           if (run.id !== run.pending.run_id) run.id = run.pending.run_id;
           break;
         }
@@ -1423,7 +1577,7 @@
       // Local history browsing needs neither a harness process nor a selected model/folder.
       const localCommand = /^\/sessions\s*$/i.test(task);
       if (localCommand) {
-        $("#work-task").value = ""; autosize();
+        $("#work-task").value = ""; clearWorkDraft(); autosize();
         document.querySelector("#paper-sessions-toggle")?.click();
         await loadRecent();
         refreshWorkContext();
@@ -1431,7 +1585,7 @@
       }
       await loadCommands();
       const command = parseCommand(task);
-      if (command && command.local) { await compactSession(command.args); if ($("#work-task").value.trim() === task) { $("#work-task").value = ""; autosize(); refreshWorkContext(); } return; }
+      if (command && command.local) { await compactSession(command.args); if ($("#work-task").value.trim() === task) { $("#work-task").value = ""; clearWorkDraft(); autosize(); refreshWorkContext(); } return; }
       const folder = normalizeFolder($("#work-root").value, info && info.home);
       $("#work-root").value = folder;
       if (!folder) {
@@ -1455,6 +1609,7 @@
       if (!sessionId) sessionId = newSessionId();
       persist();
       $("#work-task").value = "";
+      clearWorkDraft();
       autosize();
       clearInterval(tick);
       tick = setInterval(tickClock, 1000);
@@ -1510,16 +1665,23 @@
           run.error = e && e.message ? e.message : String(e);
         }
       } finally {
+        const finishedRun = run, finishedSession = sessionId;
         loadedAt = 0;
         preferLoadedModel();              // the model is in memory now; update the note under the box
-        run.endedAt = Date.now();
+        finishedRun.endedAt = Date.now();
         clearInterval(tick);
-        for (const s of run.steps) if (s.state === "running" || s.state === "waiting") s.state = run.status === "done" ? "done" : "failed";
-        run.pending = null;
-        run.question = null;
+        for (const s of finishedRun.steps) if (s.state === "running" || s.state === "waiting") s.state = finishedRun.status === "done" ? "done" : "failed";
+        finishedRun.pending = null;
+        finishedRun.question = null;
         budgetKey = "";
         render();
         persist();
+        if (!finishedRun.changes && finishedRun.id) {
+          if (await fetchRunChanges(finishedRun) && sessionId === finishedSession && runs.includes(finishedRun)) {
+            render();
+            persist();
+          }
+        }
       }
     }
 
@@ -1550,6 +1712,21 @@
 
     function folderNote() { modelNote(); }
 
+    const WORK_DRAFT_KEY = "arc-llama-work-draft";
+    function saveWorkDraft() {
+      try { sessionStorage.setItem(WORK_DRAFT_KEY, $("#work-task").value); } catch (_) {}
+    }
+    function clearWorkDraft() {
+      try { sessionStorage.removeItem(WORK_DRAFT_KEY); } catch (_) {}
+    }
+    function restoreWorkDraft() {
+      try {
+        const draft = sessionStorage.getItem(WORK_DRAFT_KEY);
+        const t = $("#work-task");
+        if (draft && !t.value) { t.value = draft; autosize(); }
+      } catch (_) {}
+    }
+
     function autosize() {
       const t = $("#work-task");
       t.style.height = "auto";
@@ -1564,11 +1741,14 @@
       $("#work-model").addEventListener("change", () => { budgetKey = ""; refreshWorkContext(); });
       window.addEventListener("arc-paper-models", refreshWorkContext);
       window.addEventListener("arc-paper-sessions-open", loadRecent);
+      window.addEventListener("beforeunload", (e) => {
+        if (run && run.status === "running") { e.preventDefault(); e.returnValue = ""; }
+      });
       $("#work-auto").addEventListener("click", () => setAuto(!autoOn));
       renderAutoChip();
       $("#work-model").addEventListener("change", () => { modelPicked = true; store(MODEL_KEY, $("#work-model").value); modelNote(); });
       const task = $("#work-task");
-      task.addEventListener("input", () => { refreshWorkContext(); autosize(); problem(""); notice(""); menuIndex = 0; if (typedCommand() !== null) loadCommands(); renderMenu(); });
+      task.addEventListener("input", () => { saveWorkDraft(); refreshWorkContext(); autosize(); problem(""); notice(""); menuIndex = 0; if (typedCommand() !== null) loadCommands(); renderMenu(); });
       task.addEventListener("blur", () => { $("#work-commands").hidden = true; });
       $("#work-harness").addEventListener("change", () => {
         const value = $("#work-harness").value, chosen = info?.harnesses?.find((h) => h.id === value.replace(/^install:/, ""));
@@ -1592,7 +1772,7 @@
       const source = $("#model-select");
       if (source) {
         new MutationObserver(syncModels).observe(source, { childList: true });
-        source.addEventListener("change", () => { syncModels(); const t = $("#work-model"); if (source.value) t.value = source.value; });
+        source.addEventListener("change", () => { syncModels(); const t = $("#work-model"); if (source.value) t.value = source.value; modelNote(); });
       }
       task.addEventListener("keydown", (e) => {
         const open = !$("#work-commands").hidden && menuItems.length;
@@ -1629,7 +1809,10 @@
     async function harnessInstalled(name) {
       try {
         const r = await ctx.request("/v1/agent/info");
-        if (r.ok) info = await r.json();
+        if (r.ok) {
+          info = await r.json();
+          if (Array.isArray(info.no_tools_models)) noToolsIds = new Set(info.no_tools_models);
+        }
       } catch (_) { return; }
       renderHarnessOptions();
       if (info.harnesses.find((h) => h.id === name)?.available) {
@@ -1660,6 +1843,9 @@
         info = await r.json();
       } catch (_) { return workUnavailable("Could not reach the agent service."); }
       if (!info || !info.experimental) return workUnavailable("Work is not enabled on this server (set ARC_LLAMA_EXPERIMENTAL_AGENT=1).");
+      if (Array.isArray(info.no_tools_models)) {
+        noToolsIds = new Set(info.no_tools_models);
+      }
       $("#mode-switch").hidden = false;
       // Only offer auto-approve when the server says its adapter keeps destructive commands asking.
       $("#work-auto").hidden = !info.auto_approve;
@@ -1695,6 +1881,7 @@
 
     function begin_component() {
       wire();
+      restoreWorkDraft();
       render();
       initInfo();
     }
@@ -1704,5 +1891,5 @@
 
   ArcChat.humanizeStep = humanizeStep;
   ArcChat.describeApproval = describeApproval;
-  if (typeof module !== "undefined" && module.exports) module.exports = { humanizeStep, describeApproval, elapsedText, splitTask, normalizeFolder, isOutside };
+  if (typeof module !== "undefined" && module.exports) module.exports = { humanizeStep, describeApproval, elapsedText, splitTask, normalizeFolder, isOutside, turnKey };
 })(typeof window !== "undefined" ? window : globalThis);

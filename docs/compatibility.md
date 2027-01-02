@@ -7,13 +7,17 @@ below may still happen during 0.9, but releases will document them.
 
 - Windows 10/11 x86-64 and Linux x86-64.
 - Python 3.10 through 3.14.
-- Battlemage GPUs recognized by `arc-llama gpus`; native validation is recorded
-  for the Arc Pro B60 on Linux (see the README's Tested hardware table).
-- Alchemist and Lunar Lake GPUs are recognized and expected to work through the
+- Native validation is recorded for the **Arc Pro B60 (24 GiB)** on Linux
+  (Vulkan and SYCL) and Windows 11 (Vulkan); see the README's Tested hardware
+  table.
+- Other Battlemage discrete cards (B570, B580, Pro B50, Pro B65, Pro B70) and
+  Alchemist (A-series) GPUs are recognized and expected to work through the
   same Vulkan and SYCL runtimes, but no native results have been recorded for
-  them yet, so they are not covered by this contract. Hardware reports
-  ([issue #71](https://github.com/offbyonebit/arc-llama/issues/71)) move a
-  device into the validated list.
+  them yet, so they are not covered by this contract.
+- Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake) are detected
+  when no discrete Arc card is present, but are not tuned for yet. Hardware
+  reports ([issue #71](https://github.com/offbyonebit/arc-llama/issues/71)) move
+  a device into the validated list.
 - Vulkan is the portable default. SYCL is supported when a compatible Intel
   oneAPI runtime and SYCL llama.cpp build are installed.
 
@@ -45,8 +49,10 @@ launch is in progress.
 ### Model capabilities
 
 Each local entry in `GET /v1/models` carries `metadata.capabilities`:
-`chat`, `completion`, and `embedding` for ordinary models, plus `vision`
-when a projector is attached, or only `rerank` for a reranker.
+`chat` and `completion` for ordinary models (plus `vision` when a projector
+or B-Line vision preset is active, and `tools`/`thinking` when supported by
+llama.cpp template/runtime checks), only `embedding` for embedding models
+(`embedding = true`), or only `rerank` for rerankers (`reranking = true`).
 
 - **Vision-language models.** A model whose recipe has `mmproj` starts with
   `--mmproj` and accepts OpenAI `image_url` content parts in
@@ -89,11 +95,13 @@ Arc Llama also provides a small compatibility surface for Ollama-aware clients:
   details. It omits unmeasured VRAM allocation, content digests and per-request
   expiration times. Upstream-server residency is not observable here.
 
-Common client settings `keep_alive`, `think` and server load options such as
+Common client settings `keep_alive` and server load options such as
 `num_ctx`, `num_gpu`, `num_thread`, `num_batch`, `main_gpu`, `use_mmap`,
 `use_mlock`, `numa`, `low_vram`, `f16_kv`, `logits_all`, `vocab_only` and
 `num_gqa` are accepted and ignored. Configure model lifetime, context and runtime
-settings in Arc Llama's controls; `think` does not change reasoning behavior.
+settings in Arc Llama's controls. `think` (`true`, `false`, or an effort level
+such as `"low"` or `"none"`) is translated for `/api/chat` and `/api/generate`
+the same way as the chat **Think** control.
 Unmappable prompt controls (raw/templates/suffixes and legacy encoded context)
 and unknown options return clear errors. Load-only empty requests are refused
 rather than being treated as chat generation. Invalid upstream tool arguments
@@ -147,27 +155,37 @@ the existing client-key rules; this route accepts either `x-api-key` or
 `Authorization: Bearer <key>`. If both are supplied, Bearer takes precedence.
 Beta/version headers are accepted without enabling hosted service features.
 
-Supported request shapes include string or text-block system prompts; user and
-assistant text; base64 PNG/JPEG/GIF/WebP images; client tools with `input_schema`;
-assistant `tool_use` and user `tool_result` blocks; tool selection and parallel
-call control; `max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences` and
-`stream`. Tool errors are preserved as labeled tool output. Metadata, cache
-hints and hosted service-tier/speed/geography hints are accepted and ignored.
-They do not enable prompt caching, hosted tools or geography guarantees locally.
+Supported request shapes include string or text-block system prompts (including
+mid-history `system` messages, which are folded into the next user turn, skipping
+empty ones); user and assistant text; base64 PNG/JPEG/GIF/WebP images; inline
+text, content-block, and base64 PDF `document` blocks (including inside
+`tool_result`); client tools with `input_schema`; assistant `tool_use`,
+`thinking`, `redacted_thinking`, and user `tool_result` blocks; tool selection
+and parallel call control; `max_tokens`, `temperature`, `top_p`, `top_k`,
+`stop_sequences` and `stream`. Tool errors are preserved as labeled tool output.
+Metadata, cache hints, hosted service-tier/speed/geography hints, and other
+unknown extra fields (such as `context_management`, `diagnostics`, `fallbacks`,
+`safeguards`, and `output_config.task_budget`) are accepted and ignored (unknown
+field names are logged once). They do not enable prompt caching, hosted tools or
+geography guarantees locally.
 
 `thinking: {"type":"adaptive"}` and `thinking: {"type":"enabled"}` enable
 runtime template thinking; `disabled` disables it. An enabled request's
 `budget_tokens` is accepted and ignored: a fixed thinking budget is not enforced
-by the local runtime. `output_config.effort` maps to `reasoning_effort`, and its
-JSON schema format maps to OpenAI `response_format`. These remain dependent on
-the chosen runtime/template. Signed thinking-history blocks, server-executed
-tools, PDF/documents and automatic context edits cannot be faithfully mapped
-and return a descriptive 400. The adapter returns final
-text and tool calls, without hosted signed-reasoning blocks. Other unsupported
-answer-changing request fields are errors rather than silently discarded.
+by the local runtime. Prior assistant `thinking` blocks are forwarded as
+`reasoning_content` so the model template decides what to keep;
+`redacted_thinking` blocks are dropped. `output_config.effort` maps to
+`reasoning_effort`, and its JSON schema format maps to OpenAI `response_format`.
+These remain dependent on the chosen runtime/template. `thread`, `mcp_servers`,
+`container`, and `return_progress` return a 400 rather than silently dropping
+chat state, tools, or incompatible stream-control flags.
+Server-executed tools, document URLs or file IDs, and image-only scanned PDFs
+are rejected with clear errors.
 
-Responses contain text/tool-use blocks, JSON object tool inputs, stop reasons
-and token usage. Length and tool-call finishes map to `max_tokens` and `tool_use`.
+Responses contain thinking blocks (`{"type":"thinking","thinking":...,"signature":""}`
+when the engine returns `reasoning_content` or, if missing, `reasoning`),
+text/tool-use blocks, JSON object tool inputs, stop reasons and token usage.
+Length and tool-call finishes map to `max_tokens` and `tool_use`.
 An explicitly reported matched stop string maps to `stop_sequence`; a generic
 OpenAI `stop` without that information maps to `end_turn` because it cannot
 identify whether a custom sequence or ordinary end-of-turn ended generation.
@@ -176,7 +194,9 @@ not establish that no tokens were consumed. No hosted cache-token counts are
 invented.
 
 Streams emit `message_start`, indexed content block start/delta/stop events,
-`message_delta` and `message_stop`. Text is forwarded incrementally. Tool
+`message_delta` and `message_stop`. Thinking is streamed first in its own block
+with `thinking_delta`, followed by an empty `signature_delta` and
+`content_block_stop` before any text block starts. Text is forwarded incrementally. Tool
 metadata/arguments are collected until completion so split names/IDs and
 parallel calls form stable blocks; argument fragments then use
 `input_json_delta`. Final usage arrives in `message_delta`. A malformed,
@@ -190,6 +210,25 @@ curl http://127.0.0.1:11437/v1/messages \
   -H 'anthropic-version: 2023-06-01' \
   -d '{"model":"YOUR_REGISTERED_MODEL","max_tokens":128,"messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+`POST /v1/messages/count_tokens` accepts the same Messages body without
+requiring `max_tokens`, accepts `x-api-key` or `Authorization: Bearer <key>`,
+and returns `{"input_tokens": N}`. When a llama.cpp model is loaded, Arc Llama
+asks the engine's `/v1/chat/completions/input_tokens` endpoint (falling back to
+template tokenization for text-only requests on older engines, or to an
+estimate when images are present); loaded B-Line models are asked at
+`/v1/messages/count_tokens` for text-only requests (images fall back to an
+estimate); unloaded models return an estimate without loading the model. To keep Claude Code compacting at your model's real limit instead of
+assuming a larger default, you can set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the
+per-slot context size (`ctx // parallel` when `parallel > 1`, otherwise `ctx`);
+its effect can depend on the model name and has not yet been verified live with
+Claude Code.
+
+`GET /v1/models/{id}` returns a single model entry using the same schema as
+`GET /v1/models`, including IDs containing slashes (`org/repo:tag`).
+
+`POST /v1/responses` proxies directly to the engine's `/v1/responses` endpoint
+and allows streamed responses to end without an OpenAI `data: [DONE]` marker.
 
 Contract sources, accessed 2026-11-16:
 [Messages request/response reference](https://platform.claude.com/docs/en/api/messages/create),

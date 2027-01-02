@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +15,14 @@ from pathlib import Path
 from arc_llama.config import Config, ModelConfig
 from arc_llama.gguf_meta import check_gguf_header, read_gguf_meta, split_info
 from arc_llama.models import add_local_model, find_mmproj, is_auxiliary_gguf
+
+_OLLAMA_LINUX_SYSTEM_ROOTS = (
+    Path("/usr/share/ollama/.ollama/models"),
+    Path("/var/lib/ollama/.ollama/models"),
+    Path("/var/lib/ollama/models"),
+    Path("/var/lib/ollama"),
+    Path("/var/snap/ollama/common/models"),
+)
 
 
 @dataclass
@@ -26,10 +36,87 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
+def _is_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _group_name(gid: int) -> str | None:
+    if sys.platform == "win32":  # mypy only skips Linux-only code after this exact check
+        return None
+    try:
+        import grp
+
+        return grp.getgrgid(gid).gr_name
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def _first_locked_dir(path: Path) -> Path:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    for folder in (*reversed(resolved.parents), resolved):
+        try:
+            with os.scandir(folder):
+                pass
+        except PermissionError:
+            return folder
+        except OSError:
+            break
+    return resolved
+
+
+def _permission_hint(path: Path) -> tuple[Path, str]:
+    locked = _first_locked_dir(path)
+    if _is_windows():
+        return locked, f"{locked}: permission denied"
+    try:
+        info = locked.stat()
+    except OSError:
+        return locked, f"{locked}: permission denied"
+    if _group_name(info.st_gid) != "ollama":
+        return locked, f"{locked}: permission denied"
+    group_rx = stat.S_IRGRP | stat.S_IXGRP
+    if (info.st_mode & group_rx) != group_rx:
+        return locked, (
+            f"{locked}: permission denied. Allow the ollama group to read it with "
+            f"`sudo chmod g+rx {shlex.quote(str(locked))}`, then run "
+            "`sudo usermod -aG ollama $USER` and log out and back in."
+        )
+    return locked, (
+        f"{locked}: permission denied. Run `sudo usermod -aG ollama $USER` "
+        "(Ollama's installer may already have done this), then log out and back in."
+    )
+
+
+def _walk_files(root: Path, on_error: list[Path]) -> list[Path]:
+    files: list[Path] = []
+
+    def _record(exc: OSError) -> None:
+        if isinstance(exc, PermissionError):
+            on_error.append(Path(exc.filename) if exc.filename else root)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_record):
+        dirnames.sort()
+        for filename in filenames:
+            candidate = Path(dirpath) / filename
+            if candidate.is_file():
+                files.append(candidate)
+    files.sort()
+    return files
+
+
 def default_roots(source: str) -> list[Path]:
-    home = Path(os.environ.get("USERPROFILE") or Path.home()) if _is_windows() else Path.home()
+    windows = _is_windows()
+    home = Path(os.environ.get("USERPROFILE") or Path.home()) if windows else Path.home()
     if source == "ollama":
-        return [Path(os.environ["OLLAMA_MODELS"]).expanduser()] if os.environ.get("OLLAMA_MODELS") else [home / ".ollama" / "models"]
+        if os.environ.get("OLLAMA_MODELS"):
+            return [Path(os.environ["OLLAMA_MODELS"]).expanduser()]
+        roots = [home / ".ollama" / "models"]
+        if not windows and _is_linux():
+            roots.extend(_OLLAMA_LINUX_SYSTEM_ROOTS)
+        return roots
     return [home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models"]
 
 
@@ -83,18 +170,49 @@ def _manifest_files(root: Path, data: dict, depth: int = 0) -> tuple[Path, Path 
 
 def discover(source: str, roots: list[Path] | None = None) -> tuple[list[ImportCandidate], list[str]]:
     found: list[ImportCandidate] = []
-    skipped = []
+    skipped: list[str] = []
+    seen_locked: set[Path] = set()
+    system_roots = (
+        set(_OLLAMA_LINUX_SYSTEM_ROOTS)
+        if roots is None and source == "ollama" and not _is_windows() and _is_linux()
+        else set()
+    )
+
+    def _skip_locked(target: Path) -> None:
+        locked, hint = _permission_hint(target)
+        if locked not in seen_locked:
+            seen_locked.add(locked)
+            skipped.append(hint)
+
     for raw in roots if roots is not None else default_roots(source):
-        root = raw.expanduser().resolve()
-        if not root.is_dir():
-            skipped.append(f"{root}: folder not found")
+        quiet = raw in system_roots
+        expanded = raw.expanduser()
+        try:
+            root = expanded.resolve()
+            is_dir = root.is_dir()
+        except PermissionError as exc:
+            _skip_locked(Path(exc.filename) if exc.filename else expanded)
+            continue
+        if not is_dir:
+            if not quiet:
+                skipped.append(f"{root}: folder not found")
             continue
         if source == "ollama":
             manifests = root / "manifests"
-            if not manifests.is_dir():
-                skipped.append(f"{root}: no manifests folder")
+            try:
+                has_manifests = manifests.is_dir()
+            except PermissionError as exc:
+                _skip_locked(Path(exc.filename) if exc.filename else manifests)
                 continue
-            for manifest in sorted(path for path in manifests.rglob("*") if path.is_file()):
+            if not has_manifests:
+                if not quiet:
+                    skipped.append(f"{root}: no manifests folder")
+                continue
+            locked_paths: list[Path] = []
+            manifest_files = _walk_files(manifests, locked_paths)
+            for locked_path in locked_paths:
+                _skip_locked(locked_path)
+            for manifest in manifest_files:
                 try:
                     data = json.loads(manifest.read_text(encoding="utf-8"))
                     model, projector = _manifest_files(root, data)

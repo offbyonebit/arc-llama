@@ -202,12 +202,24 @@ async def test_fresh_explicit_setup_prepares_registers_and_loads_exact_model(set
 
 
 @pytest.mark.parametrize(
-    "arch,expected",
-    [("lunar_lake", "integrated"), ("unknown", "integrated"), ("battlemage", "hardware")],
+    "arch,pci_slot,expected",
+    [
+        ("lunar_lake", "0000:00:02.0", "integrated"),
+        ("panther_lake", "0000:00:02.0", "integrated"),
+        ("wildcat_lake", "0000:00:02.0", "integrated"),
+        ("unknown", "0000:00:02.0", "integrated"),
+        ("future_xe4", "0000:00:02.0", "integrated"),
+        ("unknown", "0000:03:00.0", "hardware"),
+        ("future_xe4", "0000:03:00.0", "hardware"),
+        ("battlemage", "0000:03:00.0", "hardware"),
+    ],
 )
-async def test_igpu_without_memory_says_integrated_not_supported(setup, arch, expected):
+async def test_igpu_without_memory_says_integrated_not_supported(
+    setup, arch, pci_slot, expected
+):
     manager, *_ = setup
     manager.cfg.gpus[0].arch = arch
+    manager.cfg.gpus[0].pci_slot = pci_slot
     manager.cfg.gpus[0].vram_mb = None
     manager.refresh(force=True)
     public = manager.public()
@@ -281,13 +293,14 @@ async def test_pause_after_download_keeps_verified_files_and_resume_does_not_red
     setup,
 ):
     manager, installer, download, _ = setup
-    original = download.side_effect
+    original_on_registered = manager.downloads.on_registered
 
-    def pause_at_download(*args, **kw):
+    async def pause_after_register(path: Path) -> list[str]:
+        names = await original_on_registered(path)
         manager.pause()
-        return original(*args, **kw)
+        return names
 
-    download.side_effect = pause_at_download
+    manager.downloads.on_registered = pause_after_register
     manager.start("catalog-large")
     await finish(manager)
     assert manager.phase == "paused" and manager.model == "starter"
@@ -485,6 +498,7 @@ async def test_full_app_setup_routes_register_into_real_router_without_a_prompt(
     cfg = manager.cfg
     cfg.gpus[0].vram_mb = SMALL_CARD_MB
     cfg.tune.auto = False
+    cfg.server.runtime_self_check = False  # FakeServer has no HTTP listener; avoids Windows loopback connect delay
     FakeServer.starts = []
     FakeServer.stops = []
     monkeypatch.setattr("arc_llama.router.LlamaServer", FakeServer)
@@ -581,3 +595,76 @@ async def test_shutdown_does_not_wait_for_whole_download(setup, monkeypatch):
     finally:
         release.set()
     assert manager.phase == "paused"
+
+
+async def test_onboarding_stops_before_download_when_runtime_lists_no_gpu(setup, monkeypatch):
+    import subprocess
+
+    import arc_llama.onboarding as onboarding
+    from arc_llama.starter_discovery import check_runtime
+
+    manager, installer, download, _ = setup
+    monkeypatch.setattr(onboarding, "check_runtime", check_runtime)
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.runtime_identity",
+        lambda command: (command, "fp"),
+    )
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.probe_architecture",
+        AsyncMock(return_value="recognized"),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a, 0, stdout="Available devices:\n  (none)\n", stderr=""
+        ),
+    )
+
+    manager.start("catalog-large")
+    await finish(manager)
+    assert manager.phase == "error"
+    assert "mesa-vulkan-drivers" in manager.error
+    assert "/dev/dri/renderD*" in manager.error
+    assert "No model weights were downloaded." in manager.error
+    installer.assert_called_once()
+    download.assert_not_called()
+    manager.router.ensure_active.assert_not_awaited()
+
+
+async def test_onboarding_proceeds_when_runtime_lists_intel_arc(setup, monkeypatch):
+    import subprocess
+
+    import arc_llama.onboarding as onboarding
+    from arc_llama.starter_discovery import check_runtime
+
+    manager, installer, download, _ = setup
+    monkeypatch.setattr(onboarding, "check_runtime", check_runtime)
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.runtime_identity",
+        lambda command: (command, "fp"),
+    )
+    monkeypatch.setattr(
+        "arc_llama.starter_discovery.probe_architecture",
+        AsyncMock(return_value="recognized"),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a,
+            0,
+            stdout=(
+                "Available devices:\n"
+                "  Vulkan0: Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (24480 MiB, 21994 MiB free)\n"
+            ),
+            stderr="",
+        ),
+    )
+
+    manager.start("catalog-large")
+    await finish(manager)
+    assert manager.phase == "ready", manager.error
+    installer.assert_called_once()
+    download.assert_called_once()
+

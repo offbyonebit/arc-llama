@@ -26,12 +26,15 @@ def known_bad_reason(tag: str, os_name: str, backend: str) -> str | None:
 def installed_runtime_warning(binary: Path, os_name: str, backend: str | None) -> str | None:
     if os_name != "windows":
         return None
-    try:
-        marker = json.loads((binary.resolve().parent / ".arc-llama-runtime.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        marker = {}
-    if not isinstance(marker, dict):
-        marker = {}
+    marker: dict = {}
+    for folder in list(binary.expanduser().resolve().parents)[:3]:
+        try:
+            loaded = json.loads((folder / ".arc-llama-runtime.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded, dict):
+            marker = loaded
+            break
     tag = str(marker.get("tag") or "")
     backend = marker.get("backend") or backend
     if not tag and backend == "sycl":

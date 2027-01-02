@@ -4,7 +4,10 @@ function applyTheme(theme) {
   const dark = theme !== "light";
   if (document.documentElement) document.documentElement.dataset.theme = dark ? "dark" : "light";
   const toggle = $("#theme-toggle");
-  if (toggle) { toggle.textContent = dark ? "Light theme" : "Dark theme"; toggle.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme"); }
+  if (toggle) {
+    if (!toggle.querySelector("svg")) toggle.textContent = dark ? "Light theme" : "Dark theme";
+    toggle.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+  }
   if (document.querySelectorAll) document.querySelectorAll(".brand-logo").forEach((logo) => { logo.src = logo.dataset[dark ? "dark" : "light"] || logo.src; });
 }
 applyTheme(typeof localStorage === "undefined" ? "dark" : (localStorage.getItem(THEME_KEY) || (typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")));
@@ -22,8 +25,12 @@ const emptyState = $("#empty-state");
 const modelSelect = $("#model-select");
 const modelStatus = $("#model-status");
 const statusText = $("#status-text");
+const connectionBanner = $("#connection-banner");
+const modelChangeNotice = $("#model-change-notice");
 const input = $("#message-input");
+const thinkControl = $("#think-control");
 const thinkToggle = $("#think-toggle");
+const thinkLabel = $("#think-label");
 let thinkingEnabled = true;
 let savingThinking = false;
 const sendButton = $("#send-button");
@@ -74,6 +81,14 @@ let generating = false;
 let sendingMessage = false;
 let statusPoller = null;
 let adminToken = null;
+let modelsLoadedOnce = false;
+let lastStatusModelsKey = null;
+let consecutivePollFailures = 0;
+let serverUnreachable = false;
+let statusPollInFlight = false;
+let appliedModelFromLink = false;
+let appliedSettingsFromLink = false;
+const POLL_TIMEOUT_MS = 10000;
 const MIN_VISION_LOADER_MS = 850;
 
 // The user-selected image-generation tool. When set, the main composer is in
@@ -91,6 +106,7 @@ function setComposerAction(action) {
     input.setAttribute("aria-label", "Message arc-llama");
     if (visionModeChip) visionModeChip.hidden = true;
     attachButton.disabled = false;
+    if (typeof syncAttachButton === "function") syncAttachButton();
     return;
   }
   const mode = action.composer?.mode || "text";
@@ -139,6 +155,14 @@ async function sendComposerAction() {
   const action = activeComposerAction;
   const prompt = input.value.trim();
   if (!action || chatBusy()) return;
+  if (hasProcessingAttachments()) {
+    showError("Please wait for attachments to finish processing.");
+    return;
+  }
+  if (hasFailedAttachments()) {
+    showError(failedAttachmentsNotice());
+    return;
+  }
   if (!prompt && !hasReadyAttachments()) return;
   if (!action.route) {
     showError("Selected tool has no route.");
@@ -276,8 +300,7 @@ function isClientApiPath(input) {
   const url = typeof input === "string" ? input : (input && input.url) || "";
   return url.startsWith("/v1/") || url.startsWith("/api/");
 }
-function withClientAuth(init = {}) {
-  const credential = adminToken || storedApiKey();
+function withClientAuth(init = {}, credential = adminToken || storedApiKey()) {
   const headers = new Headers(init.headers || {});
   if (credential && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${credential}`);
   return { ...init, headers };
@@ -322,19 +345,43 @@ function askForApiKey() {
 // credentials without being rewritten.
 function installClientAuth() {
   const nativeFetch = window.fetch.bind(window);
-  let apiKeyPrompted = false;
+  let pendingKey = null;
+  let canceled = false;
+  let promptGen = 0;
+  let lastPromptKey = null;
   window.fetch = async (input, init = {}) => {
     if (!isClientApiPath(input)) return nativeFetch(input, init);
+    const startGen = promptGen;
+    const usedKey = storedApiKey();
     const response = await nativeFetch(input, withClientAuth(init));
-    if (response.status !== 401 || adminToken || apiKeyPrompted) return response;
-    apiKeyPrompted = true;
-    const key = await askForApiKey();
-    if (!key) return response;
-    rememberApiKey(key.trim());
-    const retry = await nativeFetch(input, withClientAuth(init));
+    if (response.status !== 401 || adminToken) return response;
+    let key;
+    if (promptGen !== startGen) {
+      key = lastPromptKey;
+      if (!key) return response;
+    } else {
+      key = storedApiKey();
+      if (!key || key === usedKey) {
+        if (!pendingKey) {
+          if (canceled) return response;
+          pendingKey = askForApiKey()
+            .then((value) => {
+              const trimmed = value ? value.trim() : null;
+              lastPromptKey = trimmed;
+              promptGen += 1;
+              if (trimmed) rememberApiKey(trimmed);
+              else canceled = true;
+              return trimmed;
+            })
+            .finally(() => { pendingKey = null; });
+        }
+        key = await pendingKey;
+        if (!key) return response;
+      }
+    }
+    const retry = await nativeFetch(input, withClientAuth(init, key));
     if (retry.status === 401) {
-      rememberApiKey(null);
-      apiKeyPrompted = false;
+      if (storedApiKey() === key) rememberApiKey(null);
     } else {
       historyComponent.askServerAgain(); // it may be the admin token, which opens saved chats
     }
@@ -342,8 +389,9 @@ function installClientAuth() {
   };
 }
 let lastUsage = null;
-let streamStartTime = null;
-let streamTokenCount = 0;
+let lastExactTps = null;
+let streamFirstTokenAt = null;
+let streamLastTokenAt = null;
 const conversation = [];
 let compactionState = null;
 let compacting = false;
@@ -425,6 +473,26 @@ const hFolder        = $("#h-folder");
 const hNewFolder     = $("#h-new-folder");
 
 let currentChatId = null;
+let currentChatVersion = null;
+const ACTIVE_CHAT_KEY = "arc-llama-active-chat";
+const PARTIAL_SAVE_FIRST_MS = 1000;
+const PARTIAL_SAVE_INTERVAL_MS = 2000;
+
+function rememberActiveChat(id) {
+  try {
+    if (id) sessionStorage.setItem(ACTIVE_CHAT_KEY, id);
+    else sessionStorage.removeItem(ACTIVE_CHAT_KEY);
+  } catch (_) {}
+}
+
+function storedActiveChat() {
+  try { return sessionStorage.getItem(ACTIVE_CHAT_KEY) || null; } catch (_) { return null; }
+}
+
+function setCurrentChatId(id) {
+  currentChatId = id || null;
+  rememberActiveChat(currentChatId);
+}
 
 const renderingComponent = window.ArcChat.createRendering({
   chatLog,
@@ -437,6 +505,7 @@ const {
   createMessage,
   escapeHtml,
   parseThinking,
+  createThinkingParser,
   renderMarkdown,
   renderThinking,
   showError,
@@ -453,6 +522,7 @@ const attachmentsComponent = window.ArcChat.createAttachments({
   request: (...args) => fetch(...args),
   escapeHtml,
   modelCanSeeImages,
+  imageUnsupportedMessage,
   refreshBudget,
   get selectedModel() { return selectedModel; },
 });
@@ -462,6 +532,8 @@ const {
   clearAttachments,
   hasProcessingAttachments,
   hasReadyAttachments,
+  hasFailedAttachments,
+  getFailedAttachments,
   isImageFile,
   isPdfFile,
   isTextFile,
@@ -471,6 +543,14 @@ const {
   getItems: getAttachments,
 } = attachmentsComponent;
 
+function failedAttachmentsNotice() {
+  const failed = getFailedAttachments();
+  if (failed.length === 1) {
+    return `Remove ${failed[0].file.name} before sending (${failed[0].error}).`;
+  }
+  return `Remove ${failed.length} unread attachments before sending.`;
+}
+
 const settingsComponent = window.ArcChat.createSettings({
   $,
   authHeaders,
@@ -478,6 +558,8 @@ const settingsComponent = window.ArcChat.createSettings({
   request: (...args) => fetch(...args),
   storage: { getItem: (...args) => localStorage.getItem(...args), setItem: (...args) => localStorage.setItem(...args) },
   refreshBudget,
+  invalidateStatusPoll: () => { statusPollEpoch++; },
+  syncAttachButton,
   sFeedback,
   sFields,
   sModelName,
@@ -540,12 +622,15 @@ const historyComponent = window.ArcChat.createHistory({
   renderResponseStatus,
   shouldAutoScroll,
   showError,
+  showLoadChatError,
   updateCtxMeter,
   updatePickerStatus,
   get budgetBase() { return budgetBase; },
   set budgetBase(value) { budgetBase = value; },
   get currentChatId() { return currentChatId; },
-  set currentChatId(value) { currentChatId = value; },
+  set currentChatId(value) { setCurrentChatId(value); },
+  get currentChatVersion() { return currentChatVersion; },
+  set currentChatVersion(value) { currentChatVersion = value; },
   get lastAssistantDiv() { return lastAssistantDiv; },
   set lastAssistantDiv(value) { lastAssistantDiv = value; },
   get lastUserDiv() { return lastUserDiv; },
@@ -565,6 +650,7 @@ const {
   deleteChat,
   ensureServerChat,
   exportChats,
+  fetchServerChat,
   formatRelativeTime,
   generateId,
   importChatsFromFile,
@@ -585,56 +671,192 @@ const {
 
 
 function openSettingsFromLink() {
+  if (appliedSettingsFromLink) return;
+  appliedSettingsFromLink = true;
   if (new URLSearchParams(window.location.search).get("settings") !== "1") return;
   settingsPanel.classList.add("open");
   settingsToggle.classList.add("open");
   renderSettingsPanel();
 }
 
+function validChatVersion(value) {
+  return Number.isInteger(value) && value >= 1 ? value : null;
+}
 
+function serializeChatMessage(m) {
+  return {
+    role: m.role,
+    content: m.content,
+    ...(m.images?.length ? { images: m.images } : {}),
+    ...(m.thinking ? { thinking: m.thinking } : {}),
+    ...(m.status ? { status: m.status } : {}),
+  };
+}
 
-async function saveCurrentChat({ strict = false, state = compactionState } = {}) {
-  if (conversation.length === 0 && !currentChatId) return;
+function showLoadChatError(title, reason, onRetry) {
+  for (const old of chatLog.querySelectorAll(".chat-load-error")) old.remove();
+  const { div, content } = createMessage("error", "");
+  div.classList.add("error-card", "chat-load-error");
+  div.querySelector(".role").textContent = "Error";
+  const label = title ? ` "${title}"` : "";
+  content.textContent = `Could not open chat${label}: ${reason}. Your saved chat was not changed.`;
+  const meta = document.createElement("div");
+  meta.className = "load-failure-meta";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "load-failure-retry";
+  retry.textContent = "Retry";
+  retry.addEventListener("click", async () => {
+    div.remove();
+    await onRetry();
+  });
+  meta.appendChild(retry);
+  content.appendChild(meta);
+}
+
+function showChatConflictCard({ actionLabel, retryLabel, onRetry }) {
+  for (const old of chatLog.querySelectorAll(".chat-conflict-card")) old.remove();
+  const { div, content } = createMessage("error", "");
+  div.classList.add("error-card", "chat-conflict-card");
+  div.querySelector(".role").textContent = "Chat updated";
+  content.textContent = `This chat was updated in another tab, so ${actionLabel} was not applied. The latest messages are shown above.`;
+  const meta = document.createElement("div");
+  meta.className = "load-failure-meta";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "load-failure-retry";
+  retry.textContent = retryLabel;
+  retry.addEventListener("click", async () => {
+    div.remove();
+    await onRetry();
+  });
+  const keep = document.createElement("button");
+  keep.type = "button";
+  keep.className = "load-failure-details-toggle";
+  keep.textContent = "Keep newer chat";
+  keep.addEventListener("click", () => div.remove());
+  meta.append(retry, keep);
+  content.appendChild(meta);
+}
+
+function renderChatMessageEntry(m) {
+  if (m.role === "assistant") {
+    const rendered = createMessage("assistant", m.content || "");
+    if (m.thinking) renderThinking(rendered.div, m.thinking);
+    renderResponseStatus(rendered.div, m.status);
+    if (m.content) renderMarkdown(rendered.content, m.content);
+    return rendered;
+  }
+  const rendered = createMessage(m.role, m.content || "");
+  renderUserImages(rendered.div, m.images);
+  return rendered;
+}
+
+function applyServerChatSnapshot(serverChat, { renderActions = true } = {}) {
+  const chats = loadChats();
+  const idx = chats.findIndex(c => c.id === serverChat.id);
+  const existing = idx >= 0 ? chats[idx] : null;
+  const local = serverChatToLocal(serverChat, existing?.model || selectedModel);
+  if (idx >= 0) {
+    const merged = { ...existing, ...local };
+    delete merged.onlyHere;
+    chats[idx] = merged;
+  } else {
+    chats.unshift(local);
+  }
+  chats.sort((a, b) => b.updatedAt - a.updatedAt);
+  saveChats(chats);
+
+  conversation.length = 0;
+  conversation.push(...local.messages);
+  setCurrentChatId(local.id);
+  currentChatVersion = validChatVersion(local.version);
+  compactionState = local.compaction || null;
+  refreshCompactionControls();
+  setThinkingEnabled(local.thinking_enabled !== false);
+  budgetBase = null;
+  lastUserDiv = null;
+  lastAssistantDiv = null;
+  chatLog.innerHTML = "";
+  if (conversation.length === 0) {
+    chatLog.appendChild(emptyState);
+    emptyState.style.display = "";
+  } else {
+    for (const m of conversation) {
+      const { div } = renderChatMessageEntry(m);
+      if (m.role === "user") lastUserDiv = div;
+      else if (m.role === "assistant") lastAssistantDiv = div;
+    }
+  }
+  if (renderActions) renderTurnActions();
+  const m = models.find(x => x.id === selectedModel);
+  updateCtxMeter(estimateTokens(), m?.ctx || 131072);
+  refreshBudget();
+}
+
+function isDefaultChatTitle(title) {
+  const trimmed = String(title || "").trim();
+  return !trimmed || trimmed === "New chat" || trimmed === "Untitled chat";
+}
+
+async function saveCurrentChat({ strict = false, state = compactionState, messagesOverride = null } = {}) {
+  if (conversation.length === 0 && !currentChatId) return { ok: false, conflict: false };
   const firstUser = conversation.find(m => m.role === "user");
   const savedTitle = loadChats().find(c => c.id === currentChatId)?.title;
-  const title = savedTitle || truncateTitle(firstUser ? firstUser.content : "New chat");
+  const title = (!isDefaultChatTitle(savedTitle) ? savedTitle : null)
+    || truncateTitle(firstUser ? firstUser.content : "New chat");
   const now = Date.now();
   if (!currentChatId) {
-    currentChatId = generateId();
+    await ensureServerChat(title, getCurrentFolder());
   }
 
+  const serializedMessages = messagesOverride || conversation.map(serializeChatMessage);
   const chatDoc = {
     id: currentChatId,
     title,
-    model: selectedModel,
-    messages: conversation.map(m => ({ role: m.role, content: m.content,
-      ...(m.images?.length ? { images: m.images } : {}), ...(m.thinking ? { thinking: m.thinking } : {}), ...(m.status ? { status: m.status } : {}) })),
+    ...(selectedModel ? { model: selectedModel } : {}),
+    messages: serializedMessages,
     compaction: state,
     thinking_enabled: thinkingEnabled,
     createdAt: now,
     updatedAt: now,
   };
+  const body = {
+    title,
+    messages: serializedMessages,
+    compaction: state,
+    thinking_enabled: thinkingEnabled,
+    ...(selectedModel ? { model: selectedModel } : {}),
+    ...(validChatVersion(currentChatVersion) ? { expected_version: currentChatVersion } : {}),
+  };
 
+  let result = { ok: false, conflict: false };
   // Server is the source of truth; persist the full chat there first.
   try {
     const saved = await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        messages: chatDoc.messages,
-        compaction: state,
-        thinking_enabled: thinkingEnabled,
-      }),
+      body: JSON.stringify(body),
     });
     if (strict && (state
       ? saved.compaction?.boundary !== state.boundary || saved.compaction?.summary !== state.summary
       : saved.compaction !== null)) {
       throw new Error("The server did not confirm the saved compaction. Restart Arc Llama to load the updated chat support, then retry.");
     }
+    const savedVersion = validChatVersion(saved?.version);
+    if (savedVersion) {
+      currentChatVersion = Math.max(validChatVersion(currentChatVersion) || 0, savedVersion);
+      chatDoc.version = currentChatVersion;
+    }
+    result = { ok: true, saved };
   } catch (e) {
+    if (e.status === 409 && e.data?.code === "chat_conflict") {
+      if (strict) throw e;
+      return { ok: false, conflict: true, serverChat: e.data.chat || null, error: e };
+    }
     if (strict) throw e;
     console.warn("Could not save chat to server:", e.message);
+    result = { ok: false, conflict: false, error: e };
   }
 
   // Update the local cache to match.
@@ -646,7 +868,8 @@ async function saveCurrentChat({ strict = false, state = compactionState } = {})
     chats.unshift(chatDoc);
   }
   chats.sort((a, b) => b.updatedAt - a.updatedAt);
-  saveChats(historyComponent.trimChats(chats));
+  saveChats(chats);
+  return result;
 }
 
 async function newChat() {
@@ -656,7 +879,8 @@ async function newChat() {
   budgetBase = null;
   lastUserDiv = null;
   lastAssistantDiv = null;
-  currentChatId = null;
+  setCurrentChatId(null);
+  currentChatVersion = null;
   setThinkingEnabled(true);
   chatLog.innerHTML = "";
   chatLog.appendChild(emptyState);
@@ -668,7 +892,6 @@ async function newChat() {
   updateCtxMeter(0, models.find(m => m.id === selectedModel)?.ctx || 131072);
   ctxMeter.classList.remove("visible");
   ctxLabelTps.textContent = "";
-  await ensureServerChat("New chat", getCurrentFolder());
   refreshCompactionControls();
   input.focus();
 }
@@ -678,31 +901,130 @@ function estimateTokens() {
   return Math.round(chars / 4);
 }
 
-function updateCtxMeter(tokens, ctx) {
+function updateCtxMeter(tokens, ctx, estimated = false) {
   if (!ctx) return;
   const pct = Math.min(100, tokens / ctx * 100);
   ctxBarFill.style.width = pct.toFixed(1) + "%";
   ctxBarFill.className = "ctx-bar-fill" + (pct >= 90 ? " critical" : pct >= 70 ? " warn" : "");
-  ctxLabelL.textContent = `${tokens.toLocaleString()} / ${ctx.toLocaleString()} tokens`;
+  ctxLabelL.textContent = `${estimated ? "~" : ""}${tokens.toLocaleString()} / ${ctx.toLocaleString()} tokens`;
   ctxLabelR.textContent = pct.toFixed(1) + "%";
   ctxMeter.classList.add("visible");
 }
 
+let modelsRefreshPending = false;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = POLL_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timer = null;
+  const schedule = () => {
+    timer = setTimeout(() => {
+      if (document.querySelector(".api-key-dialog")) {
+        schedule();
+        return;
+      }
+      controller.abort();
+    }, timeoutMs);
+  };
+  schedule();
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseChatModels(data) {
+  const local = (data?.data || []).filter(m => {
+    if (m.object !== "model" || m.owned_by === "arc-llama-alias" || m.metadata?.missing === true) return false;
+    const caps = m.metadata?.capabilities;
+    if (Array.isArray(caps) && caps.length > 0 && !caps.includes("chat") && !caps.includes("completion")) return false;
+    return true;
+  });
+  for (const m of local) {
+    m.ctx = m.ctx ?? m.metadata?.ctx;
+    m.capabilities = m.metadata?.capabilities || [];
+    m.loaded = !!m.metadata?.loaded;
+    m.thinkingMode = m.metadata?.thinking_mode ?? null;
+    m.engine = m.metadata?.engine || "llama_cpp";
+    m.engine_capabilities = m.metadata?.engine_capabilities || null;
+    m.vision_supported = Object.hasOwn(m.metadata || {}, "vision_supported")
+      ? m.metadata.vision_supported
+      : undefined;
+    m.bline_preset = m.metadata?.bline_preset || null;
+    m.bline_vision_preset = m.metadata?.bline_vision_preset || null;
+  }
+  return local;
+}
+
+function sortedModelIdsKey(list) {
+  return JSON.stringify((Array.isArray(list) ? list : []).map(m => String(m?.id || "")).sort());
+}
+
+function statusModelMissing(m) {
+  if (typeof m?.file_readiness?.available === "boolean") return !m.file_readiness.available;
+  if (Object.hasOwn(m || {}, "missing")) return !!m.missing;
+  if (Object.hasOwn(m || {}, "model_file_mb")) return m.model_file_mb === null;
+  return false;
+}
+
+function statusModelsSignature(list) {
+  return JSON.stringify(
+    (Array.isArray(list) ? list : [])
+      .map(m => [String(m?.name || ""), statusModelMissing(m)])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : Number(a[1]) - Number(b[1]))),
+  );
+}
+
+function syncConnectionBanner() {
+  if (connectionBanner) connectionBanner.hidden = !serverUnreachable;
+}
+
+function showModelChangeNotice(text) {
+  if (!modelChangeNotice) return;
+  modelChangeNotice.textContent = text || "";
+  modelChangeNotice.hidden = !text;
+}
+
+function notePollSuccess({ deferUi = false } = {}) {
+  consecutivePollFailures = 0;
+  if (serverUnreachable) {
+    serverUnreachable = false;
+    syncConnectionBanner();
+    if (!deferUi) updatePickerStatus();
+  }
+}
+
+function notePollFailure() {
+  consecutivePollFailures += 1;
+  if (consecutivePollFailures >= 2 && !serverUnreachable) {
+    serverUnreachable = true;
+    syncConnectionBanner();
+    updateStatus("unavailable");
+  }
+}
+
 async function fetchModels() {
   try {
-    const r = await fetch("/v1/models");
-    if (!r.ok) throw new Error(`status ${r.status}`);
-    const data = await r.json();
-    const local = (data.data || []).filter(m => m.object === "model" && m.owned_by !== "arc-llama-alias" && m.metadata?.missing !== true);
-    for (const m of local) {
-      m.ctx = m.ctx ?? m.metadata?.ctx;
-      m.capabilities = m.metadata?.capabilities || [];
-      m.loaded = !!m.metadata?.loaded;
+    const r = await fetchWithTimeout("/v1/models");
+    if (!r.ok) {
+      if (r.status === 401 || r.status === 403) {
+        modelsRefreshPending = false;
+        notePollSuccess();
+        return r.status !== 401;
+      }
+      notePollFailure();
+      return true;
     }
-    models = local;
+    models = parseChatModels(await r.json());
+    modelsLoadedOnce = true;
+    modelsRefreshPending = false;
+    notePollSuccess({ deferUi: true });
     renderModelPicker();
-  } catch (e) {
-    showError("Could not fetch models: " + e.message);
+    window.dispatchEvent(new Event("arc-paper-models"));
+    return true;
+  } catch (_) {
+    notePollFailure();
+    return true;
   }
 }
 
@@ -711,7 +1033,7 @@ function renderNoModelsHint(empty) {
   const title = emptyState?.querySelector(".title"), hint = emptyState?.querySelector(".hint");
   if (!title || !hint) return;
   title.textContent = empty ? "No models yet" : "Start a conversation";
-  hint.textContent = empty ? "" : "Select a model and send a message to begin chatting with arc-llama.";
+  hint.textContent = empty ? "" : "Choose a model and send a message.";
   if (empty) {
     hint.append("Chat needs a model. ");
     const link = document.createElement("a");
@@ -737,7 +1059,10 @@ function findModelForLink(requested) {
 }
 
 function renderModelPicker() {
-  const requested = new URLSearchParams(window.location.search).get("model");
+  const previousSelected = selectedModel;
+  const requested = !appliedModelFromLink ? new URLSearchParams(window.location.search).get("model") : null;
+  appliedModelFromLink = true;
+  appliedSettingsFromLink = appliedSettingsFromLink || (models.length === 0);
   const current = requested || selectedModel || sessionStorage.getItem("arc-llama-selected-model") || modelSelect.value;
   modelSelect.innerHTML = "";
   renderNoModelsHint(models.length === 0);
@@ -748,7 +1073,16 @@ function renderModelPicker() {
     opt.selected = true;
     modelSelect.appendChild(opt);
     selectedModel = null;
+    if (previousSelected) {
+      budgetBase = null;
+      if (loadingModel === previousSelected) loadingModel = null;
+      showModelChangeNotice(`${previousSelected} is no longer available. No models are available.`);
+      if (settingsPanel.classList.contains("open")) renderSettingsPanel();
+    }
     updateStatus("unavailable");
+    syncThinkControl();
+    syncAttachButton();
+    refreshCompactionControls();
     return;
   }
   for (const m of models) {
@@ -766,6 +1100,23 @@ function renderModelPicker() {
     modelSelect.value = selectedModel;
   }
   if (selectedModel) sessionStorage.setItem("arc-llama-selected-model", selectedModel);
+  if (previousSelected && !models.some(m => m.id === previousSelected)) {
+    budgetBase = null;
+    if (loadingModel === previousSelected) loadingModel = null;
+    showModelChangeNotice(`${previousSelected} is no longer available. Switched to ${selectedModel}.`);
+    if (settingsPanel.classList.contains("open")) renderSettingsPanel();
+  } else if (!previousSelected && modelChangeNotice?.textContent?.includes("No models are available.")) {
+    showModelChangeNotice("");
+  }
+  if (requested) {
+    const params = new URLSearchParams(window.location.search);
+    params.delete("model");
+    const qs = params.toString();
+    try {
+      history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+    } catch (_) {}
+  }
+  updatePickerStatus();
   openSettingsFromLink();
 }
 
@@ -783,23 +1134,97 @@ function refreshPaperJobs() {
 // A phone on an API key cannot read /admin/status; /v1/models also says what is loaded.
 async function refreshLoadedFromModels() {
   try {
-    const r = await fetch("/v1/models");
-    if (!r.ok) return;
-    const loaded = new Map(((await r.json()).data || []).map(m => [m.id, !!m.metadata?.loaded]));
-    for (const m of models) if (loaded.has(m.id)) m.loaded = loaded.get(m.id);
+    const r = await fetchWithTimeout("/v1/models");
+    if (!r.ok) {
+      if (r.status === 401 || r.status === 403) {
+        notePollSuccess();
+        return;
+      }
+      notePollFailure();
+      return;
+    }
+    const freshModels = parseChatModels(await r.json());
+    notePollSuccess({ deferUi: true });
+    if (!modelsLoadedOnce || sortedModelIdsKey(models) !== sortedModelIdsKey(freshModels)) {
+      modelsLoadedOnce = true;
+      modelsRefreshPending = false;
+      models = freshModels;
+      renderModelPicker();
+      window.dispatchEvent(new Event("arc-paper-models"));
+      return;
+    }
+    const byId = new Map(freshModels.map(m => [m.id, m]));
+    for (const m of models) {
+      const fresh = byId.get(m.id);
+      if (!fresh) continue;
+      m.loaded = fresh.loaded;
+      m.capabilities = fresh.capabilities;
+      m.thinkingMode = fresh.thinkingMode;
+      m.ctx = fresh.ctx ?? m.ctx;
+      m.engine = fresh.engine;
+      m.engine_capabilities = fresh.engine_capabilities;
+      if (fresh.vision_supported !== undefined) m.vision_supported = fresh.vision_supported;
+      m.bline_preset = fresh.bline_preset;
+      m.bline_vision_preset = fresh.bline_vision_preset;
+    }
     updatePickerStatus();
-  } catch (_) {}
+  } catch (_) {
+    notePollFailure();
+  }
 }
 
+const shownDeviceWarnings = new Set();
+
+function syncDeviceWarningNotice() {
+  const m = models.find(item => item.id === selectedModel);
+  const warning = m?.loaded && m?.startup_device_warning ? m.startup_device_warning : null;
+  if (!warning) return;
+  const key = `${m.id}\n${warning}`;
+  if (shownDeviceWarnings.has(key) || !chatLog) return;
+  shownDeviceWarnings.add(key);
+  const div = document.createElement("div");
+  div.className = "message system device-warning-banner";
+  div.setAttribute("role", "status");
+  div.append(`${m.id}: ${warning}. Check `);
+  const link = document.createElement("a");
+  link.href = "/#system";
+  link.textContent = "System";
+  div.append(link, " or run ");
+  const cmd = document.createElement("code");
+  cmd.textContent = "arc-llama doctor";
+  div.append(cmd, ".");
+  chatLog.appendChild(div);
+  if (shouldAutoScroll(chatLog)) autoScroll(chatLog);
+}
+
+let statusPollEpoch = 0;
 async function fetchStatus() {
-  refreshPaperJobs();
+  statusPollInFlight = true;
+  const pollEpoch = statusPollEpoch;
   try {
-    const r = await fetch("/admin/status", { headers: authHeaders() });
+    refreshPaperJobs();
+    const r = await fetchWithTimeout("/admin/status", { headers: authHeaders() });
+    if (pollEpoch !== statusPollEpoch) return;
     if (!r.ok) {
-      if (!adminToken) await refreshLoadedFromModels();
+      if (r.status === 401 || r.status === 403) {
+        if (!adminToken) await refreshLoadedFromModels();
+        else notePollSuccess();
+        return;
+      }
+      notePollFailure();
       return;
     }
     const data = await r.json();
+    if (pollEpoch !== statusPollEpoch) return;
+    notePollSuccess({ deferUi: true });
+    const sig = statusModelsSignature(data.models);
+    const listChanged = lastStatusModelsKey !== null && sig !== lastStatusModelsKey;
+    lastStatusModelsKey = sig;
+    if (listChanged) modelsRefreshPending = true;
+    if (listChanged || modelsRefreshPending || (!modelsLoadedOnce && models.length === 0)) {
+      await fetchModels();
+      if (pollEpoch !== statusPollEpoch) return;
+    }
     const modelMap = new Map((data.models || []).map(m => [m.name, m]));
     const waiting = document.querySelector(".load-wait-card .content");
     if (waiting && loadingModel) {
@@ -815,16 +1240,34 @@ async function fetchStatus() {
       const s = modelMap.get(m.id);
       if (s) {
         m.loaded        = s.loaded;
-        m.state         = s.state;
-        m.ctx           = s.ctx           ?? m.ctx;
-        m.cache_type_k  = s.cache_type_k  ?? m.cache_type_k;
+        m.state         = s.state || (s.loaded ? "ready" : "idle");
+        m.reloading     = Object.hasOwn(s, "reloading") ? !!s.reloading : undefined;
+        m.reload_error  = s.reload_error || null;
+        m.can_revert_settings = !!s.can_revert_settings;
+        if (Object.hasOwn(s, "ctx")) m.ctx = s.ctx;
+        if (Object.hasOwn(s, "cache_type_k")) m.cache_type_k = s.cache_type_k;
+        if (Object.hasOwn(s, "parallel")) m.parallel = s.parallel;
+        if (Object.hasOwn(s, "idle_unload_minutes")) m.idle_unload_minutes = s.idle_unload_minutes;
         if (Object.hasOwn(s, "reasoning_budget")) m.reasoning_budget = s.reasoning_budget;
-        m.cache_type_v  = s.cache_type_v  ?? m.cache_type_v;
+        if (Object.hasOwn(s, "thinking_mode")) m.thinkingMode = s.thinking_mode ?? null;
+        if (Array.isArray(s.capabilities)) m.capabilities = s.capabilities;
+        if (Object.hasOwn(s, "vision_supported")) m.vision_supported = s.vision_supported;
+        if (Object.hasOwn(s, "bline_preset")) m.bline_preset = s.bline_preset || null;
+        if (Object.hasOwn(s, "bline_vision_preset")) m.bline_vision_preset = s.bline_vision_preset || null;
+        if (Object.hasOwn(s, "cache_type_v")) m.cache_type_v = s.cache_type_v;
         m.kv_class      = s.kv_class      ?? m.kv_class;
         m.vram_estimate = s.vram_estimate || null;
         m.llama_server = s.llama_server || "";
         m.effective_llama_server = s.effective_llama_server || "";
         m.env = s.env || {};
+        if (Object.hasOwn(s, "engine")) m.engine = s.engine || "llama_cpp";
+        if (Object.hasOwn(s, "engine_capabilities")) m.engine_capabilities = s.engine_capabilities || null;
+        m.startup_device_warning = s.startup_device_warning || null;
+        if (!m.startup_device_warning) {
+          for (const key of shownDeviceWarnings) {
+            if (key.startsWith(`${m.id}\n`)) shownDeviceWarnings.delete(key);
+          }
+        }
         const device = (data.gpus || []).find(g => g.pci_slot === s.gpu_pci_slot);
         m.configuredDevice = device?.name || null;
         m.configuredBackend = device?.backend || null;
@@ -832,15 +1275,21 @@ async function fetchStatus() {
       return m;
     });
     updatePickerStatus();
+    syncThinkControl();
     window.dispatchEvent(new Event("arc-paper-models"));
     if (settingsPanel.classList.contains("open")) renderSettingsPanel({ poll: true });
-  } catch (e) {
-    // silent: the chat endpoint will surface real errors
+  } catch (_) {
+    notePollFailure();
+  } finally {
+    statusPollInFlight = false;
   }
 }
 
 function updatePickerStatus() {
+  syncThinkControl();
+  syncAttachButton();
   refreshBudget();
+  syncDeviceWarningNotice();
   const m = models.find(m => m.id === selectedModel);
   if (!m) {
     updateStatus("unavailable");
@@ -863,24 +1312,30 @@ function syncPaperModels() {
     if (work) { $("#work-model").value = id; $("#work-model").dispatchEvent(new Event("change")); }
     else { modelSelect.value = id; modelSelect.dispatchEvent(new Event("change")); }
     syncPaperModels();
-  }, work ? false : chatBusy() || !!loadingModel);
+  }, work ? false : chatBusy() || !!loadingModel, serverUnreachable);
 }
 
 function updateStatus(state) {
   syncPaperModels();
+  if (serverUnreachable) {
+    modelStatus.className = "model-status unavailable";
+    statusText.textContent = "Can't reach Arc Llama";
+    return;
+  }
   modelStatus.className = "model-status " + state;
   statusText.textContent = state;
 }
 
 modelSelect.addEventListener("change", () => {
   if (!allowChatChange()) { modelSelect.value = selectedModel || ""; return; }
+  showModelChangeNotice("");
   budgetBase = null;
   selectedModel = modelSelect.value;
   sessionStorage.setItem("arc-llama-selected-model", selectedModel);
   loadingModel = null;
   updatePickerStatus();
+  syncThinkControl();
   if (settingsPanel.classList.contains("open")) renderSettingsPanel();
-  restoreDraft();
   refreshBudget();
 });
 
@@ -984,8 +1439,10 @@ async function ensureModelLoaded(signal) {
   // Loading is an admin action, so a phone chats only with a model already loaded.
   if (!adminToken) {
     await refreshLoadedFromModels();
-    if (m.loaded) return;
-    throw new Error(`${m.id} is not loaded. Load it on the computer running Arc Llama, then send again.`);
+    const refreshed = models.find(item => item.id === m.id);
+    if (!refreshed) throw new Error(`${m.id} is no longer available.`);
+    if (refreshed.loaded) return;
+    throw new Error(`${refreshed.id} is not loaded. Load it on the computer running Arc Llama, then send again.`);
   }
   loadingModel = selectedModel;
   updateStatus("loading");
@@ -1017,9 +1474,49 @@ async function ensureModelLoaded(signal) {
 // ------------------------------------------------------------------
 
 
-function modelCanSeeImages(modelId) {
+function modelImageState(modelId) {
   const m = models.find(x => x.id === modelId);
-  return !!(m && (m.capabilities || []).includes("vision"));
+  if (!m) return "no";
+  if (m.vision_supported === true || (m.capabilities || []).includes("vision")) return "yes";
+  if (m.vision_supported === false) return "no";
+  if (m.engine === "bline" && (m.vision_supported === null || m.vision_supported === undefined)) return "unknown";
+  return "no";
+}
+
+function modelCanSeeImages(modelId) {
+  return modelImageState(modelId) !== "no";
+}
+
+function imageUnsupportedMessage(modelId) {
+  const m = models.find(x => x.id === modelId);
+  if (m?.engine === "bline") {
+    const vp = m.bline_vision_preset;
+    if (vp && vp.vision_preset && !vp.enabled) {
+      const note = vp.note ? ` (${vp.note})` : "";
+      return `${modelId} has pictures turned off on B-Line. Switch to the ${vp.vision_preset} preset in Settings to enable pictures${note}`;
+    }
+    return `${modelId} cannot read images on B-Line.`;
+  }
+  return `${modelId} cannot read images. Pick a vision model or remove the image.`;
+}
+
+function syncAttachButton() {
+  if (!attachButton) return;
+  const state = modelImageState(selectedModel);
+  if (attachButton.dataset) attachButton.dataset.visionState = state;
+  attachButton.classList?.toggle?.("vision-disabled", state === "no");
+  attachButton.classList?.toggle?.("vision-unknown", state === "unknown");
+  const label = state === "no"
+    ? "Attach file (text only for this model)"
+    : state === "unknown"
+      ? "Attach file (image support will be checked on send)"
+      : "Attach file";
+  attachButton.title = label;
+  attachButton.setAttribute?.("aria-label", label);
+  if (!activeComposerAction) attachButton.disabled = false;
+  if (typeof attachmentsComponent !== "undefined") {
+    attachmentsComponent?.setAcceptImages?.(state !== "no");
+  }
 }
 
 // OpenAI messages for a transcript: images become image_url parts, local
@@ -1073,34 +1570,70 @@ let budgetSequence = 0;
 let countedBudget = null;
 
 function budgetPayload(entries) {
-  return { model: selectedModel, messages: toApiMessages(entries), max_tokens: presetFor(selectedModel).max_tokens, ...thinkingOptions() };
+  const messages = toApiMessages(entries).map(m =>
+    Array.isArray(m.content)
+      ? { ...m, content: m.content.map(part => part.type === "image_url" ? { type: "image_url", image_url: { url: "" } } : part) }
+      : m
+  );
+  return { model: selectedModel, messages, max_tokens: presetFor(selectedModel).max_tokens, ...thinkingOptions() };
+}
+
+function currentThinkingMode() {
+  return models.find(m => m.id === selectedModel)?.thinkingMode ?? null;
+}
+
+function syncThinkControl() {
+  const mode = currentThinkingMode();
+  const isEffortLow = mode === "effort_low";
+  if (thinkControl) {
+    thinkControl.hidden = mode === "none";
+    thinkControl.title = isEffortLow
+      ? "This model cannot turn thinking completely off. Check Think less to request low reasoning effort."
+      : "Thinking models only. Off asks supported models for a direct answer.";
+  }
+  if (thinkLabel) thinkLabel.textContent = isEffortLow ? "Think less" : "Think";
+  if (thinkToggle) thinkToggle.checked = isEffortLow ? !thinkingEnabled : thinkingEnabled;
 }
 
 function thinkingOptions() {
-  return thinkingEnabled ? {} : { chat_template_kwargs: { enable_thinking: false } };
+  if (thinkingEnabled) return {};
+  const mode = currentThinkingMode();
+  if (mode === "none") return {};
+  if (mode === "effort_low") return { reasoning_effort: "low" };
+  if (mode === "effort_none") return { reasoning_effort: "none" };
+  return { chat_template_kwargs: { enable_thinking: false }, reasoning_effort: "none" };
 }
 
 function setThinkingEnabled(value) {
   thinkingEnabled = value !== false;
-  if (thinkToggle) thinkToggle.checked = thinkingEnabled;
+  syncThinkControl();
   refreshBudget();
 }
 
 thinkToggle?.addEventListener("change", async () => {
   const previous = thinkingEnabled;
-  if (!allowChatChange()) { thinkToggle.checked = previous; return; }
-  setThinkingEnabled(thinkToggle.checked);
+  if (!allowChatChange()) { syncThinkControl(); return; }
+  const nextEnabled = currentThinkingMode() === "effort_low" ? !thinkToggle.checked : thinkToggle.checked;
+  setThinkingEnabled(nextEnabled);
   if (!currentChatId) return; // The first send persists the new chat's choice.
   savingThinking = true;
   thinkToggle.disabled = true;
   try {
-    await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
+    const saved = await apiRequest(`/v1/chats/${encodeURIComponent(currentChatId)}`, {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ thinking_enabled: thinkingEnabled }),
     });
+    const savedVersion = validChatVersion(saved?.version);
+    if (savedVersion) {
+      currentChatVersion = Math.max(validChatVersion(currentChatVersion) || 0, savedVersion);
+    }
     const chats = loadChats();
     const chat = chats.find(c => c.id === currentChatId);
-    if (chat) { chat.thinking_enabled = thinkingEnabled; saveChats(chats); }
+    if (chat) {
+      chat.thinking_enabled = thinkingEnabled;
+      if (savedVersion) chat.version = Math.max(validChatVersion(chat.version) || 0, savedVersion);
+      saveChats(chats);
+    }
   } catch (error) {
     setThinkingEnabled(previous);
     showError("Could not save Think setting: " + error.message);
@@ -1126,7 +1659,7 @@ function displayBudget(budget) {
   if (ctx) updateCtxMeter(total, ctx);
   ctxMeter.classList.add("visible");
   ctxLabelL.textContent = `${budget.exact ? "" : "~"}${total.toLocaleString()} / ${ctx ? ctx.toLocaleString() : "?"} tokens (${budget.reserved_tokens.toLocaleString()} reply)`;
-  const over = ctx && total > ctx;
+  const over = !!budget.over_budget || !!(ctx && total > ctx);
   ctxMeter.classList.toggle("over-budget", !!over);
   ctxMeter.title = budget.reason + (over ? " Compact older turns, lower the reply limit in settings, or increase context." : "");
 }
@@ -1179,6 +1712,10 @@ function refreshBudget() {
     const value = await countBudget(draftEntries());
     if (value) displayBudget(value);
   }, 350);
+}
+
+function isContextLengthError(status, text) {
+  return status === 400 && /maximum context length/i.test(String(text || ""));
 }
 
 function offerBudgetChoices(budget, retry) {
@@ -1242,6 +1779,97 @@ function renderTurnActions() {
   }
 }
 
+async function persistAssistantTurn(
+  entry,
+  { replacePartial = false, previousPartial = null, previousMessage = null } = {},
+) {
+  const serialized = serializeChatMessage(entry);
+  if (replacePartial) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const putRes = await saveCurrentChat();
+      if (!putRes?.conflict) {
+        if (!putRes?.ok) {
+          showError("Could not save the final reply; reloading may show an earlier partial answer.");
+        }
+        return;
+      }
+      const latest = putRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+        return;
+      }
+      const messages = Array.isArray(latest.messages) ? latest.messages : [];
+      let matchIdx = -1;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        const prevOk = !previousMessage || (
+          i > 0 &&
+          messages[i - 1].role === previousMessage.role &&
+          messages[i - 1].content === previousMessage.content
+        );
+        if (
+          prevOk &&
+          m.role === "assistant" &&
+          m.status === "interrupted" &&
+          m.content === (previousPartial?.content || "") &&
+          (m.thinking || "") === (previousPartial?.thinking || "")
+        ) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx === -1) {
+        applyServerChatSnapshot(latest, { renderActions: false });
+        conversation.push(entry);
+        const rendered = renderChatMessageEntry(entry);
+        lastAssistantDiv = rendered.div;
+        await persistAssistantTurn(entry);
+        return;
+      }
+      const updated = { ...latest, messages: messages.map((m, i) => (i === matchIdx ? serialized : m)) };
+      applyServerChatSnapshot(updated, { renderActions: false });
+    }
+    showError("Could not save the reply because this chat kept changing in another tab. Please reload and try again.");
+    return;
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const patchRes = await serverAppendMessages(currentChatId, [serialized]);
+    if (patchRes?.conflict) {
+      const latest = patchRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+        return;
+      }
+      applyServerChatSnapshot(latest, { renderActions: false });
+      conversation.push(entry);
+      const rendered = renderChatMessageEntry(entry);
+      lastAssistantDiv = rendered.div;
+      continue;
+    }
+    const putRes = await saveCurrentChat();
+    if (putRes?.conflict) {
+      const latest = putRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+        return;
+      }
+      if (patchRes?.ok) {
+        // PATCH already persisted this assistant turn; adopt the newer snapshot without re-appending.
+        applyServerChatSnapshot(latest, { renderActions: false });
+        return;
+      }
+      // PATCH did not succeed, so preserve the reply on top of the newer snapshot and retry.
+      applyServerChatSnapshot(latest, { renderActions: false });
+      conversation.push(entry);
+      const rendered = renderChatMessageEntry(entry);
+      lastAssistantDiv = rendered.div;
+      continue;
+    }
+    return;
+  }
+  showError("Could not save the reply because this chat kept changing in another tab. Please reload and try again.");
+}
+
 async function regenerateLast() {
   if (chatBusy()) return;
   if (!conversation.length || conversation[conversation.length - 1].role !== "assistant") return;
@@ -1251,7 +1879,30 @@ async function regenerateLast() {
   lastAssistantDiv = null;
   budgetBase = null;
   clearTurnActions();
-  await saveCurrentChat();
+  let saveRes;
+  let latest = null;
+  sendingMessage = true;
+  try {
+    saveRes = await saveCurrentChat();
+    if (saveRes?.conflict) {
+      latest = saveRes.serverChat || await fetchServerChat(currentChatId);
+    }
+  } finally {
+    sendingMessage = false;
+  }
+  if (saveRes?.conflict) {
+    if (!latest) {
+      showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+      return;
+    }
+    applyServerChatSnapshot(latest);
+    showChatConflictCard({
+      actionLabel: "Regenerate",
+      retryLabel: "Regenerate latest reply",
+      onRetry: () => regenerateLast(),
+    });
+    return;
+  }
   await runSend();
 }
 
@@ -1261,6 +1912,7 @@ async function editLastUser() {
   while (i >= 0 && conversation[i].role !== "user") i--;
   if (i < 0) return;
   const entry = conversation[i];
+  const previousDraft = input.value;
   conversation.length = i;
   validateCompactionBoundary();
   if (lastAssistantDiv) lastAssistantDiv.remove();
@@ -1275,7 +1927,31 @@ async function editLastUser() {
   if (entry.images && entry.images.length) {
     showError("Images from the edited message were not kept; attach them again if needed.");
   }
-  await saveCurrentChat();
+  let saveRes;
+  let latest = null;
+  sendingMessage = true;
+  try {
+    saveRes = await saveCurrentChat();
+    if (saveRes?.conflict) {
+      latest = saveRes.serverChat || await fetchServerChat(currentChatId);
+    }
+  } finally {
+    sendingMessage = false;
+  }
+  if (saveRes?.conflict) {
+    if (!latest) {
+      showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+      return;
+    }
+    input.value = previousDraft;
+    input.dispatchEvent(new Event("input"));
+    applyServerChatSnapshot(latest);
+    showChatConflictCard({
+      actionLabel: "Edit",
+      retryLabel: "Edit latest message",
+      onRetry: () => editLastUser(),
+    });
+  }
 }
 
 function renderUserImages(div, images) {
@@ -1299,6 +1975,14 @@ async function sendMessage(queuedText = null) {
   if (!fromQueue && isComposerActionActive()) { sendComposerAction(); return; }
   if (chatBusy()) return;
   const text = fromQueue ? queuedText : input.value.trim();
+  if (!fromQueue && hasProcessingAttachments()) {
+    showError("Please wait for attachments to finish processing.");
+    return;
+  }
+  if (!fromQueue && hasFailedAttachments()) {
+    showError(failedAttachmentsNotice());
+    return;
+  }
   if (!text && !hasReadyAttachments()) return;
   if (!selectedModel) {
     // The message stays in the composer for when a model is ready.
@@ -1307,14 +1991,11 @@ async function sendMessage(queuedText = null) {
     if (!(last?.classList.contains("error-card") && last.textContent.includes(note))) showError(note);
     return;
   }
-  if (!fromQueue && hasProcessingAttachments()) {
-    showError("Please wait for attachments to finish processing.");
-    return;
-  }
+  showModelChangeNotice("");
 
   const images = fromQueue ? [] : getAttachments().filter(a => a.image && !a.error && !a.processing);
   if (images.length && !modelCanSeeImages(selectedModel)) {
-    showError(`${selectedModel} cannot read images. Pick a vision model or remove the image.`);
+    showError(imageUnsupportedMessage(selectedModel));
     return;
   }
   const attachmentText = fromQueue ? "" : buildAttachmentText();
@@ -1341,7 +2022,40 @@ async function sendMessage(queuedText = null) {
   sendingMessage = true;
   try {
     await ensureServerChat(fullText, getCurrentFolder());
-    await serverAppendMessages(currentChatId, [userEntry]);
+    const serialized = serializeChatMessage(userEntry);
+    let persisted = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const cachedTitle = loadChats().find(c => c.id === currentChatId)?.title;
+      const nextTitle = isDefaultChatTitle(cachedTitle) ? truncateTitle(fullText) : null;
+      const appendRes = await serverAppendMessages(currentChatId, [serialized], nextTitle || undefined);
+      if (!appendRes?.conflict) {
+        if (appendRes?.ok && nextTitle) {
+          const chats = loadChats();
+          const target = chats.find(c => c.id === currentChatId);
+          if (target) {
+            target.title = appendRes.saved?.title || nextTitle;
+            saveChats(chats);
+          }
+        }
+        persisted = true;
+        break;
+      }
+      const latest = appendRes.serverChat || await fetchServerChat(currentChatId);
+      if (!latest) {
+        showError("This chat was updated in another tab and could not be reloaded. Please refresh and send again.");
+        return;
+      }
+      applyServerChatSnapshot(latest, { renderActions: false });
+      conversation.push(userEntry);
+      const reappended = createMessage("user", fullText);
+      renderUserImages(reappended.div, userEntry.images);
+      lastUserDiv = reappended.div;
+      lastAssistantDiv = null;
+    }
+    if (!persisted) {
+      showError("Could not send because this chat kept changing in another tab. Please try again.");
+      return;
+    }
     await runSend();
   } finally {
     sendingMessage = false;
@@ -1422,13 +2136,150 @@ async function runSend() {
   setStopMode(true);
   const preset = presetFor(selectedModel);
 
-  let streamRaw = "";
-  let lastDisplayedContent = "";
-  let currentThinking = "";
+  const thinkingParser = createThinkingParser();
+  const thinkingBlock = assistantMsg.div.querySelector(".thinking-block");
+  const thinkingContent = assistantMsg.div.querySelector(".thinking-content");
+  let pendingRenderContent = "";
+  let pendingRenderThinking = "";
+  let renderFrameId = null;
+  let thinkingShown = false;
+  let lastLivePhase = null;
   let replyFinished = false;
   let succeeded = false;
+  let offeredBudgetFallback = false;
+  let checkpointTimer = null;
+  let checkpointInFlight = null;
+  let checkpointDisabled = false;
+  let streamEnding = false;
+  let partialPersisted = false;
+  let lastCheckpointKey = "";
+  let lastCheckpointEntry = null;
+
+  function cancelRenderFrame() {
+    if (renderFrameId !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(renderFrameId);
+      renderFrameId = null;
+    }
+    pendingRenderContent = "";
+    pendingRenderThinking = "";
+  }
+
+  function flushRenderFrame() {
+    renderFrameId = null;
+    if (streamEnding) {
+      pendingRenderContent = "";
+      pendingRenderThinking = "";
+      return;
+    }
+    let wroteDom = false;
+    if (pendingRenderContent) {
+      appendChunk(assistantMsg.content, pendingRenderContent);
+      pendingRenderContent = "";
+      wroteDom = true;
+    }
+    if (pendingRenderThinking && thinkingBlock && thinkingContent) {
+      let chunk = pendingRenderThinking;
+      pendingRenderThinking = "";
+      if (!thinkingShown) {
+        chunk = chunk.replace(/^\s+/, "");
+        if (chunk) {
+          thinkingShown = true;
+          thinkingBlock.style.display = "";
+        }
+      }
+      if (chunk) {
+        appendChunk(thinkingContent, chunk);
+        wroteDom = true;
+      }
+    }
+    if (wroteDom && shouldAutoScroll(chatLog)) autoScroll(chatLog);
+  }
+
+  function scheduleRenderFrame() {
+    if (streamEnding || renderFrameId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      renderFrameId = requestAnimationFrame(flushRenderFrame);
+    } else {
+      flushRenderFrame();
+    }
+  }
+
+  function schedulePartialCheckpoint() {
+    if (streamEnding || checkpointDisabled || checkpointTimer || !currentChatId || currentChatId !== retryChatId) return;
+    checkpointTimer = setTimeout(
+      flushPartialCheckpoint,
+      partialPersisted ? PARTIAL_SAVE_INTERVAL_MS : PARTIAL_SAVE_FIRST_MS,
+    );
+  }
+
+  async function flushPartialCheckpoint() {
+    checkpointTimer = null;
+    if (streamEnding || checkpointDisabled || !currentChatId || currentChatId !== retryChatId) return;
+    const snap = thinkingParser.snapshot();
+    const content = snap.content;
+    const thinking = snap.thinking;
+    if (!content.trim() && !thinking.trim()) return;
+    const partialEntry = serializeChatMessage({
+      role: "assistant",
+      content,
+      thinking,
+      status: "interrupted",
+    });
+    const snapKey = JSON.stringify(partialEntry);
+    if (snapKey === lastCheckpointKey) return;
+    const checkpointMessages = [
+      ...conversation.slice(0, convoIndex).map(serializeChatMessage),
+      partialEntry,
+    ];
+    const task = (async () => {
+      const res = await saveCurrentChat({ messagesOverride: checkpointMessages });
+      if (res?.conflict) {
+        checkpointDisabled = true;
+        return;
+      }
+      if (res?.ok) {
+        partialPersisted = true;
+        lastCheckpointKey = snapKey;
+        lastCheckpointEntry = partialEntry;
+      }
+    })();
+    checkpointInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (checkpointInFlight === task) checkpointInFlight = null;
+    }
+    if (!streamEnding && !checkpointDisabled) {
+      const latestSnap = thinkingParser.snapshot();
+      if (latestSnap.content.trim() || latestSnap.thinking.trim()) {
+        const latestKey = JSON.stringify(
+          serializeChatMessage({
+            role: "assistant",
+            content: latestSnap.content,
+            thinking: latestSnap.thinking,
+            status: "interrupted",
+          }),
+        );
+        if (latestKey !== lastCheckpointKey) schedulePartialCheckpoint();
+      }
+    }
+  }
+
+  async function stopPartialCheckpoints() {
+    streamEnding = true;
+    if (checkpointTimer) {
+      clearTimeout(checkpointTimer);
+      checkpointTimer = null;
+    }
+    if (checkpointInFlight) {
+      await checkpointInFlight;
+      checkpointInFlight = null;
+    }
+  }
 
   try {
+    const selectedMeta = models.find(m => m.id === selectedModel);
+    const isUpstreamModel = Boolean(selectedMeta?.owned_by && selectedMeta.owned_by.startsWith("upstream:"));
     const r = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1439,6 +2290,7 @@ async function runSend() {
         stream: true,
         max_tokens: preset.max_tokens,
         stream_options: { include_usage: true },
+        ...(!isUpstreamModel ? { return_progress: true } : {}),
         ...thinkingOptions(),
         ...(preset.temperature != null ? { temperature: preset.temperature } : {}),
       }),
@@ -1448,47 +2300,67 @@ async function runSend() {
       if (structured) {
         const err = new Error(structured.message);
         err.structured = structured;
+        err.status = r.status;
         throw err;
       }
       const t = await r.text();
-      throw new Error(`${r.status} ${t}`);
+      const err = new Error(`${r.status} ${t}`);
+      err.status = r.status;
+      err.responseText = t;
+      throw err;
     }
+    let lastPromptPct = null;
     const stream = window.ArcChat.createCompletionStream(event => {
       if (event.choices?.[0]?.finish_reason != null) replyFinished = event.choices[0].finish_reason === "stop";
       if (event.usage) lastUsage = event.usage;
+      const predicted = event.timings?.predicted_per_second;
+      if (typeof predicted === "number" && Number.isFinite(predicted) && predicted > 0) {
+        lastExactTps = predicted;
+      }
+      if (streamFirstTokenAt === null && event.prompt_progress) {
+        const total = event.prompt_progress.total;
+        const processed = event.prompt_progress.processed;
+        if (typeof total === "number" && total > 0 && typeof processed === "number" && processed >= 0) {
+          const pct = Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
+          if (pct !== lastPromptPct) {
+            lastPromptPct = pct;
+            live.dataset.phase = "reading";
+            liveLabel.textContent = `Reading your prompt, ${pct}%`;
+          }
+        }
+      }
       const delta = event.choices?.[0]?.delta;
       if (!delta) return;
       const thinking = delta.reasoning_content ?? delta.reasoning;
-      const reasoning = !!thinking;
-      const chunkText = (thinking ? "<think>" + thinking + "</think>" : "") + (delta.content || "");
-      if (chunkText) {
-        if (streamStartTime === null) streamStartTime = Date.now();
-        streamTokenCount += Math.max(1, Math.round(chunkText.length / 4));
-        streamRaw += chunkText;
-        const parsed = parseThinking(streamRaw);
-        if (!parsed.hasPartialTag) {
-          const phase = reasoning || (parsed.thinking && !parsed.content.trim()) ? "thinking" : "answering";
-          live.dataset.phase = phase; liveLabel.textContent = phase === "thinking" ? "Thinking" : "Writing answer";
-          const newContent = parsed.content.slice(lastDisplayedContent.length);
-          lastDisplayedContent = parsed.content;
-          currentThinking = parsed.thinking;
-          if (newContent) {
-            conversation[convoIndex].content = parsed.content;
-            appendChunk(assistantMsg.content, newContent);
-            if (shouldAutoScroll(chatLog)) autoScroll(chatLog);
+      const textChunk = delta.content || "";
+      if (thinking || textChunk) {
+        const now = Date.now();
+        if (streamFirstTokenAt === null) streamFirstTokenAt = now;
+        streamLastTokenAt = now;
+        let thinkingDelta = "";
+        let contentDelta = "";
+        if (thinking) {
+          const res = thinkingParser.pushReasoning(thinking);
+          thinkingDelta += res.thinkingDelta;
+        }
+        if (textChunk) {
+          const res = thinkingParser.pushContent(textChunk);
+          thinkingDelta += res.thinkingDelta;
+          contentDelta += res.contentDelta;
+        }
+        if (thinkingDelta || contentDelta || thinkingParser.inThinking()) {
+          const phase = (thinking || thinkingParser.inThinking() || (thinkingParser.hasThinking() && !thinkingParser.hasContent()))
+            ? "thinking"
+            : "answering";
+          if (phase !== lastLivePhase) {
+            lastLivePhase = phase;
+            live.dataset.phase = phase;
+            liveLabel.textContent = phase === "thinking" ? "Thinking" : "Writing answer";
           }
-          const thinkingBlock = assistantMsg.div.querySelector(".thinking-block");
-          const thinkingContent = assistantMsg.div.querySelector(".thinking-content");
-          if (thinkingBlock && thinkingContent) {
-            const trimmedThinking = currentThinking.trim();
-            if (trimmedThinking) {
-              thinkingBlock.style.display = "";
-              thinkingContent.textContent = trimmedThinking;
-            } else {
-              thinkingBlock.style.display = "none";
-              thinkingContent.textContent = "";
-            }
-          }
+          if (contentDelta) pendingRenderContent += contentDelta;
+          if (thinkingDelta) pendingRenderThinking += thinkingDelta;
+          if (pendingRenderContent || pendingRenderThinking) scheduleRenderFrame();
+          if (thinkingParser.hasContent() || thinkingParser.hasThinking()) schedulePartialCheckpoint();
         }
       }
     });
@@ -1505,22 +2377,36 @@ async function runSend() {
       try { await reader.cancel(); } catch (_) {}
       reader.releaseLock();
     }
-    const finalParsed = parseThinking(streamRaw);
+    streamEnding = true;
+    cancelRenderFrame();
+    await stopPartialCheckpoints();
+    const finalParsed = thinkingParser.finalize();
     conversation[convoIndex].content = finalParsed.content;
     conversation[convoIndex].thinking = finalParsed.thinking;
     renderMarkdown(assistantMsg.content, finalParsed.content);
+    renderThinking(assistantMsg.div, finalParsed.thinking);
     const m = models.find(m => m.id === selectedModel);
-    const completionToks = lastUsage ? lastUsage.completion_tokens : streamTokenCount;
-    const totalToks      = lastUsage ? lastUsage.total_tokens      : estimateTokens();
-    const elapsed        = streamStartTime ? (Date.now() - streamStartTime) / 1000 : null;
-    const tps            = (elapsed && elapsed > 0 && completionToks > 0)
-                           ? (completionToks / elapsed).toFixed(1)
+    const totalToks      = lastUsage ? lastUsage.total_tokens : estimateTokens();
+    const completionToks = (lastUsage && Number.isFinite(lastUsage.completion_tokens) && lastUsage.completion_tokens > 0)
+                           ? lastUsage.completion_tokens
                            : null;
-    if (tps) ctxLabelTps.textContent = tps + " tok/s";
-    updateCtxMeter(totalToks, m?.usableCtx || m?.ctx || 131072);
+    const elapsed        = (streamFirstTokenAt !== null && streamLastTokenAt !== null)
+                           ? (streamLastTokenAt - streamFirstTokenAt) / 1000
+                           : null;
+    if (lastExactTps !== null) {
+      ctxLabelTps.textContent = lastExactTps.toFixed(1) + " tok/s";
+    } else if (completionToks !== null && elapsed !== null && elapsed >= 0.05) {
+      ctxLabelTps.textContent = "~" + (completionToks / elapsed).toFixed(1) + " tok/s";
+    } else {
+      ctxLabelTps.textContent = "";
+    }
+    updateCtxMeter(totalToks, m?.usableCtx || m?.ctx || 131072, !lastUsage);
     budgetBase = lastUsage ? { tokens: lastUsage.total_tokens, length: conversation.length } : null;
-    await serverAppendMessages(currentChatId, [{ role: "assistant", content: conversation[convoIndex].content }]);
-    await saveCurrentChat();
+    await persistAssistantTurn(conversation[convoIndex], {
+      replacePartial: partialPersisted,
+      previousPartial: lastCheckpointEntry,
+      previousMessage: convoIndex > 0 ? conversation[convoIndex - 1] : null,
+    });
     renderTurnActions();
     if (replyFinished) {
       if (replyAnnouncement && finalParsed.content.trim()) replyAnnouncement.textContent = "Reply ready";
@@ -1528,7 +2414,10 @@ async function runSend() {
     }
     succeeded = replyFinished && !controller.signal.aborted;
   } catch (e) {
-    const partial = parseThinking(streamRaw);
+    streamEnding = true;
+    cancelRenderFrame();
+    await stopPartialCheckpoints();
+    const partial = thinkingParser.finalize();
     if (partial.content.trim() || partial.thinking.trim()) {
       const entry = conversation[convoIndex];
       entry.content = partial.content;
@@ -1538,8 +2427,11 @@ async function runSend() {
       renderThinking(assistantMsg.div, partial.thinking);
       renderResponseStatus(assistantMsg.div, entry.status);
       budgetBase = null;
-      await serverAppendMessages(currentChatId, [entry]);
-      await saveCurrentChat();
+      await persistAssistantTurn(entry, {
+        replacePartial: partialPersisted,
+        previousPartial: lastCheckpointEntry,
+        previousMessage: convoIndex > 0 ? conversation[convoIndex - 1] : null,
+      });
       renderTurnActions();
     } else {
       assistantMsg.div.remove();
@@ -1548,17 +2440,40 @@ async function runSend() {
       renderTurnActions();
     }
     if (e.name !== "AbortError") {
-      if (e.structured) showStartupFailure(e.structured, { onRetry: retryTurn, retryLabel: "Retry" });
+      if (!partial.content.trim() && !partial.thinking.trim() && isContextLengthError(e.status, e.responseText || e.structured?.message || e.message)) {
+        const modelInfo = models.find(m => m.id === selectedModel);
+        const fallbackReserved = Number.isFinite(preset.max_tokens) ? preset.max_tokens : 0;
+        const fallbackTotal = estimateBudget("").tokens + fallbackReserved;
+        const known = budget;
+        const overBudget = {
+          total_tokens: Number.isFinite(known?.total_tokens) ? known.total_tokens : fallbackTotal,
+          reserved_tokens: Number.isFinite(known?.reserved_tokens) ? known.reserved_tokens : fallbackReserved,
+          context_tokens: Number.isFinite(known?.context_tokens) ? known.context_tokens : (modelInfo?.usableCtx || modelInfo?.ctx || null),
+          exact: !!known?.exact,
+          over_budget: true,
+          reason: "The engine rejected this prompt because it exceeded the model's maximum context length.",
+        };
+        offeredBudgetFallback = true;
+        offerBudgetChoices(overBudget, retryTurn);
+      } else if (e.structured) showStartupFailure(e.structured, { onRetry: retryTurn, retryLabel: "Retry" });
       else showError("Generation failed: " + e.message);
     }
   } finally {
+    streamEnding = true;
+    cancelRenderFrame();
+    await stopPartialCheckpoints();
     clearInterval(liveTimer); live.remove();
     controller.abort();
     if (activeAbort === controller) activeAbort = null;
     lastUsage = null;
-    streamStartTime = null;
-    streamTokenCount = 0;
+    lastExactTps = null;
+    streamFirstTokenAt = null;
+    streamLastTokenAt = null;
     finishGeneration(succeeded);
+    const activeModel = models.find(m => m.id === retryModel);
+    if (activeModel?.engine === "bline" && !offeredBudgetFallback) {
+      fetchStatus().catch(() => {});
+    }
   }
 }
 
@@ -1706,8 +2621,7 @@ async function executeSlashCommand(rawText) {
 
   const known = SLASH_COMMANDS.find((c) => c.name === parsed.command);
   if (!known) {
-    showError(`Unknown command: /${escapeHtml(parsed.command)}. Type /help for available commands.`);
-    return true;
+    return false;
   }
 
   switch (parsed.command) {
@@ -1764,7 +2678,30 @@ async function clearChat() {
   if (emptyState) emptyState.style.display = "";
   updateCtxMeter(0, models.find((m) => m.id === selectedModel)?.ctx || 131072);
   ctxLabelTps.textContent = "";
-  await saveCurrentChat();
+  let saveRes;
+  let latest = null;
+  sendingMessage = true;
+  try {
+    saveRes = await saveCurrentChat();
+    if (saveRes?.conflict) {
+      latest = saveRes.serverChat || await fetchServerChat(currentChatId);
+    }
+  } finally {
+    sendingMessage = false;
+  }
+  if (saveRes?.conflict) {
+    if (!latest) {
+      showError("This chat was updated in another tab and could not be reloaded. Please refresh to see the latest messages.");
+      return;
+    }
+    applyServerChatSnapshot(latest);
+    showChatConflictCard({
+      actionLabel: "Clear",
+      retryLabel: "Clear newer chat",
+      onRetry: () => clearChat(),
+    });
+    return;
+  }
   refreshBudget();
 }
 
@@ -1777,14 +2714,15 @@ function switchModel(modelId) {
   }
   const m = models.find((x) => x.id === modelId || x.id.endsWith("/" + modelId) || (x.display_name && x.display_name.toLowerCase() === modelId.toLowerCase()));
   if (!m) {
-    showError(`Model not found: ${escapeHtml(modelId)}`);
+    showError(`Model not found: ${modelId}`);
     return;
   }
+  showModelChangeNotice("");
   selectedModel = m.id;
   modelSelect.value = m.id;
   updatePickerStatus();
+  syncThinkControl();
   if (settingsPanel.classList.contains("open")) renderSettingsPanel();
-  restoreDraft();
   ensureModelLoaded().catch((e) => {
     if (e.structured) showStartupFailure(e.structured, { onRetry: () => switchModel(m.id), retryLabel: "Retry load" });
     else showError(e.message);
@@ -1826,7 +2764,6 @@ async function compactConversation(instruction = "") {
   const messages = JSON.parse(snapshot);
   const configuredCtx = models.find(m => m.id === modelId)?.ctx;
   let ctx = models.find(m => m.id === modelId)?.usableCtx || configuredCtx;
-  if (!ctx) { showError("Model context size is unknown; cannot compact safely."); return; }
   compacting = true;
   compactAbort = new AbortController();
   const signal = compactAbort.signal;
@@ -1842,6 +2779,7 @@ async function compactConversation(instruction = "") {
     if (!unchanged()) throw new Error("Chat changed; compaction discarded.");
     const measured = await countBudget(effectiveConversation());
     ctx = measured?.context_tokens || ctx;
+    if (!ctx) throw new Error("Model context size is unknown; cannot compact safely.");
     if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
     const summary = await compactor.summarize({ messages: messages.slice(0, boundary), ctx, instruction, signal,
       progress: calls => { status.textContent = `Summarizing older turns… (${calls} request${calls === 1 ? "" : "s"})`; },
@@ -1996,30 +2934,31 @@ input.addEventListener("input", () => {
 $("#stop-reply").addEventListener("click", () => activeAbort?.abort());
 $("#queued-message-remove").addEventListener("click", () => { queuedMessages = []; renderQueuedMessage(); });
 
-// Draft persistence: an unsent composer draft survives a page refresh, per
-// model, so a reload never eats what the user already typed. Cleared on a
-// successful send. sessionStorage (not localStorage) keeps it tab-scoped.
-const DRAFT_KEY = "arc-llama-draft-";
+// Draft persistence: one unsent composer draft per tab survives a page
+// refresh and carries along when switching models. Cleared on send.
+const DRAFT_KEY = "arc-llama-draft";
 function saveDraft() {
-  if (!selectedModel) return;
-  try { sessionStorage.setItem(DRAFT_KEY + selectedModel, input.value); } catch (_) {}
+  try { sessionStorage.setItem(DRAFT_KEY, input.value); } catch (_) {}
 }
 function clearDraft() {
-  if (!selectedModel) return;
-  try { sessionStorage.removeItem(DRAFT_KEY + selectedModel); } catch (_) {}
+  try { sessionStorage.removeItem(DRAFT_KEY); } catch (_) {}
 }
 function restoreDraft() {
-  if (!selectedModel) return;
   try {
-    const draft = sessionStorage.getItem(DRAFT_KEY + selectedModel);
-    input.value = draft || "";
+    if (input.value) return;
+    const draft = sessionStorage.getItem(DRAFT_KEY);
+    if (!draft) return;
+    input.value = draft;
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 96) + "px";
   } catch (_) {}
 }
 
 (async function init() {
+  restoreDraft();
   takeKeyFromLink();
+  const startedFromModelLink = !!new URLSearchParams(window.location.search).get("model");
+  if (startedFromModelLink) rememberActiveChat(null);
   await initAdminToken();
   installClientAuth();
   renderingComponent.start();
@@ -2032,13 +2971,19 @@ function restoreDraft() {
   window.addEventListener("arc-paper-work-mode", syncPaperModels);
   $("#work-model").addEventListener("change", syncPaperModels);
   await loadPluginActions();
-  await fetchModels();
+  if (!(await fetchModels())) {
+    refreshCompactionControls();
+    return;
+  }
   await fetchStatus();
   refreshCompactionControls();
   await loadFolders();
   await syncChatsFromServer();
-  restoreDraft();
+  const previousChatId = !startedFromModelLink ? storedActiveChat() : null;
+  if (previousChatId && !currentChatId) {
+    await loadChat(previousChatId, { silentMissing: true });
+  }
   window.ArcFirstAnswer?.begin({ input, selectedModel });
-  statusPoller = setInterval(() => { if (!document.hidden) fetchStatus(); }, 3000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchStatus(); });
+  statusPoller = setInterval(() => { if (!document.hidden && !statusPollInFlight) fetchStatus(); }, 3000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && !statusPollInFlight) fetchStatus(); });
 })();

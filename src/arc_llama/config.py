@@ -39,6 +39,8 @@ extra_flags      = ["--reasoning", "off"]
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import math
 import os
@@ -47,7 +49,8 @@ import secrets
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -68,8 +71,121 @@ from arc_llama.arch import Arch, Backend
 from arc_llama.recipes import KVCacheType, LaunchRecipe
 
 CONFIG_VERSION = 1
+CONFIG_BACKUP_KEEP = 3
 
 _save_locks: dict[str, threading.Lock] = {}
+
+
+def _current_app_version() -> str:
+    from arc_llama import __version__
+
+    return __version__
+
+
+def _safe_version_token(version: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._+-]", "_", version.strip())
+    return cleaned or "unknown"
+
+
+def _read_last_saved_version(state_file: Path, config_key: str) -> str | None:
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            val = data.get(config_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _write_last_saved_version(state_file: Path, config_key: str, version: str) -> None:
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(state_file.parent, 0o700)
+            except OSError:
+                pass
+        data: dict[str, str] = {}
+        try:
+            existing = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                data = {str(k): str(v) for k, v in existing.items() if isinstance(v, str)}
+        except (OSError, ValueError, TypeError):
+            pass
+        data[config_key] = version
+        tmp = state_file.with_name(f".{state_file.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, state_file)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        logging.getLogger("arc_llama.config").warning(
+            "could not record config version in %s", state_file, exc_info=True
+        )
+
+
+def _backup_config_file(path: Path, old_version: str, *, keep: int = CONFIG_BACKUP_KEEP) -> Path | None:
+    try:
+        raw = path.read_bytes()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        token = _safe_version_token(old_version)
+        base_name = f"{path.name}.bak-{stamp}-{token}"
+        backup_path = path.with_name(base_name)
+        counter = 1
+        while backup_path.exists():
+            backup_path = path.with_name(f"{base_name}-{counter:02d}")
+            counter += 1
+        tmp_bak = path.with_name(f".{backup_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        fd = os.open(tmp_bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp_bak, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_bak, backup_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_bak)
+            except OSError:
+                pass
+            raise
+        prefix = f"{path.name}.bak-"
+        backups = sorted(
+            (p for p in path.parent.iterdir() if p.is_file() and p.name.startswith(prefix)),
+            key=lambda p: p.name,
+        )
+        stale_list = backups[:-keep] if keep > 0 else backups
+        for stale in stale_list:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return backup_path
+    except OSError:
+        logging.getLogger("arc_llama.config").warning(
+            "could not back up config %s before saving", path, exc_info=True
+        )
+        return None
 
 
 def _xdg_config_home() -> Path:
@@ -138,8 +254,9 @@ class ServerConfig:
     actionable StartupFailureError and leaves the incumbent serving."""
 
     model_load_seconds: float = 300.0
-    """How long a model load may take before it is stopped (also the runtime update
-    canary's budget). Raise it for very large models or slow drives such as USB."""
+    """How long a normal model load may take before it is stopped. Raise it for very
+    large models or slow drives such as USB. The runtime update canary adds extra read
+    time on top based on model size (all split GGUF shards at 50 MiB/s)."""
     inference_first_response_seconds: float = 600.0
     """Header/first-byte deadline after loading completes. Zero means unlimited."""
     inference_stream_idle_seconds: float = 120.0
@@ -200,6 +317,13 @@ class UpstreamConfig:
     """Base URL of the upstream, e.g. 'http://127.0.0.1:11435' or 'http://192.168.1.50:8080'."""
     name: str = ""
     """Short label for the UI (e.g. 'ollama', 'proxy'). Default: hostname from url."""
+    api_key: str = field(default="", repr=False)
+    """Optional Bearer API key sent on model listing and proxied requests."""
+
+    @property
+    def label(self) -> str:
+        """What tells it apart from the others: its name, or its address when it has none."""
+        return self.name or self.url
 
 
 @dataclass
@@ -318,6 +442,8 @@ class GPUConfig:
     NVIDIA or AMD card the Arc may be Vulkan1 while sycl_index is still 0.
     Resolved from `llama-server --list-devices`; set it by hand to override.
     """
+    device_id: int | None = None
+    """PCI device ID (e.g. 0xE211) recorded at detection time for swap checks."""
 
 
 VALID_ENGINES: tuple[str, ...] = ("llama_cpp", "bline")
@@ -480,6 +606,7 @@ class ModelConfig:
             mmproj=r.get("mmproj") or None,
             mmproj_offload=bool(r.get("mmproj_offload", True)),
             reranking=bool(r.get("reranking", False)),
+            embedding=bool(r.get("embedding", False)),
             tensor_split=[float(v) for v in r["tensor_split"]] if r.get("tensor_split") else None,
             split_mode=r.get("split_mode") or None,
         )
@@ -509,6 +636,11 @@ class Config:
     model_saved_settings: dict[str, dict[str, Any]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    # What this object last read from or wrote to its file (as to_toml_dict
+    # output), so save can tell its own changes from edits made to the file
+    # meanwhile by hand or by another arc-llama process. See _merge_with_disk.
+    disk_base: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+    disk_path: str | None = field(default=None, init=False, repr=False, compare=False)
 
     # ------------------------------------------------------------------
     # Lookup helpers
@@ -634,6 +766,9 @@ class Config:
         }
         if self.bline != BLineConfig():
             d["bline"] = asdict(self.bline)
+        for upstream in d["upstreams"]:
+            if not upstream.get("api_key"):
+                upstream.pop("api_key", None)
         for model in d["models"]:
             if model.get("engine") == "llama_cpp":
                 model.pop("engine", None)
@@ -643,6 +778,11 @@ class Config:
                 model.pop("bline_preset", None)
             model.update(self.model_saved_settings.get(model["name"], {}))
         return _restore_unknown_keys(_strip_none(d), self.unknown_keys)
+
+    def _config_version_state_path(self) -> Path:
+        raw = getattr(self.paths, "state_dir", "") or ""
+        base = Path(raw).expanduser() if raw else default_state_dir()
+        return base / "config-version.json"
 
     def save(self, path: Path | None = None) -> Path:
         """Persist the config, atomically.
@@ -690,11 +830,15 @@ class Config:
         key = str(path.resolve())
         lock = _save_locks.setdefault(key, threading.Lock())
         with lock:
+            mine = self.to_toml_dict()
+            state_file = self._config_version_state_path()
+            current_version = _current_app_version()
             try:
                 # Read under the same lock as the replace, including edits made
                 # since load_config. A malformed file must not be overwritten.
-                doc = tomlkit.parse(path.read_text(encoding="utf-8-sig")) if path.exists() else tomlkit.document()
-                _update_toml(doc, self.to_toml_dict())
+                existed = path.exists()
+                doc = tomlkit.parse(path.read_text(encoding="utf-8-sig")) if existed else tomlkit.document()
+                _update_toml(doc, self._merge_with_disk(path, key, mine))
                 with open(tmp, "w", encoding="utf-8", newline="") as f:
                     tomlkit.dump(doc, f)
                     f.flush()
@@ -706,6 +850,10 @@ class Config:
                     logging.getLogger("arc_llama.config").debug(
                         "could not chmod config temp file", exc_info=True
                     )
+                if existed:
+                    recorded = _read_last_saved_version(state_file, key)
+                    if recorded != current_version:
+                        _backup_config_file(path, recorded or "unknown")
                 # Windows can briefly deny the rename when another handle is
                 # closing; a short retry absorbs the race without weakening
                 # atomicity.
@@ -727,6 +875,8 @@ class Config:
                 except OSError:
                     pass
                 raise
+            self.disk_base, self.disk_path = copy.deepcopy(mine), key
+            _write_last_saved_version(state_file, key, current_version)
 
         # Best-effort durability for the rename itself. POSIX only: opening a
         # directory for fsync is not permitted on Windows.
@@ -743,6 +893,95 @@ class Config:
                 )
         return path
 
+    def _merge_with_disk(self, path: Path, key: str, mine: dict[str, Any]) -> dict[str, Any]:
+        """Fold edits made to the file since this object read or wrote it into ``mine``.
+
+        A long-running server holds the config it loaded at startup. Saving
+        that copy as-is wiped anything changed in the file since: a
+        ``scan_paths`` entry added by hand, a model added by ``arc-llama
+        scan``. Merge three ways instead: a value this object did not change
+        takes the file's current value; one it changed keeps its own.
+
+        A file that parses but isn't a valid config raises ConfigError, so a
+        half-finished hand edit is left alone.
+        """
+        if self.disk_base is None or self.disk_path != key or not path.exists():
+            return mine
+        theirs = _strip_none(read_config_file(path))  # migration can leave None, which TOML cannot hold
+        return _merge3(self.disk_base, mine, theirs, top=True)
+
+    def refresh_paths_from_disk(self, path: Path | None = None) -> None:
+        """Adopt ``[paths]`` edits made to the file since it was loaded or saved.
+
+        ``POST /admin/scan`` calls this so a directory added to ``scan_paths``
+        by hand is walked without restarting the server.
+        """
+        path = path or default_config_path()
+        try:
+            on_disk = _strip_none(read_config_file(path))["paths"]
+        except (OSError, ConfigError):
+            return  # saving reports a broken file; walk what this process holds
+        fresh = PathsConfig(**_filter_fields(PathsConfig, on_disk))
+        same_file = self.disk_base is not None and self.disk_path == str(path.resolve())
+        base = self.disk_base.setdefault("paths", {}) if same_file and self.disk_base is not None else None
+        for f in fields(PathsConfig):
+            if f.name not in on_disk:
+                continue
+            if base is not None and on_disk[f.name] == base.get(f.name, _MISSING):
+                continue  # unchanged in the file: keep what this process holds
+            setattr(self.paths, f.name, getattr(fresh, f.name))
+            if base is not None:
+                base[f.name] = copy.deepcopy(on_disk[f.name])
+
+
+_MISSING = object()
+
+
+def _merge3(base: dict[str, Any], mine: dict[str, Any], theirs: dict[str, Any], *, top: bool = False) -> dict[str, Any]:
+    """Three-way merge of TOML tables. Each side keeps its own changes; ours wins a conflict.
+
+    A key missing from the file is kept: it may never have been written
+    (defaults are filled in at load), so its absence is not a deletion.
+    """
+    out: dict[str, Any] = {}
+    for k in [*mine, *(k for k in theirs if k not in mine)]:
+        b, m, t = base.get(k, _MISSING), mine.get(k, _MISSING), theirs.get(k, _MISSING)
+        if m is _MISSING:
+            if b is _MISSING:
+                out[k] = t  # added to the file
+            continue  # removed here
+        if t is _MISSING:
+            out[k] = m
+        elif isinstance(m, dict) and isinstance(t, dict):
+            out[k] = _merge3(b if isinstance(b, dict) else {}, m, t)
+        elif top and k in _ENTRY_KEYS and isinstance(m, list) and isinstance(t, list):
+            out[k] = _merge_entries(_ENTRY_KEYS[k], b if isinstance(b, list) else [], m, t)
+        else:
+            out[k] = t if m == b else m
+    return out
+
+
+def _merge_entries(key: str, base: list[Any], mine: list[Any], theirs: list[Any]) -> list[Any]:
+    """Merge a list of tables (models, gpus, ...) entry by entry, matched on ``key``."""
+
+    def by_id(entries: list[Any]) -> dict[str, dict[str, Any]]:
+        return {ident: e for e in entries if isinstance(e, dict) and (ident := _entry_id(e, key))}
+
+    b, t = by_id(base), by_id(theirs)
+    out: list[Any] = []
+    for entry in mine:
+        ident = _entry_id(entry, key) if isinstance(entry, dict) else ""
+        if not ident:
+            out.append(entry)
+        elif ident in t:
+            out.append(_merge3(b.get(ident, {}), entry, t[ident]))
+        elif ident not in b or b[ident] != entry:
+            out.append(entry)  # added here, or changed here after the file dropped it
+        # else: removed from the file and untouched here, so stay removed
+    mine_ids = by_id(mine)
+    out.extend(e for ident, e in t.items() if ident not in mine_ids and ident not in b)
+    return out
+
 
 def _update_toml(target: Any, values: dict[str, Any]) -> None:
     """Update values in place, retaining existing TOML trivia and key order."""
@@ -755,10 +994,10 @@ def _update_toml(target: Any, values: dict[str, Any]) -> None:
             _update_toml(old, value)
         elif key in _ENTRY_KEYS and isinstance(value, list) and isinstance(old, tomlkit.items.AoT):
             identity = _ENTRY_KEYS[key]
-            entries = {entry.get(identity): entry for entry in old}
+            entries = {_entry_id(entry, identity): entry for entry in old}
             updated = tomlkit.aot()
             for entry in value:
-                table = entries.get(entry[identity], tomlkit.table())
+                table = entries.pop(_entry_id(entry, identity), None) or tomlkit.table()
                 _update_toml(table, entry)
                 updated.append(table)
             target[key] = updated
@@ -808,6 +1047,13 @@ _ENTRY_KEYS = {
     "mcp_servers": "name",
     "profiles": "name",
 }
+
+
+def _entry_id(entry: dict[str, Any], key: str) -> str:
+    """An upstream may have no name; its address tells it apart then."""
+    return str(entry.get(key) or (key == "name" and entry.get("url")) or "")
+
+
 _SECTION_CLASSES: dict[str, type] = {}  # filled after the dataclasses below exist
 
 
@@ -833,11 +1079,11 @@ def _unknown_keys(raw: dict[str, Any]) -> dict[str, Any]:
         known = {f.name for f in fields(_SECTION_CLASSES[section])}
         by_id: dict[str, dict[str, Any]] = {}
         for entry in raw.get(section) or []:
-            if not isinstance(entry, dict) or not entry.get(key):
+            if not isinstance(entry, dict) or not _entry_id(entry, key):
                 continue
             extra = {k: v for k, v in entry.items() if k not in known}
             if extra:
-                by_id[str(entry[key])] = extra
+                by_id[_entry_id(entry, key)] = extra
         if by_id:
             kept[section] = by_id
     if not kept["top"]:
@@ -857,7 +1103,7 @@ def _restore_unknown_keys(d: dict[str, Any], kept: dict[str, Any]) -> dict[str, 
         if not extras:
             continue
         for entry in d.get(section, []):
-            for k, v in extras.get(str(entry.get(key, "")), {}).items():
+            for k, v in extras.get(_entry_id(entry, key), {}).items():
                 entry.setdefault(k, v)
     return d
 
@@ -877,30 +1123,57 @@ _SECTION_CLASSES.update(
 )
 
 
+_TABLE_SECTIONS = ("server", "paths", "tune", "workload", "agent", "bline")
+_ARRAY_SECTIONS = ("gpus", "models", "upstreams", "mcp_servers", "profiles")
+
+
+def _check_section_types(raw: dict[str, Any]) -> None:
+    if not isinstance(raw, dict):
+        raise ValueError("config root must be a table")
+    for section in _TABLE_SECTIONS:
+        if not isinstance(raw.get(section, {}), dict):
+            raise ValueError(f"config '{section}' must be a table")
+    for section in _ARRAY_SECTIONS:
+        value = raw.get(section, [])
+        if not isinstance(value, list):
+            raise ValueError(f"config '{section}' must be an array")
+        for idx, entry in enumerate(value, start=1):
+            if not isinstance(entry, dict):
+                raise ValueError(f"config '{section}' entry #{idx} must be a table")
+
+
+def _parse_version(raw_version: Any) -> int:
+    if isinstance(raw_version, bool) or not isinstance(raw_version, (int, str)):
+        raise ValueError("config 'version' must be an integer")
+    try:
+        return int(raw_version)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("config 'version' must be an integer") from exc
+
+
 def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
     """Bump an on-disk config dict to the current schema version.
 
     Applies field-level migrations so older configs (0.1 → 0.2 → 0.3) pick up
     new defaults without losing user edits.
     """
-    version = int(raw.get("version", 1))
+    if not isinstance(raw, dict):
+        raise ValueError("config root must be a table")
+    version = _parse_version(raw.get("version", 1))
     if version > CONFIG_VERSION:
         raise ValueError(
             f"config version {version} is newer than the supported version "
             f"{CONFIG_VERSION}; upgrade arc-llama"
         )
 
+    _check_section_types(raw)
+
     # Ensure all top-level sections exist so downstream code can assume them.
-    raw.setdefault("server", {})
-    raw.setdefault("paths", {})
-    raw.setdefault("tune", {})
-    raw.setdefault("workload", {})
-    raw.setdefault("agent", {})
-    raw.setdefault("gpus", [])
-    raw.setdefault("models", [])
-    raw.setdefault("upstreams", [])
-    raw.setdefault("mcp_servers", [])
-    raw.setdefault("profiles", [])
+    for section in _TABLE_SECTIONS:
+        if section != "bline":
+            raw.setdefault(section, {})
+    for section in _ARRAY_SECTIONS:
+        raw.setdefault(section, [])
 
     # 0.2 → 0.3: GPU backend field (SYCL vs Vulkan). Default to SYCL to match
     # pre-0.3 behaviour, but log so the user knows they can set it explicitly.
@@ -950,30 +1223,12 @@ def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
 
 def validate_config(raw: dict[str, Any]) -> None:
     """Basic structural validation for a loaded config dict."""
-    if not isinstance(raw.get("version"), int):
+    if not isinstance(raw, dict):
+        raise ValueError("config root must be a table")
+    raw_version = raw.get("version")
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
         raise ValueError("config 'version' must be an integer")
-    if not isinstance(raw.get("server", {}), dict):
-        raise ValueError("config 'server' must be a table")
-    if not isinstance(raw.get("paths", {}), dict):
-        raise ValueError("config 'paths' must be a table")
-    if not isinstance(raw.get("agent", {}), dict):
-        raise ValueError("config 'agent' must be a table")
-    if not isinstance(raw.get("gpus", []), list):
-        raise ValueError("config 'gpus' must be an array")
-    if not isinstance(raw.get("models", []), list):
-        raise ValueError("config 'models' must be an array")
-    if not isinstance(raw.get("upstreams", []), list):
-        raise ValueError("config 'upstreams' must be an array")
-    if not isinstance(raw.get("mcp_servers", []), list):
-        raise ValueError("config 'mcp_servers' must be an array")
-    if not isinstance(raw.get("profiles", []), list):
-        raise ValueError("config 'profiles' must be an array")
-    if not isinstance(raw.get("tune", {}), dict):
-        raise ValueError("config 'tune' must be a table")
-    if not isinstance(raw.get("workload", {}), dict):
-        raise ValueError("config 'workload' must be a table")
-    if not isinstance(raw.get("bline", {}), dict):
-        raise ValueError("config 'bline' must be a table")
+    _check_section_types(raw)
 
 
 def _resolve_admin_token(cfg: Config, path: Path, *, persist: bool) -> None:
@@ -1038,6 +1293,40 @@ class ConfigError(ValueError):
     """config.toml exists but can't be read; the message says how to fix it."""
 
 
+def _entry_label(section: str, entry: dict[str, Any], index: int) -> str:
+    key = _ENTRY_KEYS.get(section)
+    ident = entry.get(key) if key else None
+    if isinstance(ident, str) and ident.strip():
+        return f"[[{section}]] entry '{ident}'"
+    return f"[[{section}]] entry #{index}"
+
+
+def _build_dataclass(cls: type[Any], raw_dict: Any, section_label: str, path: Path) -> Any:
+    if not isinstance(raw_dict, dict):
+        raise ConfigError(
+            f"Config at {path} is broken: {section_label} must be a table. Fix that line, "
+            "or delete the file and run `arc-llama init`."
+        )
+    filtered = _filter_fields(cls, raw_dict)
+    missing = [
+        f.name
+        for f in fields(cls)
+        if f.default is MISSING and f.default_factory is MISSING and f.name not in filtered
+    ]
+    if missing:
+        raise ConfigError(
+            f"Config at {path} is broken: {section_label} is missing required field(s): "
+            f"{', '.join(missing)}. Fix that line, or delete the file and run `arc-llama init`."
+        )
+    try:
+        return cls(**filtered)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"Config at {path} is broken in {section_label}: {exc}. Fix that line, "
+            "or delete the file and run `arc-llama init`."
+        ) from exc
+
+
 def read_config_file(path: Path) -> dict[str, Any]:
     """Parse, migrate and check config.toml, tolerating a UTF-8 BOM.
 
@@ -1053,7 +1342,7 @@ def read_config_file(path: Path) -> dict[str, Any]:
             f"Config at {path} isn't UTF-8 text ({exc.reason}). Save it as UTF-8, "
             "or delete it and run `arc-llama init`."
         ) from exc
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise ConfigError(
             f"Config at {path} is broken: {exc}. Fix that line, or delete the file "
             "and run `arc-llama init`."
@@ -1072,26 +1361,35 @@ def load_config(path: Path | None = None) -> Config:
     top = _filter_fields(Config, raw)
     cfg = Config(
         version=int(top.get("version", CONFIG_VERSION)),
-        server=ServerConfig(**_filter_fields(ServerConfig, top.get("server", {}))),
-        paths=PathsConfig(**_filter_fields(PathsConfig, top.get("paths", {}))),
-        tune=TuneConfig(**_filter_fields(TuneConfig, top.get("tune", {}))),
-        workload=WorkloadConfig(**_filter_fields(WorkloadConfig, top.get("workload", {}))),
-        agent=AgentConfig(**_filter_fields(AgentConfig, top.get("agent", {}))),
-        bline=BLineConfig(**_filter_fields(BLineConfig, top.get("bline", {}))),
-        gpus=[GPUConfig(**_filter_fields(GPUConfig, g)) for g in top.get("gpus", [])],
-        models=[ModelConfig(**_filter_fields(ModelConfig, m)) for m in top.get("models", [])],
+        server=_build_dataclass(ServerConfig, top.get("server", {}), "[server]", path),
+        paths=_build_dataclass(PathsConfig, top.get("paths", {}), "[paths]", path),
+        tune=_build_dataclass(TuneConfig, top.get("tune", {}), "[tune]", path),
+        workload=_build_dataclass(WorkloadConfig, top.get("workload", {}), "[workload]", path),
+        agent=_build_dataclass(AgentConfig, top.get("agent", {}), "[agent]", path),
+        bline=_build_dataclass(BLineConfig, top.get("bline", {}), "[bline]", path),
+        gpus=[
+            _build_dataclass(GPUConfig, g, _entry_label("gpus", g, i), path)
+            for i, g in enumerate(top.get("gpus", []), start=1)
+        ],
+        models=[
+            _build_dataclass(ModelConfig, m, _entry_label("models", m, i), path)
+            for i, m in enumerate(top.get("models", []), start=1)
+        ],
         upstreams=[
-            UpstreamConfig(**_filter_fields(UpstreamConfig, u)) for u in top.get("upstreams", [])
+            _build_dataclass(UpstreamConfig, u, _entry_label("upstreams", u, i), path)
+            for i, u in enumerate(top.get("upstreams", []), start=1)
         ],
         mcp_servers=[
-            MCPServerConfig(**_filter_fields(MCPServerConfig, s))
-            for s in top.get("mcp_servers", [])
+            _build_dataclass(MCPServerConfig, s, _entry_label("mcp_servers", s, i), path)
+            for i, s in enumerate(top.get("mcp_servers", []), start=1)
         ],
         profiles=[
-            ProfileConfig(**_filter_fields(ProfileConfig, p)) for p in top.get("profiles", [])
+            _build_dataclass(ProfileConfig, p, _entry_label("profiles", p, i), path)
+            for i, p in enumerate(top.get("profiles", []), start=1)
         ],
         unknown_keys=unknown,
     )
+    cfg.disk_base, cfg.disk_path = cfg.to_toml_dict(), str(path.resolve())
     _resolve_admin_token(cfg, path, persist=True)
     return cfg
 
@@ -1101,22 +1399,27 @@ def init_config_from_detection(detected_gpus, llama_server_path: str | None = No
     cfg = Config()
     if llama_server_path:
         cfg.paths.llama_server = llama_server_path
-    enabled_set = False
-    for g in detected_gpus:
+    candidates: list[tuple[int, int]] = []
+    for index, g in enumerate(detected_gpus):
+        arch = Arch(g.arch) if isinstance(g.arch, str) else g.arch
+        raw_did = getattr(g, "device_id", None)
         gc = GPUConfig(
             pci_slot=g.pci_slot,
             sycl_index=g.sycl_index_hint,
-            arch=g.arch.value if hasattr(g.arch, "value") else str(g.arch),
+            arch=arch.value if hasattr(arch, "value") else str(arch),
             vram_mb=g.vram_mb,
             enabled=False,
             name=g.name,
             backend=Backend.SYCL.value,
+            device_id=raw_did if isinstance(raw_did, int) and not isinstance(raw_did, bool) else None,
         )
-        # Prefer the highest-VRAM Battlemage / Alchemist as the default GPU.
-        if not enabled_set and g.arch in (Arch.BATTLEMAGE, Arch.ALCHEMIST) and g.vram_mb:
-            gc.enabled = True
-            enabled_set = True
         cfg.gpus.append(gc)
-    if cfg.gpus and not enabled_set:
+        if arch in (Arch.BATTLEMAGE, Arch.ALCHEMIST) and gc.vram_mb:
+            candidates.append((index, gc.vram_mb))
+    # Prefer the highest-VRAM Battlemage / Alchemist as the default GPU; ties go to the first slot.
+    if candidates:
+        best_index, _ = max(candidates, key=lambda pair: pair[1])
+        cfg.gpus[best_index].enabled = True
+    elif cfg.gpus:
         cfg.gpus[0].enabled = True
     return cfg

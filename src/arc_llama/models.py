@@ -1,7 +1,7 @@
 """Model registry — adding, removing, and (optionally) downloading GGUFs from HF.
 
-The downloader is intentionally a thin shim around `huggingface_hub.hf_hub_download`
-so users who already have models on disk never need network access.
+The downloader uses `huggingface_hub` for pinned metadata and URLs with HTTP
+`Range` resume so users who already have models on disk never need network access.
 
 Discovery (`discover_ggufs` / `register_discovered`) is the plug-and-play
 entrypoint: walk a few directories, infer reasonable recipes from filename
@@ -16,22 +16,29 @@ import logging
 import os
 import re
 import shutil
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from arc_llama.config import (
     Config,
+    GPUConfig,
     ModelConfig,
 )
 from arc_llama.gguf_meta import (
+    detect_model_role,
     gguf_shards,
+    gguf_total_bytes,
     gguf_weight_bytes,
     has_mtp_heads,
     is_hybrid_ssm,
     is_moe,
     is_secondary_shard,
+    kv_bytes_f16_at_ctx,
     kv_bytes_per_token_f16,
+    missing_shards,
     read_gguf_meta,
     split_info,
     trained_context_length,
@@ -39,6 +46,63 @@ from arc_llama.gguf_meta import (
 from arc_llama.recipes import default_recipe, recipe_to_dict
 
 log = logging.getLogger("arc_llama.models")
+
+_NON_CHAT_STRIP_KEYS = (
+    "reasoning_budget",
+    "spec_type",
+    "spec_draft_model",
+    "spec_draft_ngl",
+    "spec_draft_n_max",
+    "spec_draft_p_min",
+)
+
+
+def _apply_non_chat_recipe(
+    recipe_dict: dict[str, Any],
+    role: str,
+    *,
+    overrides: dict[str, Any] | None = None,
+) -> None:
+    """Configure an embedding or reranking recipe with full-context batching and no thinking/drafting."""
+    ov = overrides or {}
+    if role == "reranking":
+        recipe_dict["reranking"] = True
+        recipe_dict.pop("embedding", None)
+    elif role == "embedding":
+        recipe_dict["embedding"] = True
+        recipe_dict.pop("reranking", None)
+    for key in _NON_CHAT_STRIP_KEYS:
+        recipe_dict.pop(key, None)
+    ctx_val = recipe_dict.get("ctx")
+    if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
+        if "ubatch_size" not in ov:
+            recipe_dict["ubatch_size"] = ctx_val
+        if "batch_size" not in ov:
+            recipe_dict["batch_size"] = ctx_val
+
+
+def _sync_non_chat_batch(
+    recipe_dict: dict[str, Any],
+    *,
+    overrides: dict[str, Any] | None = None,
+) -> None:
+    """Keep -ub and -b equal to ctx after _fit_new_recipe adjusts ctx."""
+    if not (recipe_dict.get("embedding") or recipe_dict.get("reranking")):
+        return
+    ov = overrides or {}
+    ctx_val = recipe_dict.get("ctx")
+    if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0:
+        if "ubatch_size" not in ov:
+            recipe_dict["ubatch_size"] = ctx_val
+        if "batch_size" not in ov:
+            recipe_dict["batch_size"] = ctx_val
+
+
+def _make_kv_sizer(path: Path) -> Callable[[int, int, int], int | None]:
+    def _size(ctx: int, ub: int, par: int) -> int | None:
+        return kv_bytes_f16_at_ctx(path, ctx, n_ubatch=ub, n_seq=par)
+
+    return _size
 
 
 def _suggest_moe_offload(
@@ -129,6 +193,101 @@ def _short_name_from(repo: str, file: str | None) -> str:
     return base or "model"
 
 
+def _apply_moe_offload_and_ctx(
+    path: Path,
+    *,
+    vram_mb: int,
+    recipe_dict: dict[str, Any],
+    kv_class: str,
+    backend: str | None = None,
+    trained_ctx: int | None = None,
+    preserve_ctx: bool = False,
+    label: str = "model",
+) -> None:
+    """Populate ``n_cpu_moe`` (and target ctx >= 32K when offloading)."""
+    n_cpu = _suggest_moe_offload(
+        path,
+        vram_mb=vram_mb,
+        recipe_dict=recipe_dict,
+        kv_class=kv_class,
+        backend=backend,
+    )
+    if not n_cpu:
+        log.debug(
+            "%s is MoE and fits without offload (or its expert tensors could not be accounted)",
+            label,
+        )
+        return
+    if not preserve_ctx:
+        if trained_ctx is not None and trained_ctx >= 4096:
+            target_ctx = min(32768, (trained_ctx // 4096) * 4096)
+        else:
+            target_ctx = trained_ctx or 32768
+        env_max = os.environ.get("ARC_LLAMA_MAX_CTX")
+        if env_max:
+            try:
+                target_ctx = min(target_ctx, max(4096, int(env_max)))
+            except ValueError:
+                pass
+        if int(recipe_dict.get("ctx", 4096)) < target_ctx:
+            n_cpu_target = _suggest_moe_offload(
+                path,
+                vram_mb=vram_mb,
+                recipe_dict={**recipe_dict, "ctx": target_ctx},
+                kv_class=kv_class,
+                backend=backend,
+            )
+            if n_cpu_target:
+                recipe_dict["ctx"] = target_ctx
+                n_cpu = n_cpu_target
+    recipe_dict["n_cpu_moe"] = n_cpu
+    log.info(
+        "%s is MoE; offloading expert tensors of %d layer(s) to CPU at ctx=%s",
+        label,
+        n_cpu,
+        recipe_dict.get("ctx"),
+    )
+
+
+def _fit_new_recipe(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> None:
+    """Lower a new model's ctx until the load guard accepts it.
+
+    `suggest_ctx` sees only the weights. The guard also counts the vision
+    projector, a draft model and SYCL staging, so ask it instead of guessing.
+    For MoE models already offloading experts, try offloading additional layers
+    before pushing the vision projector into system RAM.
+    """
+    from arc_llama.router import guard_capacity_mb, largest_fitting_ctx, min_moe_offload_layers
+
+    recipe = model.recipe
+    budget_mb = guard_capacity_mb(cfg, model, gpu) or 8192
+    ctx = largest_fitting_ctx(cfg, model, gpu, budget_mb)
+    if ctx is None and recipe.get("n_cpu_moe"):
+        bumped = min_moe_offload_layers(
+            model,
+            budget_mb,
+            ctx=int(recipe.get("ctx", 4096)),
+            backend=gpu.backend,
+        )
+        if bumped is not None and bumped > int(recipe["n_cpu_moe"]):
+            with_more_cpu = replace(model, recipe={**recipe, "n_cpu_moe": bumped})
+            bumped_ctx = largest_fitting_ctx(cfg, with_more_cpu, gpu, budget_mb)
+            if bumped_ctx is not None:
+                recipe["n_cpu_moe"] = bumped
+                ctx = bumped_ctx
+    if ctx is None and recipe.get("mmproj") and "mmproj_offload" not in recipe:
+        in_ram = replace(model, recipe={**recipe, "mmproj_offload": False})
+        ctx = largest_fitting_ctx(cfg, in_ram, gpu, budget_mb)
+        if ctx is not None:
+            recipe["mmproj_offload"] = False
+            log.info(
+                "model %s: no room on the GPU for its vision projector; keeping it in "
+                "system RAM, so images are slower",
+                model.name,
+            )
+    recipe["ctx"] = ctx or min(recipe["ctx"], 4096)
+
+
 def add_local_model(
     cfg: Config,
     *,
@@ -184,58 +343,74 @@ def add_local_model(
         trained_ctx=trained_ctx,
         llama_server=cfg.paths.llama_server,
         f16_bytes_per_token=exact_kv_bytes,
+        kv_f16_at_ctx=_make_kv_sizer(p),
     )
     recipe_dict: dict[str, Any] = recipe_to_dict(recipe)
-    mmproj = find_mmproj(p)
-    if mmproj is not None:
-        recipe_dict["mmproj"] = str(mmproj)
-        log.info("model %s: pairing vision projector %s", name, mmproj.name)
-    # Auto-enable draft-mtp for models that actually carry MTP heads.
-    # Measured B60/Qwen3.6-27B-MTP: draft-mtp n_max 1–4 ≈ +20% gen vs none;
-    # n_max 5–6 regresses. Pin n_max=3 (llama default / mid of the good band).
-    if has_mtp_heads(p):
-        recipe_dict.update(auto_mtp_recipe(p, backend.value, name))
+    ov = recipe_overrides or {}
+    if ov.get("embedding") and ov.get("reranking"):
+        raise ValueError("A model cannot be both an embedding model and a reranker.")
+    if ov.get("reranking"):
+        role = "reranking"
+    elif ov.get("embedding"):
+        role = "embedding"
+    elif ov.get("reranking") is False and ov.get("embedding") is False:
+        role = "chat"
     else:
-        draft = find_draft_model(p)
-        if draft is not None:
-            recipe_dict["spec_type"] = "draft-mtp"
-            recipe_dict["spec_draft_model"] = str(draft)
-            recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
-            recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
-            log.info(
-                "model %s: found sidecar draft %s; auto-enabling draft-mtp "
-                "with --spec-draft-model (spec_draft_n_max=%d)",
-                name,
-                draft.name,
-                DEFAULT_SPEC_DRAFT_N_MAX,
-            )
+        detected_role = detect_model_role(p)
+        if detected_role == "reranking" and ov.get("reranking") is False:
+            role = "chat"
+        elif detected_role == "embedding" and ov.get("embedding") is False:
+            role = "chat"
+        else:
+            role = detected_role
+    is_non_chat = role in ("embedding", "reranking")
+    if is_non_chat:
+        _apply_non_chat_recipe(recipe_dict, role, overrides=ov)
+        log.info("model %s: detected role=%s", name, role)
+    else:
+        mmproj = find_mmproj(p)
+        if mmproj is not None:
+            recipe_dict["mmproj"] = str(mmproj)
+            log.info("model %s: pairing vision projector %s", name, mmproj.name)
+        # Auto-enable draft-mtp for models that actually carry MTP heads.
+        # Measured B60/Qwen3.6-27B-MTP: draft-mtp n_max 1–4 ≈ +20% gen vs none;
+        # n_max 5–6 regresses. Pin n_max=3 (llama default / mid of the good band).
+        if has_mtp_heads(p):
+            recipe_dict.update(auto_mtp_recipe(p, backend.value, name))
+        else:
+            draft = find_draft_model(p)
+            if draft is not None:
+                recipe_dict["spec_type"] = "draft-mtp"
+                recipe_dict["spec_draft_model"] = str(draft)
+                recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
+                recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
+                log.info(
+                    "model %s: found sidecar draft %s; auto-enabling draft-mtp "
+                    "with --spec-draft-model (spec_draft_n_max=%d)",
+                    name,
+                    draft.name,
+                    DEFAULT_SPEC_DRAFT_N_MAX,
+                )
     # Suggest MoE expert offload when the estimated footprint needs it.
     if is_moe(p):
-        n_cpu = _suggest_moe_offload(
+        _apply_moe_offload_and_ctx(
             p,
             vram_mb=gpu.vram_mb or 8192,
             recipe_dict=recipe_dict,
             kv_class=kv_class,
             backend=backend.value,
+            trained_ctx=trained_ctx,
+            preserve_ctx=bool(recipe_overrides and "ctx" in recipe_overrides),
+            label=f"model {name}",
         )
-        if n_cpu:
-            recipe_dict["n_cpu_moe"] = n_cpu
-            log.info(
-                "model %s is MoE; offloading expert tensors of %d layer(s) to CPU",
-                name,
-                n_cpu,
-            )
-        else:
-            log.debug(
-                "model %s is MoE and fits without offload (or its expert "
-                "tensors could not be accounted)",
-                name,
-            )
     if recipe_overrides:
         recipe_dict.update(recipe_overrides)
-    flags = recipe_dict.get("extra_flags") or []
-    if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
-        recipe_dict.setdefault("reasoning_budget", 256)
+    if is_non_chat:
+        _apply_non_chat_recipe(recipe_dict, role, overrides=ov)
+    else:
+        flags = recipe_dict.get("extra_flags") or []
+        if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
+            recipe_dict.setdefault("reasoning_budget", 256)
     mc = ModelConfig(
         name=name,
         path=str(p),
@@ -246,6 +421,9 @@ def add_local_model(
         recipe=recipe_dict,
         aliases=aliases or [p.name],
     )
+    if "ctx" not in ov:
+        _fit_new_recipe(cfg, mc, gpu)
+    _sync_non_chat_batch(mc.recipe, overrides=ov)
     cfg.models.append(mc)
     return mc
 
@@ -286,7 +464,7 @@ _QUANT_TIER_RE = re.compile(
 # A draft carries the marker as a *prefix*. This deliberately does NOT match a
 # mid-name 'MTP' (e.g. `Qwen3.6-27B-MTP-...`), which is a full model with
 # *embedded* heads, not a sidecar draft.
-_DRAFT_PREFIX_RE = re.compile(r"^(mtp|draft|eagle|medusa)[-_.]", re.IGNORECASE)
+_DRAFT_PREFIX_RE = re.compile(r"^(mtp|dflash\d*|draft|eagle|medusa)[-_.]", re.IGNORECASE)
 
 DEFAULT_SPEC_DRAFT_N_MAX = 3  # B60-measured good band is 1–4; 5–6 regress.
 # Dense qwen35 (Qwen3.6/3.8 27B) with an embedded MTP head on SYCL, b12243,
@@ -330,15 +508,19 @@ def _sibling_ggufs(directory: Path) -> list[Path]:
     return sorted(directory / n for n in names if n.lower().endswith(".gguf"))
 
 
+_SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+
+
 def _model_key(name: str) -> str:
     """Normalise a GGUF filename to a comparable base key.
 
-    Drops the extension, a leading draft marker, quant-tier tokens, and every
-    non-alphanumeric, so `mtp-gemma-4-26B-A4B-it.gguf` and
-    `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` reduce to comparable stems
+    Drops the extension, a split-shard suffix, a leading draft marker,
+    quant-tier tokens, and every non-alphanumeric, so `mtp-gemma-4-26B-A4B-it.gguf`
+    and `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` reduce to comparable stems
     (`gemma426ba4bit` vs `gemma426ba4bitqat`).
     """
     stem = name[:-5] if name.lower().endswith(".gguf") else name
+    stem = _SHARD_SUFFIX_RE.sub("", stem)
     stem = _DRAFT_PREFIX_RE.sub("", stem)
     stem = _QUANT_TIER_RE.sub("", stem)
     return re.sub(r"[^a-z0-9]", "", stem.lower())
@@ -352,7 +534,8 @@ def find_draft_model(main_path: Path | str, siblings: list[Path] | None = None) 
     """
     main = Path(main_path)
     try:
-        main_size = main.stat().st_size
+        main.stat()
+        main_size = gguf_total_bytes(main)
     except OSError:
         return None
     if siblings is None:
@@ -364,7 +547,10 @@ def find_draft_model(main_path: Path | str, siblings: list[Path] | None = None) 
         if s.name == main.name or not _DRAFT_PREFIX_RE.match(s.name):
             continue
         try:
-            if s.stat().st_size >= main_size:  # a draft is smaller than its target
+            s.stat()
+            if s != gguf_shards(s)[0] or missing_shards(s):
+                continue
+            if gguf_total_bytes(s) >= main_size:  # a draft is smaller than its target
                 continue
         except OSError:
             continue
@@ -388,7 +574,7 @@ def looks_like_draft(path: Path | str, siblings: list[Path] | None = None) -> bo
         if s.name == p.name:
             continue
         d = find_draft_model(s, siblings)
-        if d is not None and d.name == p.name:
+        if d is not None and (d.name == p.name or p.name in {x.name for x in gguf_shards(d)}):
             return True
     return False
 
@@ -503,6 +689,18 @@ _SKIP_DIRS = {
     ".huggingface_download_cache",
     ".lock",
 }
+
+
+def is_draft_gguf(filename: str) -> bool:
+    """True if ``filename`` names a speculative-decoding draft GGUF sidecar."""
+    name = Path(filename).name.lower()
+    if not name.endswith(".gguf") or is_secondary_shard(name):
+        return False
+    stem = name[:-5]
+    stripped = _DRAFT_PREFIX_RE.sub("", stem)
+    if _AUX_GGUF_RE.search(stem) or _AUX_GGUF_RE.search(stripped):
+        return False
+    return bool(_DRAFT_PREFIX_RE.match(name) or _MTP_SUFFIX_RE.search(name))
 
 
 def is_auxiliary_gguf(filename: str) -> bool:
@@ -678,7 +876,10 @@ def _walk_for_ggufs(
                             skipped_dirs.append(e)
                         continue
                     stack.append((e, depth + 1))
-                elif e.is_file() and name.endswith(".gguf"):
+                elif e.is_file() and name.lower().endswith(".gguf"):
+                    # llama.cpp's split loader requires a lowercase .gguf suffix.
+                    if split_info(name) is not None and not name.endswith(".gguf"):
+                        continue
                     out.append(e.resolve())
             except OSError:
                 continue
@@ -740,54 +941,51 @@ def register_discovered(
             trained_ctx=trained_ctx,
             llama_server=cfg.paths.llama_server,
             f16_bytes_per_token=exact_kv_bytes,
+            kv_f16_at_ctx=_make_kv_sizer(rp),
         )
         recipe_dict: dict[str, Any] = recipe_to_dict(recipe)
-        flags = recipe_dict.get("extra_flags") or []
-        if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
-            recipe_dict.setdefault("reasoning_budget", 256)
-        mmproj = find_mmproj(rp)
-        if mmproj is not None:
-            recipe_dict["mmproj"] = str(mmproj)
-            log.info("discovered %s: pairing vision projector %s", rp.name, mmproj.name)
-        # Auto-enable draft-mtp for discovered models that carry MTP heads.
-        # n_max=3 pinned from B60 measurements (see bench_results/SUMMARY.md).
-        if has_mtp_heads(rp):
-            recipe_dict.update(auto_mtp_recipe(rp, backend.value, rp.name))
+        role = detect_model_role(rp)
+        if role in ("embedding", "reranking"):
+            _apply_non_chat_recipe(recipe_dict, role)
+            log.info("discovered %s: detected role=%s", rp.name, role)
         else:
-            draft = find_draft_model(rp)
-            if draft is not None:
-                recipe_dict["spec_type"] = "draft-mtp"
-                recipe_dict["spec_draft_model"] = str(draft)
-                recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
-                recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
-                log.info(
-                    "discovered %s: sidecar draft %s; auto-enabling draft-mtp n_max=%d",
-                    rp.name,
-                    draft.name,
-                    DEFAULT_SPEC_DRAFT_N_MAX,
-                )
+            flags = recipe_dict.get("extra_flags") or []
+            if "--reasoning=off" not in flags and not any(flags[i:i + 2] == ["--reasoning", "off"] for i in range(len(flags))):
+                recipe_dict.setdefault("reasoning_budget", 256)
+            mmproj = find_mmproj(rp)
+            if mmproj is not None:
+                recipe_dict["mmproj"] = str(mmproj)
+                log.info("discovered %s: pairing vision projector %s", rp.name, mmproj.name)
+            # Auto-enable draft-mtp for discovered models that carry MTP heads.
+            # n_max=3 pinned from B60 measurements (see bench_results/SUMMARY.md).
+            if has_mtp_heads(rp):
+                recipe_dict.update(auto_mtp_recipe(rp, backend.value, rp.name))
+            else:
+                draft = find_draft_model(rp)
+                if draft is not None:
+                    recipe_dict["spec_type"] = "draft-mtp"
+                    recipe_dict["spec_draft_model"] = str(draft)
+                    recipe_dict["spec_draft_ngl"] = DEFAULT_SPEC_DRAFT_NGL
+                    recipe_dict["spec_draft_n_max"] = DEFAULT_SPEC_DRAFT_N_MAX
+                    log.info(
+                        "discovered %s: sidecar draft %s; auto-enabling draft-mtp n_max=%d",
+                        rp.name,
+                        draft.name,
+                        DEFAULT_SPEC_DRAFT_N_MAX,
+                    )
         # Suggest MoE expert offload when the estimated footprint needs it.
         if is_moe(rp):
-            n_cpu = _suggest_moe_offload(
+            _apply_moe_offload_and_ctx(
                 rp,
                 vram_mb=gpu.vram_mb or 8192,
                 recipe_dict=recipe_dict,
                 kv_class=kv_class,
                 backend=backend.value,
+                trained_ctx=trained_ctx,
+                label=f"discovered {rp.name}",
             )
-            if n_cpu:
-                recipe_dict["n_cpu_moe"] = n_cpu
-                log.info(
-                    "discovered %s is MoE; offloading expert tensors of %d layer(s) to CPU",
-                    rp.name,
-                    n_cpu,
-                )
-            else:
-                log.debug(
-                    "discovered %s is MoE and fits without offload (or its "
-                    "expert tensors could not be accounted)",
-                    rp.name,
-                )
+        if role in ("embedding", "reranking"):
+            _apply_non_chat_recipe(recipe_dict, role)
         name = short_name_from_path(rp, used_names)
         used_names.add(name)
         port = port_start
@@ -804,6 +1002,8 @@ def register_discovered(
             recipe=recipe_dict,
             aliases=[rp.name],
         )
+        _fit_new_recipe(cfg, mc, gpu)
+        _sync_non_chat_batch(mc.recipe)
         cfg.models.append(mc)
         added.append(mc)
         existing_paths.add(rp)
@@ -812,7 +1012,7 @@ def register_discovered(
             rp.name,
             name,
             kv_class,
-            recipe.ctx,
+            mc.recipe["ctx"],
             port,
         )
     return added
@@ -850,6 +1050,14 @@ class ScanResult:
         return ", ".join(parts)
 
 
+def _model_files_exist(path: str) -> bool:
+    try:
+        p = Path(path).expanduser()
+        return p.exists() and not missing_shards(p)
+    except OSError:
+        return False
+
+
 def prune_missing_models(cfg: Config) -> list[ModelConfig]:
     """Drop registered models whose backing GGUF no longer exists.
 
@@ -859,11 +1067,7 @@ def prune_missing_models(cfg: Config) -> list[ModelConfig]:
     stale: list[ModelConfig] = []
     kept: list[ModelConfig] = []
     for m in cfg.models:
-        try:
-            exists = Path(m.path).expanduser().exists()
-        except OSError:
-            exists = False
-        if exists:
+        if _model_files_exist(m.path):
             kept.append(m)
         else:
             stale.append(m)
@@ -876,11 +1080,7 @@ def find_stale_models(cfg: Config) -> list[ModelConfig]:
     """Registered models whose backing GGUF no longer exists (no mutation)."""
     stale: list[ModelConfig] = []
     for m in cfg.models:
-        try:
-            exists = Path(m.path).expanduser().exists()
-        except OSError:
-            exists = False
-        if not exists:
+        if not _model_files_exist(m.path):
             stale.append(m)
     return stale
 
@@ -961,6 +1161,268 @@ def _verify_hf_download(path: Path, sibling: Any) -> None:
         raise ValueError(f"Downloaded file checksum mismatch: {path.name}")
 
 
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_RANGE_TOTAL_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_DOWNLOAD_REDIRECTS = 10
+
+
+def _same_origin(a: str, b: str) -> bool:
+    """Return True when two HTTP(S) URLs share scheme, host, and effective port."""
+    pa, pb = urlsplit(a), urlsplit(b)
+    sa, sb = pa.scheme.lower(), pb.scheme.lower()
+    ha = (pa.hostname or "").strip().lower().rstrip(".")
+    hb = (pb.hostname or "").strip().lower().rstrip(".")
+    if not sa or sa != sb or not ha or ha != hb:
+        return False
+    default_a = 443 if sa == "https" else 80 if sa == "http" else None
+    default_b = 443 if sb == "https" else 80 if sb == "http" else None
+    return (pa.port or default_a) == (pb.port or default_b)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    import tempfile
+    import time
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "nt":
+            deadline = time.monotonic() + 0.5
+            while True:
+                try:
+                    os.replace(tmp_name, path)
+                    break
+                except PermissionError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.01)
+        else:
+            os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _download_file_resumable(
+    url: str,
+    dest: Path,
+    *,
+    headers: Mapping[str, str] | None = None,
+    expected_size: int | None = None,
+) -> Path:
+    """Download ``url`` into ``dest`` using HTTP ``Range`` to resume partial bytes."""
+    import httpx
+
+    from arc_llama.http_client import sync_http_client
+
+    if urlsplit(url).scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"Unsupported download URL scheme: {urlsplit(url).scheme!r}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink():
+        dest.unlink()
+    existing_size = dest.stat().st_size if dest.is_file() else 0
+    if expected_size is not None and expected_size > 0:
+        if existing_size == expected_size:
+            return dest
+        if existing_size > expected_size:
+            dest.unlink(missing_ok=True)
+            existing_size = 0
+
+    base_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+    restarted = False
+    pinned_total: int | None = expected_size if (expected_size is not None and expected_size > 0) else None
+    max_windows = 10_000
+    windows = 0
+
+    while True:
+        current_url = url
+        req_headers = dict(base_headers)
+        for key in list(req_headers):
+            if key.lower() == "accept-encoding":
+                del req_headers[key]
+        req_headers["Accept-Encoding"] = "identity"
+        if existing_size > 0:
+            req_headers["Range"] = f"bytes={existing_size}-"
+        else:
+            for key in list(req_headers):
+                if key.lower() == "range":
+                    del req_headers[key]
+
+        restart_from_zero = False
+        continue_next_window = False
+        for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+            if urlsplit(current_url).scheme.lower() not in {"http", "https"}:
+                raise ValueError(
+                    f"Unsupported redirect URL scheme: {urlsplit(current_url).scheme!r}"
+                )
+            with sync_http_client(
+                current_url,
+                timeout=httpx.Timeout(30.0, read=60.0),
+                follow_redirects=False,
+            ) as client:
+                with client.stream("GET", current_url, headers=req_headers) as resp:
+                    if resp.status_code in _REDIRECT_STATUSES:
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise ValueError("Download redirect missing Location header")
+                        next_url = urljoin(current_url, location)
+                        if urlsplit(next_url).scheme.lower() not in {"http", "https"}:
+                            raise ValueError(
+                                f"Unsupported redirect URL scheme: {urlsplit(next_url).scheme!r}"
+                            )
+                        if not _same_origin(current_url, next_url):
+                            for key in list(req_headers):
+                                if key.lower() in _CROSS_ORIGIN_STRIP_HEADERS:
+                                    del req_headers[key]
+                        current_url = next_url
+                        continue
+
+                    if resp.status_code == 206:
+                        encoding = resp.headers.get("content-encoding", "").strip().lower()
+                        content_range = resp.headers.get("content-range", "").strip()
+                        match = _CONTENT_RANGE_RE.match(content_range)
+                        valid = False
+                        start = end = 0
+                        total: int | None = None
+                        if encoding in {"", "identity"} and match is not None and existing_size > 0:
+                            start = int(match.group(1))
+                            end = int(match.group(2))
+                            raw_total = match.group(3)
+                            if start == existing_size and end >= start:
+                                if raw_total == "*":
+                                    if pinned_total is not None:
+                                        total = pinned_total
+                                        valid = end < total
+                                else:
+                                    total = int(raw_total)
+                                    if end < total and (pinned_total is None or total == pinned_total):
+                                        pinned_total = total
+                                        valid = True
+                        if not valid:
+                            if not restarted:
+                                dest.unlink(missing_ok=True)
+                                existing_size = 0
+                                pinned_total = (
+                                    expected_size
+                                    if (expected_size is not None and expected_size > 0)
+                                    else None
+                                )
+                                restarted = True
+                                restart_from_zero = True
+                                break
+                            raise ValueError(
+                                f"Invalid partial response (Content-Encoding={encoding!r}, "
+                                f"Content-Range={content_range!r})"
+                            )
+                        expected_slice = end - start + 1
+                        written = 0
+                        with dest.open("r+b") as out:
+                            out.seek(existing_size)
+                            out.truncate(existing_size)
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                                if not chunk:
+                                    continue
+                                if written + len(chunk) > expected_slice:
+                                    raise RuntimeError(
+                                        "Partial response exceeded advertised Content-Range length"
+                                    )
+                                out.write(chunk)
+                                written += len(chunk)
+                            out.flush()
+                        if written != expected_slice:
+                            raise RuntimeError(
+                                f"Partial download ended early: received {written} of {expected_slice} bytes"
+                            )
+                        if total is not None and end < total - 1:
+                            windows += 1
+                            if windows > max_windows:
+                                raise RuntimeError(f"Too many partial range responses for {url}")
+                            existing_size = end + 1
+                            continue_next_window = True
+                            break
+                        return dest
+
+                    if resp.status_code == 200:
+                        written = 0
+                        with dest.open("wb") as out:
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                                if chunk:
+                                    out.write(chunk)
+                                    written += len(chunk)
+                            out.flush()
+                        encoding = resp.headers.get("content-encoding", "").strip().lower()
+                        raw_cl = resp.headers.get("content-length")
+                        if encoding in {"", "identity"} and raw_cl and raw_cl.isascii() and raw_cl.isdigit():
+                            if written != int(raw_cl):
+                                raise RuntimeError(
+                                    f"Download ended early: received {written} of {raw_cl} bytes"
+                                )
+                        if expected_size is not None and expected_size > 0 and written != expected_size:
+                            raise RuntimeError(
+                                f"Download size mismatch: received {written} of {expected_size} bytes"
+                            )
+                        return dest
+
+                    if resp.status_code == 416:
+                        content_range = resp.headers.get("content-range", "").strip()
+                        match = _RANGE_TOTAL_RE.match(content_range)
+                        if match is not None:
+                            total = int(match.group(1))
+                            if total == existing_size and (
+                                expected_size is None or total == expected_size
+                            ):
+                                return dest
+                        if not restarted:
+                            dest.unlink(missing_ok=True)
+                            existing_size = 0
+                            pinned_total = (
+                                expected_size
+                                if (expected_size is not None and expected_size > 0)
+                                else None
+                            )
+                            restarted = True
+                            restart_from_zero = True
+                            break
+                        resp.raise_for_status()
+
+                    resp.raise_for_status()
+        else:
+            raise RuntimeError(f"Too many redirects while downloading {url}")
+
+        if not restart_from_zero and not continue_next_window:
+            raise RuntimeError(f"Download did not complete for {url}")
+
+
+def _fetch_hf_file(
+    *,
+    repo_id: str,
+    filename: str,
+    revision: str,
+    local_dir: Path,
+    token: str | None = None,
+    expected_size: int | None = None,
+) -> Path:
+    """Fetch a single pinned Hugging Face file directly with HTTP ``Range`` resume."""
+    from huggingface_hub import hf_hub_url
+    from huggingface_hub.utils import build_hf_headers
+
+    url = hf_hub_url(repo_id=repo_id, filename=filename, revision=revision)
+    headers = build_hf_headers(token=token)
+    dest = Path(local_dir) / filename
+    return _download_file_resumable(url, dest, headers=headers, expected_size=expected_size)
+
+
 def download_from_hf(
     spec: HFModelSpec,
     *,
@@ -978,7 +1440,7 @@ def download_from_hf(
     target_dir = Path(target_dir).expanduser()
     target_dir.mkdir(parents=True, exist_ok=True)
     try:
-        from huggingface_hub import HfApi, hf_hub_download
+        from huggingface_hub import HfApi
     except ImportError as e:
         raise RuntimeError(
             "huggingface-hub is required for downloads. "
@@ -1017,7 +1479,37 @@ def download_from_hf(
     # shards; every file is verified again before it is published.
     key = hashlib.sha256(f"{spec.repo}@{revision}".encode()).hexdigest()[:16]
     staging = (staging_root or target_dir) / f".arc-download-{key}"
+    planned_bytes = 0
+    for name in names:
+        if (target_dir / name).is_file():
+            continue
+        file_total = int(getattr(siblings[name], "size", 0) or 0)
+        staged_file = staging / name
+        staged_have = 0
+        try:
+            if staged_file.is_file() and not staged_file.is_symlink():
+                staged_size = staged_file.stat().st_size
+                staged_have = staged_size if staged_size <= file_total else 0
+        except OSError:
+            staged_have = 0
+        planned_bytes += max(0, file_total - staged_have)
+    if planned_bytes > 0:
+        probe = target_dir
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        if free < planned_bytes:
+            raise ValueError(
+                f"Not enough disk space in {target_dir.parent}: need {planned_bytes / 2**30:.1f} GiB, "
+                f"{free / 2**30:.1f} GiB free. Point paths.models_dir at a larger disk."
+            )
     staging.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_text_atomic(staging / ".arc-revision", revision)
+        if staging_root is not None:
+            _write_text_atomic(staging_root / ".arc-revision", revision)
+    except OSError:
+        log.debug("could not write .arc-revision marker", exc_info=True)
     published: set[str] = set()
     for name in names:
         existing = target_dir / name
@@ -1028,16 +1520,22 @@ def download_from_hf(
                 continue
             except Exception:  # noqa: BLE001 - mismatched or partial: fetch it again
                 pass
-        source = Path(hf_hub_download(repo_id=spec.repo, filename=name,
-            revision=revision, local_dir=str(staging), token=token))
-        # The hub SDK resolves local_dir, so a models_dir reached through a
-        # symlink (or a mapped drive on Windows) comes back as its real path.
+        file_size = int(getattr(siblings[name], "size", 0) or 0) or None
+        source = Path(
+            _fetch_hf_file(
+                repo_id=spec.repo,
+                filename=name,
+                revision=revision,
+                local_dir=staging,
+                token=token,
+                expected_size=file_size,
+            )
+        )
         # Resolve only the folder: the file itself may be a cache symlink.
         expected = staging / name
         if (source.parent.resolve() / source.name) != (expected.parent.resolve() / expected.name):
             raise ValueError("The model hub downloader returned an unexpected destination")
         if source.is_symlink():
-            # Older SDKs may link a local-dir file into their shared cache.
             # Materialize and verify private bytes before publishing them.
             copy = source.with_name(source.name + ".verified-copy")
             shutil.copyfile(source, copy)
@@ -1058,6 +1556,30 @@ def download_from_hf(
         os.replace(staging / name, dest)
     shutil.rmtree(staging, ignore_errors=True)
     return target_dir / main_file
+
+
+def pick_repo_mmproj(main_file: str, repo_files: list[str]) -> str | None:
+    """Pick the companion vision projector in ``main_file``'s folder, matching ``plan_hf_files``."""
+    ggufs = [f for f in repo_files if f.lower().endswith(".gguf")]
+    folder = str(Path(main_file).parent).replace("\\", "/")
+    folder = "" if folder == "." else folder + "/"
+    family = _family(Path(main_file).stem)
+    projectors = [
+        f
+        for f in ggufs
+        if is_mmproj_gguf(f)
+        and f.startswith(folder)
+        and "/" not in f[len(folder) :]
+        and _family(Path(f).stem) in (family, None)
+    ]
+    if not projectors:
+        return None
+
+    def rank(name: str) -> tuple[int, str]:
+        tokens = {t.lower() for t in _TOKEN_SPLIT_RE.split(Path(name).stem)}
+        return (min((_MMPROJ_PRECISION_RANK.get(t, 3) for t in tokens), default=3), name)
+
+    return sorted(projectors, key=rank)[0]
 
 
 def plan_hf_files(spec: HFModelSpec, repo_files: list[str] | None) -> tuple[str, list[str]]:
@@ -1102,22 +1624,7 @@ def plan_hf_files(spec: HFModelSpec, repo_files: list[str] | None) -> tuple[str,
                 raise FileNotFoundError(f"Missing model shard in pinned repository: {name}")
             if name != file:
                 extras.append(name)
-    # Only a projector in the model's own folder is fetched: that is where
-    # find_mmproj looks when the model is registered.
-    family = _family(Path(file).stem)
-    projectors = [
-        f
-        for f in ggufs
-        if is_mmproj_gguf(f)
-        and f.startswith(folder)
-        and "/" not in f[len(folder) :]
-        and _family(Path(f).stem) in (family, None)
-    ]
-    if projectors:
-
-        def rank(name: str) -> tuple[int, str]:
-            tokens = {t.lower() for t in _TOKEN_SPLIT_RE.split(Path(name).stem)}
-            return (min((_MMPROJ_PRECISION_RANK.get(t, 3) for t in tokens), default=3), name)
-
-        extras.append(sorted(projectors, key=rank)[0])
+    mmproj = pick_repo_mmproj(file, ggufs)
+    if mmproj is not None:
+        extras.append(mmproj)
     return file, extras

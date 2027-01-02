@@ -252,10 +252,12 @@ def test_capabilities() -> None:
     assert model_capabilities(ModelConfig("a", "/a", 1, "x")) == [
         "chat",
         "completion",
-        "embedding",
     ]
     assert model_capabilities(ModelConfig("a", "/a", 1, "x", recipe={"reranking": True})) == [
         "rerank"
+    ]
+    assert model_capabilities(ModelConfig("a", "/a", 1, "x", recipe={"embedding": True})) == [
+        "embedding"
     ]
 
 
@@ -305,7 +307,7 @@ async def test_text_model_rejects_images_and_rerank(monkeypatch) -> None:
             assert "reranker" in rerank.json()["detail"]
             listing = await client.get("/v1/models")
             [entry] = [m for m in listing.json()["data"] if m["id"] == "qwen"]
-            assert entry["metadata"]["capabilities"] == ["chat", "completion", "embedding"]
+            assert entry["metadata"]["capabilities"] == ["chat", "completion"]
 
 
 def test_edit_endpoint_accepts_new_fields(monkeypatch, tmp_path) -> None:

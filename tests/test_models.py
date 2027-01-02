@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
@@ -15,6 +16,7 @@ from arc_llama.models import (
     discover_ggufs,
     download_from_hf,
     find_draft_model,
+    is_draft_gguf,
     looks_like_draft,
     parse_hf_spec,
     register_discovered,
@@ -111,10 +113,15 @@ def mock_hf_module():
     return mock, api
 
 
+@contextmanager
 def _make_download_from_hf_test_env(mock_hf_module):
-    """Patch sys.modules so huggingface_hub resolves to our mock."""
+    """Patch sys.modules and _fetch_hf_file so download_from_hf uses our mock."""
     mock_module, _ = mock_hf_module
-    return patch.dict(sys.modules, {"huggingface_hub": mock_module})
+    with (
+        patch.dict(sys.modules, {"huggingface_hub": mock_module}),
+        patch("arc_llama.models._fetch_hf_file", mock_module.hf_hub_download),
+    ):
+        yield
 
 
 def test_download_from_hf_explicit_filename(mock_hf_module, tmp_path):
@@ -134,6 +141,7 @@ def test_download_from_hf_explicit_filename(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -157,6 +165,7 @@ def test_download_from_hf_quant_hint_single_match(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -181,6 +190,7 @@ def test_download_from_hf_quant_hint_prefers_uniform(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -228,6 +238,7 @@ def test_download_from_hf_single_gguf_auto_picks(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token=None,
+        expected_size=ANY,
     )
 
 
@@ -302,6 +313,7 @@ def test_download_from_hf_passes_token(mock_hf_module, tmp_path):
         local_dir=ANY,
         revision="a" * 40,
         token="hf_12345",
+        expected_size=ANY,
     )
 
 
@@ -349,10 +361,11 @@ def _make_config_with_gpu(tmp_path):
 
 @pytest.mark.parametrize("discover", [False, True])
 @pytest.mark.parametrize("flags", [[], ["--reasoning", "off"], ["--reasoning=off"]])
-def test_new_model_gets_budget_unless_reasoning_is_off(tmp_path, mock_recipe_and_mtp, monkeypatch, discover, flags):
+def test_new_model_gets_budget_unless_reasoning_is_off(tmp_path, mock_recipe_and_mtp, discover, flags):
     from arc_llama.recipes import LaunchRecipe
 
-    monkeypatch.setattr("arc_llama.models.default_recipe", lambda **_: LaunchRecipe(extra_flags=flags))
+    mock_recipe, _ = mock_recipe_and_mtp
+    mock_recipe.side_effect = lambda **_: LaunchRecipe(extra_flags=flags)
     cfg = _make_config_with_gpu(tmp_path)
     path = tmp_path / "thinking.gguf"
     path.write_bytes(b"fixture")
@@ -594,8 +607,8 @@ def test_add_local_model_moe_offload_on_tight_vram(tmp_path):
     model_file.write_bytes(b"fake")
 
     # Fake tensor table: 12 GiB total, 8 MoE layers of 1 GiB expert tensors
-    # each. Fixed costs (KV q8_0 @4096 + buffers) are ~1.1 GiB, so the model
-    # fits only once 4 layers' expert bytes are host-side.
+    # each. Offloading targets at least a 32K context (raising from the 4K
+    # fallback), where fixed costs require 5 layers host-side.
     fake_scan = (12 * 1024**3, {i: 1024**3 for i in range(8)})
 
     with (
@@ -621,7 +634,8 @@ def test_add_local_model_moe_offload_on_tight_vram(tmp_path):
             gpu_pci_slot="0000:03:00.0",
         )
 
-    assert mc.recipe["n_cpu_moe"] == 4
+    assert mc.recipe["ctx"] == 32768
+    assert mc.recipe["n_cpu_moe"] == 5
 
 
 def test_add_local_model_moe_no_offload_when_vram_headroom(tmp_path):
@@ -917,6 +931,18 @@ def test_find_draft_model_pairs_sidecar(tmp_path):
     assert find_draft_model(main) == draft
 
 
+def test_find_draft_model_split_main_pairs_draft_bigger_than_shard1(tmp_path):
+    main = _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL-00001-of-00002.gguf", 1000)
+    _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL-00002-of-00002.gguf", 3000)
+    draft = _write_gguf(tmp_path / "mtp-gemma-4-26B-A4B-it.gguf", 2000)
+    assert find_draft_model(main) == draft
+
+
+def test_find_draft_model_missing_main_returns_none(tmp_path):
+    _write_gguf(tmp_path / "mtp-gemma-4-26B-A4B-it.gguf", 200)
+    assert find_draft_model(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf") is None
+
+
 def test_find_draft_model_none_without_sibling(tmp_path):
     main = _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", 4000)
     assert find_draft_model(main) is None
@@ -947,6 +973,25 @@ def test_looks_like_draft(tmp_path):
     _write_gguf(tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", 4000)
     draft = _write_gguf(tmp_path / "mtp-gemma-4-26B-A4B-it.gguf", 200)
     assert looks_like_draft(draft) is True
+
+
+def test_is_draft_gguf_and_dflash_pairing(tmp_path):
+    assert is_draft_gguf("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf")
+    assert is_draft_gguf("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf")
+    assert is_draft_gguf("dflash2-LFM3-1.7B-Q4_K_M.gguf")
+    assert is_draft_gguf("draft-model.gguf")
+    assert is_draft_gguf("eagle-model.gguf")
+    assert is_draft_gguf("medusa-model.gguf")
+    assert is_draft_gguf("model.mtp.gguf")
+    assert not is_draft_gguf("Qwen4-35B-A3B-Q4_K_M.gguf")
+    assert not is_draft_gguf("mtp-mmproj-model.gguf")
+    assert not is_draft_gguf("mtp-Qwen4-35B-00002-of-00002.gguf")
+    assert not is_draft_gguf("dflash-notes.txt")
+
+    main = _write_gguf(tmp_path / "Qwen4-35B-A3B-UD-Q4_K_M.gguf", 4000)
+    dflash = _write_gguf(tmp_path / "dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 250)
+    assert find_draft_model(main) == dflash
+    assert looks_like_draft(dflash) is True
 
 
 def test_add_local_model_wires_sidecar_draft(tmp_path):

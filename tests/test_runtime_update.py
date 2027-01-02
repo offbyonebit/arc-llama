@@ -444,7 +444,7 @@ async def test_canary_gets_the_full_load_budget(tmp_path, monkeypatch) -> None:
     cfg.server.model_load_seconds = 420.0
     result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0])
     assert not result.ok
-    assert seen == [420.0]
+    assert seen == [pytest.approx(420.0, abs=0.01)]
 
 
 @pytest.mark.parametrize(
@@ -465,3 +465,172 @@ def test_canary_verdict_needs_a_final_ok(message, ok, says) -> None:
     passed, detail = canary_verdict(message)
     assert passed is ok
     assert says in detail
+
+
+@pytest.mark.parametrize(
+    ("ready_at", "expected_ok"),
+    [
+        (330.0, True),
+        (None, False),
+    ],
+)
+async def test_canary_timeout_scales_with_model_size_fake_clock(
+    tmp_path, monkeypatch, ready_at, expected_ok
+) -> None:
+    """A 21.9 GiB model gets base + size/50 MB/s so a 330s load passes, while a hang fails at limit."""
+    import httpx
+
+    import arc_llama.launcher as launcher
+    import arc_llama.runtime_update as ru
+
+    big = tmp_path / "big.gguf"
+    big.write_bytes(b"GGUF")
+    gib_21_9 = int(21.9 * 1024 * 1024 * 1024)
+    real_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        if self == big:
+            import os
+
+            return os.stat_result((0o100644, 0, 0, 1, 0, 0, gib_21_9, 0, 0, 0))
+        return real_stat(self, *args, **kwargs)
+
+    seen_timeouts: list[float] = []
+    now = {"t": 0.0}
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(ru.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(launcher.LlamaServer, "start", lambda self, log_dir=None: None)
+    monkeypatch.setattr(launcher.LlamaServer, "stop", lambda self, *args, **kwargs: None)
+
+    async def fake_wait_ready(self, timeout=300):
+        seen_timeouts.append(timeout)
+        if ready_at is not None and ready_at <= timeout:
+            now["t"] += ready_at
+            return True
+        now["t"] += timeout
+        return False
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(launcher.LlamaServer, "wait_ready", fake_wait_ready)
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    cfg = _cfg(tmp_path)
+    cfg.gpus[0].backend = "vulkan"
+    cfg.server.model_load_seconds = 300.0
+    cfg.models[0].path = str(big)
+
+    expected_limit = 300.0 + gib_21_9 / (50 * 1024 * 1024)
+    result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0])
+    assert seen_timeouts == [pytest.approx(expected_limit)]
+    assert result.ok is expected_ok
+    if not expected_ok:
+        assert now["t"] == pytest.approx(expected_limit)
+
+
+async def test_canary_explicit_timeout_wins_over_size(tmp_path, monkeypatch) -> None:
+    import os
+
+    import arc_llama.launcher as launcher
+
+    big = tmp_path / "big.gguf"
+    big.write_bytes(b"GGUF")
+    real_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        if self == big:
+            return os.stat_result((0o100644, 0, 0, 1, 0, 0, 20 * 1024**3, 0, 0, 0))
+        return real_stat(self, *args, **kwargs)
+
+    seen: list[float] = []
+
+    async def fake_wait_ready(self, timeout=300):
+        seen.append(timeout)
+        return False
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(launcher.LlamaServer, "start", lambda self, log_dir=None: None)
+    monkeypatch.setattr(launcher.LlamaServer, "wait_ready", fake_wait_ready)
+
+    cfg = _cfg(tmp_path)
+    cfg.gpus[0].backend = "vulkan"
+    cfg.models[0].path = str(big)
+    result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0], timeout=45.0)
+    assert not result.ok
+    assert seen == [45.0]
+
+
+async def test_canary_unreadable_model_size_falls_back_to_base_timeout(tmp_path, monkeypatch) -> None:
+    import arc_llama.launcher as launcher
+
+    seen: list[float] = []
+
+    async def fake_wait_ready(self, timeout=300):
+        seen.append(timeout)
+        return False
+
+    monkeypatch.setattr(launcher.LlamaServer, "start", lambda self, log_dir=None: None)
+    monkeypatch.setattr(launcher.LlamaServer, "wait_ready", fake_wait_ready)
+
+    cfg = _cfg(tmp_path)
+    cfg.gpus[0].backend = "vulkan"
+    cfg.server.model_load_seconds = 310.0
+    cfg.models[0].path = str(tmp_path / "missing.gguf")
+    result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0])
+    assert not result.ok
+    assert seen == [310.0]
+
+
+async def test_canary_timeout_sums_all_split_gguf_shards(tmp_path, monkeypatch) -> None:
+    import os
+
+    import arc_llama.launcher as launcher
+
+    shard1 = tmp_path / "m-00001-of-00003.gguf"
+    shard2 = tmp_path / "m-00002-of-00003.gguf"
+    shard3 = tmp_path / "m-00003-of-00003.gguf"
+    for p in (shard1, shard2, shard3):
+        p.write_bytes(b"GGUF")
+    shard_size = 5 * 1024 * 1024 * 1024
+    real_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        if self in (shard1, shard2, shard3):
+            return os.stat_result((0o100644, 0, 0, 1, 0, 0, shard_size, 0, 0, 0))
+        return real_stat(self, *args, **kwargs)
+
+    seen: list[float] = []
+
+    async def fake_wait_ready(self, timeout=300):
+        seen.append(timeout)
+        return False
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(launcher.LlamaServer, "start", lambda self, log_dir=None: None)
+    monkeypatch.setattr(launcher.LlamaServer, "wait_ready", fake_wait_ready)
+
+    cfg = _cfg(tmp_path)
+    cfg.gpus[0].backend = "vulkan"
+    cfg.server.model_load_seconds = 300.0
+    cfg.models[0].path = str(shard1)
+    result = await run_canary(cfg, tmp_path / "llama-server", cfg.models[0])
+    assert not result.ok
+    assert seen == [pytest.approx(300.0 + (3 * shard_size) / (50 * 1024 * 1024))]

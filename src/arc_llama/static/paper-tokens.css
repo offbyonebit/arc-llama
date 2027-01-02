@@ -41,6 +41,7 @@
   --fs-message: 15.5px; --lh-message: 1.68;
   --r-chip: 999px; --r-control: 8px; --r-card: 12px; --r-composer: 18px; --r-bubble: 16px;
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-6: 24px; --sp-8: 32px;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
   --rail-w: 68px;
   --reading-w: 700px;      /* chat and work column */
   --review-w: 460px;       /* 420px under 1420px wide */

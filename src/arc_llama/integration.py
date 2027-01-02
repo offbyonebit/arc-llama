@@ -42,7 +42,9 @@ async def probe_ollama(
     to ``{"reachable": False}`` and never raise.
     """
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        from arc_llama.http_client import async_http_client
+
+        async with async_http_client(url, timeout=timeout, httpx_module=httpx) as client:
             response = await client.get(f"{url}/api/version")
             response.raise_for_status()
             data = response.json()
@@ -94,7 +96,14 @@ def integration_payload(
             if len(request_host) <= 253 and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", request_host):
                 host = request_host
     base_url = format_base_url(host, cfg.server.port)
-    selected = loaded_model or next((m for m in cfg.models if not (m.recipe or {}).get("reranking")), None)
+    selected = loaded_model or next(
+        (
+            m
+            for m in cfg.models
+            if not (m.recipe or {}).get("reranking") and not (m.recipe or {}).get("embedding")
+        ),
+        None,
+    )
     model_id = selected.name if selected else "MODEL_ID"
     context = (selected.recipe or {}).get("ctx") if selected else None
     if isinstance(context, bool) or not isinstance(context, int) or context <= 0:

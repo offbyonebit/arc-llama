@@ -9,7 +9,7 @@ from arc_llama.server import _strip_response_headers, create_app
 from arc_llama.server_caps import _parse_help
 
 HOME = "127.0.0.1:11437"
-CALLS = ["/v1/chat/completions", "/v1/messages", "/v1/embeddings", "/api/chat", "/api/generate"]
+CALLS = ["/v1/chat/completions", "/v1/messages", "/v1/embeddings", "/api/chat", "/api/generate", "/api/embed"]
 
 
 @pytest.fixture

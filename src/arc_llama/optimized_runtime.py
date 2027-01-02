@@ -76,7 +76,9 @@ def support_problems(cfg: Config) -> list[str]:
     return problems
 
 
-def verify_signature(sums: Path, sig: Path, allowed_signers: Path = ALLOWED_SIGNERS) -> None:
+def verify_signature(
+    sums: Path, sig: Path, allowed_signers: Path = ALLOWED_SIGNERS, *, namespace: str = SIGNING_NAMESPACE
+) -> None:
     """Raise unless *sig* is a valid signature of *sums* by the release key."""
     if not sig.is_file():
         raise OptimizedRuntimeError(f"Missing signature {sig.name}; refusing to install an unsigned runtime.")
@@ -86,7 +88,7 @@ def verify_signature(sums: Path, sig: Path, allowed_signers: Path = ALLOWED_SIGN
     with open(sums, "rb") as data:
         result = subprocess.run(
             [ssh_keygen, "-Y", "verify", "-f", str(allowed_signers), "-I", SIGNER_ID,
-             "-n", SIGNING_NAMESPACE, "-s", str(sig)],
+             "-n", namespace, "-s", str(sig)],
             stdin=data, capture_output=True, text=True, timeout=30,
         )
     if result.returncode != 0:

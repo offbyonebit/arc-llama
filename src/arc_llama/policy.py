@@ -66,31 +66,40 @@ def _flash_attn_disabled(flags: list[str]) -> bool:
         if f in ("--flash-attn", "-fa"):
             if i + 1 < len(flags) and flags[i + 1] in ("off", "0", "false"):
                 return True
-            if f.endswith("=off") or f.endswith("=0") or f.endswith("=false"):
-                return True
-        if f in ("--flash-attn=off", "-fa=off", "--flash-attn=0", "-fa=0"):
+        if f in (
+            "--flash-attn=off",
+            "-fa=off",
+            "--flash-attn=0",
+            "-fa=0",
+            "--flash-attn=false",
+            "-fa=false",
+        ):
             return True
     return False
 
 
-def _ensure_flash_attn_on(flags: list[str]) -> list[str]:
-    """Return flags with flash-attn enabled (modern ``on`` form preferred)."""
-    out = list(flags)
-    # Strip any existing -fa / --flash-attn tokens so we don't duplicate.
+def _strip_flash_attn(flags: list[str]) -> list[str]:
+    """Return *flags* with any existing -fa / --flash-attn tokens removed."""
     cleaned: list[str] = []
     skip_next = False
-    for i, f in enumerate(out):
+    for i, f in enumerate(flags):
         if skip_next:
             skip_next = False
             continue
         if f in ("--flash-attn", "-fa"):
             # skip optional following on|off|auto
-            if i + 1 < len(out) and out[i + 1] in ("on", "off", "auto", "0", "1", "true", "false"):
+            if i + 1 < len(flags) and flags[i + 1] in ("on", "off", "auto", "0", "1", "true", "false"):
                 skip_next = True
             continue
         if f.startswith("--flash-attn=") or f.startswith("-fa="):
             continue
         cleaned.append(f)
+    return cleaned
+
+
+def _ensure_flash_attn_on(flags: list[str]) -> list[str]:
+    """Return flags with flash-attn enabled (modern ``on`` form preferred)."""
+    cleaned = _strip_flash_attn(flags)
     cleaned.extend(["--flash-attn", "on"])
     return cleaned
 
@@ -152,11 +161,11 @@ def apply_launch_policy(
             )
         # One flash-attn flag only: the recipe field would add its own -fa.
         out = replace(out, flash_attn=None, extra_flags=_ensure_flash_attn_on(out.extra_flags))
-    elif out.flash_attn == "off" and out.cache_type_v in _QUANT_KV:
+    elif (out.flash_attn == "off" or _flash_attn_disabled(out.extra_flags)) and out.cache_type_v in _QUANT_KV:
         # Every backend: llama.cpp refuses a quantized V cache with FA off
         # ("V cache quantization requires flash_attn"). Leave FA to llama.cpp's
         # default (auto), as production SYCL q8 V configs run.
         log.warning("[%s] quantized V cache needs flash-attn; ignoring flash_attn=off", label)
-        out = replace(out, flash_attn=None)
+        out = replace(out, flash_attn=None, extra_flags=_strip_flash_attn(out.extra_flags))
 
     return out

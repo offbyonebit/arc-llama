@@ -312,6 +312,44 @@ def test_markdown_url_policy_blocks_script_protocols():
 
 
 @pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_markdown_links_open_in_new_tab_except_anchors_and_mailto():
+    helper = STATIC / "markdown_safety.js"
+    program = f"""
+      const safety = require({json.dumps(str(helper))});
+      const result = {{
+        https: safety.link('https://example.com/a', 'Docs', 'ext'),
+        protocolRelative: safety.link('//other.site/path', null, 'proto'),
+        rootPath: safety.link('/home/x', null, 'path'),
+        anchor: safety.link('#heading', null, 'sec'),
+        anchorTrimmed: safety.link('  #heading  ', null, 'sec2'),
+        mailto: safety.link('mailto:a@b.test', null, 'mail'),
+        mailtoUpper: safety.link('MAILTO:a@b.test', null, 'MAIL'),
+        unsafe: safety.link('javascript:alert(1)', null, 'bad'),
+        openNull: safety.opensInNewTab(null),
+        openTrimAnchor: safety.opensInNewTab('  #heading '),
+        openTrimMailto: safety.opensInNewTab('  MAILTO:a@b.test '),
+        openProto: safety.opensInNewTab('//other.site/path'),
+      }};
+      process.stdout.write(JSON.stringify(result));
+    """
+    completed = subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True)
+    result = json.loads(completed.stdout)
+    for key in ("https", "protocolRelative", "rootPath"):
+        assert 'target="_blank"' in result[key], (key, result[key])
+        assert 'rel="noopener noreferrer"' in result[key], (key, result[key])
+    for key in ("anchor", "anchorTrimmed", "mailto", "mailtoUpper"):
+        assert "target=" not in result[key], (key, result[key])
+        assert 'rel="noopener noreferrer"' in result[key], (key, result[key])
+    assert 'class="unsafe-link"' in result["unsafe"]
+    assert "href=" not in result["unsafe"]
+    assert "target=" not in result["unsafe"]
+    assert result["openNull"] is False
+    assert result["openTrimAnchor"] is False
+    assert result["openTrimMailto"] is False
+    assert result["openProto"] is True
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
 def test_marked_renderer_handles_safe_and_hostile_markdown():
     """Exercise the renderer contract used by the pinned Marked 12 browser script."""
     marked = STATIC / "vendor" / "marked-12.0.2.min.js"
@@ -1067,7 +1105,7 @@ def test_work_budget_waits_for_the_agent_list():
 
 
 def test_work_view_uses_current_script_version():
-    assert "/chat/work.js?v=paper-25" in (STATIC / "chat.html").read_text(encoding="utf-8")
+    assert "/chat/work.js?v=pg28-1" in (STATIC / "chat.html").read_text(encoding="utf-8")
 
 
 def test_work_view_checks_the_remembered_folder_still_exists():
@@ -1198,3 +1236,361 @@ def test_ambient_dates_and_once_per_browser():
         html = (STATIC / page).read_text(encoding="utf-8")
         assert '<script src="/ambient.js?v=ambient-1"></script>' in html
         assert html.index("/turkey.js") < html.index("/ambient.js")  # it checks the November week first
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_settings_panel_preserves_untouched_fields_and_skips_noop():
+    """fetchStatus copies parallel/idle and Apply sends only touched fields."""
+    chat_js = json.dumps(str(STATIC / "chat.js"))
+    program = f"""
+      const fs = require("fs");
+      const vm = require("vm");
+      function runScenario(statusBody, interact) {{
+        const elements = new Map();
+        const listeners = new Map();
+        const calls = [];
+        const fieldIds = ["#s-ctx","#s-ctk","#s-ctv","#s-par","#s-rbudget","#s-kvc","#s-idle","#s-llama-server","#s-runtime-env"];
+        function el(sel) {{
+          if (!elements.has(sel)) {{
+            const obj = {{
+              id: sel.startsWith("#") ? sel.slice(1) : sel,
+              value: "",
+              placeholder: "",
+              textContent: "",
+              hidden: false,
+              disabled: false,
+              style: {{}},
+              dataset: {{}},
+              _html: "",
+              classList: {{
+                _s: new Set(),
+                add(k) {{ this._s.add(k); }},
+                remove(k) {{ this._s.delete(k); }},
+                contains(k) {{ return this._s.has(k); }},
+                toggle(k, force) {{
+                  const on = force === undefined ? !this._s.has(k) : !!force;
+                  if (on) this._s.add(k); else this._s.delete(k);
+                  return on;
+                }},
+              }},
+              contains() {{ return false; }},
+              addEventListener(kind, fn) {{
+                const m = listeners.get(sel) || {{}};
+                (m[kind] = m[kind] || []).push(fn);
+                listeners.set(sel, m);
+              }},
+              dispatch(kind) {{
+                for (const fn of (listeners.get(sel)?.[kind] || [])) fn({{ target: obj }});
+              }},
+              async click() {{
+                for (const fn of (listeners.get(sel)?.click || [])) await fn({{ target: obj }});
+              }},
+              querySelectorAll() {{ return fieldIds.map(id => el(id)); }},
+              querySelector(s) {{ return el(s); }},
+              setAttribute() {{}},
+              getAttribute() {{ return null; }},
+              removeAttribute() {{}},
+              appendChild(n) {{ return n; }},
+              replaceChildren() {{}},
+            }};
+            Object.defineProperty(obj, "innerHTML", {{
+              get() {{ return this._html; }},
+              set(v) {{
+                this._html = String(v);
+                for (const match of this._html.matchAll(/id="(s-[^"]+)"[^>]*value="([^"]*)"/g)) {{
+                  el("#" + match[1]).value = match[2];
+                }}
+                for (const fid of ["#s-apply", "#s-reload-now"]) {{
+                  const m = listeners.get(fid);
+                  if (m) m.click = [];
+                }}
+                for (const fid of fieldIds) {{
+                  const m = listeners.get(fid);
+                  if (m) {{ m.input = []; m.change = []; }}
+                }}
+              }},
+            }});
+            elements.set(sel, obj);
+          }}
+          return elements.get(sel);
+        }}
+        const sandbox = {{
+          console,
+          JSON,
+          Object,
+          Number,
+          String,
+          Array,
+          Map,
+          Set,
+          Date,
+          Math,
+          Error,
+          Promise,
+          AbortController,
+          TextEncoder,
+          encodeURIComponent,
+          parseInt,
+          setTimeout: () => 1,
+          clearTimeout: () => {{}},
+          location: {{ search: "" }},
+          performance: {{ now: () => 0 }},
+          sessionStorage: {{ _s: {{}}, getItem(k) {{ return this._s[k] ?? null; }}, setItem(k, v) {{ this._s[k] = String(v); }} }},
+          dispatchEvent: () => {{}},
+          Event: class Event {{ constructor(t) {{ this.type = t; }} }},
+          document: {{
+            hidden: false,
+            activeElement: null,
+            documentElement: el("#documentElement"),
+            querySelector: (s) => el(s),
+            querySelectorAll: () => [],
+            createElement: (tag) => el("#created-" + tag + "-" + elements.size),
+            addEventListener: () => {{}},
+          }},
+          fetch: async (url, init) => {{
+            calls.push({{ url, method: init?.method || "GET", body: init?.body ? JSON.parse(init.body) : null }});
+            if (url === "/admin/status") return {{ ok: true, status: 200, json: async () => statusBody }};
+            if (url === "/admin/library/jobs") return {{ ok: true, status: 200, json: async () => ({{ jobs: [] }}) }};
+            return {{ ok: true, status: 200, json: async () => ({{ reloading: false }}) }};
+          }},
+        }};
+        sandbox.localStorage = sandbox.sessionStorage;
+        sandbox.window = sandbox;
+        sandbox.globalThis = sandbox;
+        const ctx = vm.createContext(sandbox);
+        for (const extra of ["rendering.js", "attachments.js", "history.js", "compaction.js", "work.js", "settings.js"]) {{
+          const p = {json.dumps(str(STATIC / "chat"))} + "/" + extra;
+          vm.runInContext(fs.readFileSync(p, "utf8"), ctx, {{ filename: extra }});
+        }}
+        const src = fs.readFileSync({chat_js}, "utf8");
+        vm.runInContext(src.slice(0, src.indexOf("(async function init()")), ctx, {{ filename: "chat.js" }});
+        return interact({{ ctx, el, calls, run: (code) => vm.runInContext(code, ctx) }});
+      }}
+      (async () => {{
+        const statusBody = {{
+          models: [{{
+            name: "qwen",
+            loaded: false,
+            state: "idle",
+            ctx: 32768,
+            parallel: 4,
+            idle_unload_minutes: 30,
+            kv_class: "default",
+            gpu_pci_slot: "0000:03:00.0",
+          }}],
+          gpus: [],
+        }};
+        const first = await runScenario(statusBody, async ({{ el, calls, run }}) => {{
+          run('models = [{{ id: "qwen" }}]; selectedModel = "qwen";');
+          await run("fetchStatus()");
+          run("renderSettingsPanel()");
+          const initialPar = el("#s-par").value;
+          const initialIdle = el("#s-idle").value;
+          calls.length = 0;
+          await el("#s-apply").click();
+          const noopCalls = calls.length;
+          const noopFeedback = el("#s-feedback").textContent;
+          el("#s-ctx").value = "16384";
+          el("#s-ctx").dispatch("input");
+          await el("#s-apply").click();
+          const editCall = calls.find(c => c.url === "/admin/models/qwen/edit");
+          const modelAfterEdit = run("({{ parallel: models[0].parallel, idle_unload_minutes: models[0].idle_unload_minutes }})");
+          return {{ initialPar, initialIdle, noopCalls, noopFeedback, editBody: editCall?.body || null, modelAfterEdit }};
+        }});
+        const reloaded = await runScenario(statusBody, async ({{ el, run }}) => {{
+          run('models = [{{ id: "qwen" }}]; selectedModel = "qwen";');
+          await run("fetchStatus()");
+          run("renderSettingsPanel()");
+          return {{ reloadedPar: el("#s-par").value, reloadedIdle: el("#s-idle").value }};
+        }});
+        console.log(JSON.stringify({{ ...first, ...reloaded }}));
+      }})().catch(err => {{ console.error(err); process.exit(1); }});
+    """
+    completed = subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True)
+    out = json.loads(completed.stdout)
+    assert out["initialPar"] == "4"
+    assert out["initialIdle"] == "30"
+    assert out["noopCalls"] == 0
+    assert out["noopFeedback"] == "Nothing to change."
+    assert out["editBody"] == {"reload": True, "ctx": 16384}
+    assert out["modelAfterEdit"] == {"parallel": 4, "idle_unload_minutes": 30}
+    assert out["reloadedPar"] == "4"
+    assert out["reloadedIdle"] == "30"
+
+
+def test_work_js_recovers_undo_after_stop_or_reopen_and_warns_on_unload() -> None:
+    work_js = (STATIC / "chat" / "work.js").read_text(encoding="utf-8")
+    assert 'case "run":' in work_js
+    assert "if (event.run_id) { run.id = event.run_id; persist(); }" in work_js
+    assert "/v1/agent/${encodeURIComponent(runId)}/changes" in work_js
+    assert "if (!finishedRun.changes && finishedRun.id)" in work_js
+    assert "fetchRunChanges(finishedRun)" in work_js
+    assert "refreshTargets.map((r) => fetchRunChanges(r))" in work_js
+    assert "Undo is no longer available for this run (its backup is no longer on the server)." in work_js
+    assert 'window.addEventListener("beforeunload"' in work_js
+    assert 'if (run && run.status === "running")' in work_js
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_work_turn_key_invalidates_on_undo_refresh() -> None:
+    helper = STATIC / "chat" / "work.js"
+    program = f"""
+      const w = require({json.dumps(str(helper))});
+      const base = {{ status: "stopped", task: "t", error: "", warnings: [], steps: [], answer: [], pending: null, question: null }};
+      const kReopened = w.turnKey({{ ...base, changes: {{ files: [{{ path: "a.txt" }}], undoable: false, reopened: true }} }}, false);
+      const kUndoable = w.turnKey({{ ...base, changes: {{ files: [{{ path: "a.txt" }}], undoable: true, reopened: false }} }}, false);
+      const kTruncated = w.turnKey({{ ...base, changes: {{ files: [{{ path: "a.txt" }}], undoable: false, reopened: false, truncated: true }} }}, false);
+      process.stdout.write(JSON.stringify({{ kReopened, kUndoable, kTruncated }}));
+    """
+    out = json.loads(
+        subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout
+    )
+    assert out["kReopened"] != out["kUndoable"]
+    assert out["kReopened"] != out["kTruncated"]
+    assert out["kUndoable"] != out["kTruncated"]
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_thinking_parser_scales_linearly_and_handles_edge_cases() -> None:
+    rendering = STATIC / "chat" / "rendering.js"
+    program = f"""
+      const fs = require("fs");
+      globalThis.window = globalThis;
+      eval(fs.readFileSync({json.dumps(str(rendering))}, "utf8"));
+      const createThinkingParser = globalThis.ArcChat.createThinkingParser;
+
+      function measure(mode, n) {{
+        const p = createThinkingParser();
+        const t0 = performance.now();
+        for (let i = 0; i < n; i++) {{
+          if (mode === "reasoning") p.pushReasoning("tok ");
+          else if (mode === "tagged") p.pushContent("<think>tok </think>");
+          else p.pushContent("word ");
+        }}
+        const out = p.finalize();
+        const ms = performance.now() - t0;
+        return {{
+          ms,
+          charsScanned: p.stats().charsScanned,
+          thinkingLen: out.thinking.length,
+          contentLen: out.content.length,
+        }};
+      }}
+
+      const scaling = {{}};
+      for (const mode of ["reasoning", "tagged", "plain"]) {{
+        scaling[mode] = {{
+          n4: measure(mode, 4000),
+          n8: measure(mode, 8000),
+          n16: measure(mode, 16000),
+        }};
+      }}
+
+      // Split tags across single characters and edge cases.
+      function feedChunks(chunks, reasoningChunks = []) {{
+        const p = createThinkingParser();
+        for (const r of reasoningChunks) p.pushReasoning(r);
+        for (const c of chunks) p.pushContent(c);
+        return {{ snap: p.snapshot(), fin: p.finalize() }};
+      }}
+
+      const splitThink = feedChunks(["Hi ", "<", "thi", "nk", ">", "step ", "1", "</", "thi", "nk", ">", " answer"]);
+      const splitThinking = feedChunks(["<th", "inking>deep</thin", "king>done"]);
+      const strayAndNested = feedChunks(["a < b ", "<th", "<think>hi</think>", " ok ", "<thinkx>"]);
+      const closePartialThenReal = feedChunks(["<think>a</th", "</think>b"]);
+      const trailingPartial = feedChunks(["hello <thi"]);
+      const trailingPartialInThink = feedChunks(["<think>hmm </th"]);
+      const mixed = feedChunks(["<think>b</think>ans"], ["a "]);
+      const wsOnly = feedChunks(["   \\n"], ["   "]);
+      const wsParser = createThinkingParser();
+      wsParser.pushReasoning("   ");
+      wsParser.pushContent("  \\n");
+      const wsFlagsBefore = {{ t: wsParser.hasThinking(), c: wsParser.hasContent() }};
+      wsParser.pushContent("ok");
+      const wsFlagsAfter = {{ t: wsParser.hasThinking(), c: wsParser.hasContent() }};
+
+      process.stdout.write(JSON.stringify({{
+        scaling,
+        splitThink,
+        splitThinking,
+        strayAndNested,
+        closePartialThenReal,
+        trailingPartial,
+        trailingPartialInThink,
+        mixed,
+        wsFlagsBefore,
+        wsFlagsAfter,
+      }}));
+    """
+    out = json.loads(
+        subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout
+    )
+    for mode in ("reasoning", "tagged", "plain"):
+        s = out["scaling"][mode]
+        r84 = s["n8"]["charsScanned"] / s["n4"]["charsScanned"]
+        r168 = s["n16"]["charsScanned"] / s["n8"]["charsScanned"]
+        assert 1.9 <= r84 <= 2.1, f"{mode} 8k/4k ratio {r84}"
+        assert 1.9 <= r168 <= 2.1, f"{mode} 16k/8k ratio {r168}"
+        assert s["n16"]["ms"] < 500, f"{mode} 16k took {s['n16']['ms']} ms"
+    assert out["scaling"]["reasoning"]["n4"]["thinkingLen"] == len(("tok " * 4000).strip())
+    assert out["scaling"]["reasoning"]["n4"]["contentLen"] == 0
+    assert out["scaling"]["tagged"]["n4"]["thinkingLen"] == len(("tok " * 4000).strip())
+    assert out["scaling"]["tagged"]["n4"]["contentLen"] == 0
+    assert out["scaling"]["plain"]["n4"]["thinkingLen"] == 0
+    assert out["scaling"]["plain"]["n4"]["contentLen"] == len(("word " * 4000).rstrip())
+
+    assert out["splitThink"]["fin"] == {"thinking": "step 1", "content": "Hi  answer", "hasPartialTag": False}
+    assert out["splitThinking"]["fin"] == {"thinking": "deep", "content": "done", "hasPartialTag": False}
+    assert out["strayAndNested"]["fin"] == {
+        "thinking": "hi",
+        "content": "a < b <th ok <thinkx>",
+        "hasPartialTag": False,
+    }
+    assert out["closePartialThenReal"]["fin"] == {"thinking": "a</th", "content": "b", "hasPartialTag": False}
+    assert out["trailingPartial"]["snap"] == {"thinking": "", "content": "hello", "hasPartialTag": True}
+    assert out["trailingPartial"]["fin"] == {"thinking": "", "content": "hello <thi", "hasPartialTag": False}
+    assert out["trailingPartialInThink"]["snap"] == {"thinking": "hmm", "content": "", "hasPartialTag": True}
+    assert out["trailingPartialInThink"]["fin"] == {"thinking": "hmm </th", "content": "", "hasPartialTag": False}
+    assert out["mixed"]["fin"] == {"thinking": "a b", "content": "ans", "hasPartialTag": False}
+    assert out["wsFlagsBefore"] == {"t": False, "c": False}
+    assert out["wsFlagsAfter"] == {"t": False, "c": True}
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_append_chunk_reuses_single_text_node() -> None:
+    rendering = STATIC / "chat" / "rendering.js"
+    program = f"""
+      const fs = require("fs");
+      let rafCalls = 0;
+      globalThis.window = globalThis;
+      globalThis.requestAnimationFrame = () => {{ rafCalls++; return rafCalls; }};
+      globalThis.document = {{
+        createElement() {{ throw new Error("appendChunk must not create element nodes"); }},
+        createTextNode(text) {{
+          return {{
+            nodeType: 3,
+            data: text,
+            appendData(extra) {{ this.data += extra; }},
+          }};
+        }},
+      }};
+      eval(fs.readFileSync({json.dumps(str(rendering))}, "utf8"));
+      const r = globalThis.ArcChat.createRendering({{}});
+      const container = {{
+        children: [],
+        get lastChild() {{ return this.children[this.children.length - 1] || null; }},
+        appendChild(node) {{ this.children.push(node); return node; }},
+      }};
+      for (let i = 0; i < 100; i++) r.appendChunk(container, "x ");
+      r.appendChunk(container, "");
+      process.stdout.write(JSON.stringify({{
+        childCount: container.children.length,
+        nodeType: container.children[0].nodeType,
+        dataLen: container.children[0].data.length,
+        rafCalls,
+      }}));
+    """
+    out = json.loads(
+        subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True).stdout
+    )
+    assert out == {"childCount": 1, "nodeType": 3, "dataLen": 200, "rafCalls": 0}

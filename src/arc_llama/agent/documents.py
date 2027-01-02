@@ -18,9 +18,11 @@ from arc_llama.agent.tools import (
     ToolError,
     ToolRegistry,
     ToolResult,
-    _ensure_checkpoint,
+    _append_skipped_note,
+    _ensure_checkpoint_async,
     _resolve_path,
 )
+from arc_llama.install_hint import install_command
 
 DOCUMENT_TOOLS = ToolRegistry()
 
@@ -31,7 +33,7 @@ MAX_READ_CHARS = 60_000
 MAX_SHEET_ROWS = 200
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 OFFICE_SUFFIXES = {".docx", ".xlsx", ".pptx"}
-INSTALL_HINT = "Install the document libraries with: pip install 'arc-llama[documents]'"
+INSTALL_HINT = f"Install the document libraries with: {install_command('documents')}"
 
 
 def documents_registry() -> ToolRegistry:
@@ -167,11 +169,16 @@ def _read_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
 # ---------------------------------------------------------------------------
 
 
-def _save_checkpointed(ctx: ToolContext, target: Path, save: Any) -> ToolResult:
-    checkpoint_id = _ensure_checkpoint(ctx)
+async def _save_checkpointed(ctx: ToolContext, target: Path, save: Any) -> ToolResult:
+    checkpoint_id, skipped_files = await _ensure_checkpoint_async(ctx)
     target.parent.mkdir(parents=True, exist_ok=True)
     save(str(target))
-    return ToolResult(f"Wrote {target.relative_to(ctx.root.resolve())}", checkpoint_id=checkpoint_id)
+    content = _append_skipped_note(
+        f"Wrote {target.relative_to(ctx.root.resolve())}",
+        checkpoint_id,
+        skipped_files,
+    )
+    return ToolResult(content, checkpoint_id=checkpoint_id)
 
 
 @_tool(
@@ -191,7 +198,7 @@ def _save_checkpointed(ctx: ToolContext, target: Path, save: Any) -> ToolResult:
     },
     confirm=True,
 )
-def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     target = _target(str(arguments.get("path", "")), ctx, ".docx")
     docx = _library("docx")
     blocks = arguments.get("blocks")
@@ -226,7 +233,7 @@ def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
             document.add_page_break()
         else:
             return ToolResult(f"Unknown block type: {kind}", error=True)
-    return _save_checkpointed(ctx, target, document.save)
+    return await _save_checkpointed(ctx, target, document.save)
 
 
 @_tool(
@@ -253,7 +260,7 @@ def _create_document(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     },
     confirm=True,
 )
-def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     target = _target(str(arguments.get("path", "")), ctx, ".xlsx")
     openpyxl = _library("openpyxl")
     sheets = arguments.get("sheets")
@@ -268,7 +275,7 @@ def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResu
         worksheet = book.create_sheet(title=name)
         for row in sheet["rows"]:
             worksheet.append(list(row) if isinstance(row, list) else [row])
-    return _save_checkpointed(ctx, target, book.save)
+    return await _save_checkpointed(ctx, target, book.save)
 
 
 @_tool(
@@ -296,7 +303,7 @@ def _create_spreadsheet(arguments: dict[str, Any], ctx: ToolContext) -> ToolResu
     },
     confirm=True,
 )
-def _create_presentation(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def _create_presentation(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     target = _target(str(arguments.get("path", "")), ctx, ".pptx")
     pptx = _library("pptx")
     slides = arguments.get("slides")
@@ -317,7 +324,7 @@ def _create_presentation(arguments: dict[str, Any], ctx: ToolContext) -> ToolRes
                 frame.add_paragraph().text = line
         if slide.get("notes"):
             made.notes_slide.notes_text_frame.text = str(slide["notes"])
-    return _save_checkpointed(ctx, target, deck.save)
+    return await _save_checkpointed(ctx, target, deck.save)
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +339,58 @@ def _wordcraft() -> str | None:
     return shutil.which("wordcraft-cli-local") or shutil.which("wordcraft-cli")
 
 
+def _run_in_group(cmd: list[str], *, timeout: float) -> None:
+    """Run *cmd* in its own process group and kill the whole group on timeout or error."""
+    from arc_llama.process_tree import kill_process_tree, process_group_kwargs
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **process_group_kwargs(),
+    )
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.communicate(timeout=5.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            raise
+        except BaseException:
+            kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.wait(timeout=5.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+
+
 def _wordcraft_page(source: Path, page: int, workdir: Path) -> bytes:
     """Render one page of a Word-type file with WordCraft; no LibreOffice needed."""
     binary = _wordcraft()
@@ -340,7 +399,7 @@ def _wordcraft_page(source: Path, page: int, workdir: Path) -> bytes:
     out = workdir / "page.png"
     cmd = [binary, "render", str(source), str(out), "--page", str(page), "--scale", "0.7"]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+        _run_in_group(cmd, timeout=120)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ToolError(f"Could not render page {page} of {source.name}: {exc}") from exc
     if not out.is_file():
@@ -354,11 +413,11 @@ def _to_pdf(source: Path, workdir: Path) -> Path:
         raise ToolError("Viewing Excel or PowerPoint pages needs LibreOffice (soffice) on the PATH.")
     # A private profile keeps this from touching or waiting on the user's own LibreOffice.
     cmd = [
-        office, f"-env:UserInstallation=file://{workdir}/profile", "--headless",
+        office, f"-env:UserInstallation={(workdir.resolve() / 'profile').as_uri()}", "--headless",
         "--convert-to", "pdf", "--outdir", str(workdir), str(source),
     ]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+        _run_in_group(cmd, timeout=120)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ToolError(f"Could not convert {source.name} to PDF: {exc}") from exc
     pdf = workdir / (source.stem + ".pdf")
@@ -373,7 +432,7 @@ def _render_pdf_page(pdf: Path, page: int, workdir: Path) -> bytes:
     prefix = workdir / "page"
     cmd = ["pdftoppm", "-png", "-r", "80", "-f", str(page), "-l", str(page), "-singlefile", str(pdf), str(prefix)]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+        _run_in_group(cmd, timeout=60)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ToolError(f"Could not render page {page}: {exc}") from exc
     out = workdir / "page.png"

@@ -46,6 +46,26 @@ export async function testWorkViewHiddenUnlessExperimental({ page, origin }) {
   if (await page.evaluate(() => document.body.classList.contains("work-mode"))) throw new Error("work mode active without the flag");
 }
 
+export async function testWorkDraftSurvivesReload({ page, origin }) {
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+  await openChat(page, origin);
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.fill("#work-task", "Draft task that survives reload");
+  await page.reload();
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  if ((await page.inputValue("#work-task")) !== "Draft task that survives reload") {
+    throw new Error(`Work draft lost after reload: ${JSON.stringify(await page.inputValue("#work-task"))}`);
+  }
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  if ((await page.evaluate(() => sessionStorage.getItem("arc-llama-work-draft"))) !== null) {
+    throw new Error("Work draft was not cleared after submit");
+  }
+}
+
 export async function testWorkModeApprovalAndUndo({ page, origin }) {
   const calls = [];
   await page.addInitScript(() => {
@@ -606,6 +626,7 @@ export async function testWorkSessionsAreSavedAndReopened({ page, origin }) {
   await page.waitForSelector(".work-recent-item");
   await page.hover(".work-recent-row");
   await page.click(".work-recent-remove");
+  await page.click(".work-delete-yes");
   await page.waitForSelector("#work-recent", { state: "hidden" });
   if (saved.size !== 0) throw new Error("delete did not reach the server");
 }
@@ -915,6 +936,7 @@ export async function testWorkNativeHarnessHistory({ page, origin }) {
   await page.locator("#paper-sessions-toggle").click();
   await page.waitForSelector(".work-recent-remove");
   await page.locator(".work-recent-remove").click();
+  await page.locator(".work-delete-yes").click();
   await page.waitForFunction(() => !document.querySelector(".work-recent-remove"));
   if (deleted !== 1 || !(await page.locator(".work-recent-item").innerText()).includes("Harness history")) throw new Error("deleting Work copy removed native original");
 }
@@ -1163,4 +1185,267 @@ export async function testWorkLongSessionDrawsOnlyWhatChanged({ page, origin }) 
   await page.waitForFunction(() => document.querySelector(".work-turn:last-child .work-eyebrow")?.textContent.includes("finished"));
   if (!(await page.locator(".work-turn:last-child .work-say").innerText()).includes("w0 w1")) throw new Error("the streamed answer lost text");
   if (await page.locator(".work-turn").count() !== 13) throw new Error("turns were duplicated or lost after the run ended");
+}
+
+export async function testWorkUndoRetryAfterFailure({ page, origin }) {
+  let savedSession = null;
+  let undoCalls = 0;
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+  await page.route("**/v1/agent/sessions", route => {
+    const list = savedSession ? [{ id: savedSession.id, title: savedSession.title, updated: Date.now() / 1000, folder: savedSession.folder, model: savedSession.model, harness: savedSession.harness, runs: savedSession.runs.length }] : [];
+    return route.fulfill(json({ sessions: list }));
+  });
+  await page.route("**/v1/agent/sessions/*", route => {
+    if (route.request().method() === "PUT") {
+      const id = route.request().url().split("/").pop();
+      savedSession = { id, ...route.request().postDataJSON() };
+      return route.fulfill(json({ id }));
+    }
+    return route.fulfill(savedSession ? json(savedSession) : { status: 404, contentType: "application/json", body: "{}" });
+  });
+  await page.route("**/v1/agent/run-u1/changes", route => route.fulfill(json({
+    run_id: "run-u1", undoable: true, truncated: false,
+    files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }],
+  })));
+  await page.route("**/v1/agent/run-u1/undo", route => {
+    undoCalls += 1;
+    if (undoCalls === 1) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Transient disk error" }) });
+    return route.fulfill(json({ restored: [{ path: "hello.txt", status: "modified" }], skipped: [] }));
+  });
+
+  await openChat(page, origin);
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.fill("#work-root", "/work/demo");
+  await page.fill("#work-task", "Edit hello.txt");
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  await page.evaluate(() => {
+    window.__push({ type: "run", run_id: "run-u1" });
+    window.__push({ type: "assistant", content: "Done." });
+    window.__push({ type: "changes", run_id: "run-u1", undoable: true, truncated: false,
+      files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }] });
+    window.__push({ type: "done" });
+    window.__end();
+  });
+  await page.waitForSelector(".work-result");
+  await page.getByRole("button", { name: "Review work", exact: true }).click();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Transient disk error"));
+  if (!(await page.getByRole("button", { name: "Undo", exact: true }).isVisible())) {
+    throw new Error("Undo button disappeared after a failed undo attempt");
+  }
+  await page.waitForTimeout(150);
+  if (JSON.stringify(savedSession || {}).includes("undoError")) {
+    throw new Error("transient undoError should not be persisted in savedSession");
+  }
+  await page.reload();
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.locator(".work-recent-item").first().click();
+  await page.waitForSelector(".work-result");
+  await page.getByRole("button", { name: "Undo", exact: true }).waitFor({ state: "visible", timeout: 3000 });
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Undone: 1 file restored."));
+  if (undoCalls !== 2) throw new Error(`expected 2 undo calls, got ${undoCalls}`);
+}
+
+export async function testWorkUndoReloadBeforePersistShowsRestored({ page, origin }) {
+  let savedSession = null;
+  let undoDone = false;
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+  await page.route("**/v1/agent/sessions", route => {
+    const list = savedSession ? [{ id: savedSession.id, title: savedSession.title, updated: Date.now() / 1000, folder: savedSession.folder, model: savedSession.model, harness: savedSession.harness, runs: savedSession.runs.length }] : [];
+    return route.fulfill(json({ sessions: list }));
+  });
+  await page.route("**/v1/agent/sessions/*", route => {
+    if (route.request().method() === "PUT") {
+      if (undoDone) return route.abort("failed");
+      const id = route.request().url().split("/").pop();
+      savedSession = { id, ...route.request().postDataJSON() };
+      return route.fulfill(json({ id }));
+    }
+    return route.fulfill(savedSession ? json(savedSession) : { status: 404, contentType: "application/json", body: "{}" });
+  });
+  await page.route("**/v1/agent/run-u2/changes", route => route.fulfill(json(
+    undoDone
+      ? { run_id: "run-u2", undoable: false, undone: true, restored: [{ path: "hello.txt", status: "modified" }], skipped: [] }
+      : { run_id: "run-u2", undoable: true, truncated: false, files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }] }
+  )));
+  await page.route("**/v1/agent/run-u2/undo", route => {
+    undoDone = true;
+    return route.fulfill(json({ restored: [{ path: "hello.txt", status: "modified" }], skipped: [] }));
+  });
+
+  await openChat(page, origin);
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.fill("#work-root", "/work/demo");
+  await page.fill("#work-task", "Edit hello.txt");
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  await page.evaluate(() => {
+    window.__push({ type: "run", run_id: "run-u2" });
+    window.__push({ type: "assistant", content: "Done." });
+    window.__push({ type: "changes", run_id: "run-u2", undoable: true, truncated: false,
+      files: [{ path: "hello.txt", status: "modified", additions: 1, deletions: 1, preview: ["-old", "+new"], preview_kind: "diff", binary: false }] });
+    window.__push({ type: "done" });
+    window.__end();
+  });
+  await page.waitForSelector(".work-result");
+  await page.getByRole("button", { name: "Review work", exact: true }).click();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Undone: 1 file restored."));
+  await page.reload();
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.locator(".work-recent-item").first().click();
+  await page.waitForSelector(".work-result");
+  await page.waitForFunction(() => document.querySelector(".work-result")?.textContent.includes("Undone: 1 file restored."));
+  const text = await page.locator(".work-result").innerText();
+  if (text.includes("backup is no longer on the server")) throw new Error("reopened session showed wrong backup-gone message: " + text);
+}
+
+export async function testWorkWarnsOnModelWithoutToolSupport({ page, origin }) {
+  await installAgentStream(page);
+  await page.route("**/v1/models", route => route.fulfill(json({
+    object: "list",
+    data: [
+      { id: "plain-model", object: "model", owned_by: "arc-llama", metadata: { loaded: true, ctx: 8192, capabilities: ["chat", "completion"], tools_supported: false } },
+      { id: "tool-model", object: "model", owned_by: "arc-llama", metadata: { loaded: false, ctx: 8192, capabilities: ["chat", "completion", "tools"], tools_supported: true } },
+    ],
+  })));
+  await page.route("**/v1/agent/info", route => route.fulfill(json({ ...INFO, no_tools_models: ["plain-model"] })));
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#mode-switch:not([hidden])", { state: "attached" });
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.waitForSelector("body.work-mode");
+  await page.waitForFunction(() => document.querySelectorAll("#work-model option").length >= 2);
+  // Default loaded model lacks tool support: warning must appear on initial render.
+  await page.waitForSelector("#work-tools-warn:not([hidden])");
+  const warnText = await page.locator("#work-tools-warn").innerText();
+  if (!warnText.includes("plain-model") || !warnText.toLowerCase().includes("tool")) {
+    throw new Error("unexpected tools warning text: " + warnText);
+  }
+  // Switching via #model-select must also clear #work-tools-warn immediately.
+  await page.evaluate(() => {
+    const sel = document.querySelector("#model-select");
+    sel.value = "tool-model";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForSelector("#work-tools-warn", { state: "hidden" });
+  await page.evaluate(() => {
+    const sel = document.querySelector("#work-model");
+    sel.value = "plain-model";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForSelector("#work-tools-warn:not([hidden])");
+}
+
+export async function testPg28WorkApprovalRetryAndDeleteConfirm({ page, origin }) {
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+
+  const confirmCalls = [];
+  let confirmMode = "abort";
+  const statusJson = (status, body) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route("**/v1/agent/*/confirm", route => {
+    confirmCalls.push(route.request().postDataJSON());
+    if (confirmMode === "abort") return route.abort("failed");
+    if (confirmMode === "500") return route.fulfill(statusJson(500, { detail: "boom" }));
+    if (confirmMode === "404") return route.fulfill(statusJson(404, { detail: "gone" }));
+    return route.fulfill(json({ ok: true }));
+  });
+
+  let sessions = [{ id: "sess-1", title: "Keep me safe", folder: "/work/synthetic", tasks: 1, updated: Date.now() / 1000 }];
+  let deleteCalls = 0;
+  let deleteMode = "500";
+  await page.route("**/v1/agent/sessions**", route => {
+    const req = route.request();
+    const id = new URL(req.url()).pathname.split("/sessions/")[1];
+    if (req.method() === "DELETE") {
+      deleteCalls += 1;
+      if (deleteMode === "500") return route.fulfill(statusJson(500, { detail: "disk error" }));
+      if (deleteMode === "false") return route.fulfill(json({ deleted: false }));
+      sessions = sessions.filter(s => s.id !== decodeURIComponent(id || ""));
+      return route.fulfill(json({ deleted: true }));
+    }
+    return route.fulfill(json({ sessions }));
+  });
+
+  await openChat(page, origin);
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.waitForSelector(".work-recent-item");
+
+  // 1. Delete cancel (button) and Escape send zero DELETE requests and restore focus.
+  await page.hover(".work-recent-row");
+  await page.click(".work-recent-remove");
+  await page.waitForSelector(".work-delete-confirm");
+  await page.click(".work-delete-cancel");
+  await page.waitForSelector(".work-delete-confirm", { state: "detached" });
+  await page.click(".work-recent-remove");
+  await page.waitForSelector(".work-delete-confirm");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".work-delete-confirm", { state: "detached" });
+  if (deleteCalls !== 0) throw new Error("cancelling delete sent DELETE request");
+
+  // 2. Failed delete kind 1: HTTP 500 shows warning and keeps row.
+  await page.click(".work-recent-remove");
+  await page.click(".work-delete-yes");
+  await page.waitForFunction(() => document.querySelector("#work-sessions-warning")?.textContent.includes("disk error"));
+  if ((await page.locator(".work-recent-row").count()) !== 1) throw new Error("row disappeared on 500 delete");
+
+  // 3. Failed delete kind 2: HTTP 200 { deleted: false } shows warning and keeps row.
+  deleteMode = "false";
+  await page.click(".work-delete-yes");
+  await page.waitForFunction(() => document.querySelector("#work-sessions-warning")?.textContent.includes("Try again"));
+  if ((await page.locator(".work-recent-row").count()) !== 1) throw new Error("row disappeared on deleted:false");
+
+  // 4. Confirmed delete with { deleted: true } removes row.
+  deleteMode = "ok";
+  await page.click(".work-delete-yes");
+  await page.waitForSelector("#work-recent", { state: "hidden" });
+  if (deleteCalls !== 3 || sessions.length !== 0) throw new Error("confirmed delete did not complete");
+
+  // 5. Lost Allow (network abort -> 500 -> ok) recovers sheet and sends approval_id each time.
+  await page.fill("#work-root", "/work/synthetic");
+  await page.fill("#work-task", "Run cleanup");
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  await page.evaluate(() => {
+    window.__push({ type: "run", run_id: "run-pg28" });
+    window.__push({ type: "tool_call", id: "call-1", name: "bash", arguments: { command: "rm -rf tmp" } });
+    window.__push({ type: "confirm_required", id: "call-1", run_id: "run-pg28", approval_id: "aid-1", tool: "bash", arguments: { command: "rm -rf tmp" } });
+  });
+  await page.waitForSelector('.work-sheet button[data-focus-key="allow"]');
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForFunction(() => document.querySelector(".work-sheet .work-error")?.textContent.includes("connection"));
+  confirmMode = "500";
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForFunction(() => document.querySelector(".work-sheet .work-error")?.textContent.includes("error 500"));
+  confirmMode = "ok";
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForSelector(".work-sheet", { state: "detached" });
+  if (confirmCalls.length !== 3 || confirmCalls.some(c => c.approval_id !== "aid-1" || c.approved !== true)) {
+    throw new Error("unexpected confirm calls: " + JSON.stringify(confirmCalls));
+  }
+
+  // 6. Expired approval (404) shows message + Close and clears waiting badge.
+  confirmMode = "404";
+  await page.evaluate(() => {
+    window.__push({ type: "tool_result", id: "call-1", content: "ok" });
+    window.__push({ type: "tool_call", id: "call-2", name: "bash", arguments: { command: "rm -rf tmp2" } });
+    window.__push({ type: "confirm_required", id: "call-2", run_id: "run-pg28", approval_id: "aid-2", tool: "bash", arguments: { command: "rm -rf tmp2" } });
+  });
+  await page.waitForSelector('.work-sheet button[data-focus-key="allow"]');
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForFunction(() => document.querySelector(".work-sheet .work-error")?.textContent.includes("stopped waiting"));
+  if ((await page.locator("#work-activity-label").innerText()).includes("Waiting for approval")) {
+    throw new Error("expired approval still showed Waiting for approval");
+  }
+  await page.click('.work-sheet button:has-text("Close")');
+  await page.waitForSelector(".work-sheet", { state: "detached" });
+  await page.evaluate(() => { window.__push({ type: "done" }); window.__end(); });
 }

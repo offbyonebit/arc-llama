@@ -22,13 +22,21 @@ import statistics
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from arc_llama.bline_runtime import BLineError, docker_answers
-from arc_llama.config import Config, GPUConfig, ModelConfig
+from arc_llama.bline_runtime import (
+    BLineCapabilitiesCache,
+    BLineError,
+    build_bline_launch_plan,
+    docker_answers,
+)
+from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import (
+    dflash_draft_kv_bytes,
     estimate_weight_vram_bytes,
     gguf_total_bytes,
     gguf_weight_bytes,
@@ -41,8 +49,14 @@ from arc_llama.gguf_meta import (
     scan_weight_tensors,
     weight_tensor_table,
 )
-from arc_llama.gpu_ownership import container_engine_pids
+from arc_llama.gpu_ownership import (
+    _pci_slot,
+    bline_card_busy_line,
+    container_engine_pids,
+    describe_busy_gpu_failure,
+)
 from arc_llama.launcher import (
+    LaunchPlan,
     LlamaServer,
     build_plan,
     load_timeout_hint,
@@ -50,7 +64,7 @@ from arc_llama.launcher import (
     resolve_split_gpus,
 )
 from arc_llama.platform_checks import sycl_runtime_error_hint
-from arc_llama.preflight import preflight_launch
+from arc_llama.preflight import check_bline_files, preflight_launch
 from arc_llama.recipes import KVCacheType, estimate_kv_bytes
 from arc_llama.runtime_correctness import RuntimeCorrectness
 
@@ -107,10 +121,11 @@ class ModelTimings:
     * ``cold_starts``: start-of-load to health-ready for loads that actually
       started a new subprocess (waited warm-ups are not cold starts).
     * ``ttft``: request entry to first generated content, including model wait.
-    * ``generation_tok_s``: generation speed derived from the completion usage
-      object llama-server reports for a finished request, when it reports
-      completion_tokens and a measurable steady window. Absent usage means
-      absent samples; the recorder never substitutes an estimate.
+    * ``generation_tok_s``: generation speed reported by llama-server's exact
+      ``timings`` block. Absent timings never mix estimates into this bucket.
+    * ``generation_tok_s_estimated``: separate wall-clock fallback
+      (``usage.completion_tokens / (last_token - first_token)``) for backends
+      that omit ``timings``; never written to long-term ``perf_history``.
     * ``model_wait``: router admission, eviction drain and cold-start wait combined.
       This is not a measurement of the backend inference queue.
     """
@@ -123,6 +138,7 @@ class ModelTimings:
         self.cold_starts: dict[str, list[float]] = {}
         self.ttft: dict[str, list[float]] = {}
         self.generation_tok_s: dict[str, list[float]] = {}
+        self.generation_tok_s_estimated: dict[str, list[float]] = {}
         self.queue: list[float] = []
         self.model_wait: dict[str, list[float]] = {}
         self._cap = cap
@@ -153,6 +169,9 @@ class ModelTimings:
         if self.history is not None:
             self.history.add(name, "generation_tok_s", tok_per_s)
 
+    def record_generation_tok_s_estimated(self, name: str, tok_per_s: float) -> None:
+        self._append(self.generation_tok_s_estimated, name, tok_per_s)
+
     def record_queue_wait(self, seconds: float, name: str | None = None) -> None:
         if name is not None:
             self._append(self.model_wait, name, seconds)
@@ -174,6 +193,7 @@ class ModelTimings:
             set(self.cold_starts)
             | set(self.ttft)
             | set(self.generation_tok_s)
+            | set(self.generation_tok_s_estimated)
             | set(self.model_wait)
         )
         for name in sorted(names):
@@ -181,6 +201,7 @@ class ModelTimings:
             cold = summarise_seconds(self.cold_starts.get(name, []))
             ttft = summarise_seconds(self.ttft.get(name, []))
             gen = self.generation_tok_s.get(name, [])
+            gen_est = self.generation_tok_s_estimated.get(name, [])
             if cold:
                 entry["cold_start"] = cold
             if ttft:
@@ -190,6 +211,12 @@ class ModelTimings:
                 assert summary is not None
                 entry["generation_tok_s"] = {
                     key.replace("_s", "_tok_s"): value for key, value in summary.items()
+                }
+            if gen_est:
+                est_summary = summarise_seconds(gen_est)
+                assert est_summary is not None
+                entry["generation_tok_s_estimated"] = {
+                    key.replace("_s", "_tok_s"): value for key, value in est_summary.items()
                 }
             wait = summarise_seconds(self.model_wait.get(name, []))
             if wait:
@@ -244,6 +271,38 @@ def _sycl_fa_staging_mb(
     return eff_ctx * per_token // 1_048_576 if per_token is not None else 0
 
 
+def guard_vram_mb(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> int | None:
+    """VRAM the load guard charges *model* for on *gpu*, or None if unknown."""
+    if model.engine == "bline":
+        return None
+    estimated = _estimate_model_vram_mb(cfg.with_spec_draft(model))
+    if estimated is None:
+        return None
+    return estimated + _sycl_fa_staging_mb(
+        model, model.recipe or {}, backend=model_backend(cfg, model, gpu).value
+    )
+
+
+def guard_capacity_mb(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> int:
+    """VRAM the load guard allows *model*: every split GPU combined, else *gpu* alone."""
+    return sum(g.vram_mb or 0 for g in resolve_split_gpus(cfg, model) or [gpu])
+
+
+def largest_fitting_ctx(cfg: Config, model: ModelConfig, gpu: GPUConfig, budget_mb: int) -> int | None:
+    """Largest ctx, up to the model's own, that the load guard fits in *budget_mb*.
+
+    None when not even 4096 (or the model's own smaller ctx) fits.
+    """
+    ctx = int((model.recipe or {}).get("ctx", 8192))
+    while True:
+        need = guard_vram_mb(cfg, replace(model, recipe={**(model.recipe or {}), "ctx": ctx}), gpu)
+        if need is None or need <= budget_mb:
+            return ctx
+        if ctx <= 4096:
+            return None
+        ctx = (ctx - 1) // 4096 * 4096
+
+
 def estimate_model_vram_quick_mb(model: ModelConfig, *, backend: str | None = None) -> int | None:
     """Conservative constant-time fit estimate for a launch-plan preview.
 
@@ -256,6 +315,8 @@ def estimate_model_vram_quick_mb(model: ModelConfig, *, backend: str | None = No
     Pass a known backend to include its SYCL flash-attention staging buffer;
     unknown backends leave the base estimate unchanged.
     """
+    if model.engine == "bline":
+        return None
     recipe = model.recipe or {}
     if recipe.get("n_cpu_moe") or recipe.get("override_tensor"):
         return None
@@ -310,13 +371,25 @@ def mmproj_vram_mb(recipe: dict[str, Any]) -> int:
 
 def _mtp_draft_kv_mb(model: ModelConfig, ctx: int) -> int:
     recipe = model.recipe or {}
-    if "draft-mtp" not in (recipe.get("spec_type") or "").split(","):
+    spec_types = {t.strip() for t in str(recipe.get("spec_type") or "").split(",")}
+    has_mtp = "draft-mtp" in spec_types
+    has_dflash = "draft-dflash" in spec_types
+    if not has_mtp and not has_dflash:
         return 0
-    path = recipe.get("spec_draft_model") or model.path
+    draft_model = recipe.get("spec_draft_model")
+    path = draft_model or model.path
     # A sidecar draft's weights load on the GPU too unless -ngld 0 keeps them on the host.
-    sidecar = recipe.get("spec_draft_model") and recipe.get("spec_draft_ngl") != 0
+    sidecar = draft_model and recipe.get("spec_draft_ngl") != 0
     weights = gguf_total_bytes(path) if sidecar else 0
-    return ((mtp_draft_kv_bytes(path, ctx) or 0) + weights) // 1_048_576
+    if has_mtp:
+        kv = mtp_draft_kv_bytes(path, ctx) or 0
+    elif draft_model:
+        n_ubatch = int(recipe.get("ubatch_size") or 512)
+        n_seq = max(1, int(recipe.get("parallel") or 1))
+        kv = dflash_draft_kv_bytes(path, ctx, n_ubatch=n_ubatch, n_seq=n_seq) or 0
+    else:
+        kv = 0
+    return (kv + weights) // 1_048_576
 
 
 def _estimate_model_vram_mb(
@@ -372,7 +445,8 @@ def _estimate_model_vram_mb(
         try:
             weight_bytes = estimate_weight_vram_bytes(path)
             if weight_bytes is None:
-                weight_bytes = path.stat().st_size
+                path.stat()
+                weight_bytes = gguf_total_bytes(path)
             weight_bytes -= override_tensor_saved_bytes(table, eff_ot)
         except ValueError as exc:
             log.warning("VRAM estimate for %s unavailable: %s", model.name, exc)
@@ -537,7 +611,14 @@ def min_moe_offload_layers(
     recipe = model.recipe or {}
     eff_ctx = ctx if ctx is not None else int(recipe.get("ctx", 8192))
     kv_mb = _model_kv_mb(model, eff_ctx, kv_type)
-    fixed_mb = kv_mb + _recurrent_state_mb(model) + _mtp_draft_kv_mb(model, eff_ctx) + _VRAM_COMPUTE_BUFFER_MB + _VRAM_SAFETY_MARGIN_MB
+    fixed_mb = (
+        kv_mb
+        + mmproj_vram_mb(recipe)
+        + _recurrent_state_mb(model)
+        + _mtp_draft_kv_mb(model, eff_ctx)
+        + _VRAM_COMPUTE_BUFFER_MB
+        + _VRAM_SAFETY_MARGIN_MB
+    )
     fixed_mb += _sycl_fa_staging_mb(model, recipe, eff_ctx, kv_type, backend=backend)
     n_layers = max(expert_by_layer) + 1
     # Saved bytes grow monotonically with N, so a linear scan from 0 finds
@@ -558,6 +639,8 @@ class Router:
     def __init__(self, cfg: Config, log_dir: Path | None = None):
         self.cfg = cfg
         self.correctness = RuntimeCorrectness(cfg)
+        state_dir = Path(getattr(cfg.paths, "state_dir", None) or default_state_dir()).expanduser()
+        self.bline_caps = BLineCapabilitiesCache(state_dir)
         self.log_dir = log_dir
         self.resources: Any = None
         # Optional plugin_api.EventBus; set by the server lifespan.
@@ -646,8 +729,26 @@ class Router:
                 log.warning("B-Line model %s is unavailable: %s", m.name, exc)
 
     def _add_server(self, model: ModelConfig, gpu: GPUConfig) -> None:
-        plan = build_plan(self.cfg, model, gpu, host=BACKEND_HOST)
+        if model.engine == "bline":
+            plan = build_bline_launch_plan(self.cfg, model, gpu, host=BACKEND_HOST, to_start=False)
+        else:
+            plan = build_plan(self.cfg, model, gpu, host=BACKEND_HOST)
         self._servers[model.name] = LlamaServer(plan, name=model.name)
+
+    async def recheck_bline(self, srv: LlamaServer) -> None:
+        """Ahead of every start: the version may have been updated or withdrawn, and files changed, since the last one."""
+        model = self.cfg.find_model(srv.name) if srv.name else None
+        gpu = self.cfg.find_gpu(model.gpu_pci_slot) if model is not None else None
+        if model is None or gpu is None or model.engine != "bline":
+            return
+        try:
+            plan = build_bline_launch_plan(self.cfg, model, gpu, host=BACKEND_HOST)
+        except BLineError as exc:
+            raise StartupFailureError(
+                "runtime_missing", str(exc), "Fix that, then load the model again.", details={"model": model.name},
+            ) from exc
+        await asyncio.to_thread(check_bline_files, model, plan)
+        srv.plan = plan
 
     async def _clear_dead_containers(self, target: ModelConfig) -> None:
         """A container can outlive its `docker run`, holding the card and its port. Take those down first."""
@@ -844,6 +945,7 @@ class Router:
             if target_srv.is_running:
                 await target_srv.astop()
             await self._clear_dead_containers(target_model)
+            await self.recheck_bline(target_srv)
 
             # Reject predictable failures before evicting a healthy resident.
             # File and runtime checks are blocking filesystem operations, and
@@ -911,16 +1013,68 @@ class Router:
                             "reason": str(exc),
                         },
                     ) from exc
+                loaded_preset = target_model.bline_preset
                 ready = await target_srv.wait_ready(self.cfg.server.model_load_seconds)
+                if ready and hasattr(target_srv, "probe_runtime_caps"):
+                    await target_srv.probe_runtime_caps()
+                if ready and target_model.engine == "bline" and hasattr(target_srv, "probe_engine_build"):
+                    await target_srv.probe_engine_build()
+                    probed_mods = getattr(target_srv, "bline_modalities", None)
+                    if (
+                        probed_mods is not None
+                        and hasattr(self, "bline_caps")
+                        and target_model.bline_preset == loaded_preset
+                    ):
+                        await asyncio.to_thread(
+                            self.bline_caps.record,
+                            self.cfg,
+                            replace(target_model, bline_preset=loaded_preset),
+                            probed_mods,
+                            engine_build=getattr(target_srv, "engine_build", None),
+                        )
                 if not ready:
                     tail = target_srv.tail_log(lines=40)
+                    busy_line = None
+                    device_lost_line = None
+                    if target_model.engine == "bline":
+                        from arc_llama.bline_runtime import (
+                            bline_device_lost_line,
+                            describe_bline_device_lost_failure,
+                        )
+
+                        run_log_text = await asyncio.to_thread(target_srv.run_log)
+                        busy_line = bline_card_busy_line(run_log_text)
+                        device_lost_line = bline_device_lost_line(run_log_text)
                     log.error(
                         "model %s failed health-check; stopping it",
                         target_model.name,
                     )
                     process = getattr(target_srv, "process", None)
                     exit_code = process.poll() if process is not None else None
+                    port = urlsplit(target_srv.plan.backend_url).port
+                    ignored = (
+                        await asyncio.to_thread(container_engine_pids, {port})
+                        if busy_line and port
+                        else set()
+                    )
+                    if busy_line and process is not None and getattr(process, "pid", None) is not None:
+                        ignored.add(process.pid)
                     await target_srv.astop()
+                    if busy_line:
+                        failure = await asyncio.to_thread(
+                            describe_busy_gpu_failure,
+                            target_gpu.pci_slot,
+                            ignored_pids=ignored,
+                            log_line=busy_line,
+                        )
+                        self.metrics["last_error"] = failure.message
+                        raise failure
+                    if device_lost_line:
+                        failure = describe_bline_device_lost_failure(
+                            target_model.name, log_line=device_lost_line
+                        )
+                        self.metrics["last_error"] = failure.message
+                        raise failure
                     self.metrics["last_error"] = f"{target_model.name} did not become healthy"
                     category = "process_exited" if exit_code is not None else "startup_timeout"
                     if target_model.name in self._load_stopped:
@@ -974,7 +1128,18 @@ class Router:
                 self.timings.record_cold_start(
                     target_model.name, time.monotonic() - load_started_at
                 )
-                await self.correctness.after_load(target_model, target_srv.plan.backend_url)
+                changed = await asyncio.to_thread(self.correctness.is_runtime_changed, target_model)
+                target_srv.first_load_after_runtime_change = changed
+                await self.correctness.after_load(
+                    target_model,
+                    target_srv.plan.backend_url,
+                    getattr(target_srv.plan, "auth_token", None),
+                )
+                if (
+                    changed
+                    and self.correctness.records.get(target_model.name, {}).get("status") == "passed"
+                ):
+                    target_srv.first_load_after_runtime_change = False
                 self._emit("model_loaded", model=target_model.name, gpu=target_gpu.pci_slot)
                 if target_model.name in self._idle_unloaded:
                     self._idle_unloaded.discard(target_model.name)
@@ -1011,7 +1176,7 @@ class Router:
                     # Retrieving it here only marks it observed; existing and
                     # later waiters still receive the same exception.
                     future.exception()
-                if target_srv.is_running:
+                if target_srv.is_running or getattr(target_srv, "process", None) is not None:
                     try:
                         await target_srv.astop()
                     except Exception:
@@ -1021,25 +1186,53 @@ class Router:
                 self._loading_futures.pop(target_model.name, None)
                 self._load_stopped.discard(target_model.name)
 
-    def _check_vram_fit(self, target: ModelConfig, target_gpu: GPUConfig) -> None:
+    def _eviction_targets(self, target: ModelConfig, target_gpu: GPUConfig) -> set[str]:
+        """Return names of running servers that ``_evict_for`` will stop for *target*."""
+        single = self.cfg.server.single_resident
+        target_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, target) or [target_gpu]}
+        targets: set[str] = set()
+        for name, srv in self._servers.items():
+            if name == target.name or not srv.is_running:
+                continue
+            other_model = next((m for m in self.cfg.models if m.name == name), None)
+            if other_model is None:
+                # Unregistered server: no in-flight accounting exists for it.
+                targets.add(name)
+                continue
+            other_slots = {g.pci_slot for g in resolve_split_gpus(self.cfg, other_model) or []} or {
+                other_model.gpu_pci_slot
+            }
+            if single or (other_slots & target_slots):
+                targets.add(name)
+        return targets
+
+    def _check_vram_fit(
+        self,
+        target: ModelConfig,
+        target_gpu: GPUConfig,
+        *,
+        plan: LaunchPlan | None = None,
+    ) -> None:
         """Refuse to load *target* if its estimated VRAM won't fit on target_gpu.
 
-        In multi-resident mode this also accounts for other loaded models that
-        share the same GPU. In single-resident mode, other loaded models are
-        guaranteed to be evicted before the target starts, so they must not be
-        counted against the target's admission check. Counting them here
-        rejects valid model switches before ``_evict_for`` gets a chance to
-        unload the incumbent.
+        Any running server that ``_evict_for`` will stop (single-resident mode,
+        overlapping GPU/split slots, or unregistered servers) is excluded via
+        ``_eviction_targets`` so valid model switches are not rejected before
+        eviction runs.
         """
+        if target.engine == "bline":
+            from arc_llama.bline_runtime import check_bline_memory_fit
+
+            effective_plan = plan
+            if effective_plan is None:
+                srv = self._servers.get(target.name)
+                effective_plan = getattr(srv, "plan", None)
+            check_bline_memory_fit(target, target_gpu, plan=effective_plan)
+            return
         if not target_gpu.vram_mb:
             return
-        capacity_mb = target_gpu.vram_mb
-        split = resolve_split_gpus(self.cfg, target)
-        if split:
-            # Weights and KV spread across every split GPU; admission is
-            # against their combined memory.
-            capacity_mb = sum(g.vram_mb or 0 for g in split)
-        target_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(target))
+        capacity_mb = guard_capacity_mb(self.cfg, target, target_gpu)
+        target_mb = guard_vram_mb(self.cfg, target, target_gpu)
         if target_mb is None:
             # Expert offload is in force but its bytes cannot be accounted.
             # Refusing here would silently disable expert offload (the model
@@ -1051,17 +1244,13 @@ class Router:
                 target.name,
             )
             return
-        target_mb += _sycl_fa_staging_mb(
-            target, target.recipe or {}, backend=model_backend(self.cfg, target, target_gpu).value
-        )
+        evicted = self._eviction_targets(target, target_gpu)
         used_mb = target_mb
         for name, srv in self._servers.items():
-            if name == target.name or not srv.is_running:
-                continue
-            if self.cfg.server.single_resident:
+            if name == target.name or not srv.is_running or name in evicted:
                 continue
             other = next((m for m in self.cfg.models if m.name == name), None)
-            if other is None or other.gpu_pci_slot != target_gpu.pci_slot:
+            if other is None or other.gpu_pci_slot != target_gpu.pci_slot or other.engine == "bline":
                 continue
             other_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(other))
             if other_mb is None:
@@ -1081,6 +1270,9 @@ class Router:
                 f"{target_gpu.pci_slot} but only {capacity_mb} MiB is available "
                 f"(estimated total with co-residents: {used_mb} MiB)"
             )
+            ctx = largest_fitting_ctx(self.cfg, target, target_gpu, capacity_mb - (used_mb - target_mb))
+            if ctx is not None:
+                message += f". Try a context of {ctx}."
             raise StartupFailureError(
                 "out_of_memory",
                 message,
@@ -1113,15 +1305,17 @@ class Router:
         refuses the switch and preserves active responses. Explicit
         interruption policies stop the incumbent after the deadline.
         """
-        single = self.cfg.server.single_resident
         policy = self.cfg.server.switch_interrupt_policy
         drain = self.cfg.server.switch_drain_seconds if drain_seconds is None else drain_seconds
+        to_evict = self._eviction_targets(target, target_gpu)
         for name, srv in self._servers.items():
             if name == target.name:
                 continue
             if not srv.is_running:
                 if srv.ready or getattr(srv, "process", None) is not None:
                     await srv.astop()  # release ownership retained until exit
+                continue
+            if name not in to_evict:
                 continue
             other_model = next((m for m in self.cfg.models if m.name == name), None)
             if other_model is None:
@@ -1132,14 +1326,13 @@ class Router:
                 finally:
                     self._stopping.discard(name)
                 continue
-            if single or other_model.gpu_pci_slot == target_gpu.pci_slot:
-                still = await self._stop_draining(name, srv, target, drain, policy)
-                if still is None:
-                    continue
-                # still > 0: the drain expired busy and the policy said
-                # reject_new — the incumbent stays up and this switch fails
-                # with an error the caller can act on.
-                raise still
+            still = await self._stop_draining(name, srv, target, drain, policy)
+            if still is None:
+                continue
+            # still > 0: the drain expired busy and the policy said
+            # reject_new — the incumbent stays up and this switch fails
+            # with an error the caller can act on.
+            raise still
 
     async def _stop_draining(
         self,
@@ -1248,6 +1441,74 @@ class Router:
                 details={"inflight": busy},
             )
 
+    async def unload_gpu(self, pci_slot: str, *, force: bool = False) -> list[str]:
+        """Stop every running or loading model using ``pci_slot``.
+
+        Refuses with ``model_busy`` (stopping nothing) if any matching model is
+        serving requests, unless ``force`` is True. Returns the sorted list of
+        stopped model names.
+        """
+        target = _pci_slot(pci_slot)
+        if not target:
+            return []
+
+        def _models_on_gpu() -> list[str]:
+            matched: list[str] = []
+            for name, srv in self._servers.items():
+                if not (srv.is_running or srv.ready or getattr(srv, "process", None) is not None):
+                    continue
+                model = next((m for m in self.cfg.models if m.name == name), None)
+                if model is not None:
+                    slots = {
+                        _pci_slot(g.pci_slot)
+                        for g in (resolve_split_gpus(self.cfg, model) or [])
+                    }
+                    if not slots and model.gpu_pci_slot:
+                        slots = {_pci_slot(model.gpu_pci_slot)}
+                else:
+                    plan_slot = getattr(getattr(srv, "plan", None), "gpu_pci_slot", None)
+                    slots = {_pci_slot(plan_slot)} if plan_slot else set()
+                if target in slots:
+                    matched.append(name)
+            return sorted(matched)
+
+        targets = _models_on_gpu()
+        if not force:
+            self._refuse_if_busy([n for n in targets if self._servers[n].is_running])
+        stopped: set[str] = set()
+        for name in targets:
+            srv = self._servers[name]
+            if name in self._loading_futures and srv.is_running and not srv.ready:
+                if await self._stop_loading([name]):
+                    self.metrics["stops"] += 1
+                    self._emit("model_stopped", model=name, reason="gpu_unload")
+                    stopped.add(name)
+        async with self._lock:
+            running_targets = _models_on_gpu()
+            self._stopping.update(running_targets)
+            first_failure: StartupFailureError | None = None
+            try:
+                if not force:
+                    self._refuse_if_busy([n for n in running_targets if self._servers[n].is_running])
+                for name in running_targets:
+                    srv = self._servers[name]
+                    self.watchdog.forget(name)
+                    was_running = srv.is_running
+                    try:
+                        await srv.astop()
+                    except StartupFailureError as exc:
+                        first_failure = first_failure or exc
+                    else:
+                        if was_running:
+                            self.metrics["stops"] += 1
+                            self._emit("model_stopped", model=name, reason="gpu_unload")
+                            stopped.add(name)
+            finally:
+                self._stopping.difference_update(running_targets)
+            if first_failure is not None:
+                raise first_failure
+        return sorted(stopped)
+
     async def unload_idle(self, busy: Callable[[], bool]) -> int:
         """Reuse Stop for idle models, rechecking safety under the swap lock."""
         stopped = 0
@@ -1307,14 +1568,21 @@ class Router:
             self._refuse_if_busy([n for n, s in self._servers.items() if s.is_running])
         stopped_loading = await self._stop_loading(list(self._loading_futures))
         async with self._lock:
-            if not force:
-                self._refuse_if_busy([n for n, s in self._servers.items() if s.is_running])
-            self.watchdog.states.clear()
-            stopped = 0
-            failure = None
-            for name, srv in self._servers.items():
-                running = srv.is_running
-                if running or srv.ready or getattr(srv, "process", None) is not None:
+            targets = [
+                (name, srv)
+                for name, srv in self._servers.items()
+                if srv.is_running or srv.ready or getattr(srv, "process", None) is not None
+            ]
+            target_names = [name for name, _ in targets]
+            self._stopping.update(target_names)
+            try:
+                if not force:
+                    self._refuse_if_busy([n for n, s in targets if s.is_running])
+                self.watchdog.states.clear()
+                stopped = 0
+                failure = None
+                for name, srv in targets:
+                    running = srv.is_running
                     try:
                         await srv.astop()
                     except StartupFailureError as exc:
@@ -1323,11 +1591,39 @@ class Router:
                         stopped += int(running)
                         if running:
                             self._emit("model_stopped", model=name, reason="stopped")
+            finally:
+                for name in target_names:
+                    self._stopping.discard(name)
             stopped += stopped_loading
             self.metrics["stops"] += stopped
             if failure is not None:
                 raise failure
             return stopped
+
+    def launch_signature(
+        self, name: str
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None:
+        """Comparable snapshot of a model's launch command and environment.
+
+        Returns ``None`` if the plan cannot be built so callers fall back to
+        rebuilding the server.
+        """
+        cfg_model = next((m for m in self.cfg.models if m.name == name), None)
+        if cfg_model is None:
+            return None
+        gpu = self.cfg.find_gpu(cfg_model.gpu_pci_slot)
+        if gpu is None:
+            return None
+        try:
+            if cfg_model.engine == "bline":
+                plan = build_bline_launch_plan(
+                    self.cfg, cfg_model, gpu, host=BACKEND_HOST, to_start=False
+                )
+            else:
+                plan = build_plan(self.cfg, cfg_model, gpu, host=BACKEND_HOST)
+        except Exception:  # noqa: BLE001 - fall back to rebuild on any plan error
+            return None
+        return (tuple(plan.argv), tuple(sorted(plan.env.items())))
 
     async def rebuild_model(
         self, name: str, drain_seconds: float | None = None
@@ -1390,6 +1686,19 @@ class Router:
                 log.warning("B-Line model %s is unavailable: %s", name, exc)
                 return False, was_running
             return True, was_running
+
+    def rotate_logs(self) -> int:
+        """Rotate any running model log that has grown past the size limit."""
+        rotated = 0
+        for srv in list(self._servers.values()):
+            fn = getattr(srv, "rotate_log_if_needed", None)
+            if callable(fn):
+                try:
+                    if fn():
+                        rotated += 1
+                except Exception:
+                    log.exception("log rotation failed for %s", getattr(srv, "name", "model"))
+        return rotated
 
     async def shutdown(self) -> None:
         await self.watchdog.close()

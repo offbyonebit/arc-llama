@@ -9,12 +9,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>arc-llama: Local inference</title>
 <link rel="icon" type="image/png" href="/assets/arc-llama-logo.png?v=ui-0.15" />
-<link rel="stylesheet" href="/style.css?v=ui-0.30" />
-<link rel="stylesheet" href="/paper-tokens.css?v=paper-3" />
-<link rel="stylesheet" href="/paper.css?v=paper-10" />
+<link rel="stylesheet" href="/style.css?v=ui-0.31" />
+<link rel="stylesheet" href="/paper-tokens.css?v=paper-4" />
+<link rel="stylesheet" href="/paper.css?v=paper-11" />
 <link rel="stylesheet" href="/harnesses.css?v=harness-1" />
 <link rel="stylesheet" href="/onboarding.css?v=first-answer-1" />
-<link rel="stylesheet" href="/discover.css?v=discover-1" />
+<link rel="stylesheet" href="/discover.css?v=discover-5" />
 </head>
 <body>
 <header class="app-header">
@@ -107,6 +107,11 @@
       <button id="runtime-confirm-yes" class="danger" type="button">Roll back and restart models</button>
       <button id="runtime-confirm-cancel" class="ghost" type="button">Cancel</button>
     </div>
+    <div id="runtime-remove-confirm" class="runtime-confirm" role="group" aria-label="Confirm runtime removal" hidden>
+      <p id="runtime-remove-question"></p>
+      <button id="runtime-remove-confirm-yes" class="danger" type="button">Remove</button>
+      <button id="runtime-remove-confirm-cancel" class="ghost" type="button">Cancel</button>
+    </div>
     <p id="runtime-action-status" class="section-copy" role="status" aria-live="polite"></p>
   </section>
 
@@ -114,7 +119,7 @@
     <div class="section-head compact">
       <div>
         <h2 id="library-title" tabindex="-1">Find models on Hugging Face</h2>
-        <p class="section-copy">Pick a model below, or search Hugging Face if you know what you want. Downloads appear in Your models.</p>
+        <p class="section-copy">Search Hugging Face or pick a model below.</p>
       </div>
     </div>
     <form id="library-search" class="library-search" role="search">
@@ -123,11 +128,11 @@
     </form>
     <div id="library-results" class="library-results" aria-live="polite"></div>
     <div id="discover-featured" class="discover-featured" aria-live="polite"></div>
-    <div id="bline" class="bline" role="group" aria-labelledby="bline-title" hidden>
-      <h3 id="bline-title"></h3>
-      <p id="bline-about" class="section-copy"></p>
-      <p class="section-copy">Runs on <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
-      <button id="bline-install" class="secondary" type="button">Install</button>
+    <div id="bline" class="bline" role="group" aria-label="Models for B-Line" hidden>
+      <div id="bline-models"></div>
+      <button id="bline-update" class="secondary" type="button" hidden></button>
+      <button id="bline-remove" class="ghost" type="button" hidden></button>
+      <p class="section-copy">Run on <a href="https://github.com/nxtlvlyt/b-line" target="_blank" rel="noopener noreferrer">B-Line</a> by nxtlvltech (Apache-2.0), built on Niluthon's Xenithium.</p>
       <div id="bline-confirm" class="runtime-confirm" role="group" aria-label="Confirm the B-Line download" hidden>
         <p id="bline-question"></p>
         <button id="bline-yes" class="primary" type="button">Download and add it</button>
@@ -199,11 +204,21 @@
     <div id="plugin-action-list" class="toolbar" aria-label="Plugin actions"></div>
   </section>
 
+  <section class="flow-section mcp-section" data-area="system" aria-labelledby="mcp-title">
+    <div class="section-head compact">
+      <div>
+        <h2 id="mcp-title">MCP servers</h2>
+        <p class="section-copy">Add-on tool servers configured in Arc Llama settings.</p>
+      </div>
+    </div>
+    <div id="mcp-list" class="plugin-list" aria-live="polite"></div>
+  </section>
+
   <section class="flow-section measurements-section" data-area="system" aria-labelledby="measurements-title">
     <div class="section-head compact">
       <div>
         <h2 id="measurements-title">Measurements</h2>
-        <p class="section-copy">Real request measurements from this session: cold starts, time to first token, generation speed, and queue waits. No numbers are shown until they were actually measured.</p>
+        <p class="section-copy">Session request timings. Empty until a request runs.</p>
       </div>
     </div>
     <div id="measurements" class="measurements" aria-live="polite"></div>
@@ -254,6 +269,7 @@
   </div>
   <p class="frontend-dialog-copy">This opens GitHub with the details below already filled in. Nothing is sent until you review it and submit it with your own GitHub account. Home folders and tokens are removed first.</p>
   <p id="report-status" class="frontend-note" role="status" aria-live="polite">Collecting details…</p>
+  <p id="report-bline-note" class="frontend-note" hidden></p>
   <pre id="report-preview" class="frontend-code" hidden><code></code></pre>
   <div class="toolbar">
     <a id="report-issue" class="primary-cta" target="_blank" rel="noopener noreferrer" href="https://github.com/offbyonebit/arc-llama/issues/new?template=bug-report.yml">Open a bug report</a>
@@ -340,18 +356,19 @@
 </dialog>
 
     <script src="/vendor/qrcode-generator-1.4.4.min.js"></script>
-    <script src="/dashboard/library.js?v=download-cancel-1"></script>
-    <script src="/dashboard/measurements.js?v=ui-0.25"></script>
+    <script src="/dashboard/library.js?v=c7-1"></script>
+    <script src="/dashboard/measurements.js?v=ui-0.26"></script>
     <script src="/dashboard/plugins.js?v=ui-0.21"></script>
+    <script src="/dashboard/mcp.js?v=mcp-1"></script>
     <script src="/dashboard/integration.js?v=ui-0.21"></script>
-    <script src="/dashboard/bline.js?v=bline-1"></script>
-    <script src="/dashboard/report.js?v=report-1"></script>
+    <script src="/dashboard/bline.js?v=bl19-1"></script>
+    <script src="/dashboard/report.js?v=bl17-1"></script>
     <script src="/harnesses.js?v=harness-2"></script>
     <script src="/ui-flags.js"></script>
-    <script src="/paper.js?v=paper-6"></script>
+    <script src="/paper.js?v=pg17-1"></script>
     <script src="/turkey.js?v=turkey-1"></script>
     <script src="/ambient.js?v=ambient-1"></script>
-    <script src="/dashboard/onboarding.js?v=first-run-4"></script>
-    <script src="/app.js?v=qr-login-1"></script>
+    <script src="/dashboard/onboarding.js?v=in24-1"></script>
+    <script src="/app.js?v=bl11-1"></script>
 </body>
 </html>

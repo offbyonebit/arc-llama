@@ -43,13 +43,26 @@ group, but a full re-login is the reliable fix.
   log in again.
 - A systemd **system** unit needs `SupplementaryGroups=render video` in its
   `[Service]` section.
-- Docker needs the device and both groups, as in the README:
+- Docker needs the device and both groups, as in [Container](container.md):
   `--device /dev/dri:/dev/dri --group-add video --group-add render`.
 
 ### Windows
 
 Group checks do not apply. `doctor` prints that they are unavailable. Install
 the current Intel Arc graphics driver instead.
+
+## Vulkan driver (Linux)
+
+If `llama-server --list-devices` prints `(none)` (or omits your Intel card),
+install the Vulkan driver and loader for your distribution:
+
+- **Ubuntu / Debian:** `sudo apt install mesa-vulkan-drivers libvulkan1`
+- **Fedora:** `sudo dnf install mesa-vulkan-drivers vulkan-loader`
+- **Arch Linux:** `sudo pacman -S vulkan-intel vulkan-icd-loader`
+
+If the driver is already installed and your card still does not appear, check
+your access to `/dev/dri/renderD*` as described under [Device permissions
+(Linux)](#device-permissions-linux).
 
 ## SYCL runtime for llama.cpp b12395 (Linux)
 
@@ -72,16 +85,18 @@ llama-server fails with a symbol lookup error. To stay on 2026.1, use
 
 ## First request is slow on SYCL (about 20 seconds)
 
-With the SYCL backend, the first inference after each cold start can take
-roughly **20 seconds** longer than later requests. This is expected, not a
-hang.
+With the SYCL backend, the first inference can take roughly **20 seconds**
+longer than later requests when the GPU kernels aren't cached on disk yet.
+This is expected, not a hang.
 
 SYCL `llama-server` builds compile GPU kernels at runtime ("JIT"). Normally
 the compiled kernels are cached on disk, but on Battlemage Arc Llama sets
 `SYCL_CACHE_PERSISTENT=0`. With the cache enabled, `llama-server` crashed
 with a `SIGSEGV` in `PersistentDeviceCodeCache::getItemFromDisc` using
-`libsycl.so.9` from oneAPI 2026.0. So every fresh launch pays the compile
-again. A model that stays loaded pays it once.
+`libsycl.so.9` from oneAPI 2026.0. Intel's compute runtime still keeps its own
+on-disk compiler cache (`neo_compiler_cache`, enabled by default with a 1 GB
+limit), so a later launch can reuse kernels that are still in it and only
+compiles the rest. A model that stays loaded pays the compile once.
 
 Arc Llama's cold-start budget is 300 seconds by default, so a 20 second warm-up
 does not trigger a timeout. `arc-llama benchmark` reports it separately as
@@ -95,7 +110,8 @@ launch. Pass your GPU's `ocloc` device string to CMake:
 
 | GPU | `GGML_SYCL_DEVICE_ARCH` |
 | --- | --- |
-| Battlemage: B570, B580, Pro B60 | `bmg-g21` |
+| Battlemage (BMG-G21): B570, B580, Pro B50, Pro B60 | `bmg-g21` |
+| Battlemage (BMG-G31): Pro B65, Pro B70 | `bmg-g31` |
 | Alchemist: A770, A750, A580, Pro A60 | `acm-g10` |
 | Alchemist: A380, A310 | `acm-g11` |
 
@@ -160,8 +176,9 @@ llama.cpp falls back to slow paths on Arc. `doctor` reports the ReBAR state.
 - For SYCL: runtime libraries compatible with the selected llama-server build.
   Building it yourself also requires the oneAPI compiler/toolkit.
 - `arc-llama doctor` will report which tools and runtime libraries it finds.
-- The `systemd` command is not available on Windows; use Task Scheduler or run
-  `arc-llama serve` manually.
+- Without a display connected to the Arc card, the Intel driver can move an idle model off the card into system RAM after a minute or two. On Vulkan, Arc Llama sets `GGML_VK_KEEPALIVE=30` automatically (override via the model's `env` setting in `config.toml`, Model settings, or `arc-llama model-runtime NAME --env GGML_VK_KEEPALIVE=0`, or in the shell). SYCL has no keepalive switch: use Vulkan, or plug a monitor or dummy plug into the Arc card.
+- The `systemd` command is not available on Windows; use `arc-llama autostart enable`
+  (Task Scheduler) or run `arc-llama serve` manually.
 
 ### Both platforms
 

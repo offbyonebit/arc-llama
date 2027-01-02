@@ -16,6 +16,13 @@ from typing import Any
 import httpx
 
 from arc_llama.agent.checkpoints import CheckpointStore
+from arc_llama.agent.context import (
+    DEFAULT_CONTEXT_TOKENS,
+    estimate_messages_tokens,
+    format_http_error,
+    prompt_token_budget,
+    trim_conversation_for_context,
+)
 from arc_llama.agent.prompts import (
     DOCUMENT_INSTRUCTIONS,
     PLANNING_INSTRUCTIONS,
@@ -53,6 +60,7 @@ async def run_agent(
     extra: dict[str, Any] | None = None,
     work_type: str = "code",
     supports_vision: bool = True,
+    context_tokens: int | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run the agent loop and yield SSE-shaped events.
 
@@ -103,6 +111,12 @@ async def run_agent(
         }
         return
 
+    effective_ctx = (
+        context_tokens
+        if isinstance(context_tokens, int) and not isinstance(context_tokens, bool) and context_tokens > 0
+        else DEFAULT_CONTEXT_TOKENS
+    )
+
     conversation: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": f"{instructions}{task}"},
@@ -110,7 +124,9 @@ async def run_agent(
 
     yield {"type": "status", "message": f"Starting agent for model '{model}' in {root}"}
 
-    async with httpx.AsyncClient(timeout=timeout, base_url=base_url.rstrip("/")) as client:
+    from arc_llama.http_client import async_http_client
+
+    async with async_http_client(timeout=timeout, base_url=base_url.rstrip("/")) as client:
         tool_extra = dict(extra or {})
         tool_extra["chat_store"] = chat_store
         ctx = ToolContext(
@@ -140,6 +156,9 @@ async def run_agent(
                 if plan_message.get("tool_calls"):
                     raise ModelResponseError("The model returned tool calls instead of a plan. Retry the request.")
                 plan_content = plan_message.get("content")
+            except httpx.HTTPStatusError as e:
+                yield {"type": "error", "message": f"LLM request failed while planning: {format_http_error(e.response)}"}
+                return
             except httpx.HTTPError as e:
                 yield {"type": "error", "message": f"LLM request failed while planning: {e}"}
                 return
@@ -185,13 +204,44 @@ async def run_agent(
             yield {"type": "status", "message": f"Turn {turn + 1}/{max_turns}"}
 
             yield {"type": "activity", "phase": "generating"}
+            offered_tools = offered()
+            conversation[:] = trim_conversation_for_context(
+                conversation, context_tokens=effective_ctx, tools=offered_tools
+            )
             if report_context:
                 try:
-                    counted = await client.post("/v1/chat/budget", json={"model": model, "messages": conversation, "tools": offered(), "max_tokens": 1}, timeout=4.0)
+                    counted = await client.post("/v1/chat/budget", json={"model": model, "messages": conversation, "tools": offered_tools, "max_tokens": 1}, timeout=4.0)
                     counted.raise_for_status()
                     budget = counted.json()
+                    prev_ctx = effective_ctx
+                    ctx_limit = budget.get("context_tokens")
+                    if type(ctx_limit) is int and ctx_limit > 0:
+                        effective_ctx = ctx_limit
                     if type(budget.get("prompt_tokens")) is int and budget["prompt_tokens"] >= 0:
-                        yield {"type": "context", "prompt_tokens": budget["prompt_tokens"], "context_tokens": budget.get("context_tokens"), "exact": budget.get("exact") is True, "source": "agent_request"}
+                        prompt_count = budget["prompt_tokens"]
+                        yield {"type": "context", "prompt_tokens": prompt_count, "context_tokens": budget.get("context_tokens"), "exact": budget.get("exact") is True, "source": "agent_request"}
+                        ceiling = prompt_token_budget(effective_ctx)
+                        if prompt_count > ceiling:
+                            est_now = estimate_messages_tokens(conversation, offered_tools)
+                            tightened = max(512, (est_now * ceiling) // max(prompt_count, ceiling + 1))
+                            conversation[:] = trim_conversation_for_context(
+                                conversation,
+                                context_tokens=effective_ctx,
+                                tools=offered_tools,
+                                target_tokens=tightened,
+                            )
+                        elif effective_ctx < prev_ctx:
+                            conversation[:] = trim_conversation_for_context(
+                                conversation,
+                                context_tokens=effective_ctx,
+                                tools=offered_tools,
+                            )
+                    elif effective_ctx < prev_ctx:
+                        conversation[:] = trim_conversation_for_context(
+                            conversation,
+                            context_tokens=effective_ctx,
+                            tools=offered_tools,
+                        )
                 except (httpx.HTTPError, ValueError, TypeError):
                     pass
             try:
@@ -200,13 +250,16 @@ async def run_agent(
                     json={
                         "model": model,
                         "messages": conversation,
-                        "tools": offered(),
+                        "tools": offered_tools,
                         "tool_choice": "auto",
                     },
                 )
                 response.raise_for_status()
                 data = response.json()
                 choice, message = completion_message(data, call_prefix=f"turn-{turn}-call")
+            except httpx.HTTPStatusError as e:
+                yield {"type": "error", "message": f"LLM request failed: {format_http_error(e.response)}"}
+                return
             except (httpx.HTTPError, UnicodeEncodeError) as e:
                 yield {"type": "error", "message": f"LLM request failed: {e}"}
                 return

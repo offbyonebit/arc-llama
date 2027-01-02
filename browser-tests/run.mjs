@@ -1,16 +1,16 @@
 import { testChatQueueAutoSend, testChatQueueStopRestores, testChatQueueSwitchRestores, testChatQueueRemove, testChatQueueErrorRestores, testChatQueueStopRestoresAll } from "./queue-cases.mjs";
-import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload } from "./settings-preview-cases.mjs";
+import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload, testBlineSettingsOnlyWorkingFields, testBlineVisionCapabilitiesAndPresetToggle, testPg26SettingsReloadOutcomeAndRevert } from "./settings-preview-cases.mjs";
 import { testOfficeTextAttachment } from "./office-attachment-cases.mjs";
 import { testKnownBadRuntimeRefusal } from "./onboarding-cases.mjs";
-import { testRuntimeCorrectnessWarning } from "./correctness-cases.mjs";
+import { testRuntimeCorrectnessWarning, testRuntimeCorrectnessWarningUpdatesOnPoll, testNewModelGarbageWarningNoRollback, testBlineCorrectnessWarningAndUnavailable } from "./correctness-cases.mjs";
 import { testSpeechLocalOnlyAndToggle, testSpeechNoLocalVoice, testSpeechVoicePickerAndReplacement, testSpeechVoicesChangingNeverFallback, testSpeechBlockedPreferenceStorage } from "./speech-cases.mjs";
 import { testGuidedDynamicCatalogStates, testGuidedFirstAnswer, testGuidedPauseRetryAndErrors, testGuidedHardwareAndSmallScreen, testWelcomePreservesDraftAndDoesNotClaimFailureAsSuccess, testWelcomeNeedsCompleteNonemptyReply, testGuidedHidesEmptyLibraryUntilSetupAnswers, testGuidedLibraryReturnsWhenSetupStatusFails, testChatWithoutModelsPointsToSetup, testWorkNavHiddenWhenWorkIsOff, testWorkNavShownWhenWorkIsOn } from "./onboarding-cases.mjs";
-import { testChatSseFraming, testChatSseErrorsKeepPartial } from "./streaming-cases.mjs";
+import { testChatSseFraming, testChatSseErrorsKeepPartial, testBl12PromptProgress, testPg21LongThinkingAndFrameBatching } from "./streaming-cases.mjs";
 import { testWorkAgentInstallFlow, testWorkAgentInstallCancelKeepsSelection, testWorkOffersManagedCopyBesideOwnOpenCode, testSystemAgentsPanel, testSystemAgentsOffWithoutExperimental, testSystemWorkSetting } from "./harness-install-cases.mjs";
 import { testPaperPickerListVisibility, testPaperDiscoverNavigation, testPaperShellAndModelPicker, testPaperMobileSheets, testPaperRealClaimsAndContext, testPaperModelLoadStop, testPaperModelDelete, testPaperSystemSectionsAligned, testPaperWorkModelPicker, testThanksgivingTurkeyOnce, testDownloadCancel, testAmbientOnce } from "./paper-cases.mjs";
 import { testChatPollKeepsExactBudget, testChatPollKeepsSettingsOpen, testModelPanelKeepsFocusAcrossPolls, testActionResultSurvivesNextPoll, testWorkClockKeepsApprovalFocus } from "./smooth-cases.mjs";
 import { testPerModelRuntimeSettings, testRuntimeOverridesSurviveUnrelatedEdits, testModelThinkingBudgetSettings, testRuntimeRollback, testWatchdogRecoveryWarning, testPhoneNetworkAndManifest } from "./runtime-cases.mjs";
-import { testChatBasicsSearch, testChatBasicsCopy, testChatBasicsMarkdownExport } from "./chat-basics-cases.mjs";
+import { testChatBasicsSearch, testChatBasicsCopy, testChatBasicsMarkdownExport, testPg29LinksAndCopy } from "./chat-basics-cases.mjs";
 // Browser regression runner. Importing shared harness/cases starts no browser or server.
 import { chromium } from "playwright";
 import { testChatModelLinkMatchesNames, testChatModelLinkSkipsMalformedAliases, testChatSettingsFieldsDoNotOverlap, testDashboardFitHasNoStrayDot } from "./windows-run-cases.mjs";
@@ -23,12 +23,16 @@ import {
   testPasteImage,
   testChatSend,
   testPhoneChatWithoutAdmin,
+  testFirstKeyLoadsModelsAfterConcurrent401,
+  testChatEngineSpeedAndCtxEstimates,
+  testChatShowsStartupDeviceWarningOnce,
   testThinkToggle,
   testKeyboardHistoryAndDeleteConfirmation,
   testMobileComposerFont,
   testReplyReadyAnnouncement,
   testStructuredLoadFailure,
   testRefreshPreservesEdits,
+  testDraftSurvivesModelSwitchAndSlashPath,
   testKeyboardNavigation,
   testSettingsSurviveStatusPoll,
   testRetrySendsOriginalTurnOnce,
@@ -39,6 +43,17 @@ import {
   testPresetShapesRequest,
   testTextAttachmentExtensionFallback,
   testImagesNeedVisionModel,
+  testLargePhotoResizedAndBudgetDropsImageData,
+  testWebpConvertedToJpegOrPng,
+  testUnreadableAttachmentsBlockedAndVisible,
+  testChatHidesEmbeddingAndRerankerModels,
+  testThinkSwitchAdaptsToModel,
+  testChatFailedReadKeepsMessagesAndRetries,
+  testChatTwoTabsAndRenameVersioning,
+  testChatReloadKeepsOpenChatAndPartial,
+  testChatTitlesNoEmptiesAndNewFolder,
+  testChatHistoryShowsAllAndRestoresModel,
+  testPg17ChatLiveModelsAndConnection,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -49,6 +64,7 @@ import {
   testWorkHermesHarness,
   testWorkHermesUnavailable,
   testWorkViewHiddenUnlessExperimental,
+  testWorkDraftSurvivesReload,
   testWorkResumeAndVisibleContext,
   testWorkLiveActivityAndFullPrompt,
   testChatLiveActivity,
@@ -70,9 +86,13 @@ import {
   testWorkSlashCommandRunsInTheHarness,
   testWorkSessionsAreSavedAndReopened,
   testWorkLongSessionDrawsOnlyWhatChanged,
+  testWorkUndoRetryAfterFailure,
+  testWorkUndoReloadBeforePersistShowsRestored,
   testWorkToolProfilesLimitWhatARunCanUse,
   testWorkProfilesRecoverFromDiscoveryFailure,
+  testWorkWarnsOnModelWithoutToolSupport,
   testWorkProfilesIgnoreClosedDiscovery,
+  testPg28WorkApprovalRetryAndDeleteConfirm,
 } from "./work-cases.mjs";
 import {
   testDashboardMeasurements,
@@ -88,6 +108,9 @@ import {
   testPollingEfficiency,
   testQueuedStatusRefresh,
   testHiddenTabPolling,
+  testModelCardBackendDetails,
+  testSystemReadinessSkipsDisabledGpu,
+  testStartupDeviceWarningOnModelsPage,
 } from "./dashboard-cases.mjs";
 import {
   testCompatibilityAbandonedChecks,
@@ -100,7 +123,11 @@ import {
   testDiscoverShelves,
   testDiscoverShelvesOffline,
   testDiscoverWaitsForAdminToken,
+  testDiscoverScopeAndRefresh,
+  testDiscoverDraftOptionOnMainCard,
   testBLineAsksBeforeDownloading,
+  testLibraryDiskDeleteMessages,
+  testInterruptedDownloadResumeAndDelete,
 } from "./library-cases.mjs";
 
 import {
@@ -116,9 +143,15 @@ import {
 } from "./compaction-cases.mjs";
 
 import { testInterruptedAnswerPersists, testStoppedAnswerPersists, testExactBudgetAndReplyLimit,
-  testBudgetDiscardsStaleResponses, testDownloadFolderAndRetry } from "./release-cases.mjs";
+  testBudgetDiscardsStaleResponses, testDownloadFolderAndRetry, testBlineExactBudgetAnd400CompactCard } from "./release-cases.mjs";
 
 import { testWorkProjectsJobsAndReview, testWorkManualTokenLoadsModels, testWorkAttemptSettingsAndResults } from "./workbench-cases.mjs";
+import {
+  testReloadMidAnswerRecovers,
+  testSwitchModelsAndChat,
+  testSettingSticksAfterReload,
+  testChatEngineErrorClearMessage,
+} from "./core-flows-cases.mjs";
 
 const TESTS = [
   ["chat-queue-auto-send", testChatQueueAutoSend],
@@ -135,9 +168,15 @@ const TESTS = [
   ["settings-pending-reload", testSettingsPendingReload],
   ["settings-unloaded-no-reload", testSettingsUnloadedNoReload],
   ["settings-automatic-reload", testSettingsAutomaticReload],
+  ["pg26-settings-reload-outcome-and-revert", testPg26SettingsReloadOutcomeAndRevert],
+  ["bl03-bline-settings-only-working-fields", testBlineSettingsOnlyWorkingFields],
+  ["bl11-bline-vision-capabilities-and-preset-toggle", testBlineVisionCapabilitiesAndPresetToggle],
   ["office-text-attachment", testOfficeTextAttachment],
   ["known-bad-runtime-refusal", testKnownBadRuntimeRefusal],
   ["runtime-correctness-warning", testRuntimeCorrectnessWarning],
+  ["runtime-correctness-warning-redraw", testRuntimeCorrectnessWarningUpdatesOnPoll],
+  ["new-model-garbage-warning-no-rollback", testNewModelGarbageWarningNoRollback],
+  ["bline-correctness-warning-and-unavailable", testBlineCorrectnessWarningAndUnavailable],
   ["speech-local-only-toggle", testSpeechLocalOnlyAndToggle],
   ["speech-no-local-voice", testSpeechNoLocalVoice],
   ["speech-picker-replacement", testSpeechVoicePickerAndReplacement],
@@ -161,6 +200,8 @@ const TESTS = [
   ["welcome-complete-nonempty", testWelcomeNeedsCompleteNonemptyReply],
   ["chat-sse-framing", testChatSseFraming],
   ["chat-sse-errors-keep-partial", testChatSseErrorsKeepPartial],
+  ["bl12-prompt-progress", testBl12PromptProgress],
+  ["pg21-long-thinking-and-frame-batching", testPg21LongThinkingAndFrameBatching],
   ["work-hermes-harness", testWorkHermesHarness],
   ["work-hermes-unavailable", testWorkHermesUnavailable],
   ["work-live-activity-full-prompt", testWorkLiveActivityAndFullPrompt],
@@ -168,6 +209,7 @@ const TESTS = [
   ["chat-basics-search", testChatBasicsSearch],
   ["chat-basics-copy", testChatBasicsCopy],
   ["chat-basics-markdown-export", testChatBasicsMarkdownExport],
+  ["pg29-links-and-copy", testPg29LinksAndCopy],
   ["chat-live-activity", testChatLiveActivity],
   ["work-resume-visible-context", testWorkResumeAndVisibleContext],
   ["work-context-stale-budgets", testWorkContextIgnoresStaleBudgets],
@@ -189,6 +231,7 @@ const TESTS = [
   ["interrupted-answer-persists", testInterruptedAnswerPersists],
   ["stopped-answer-persists", testStoppedAnswerPersists],
   ["exact-budget-and-reply-limit", testExactBudgetAndReplyLimit],
+  ["bline-exact-budget-and-400-compact-card", testBlineExactBudgetAnd400CompactCard],
   ["budget-discards-stale-responses", testBudgetDiscardsStaleResponses],
   ["download-folder-and-retry", testDownloadFolderAndRetry],
   ["compaction-requires-persistence-ack", testCompactionRequiresPersistenceAck],
@@ -213,14 +256,21 @@ const TESTS = [
   ["chat-history-components", testChatHistoryComponents],
   ["chat-rename", testChatRename],
   ["paste-image", testPasteImage],
+  ["image-resize-and-budget", testLargePhotoResizedAndBudgetDropsImageData],
+  ["webp-converted-to-jpeg-or-png", testWebpConvertedToJpegOrPng],
   ["chat-send", testChatSend],
   ["phone-chat-without-admin", testPhoneChatWithoutAdmin],
+  ["first-key-loads-models", testFirstKeyLoadsModelsAfterConcurrent401],
+  ["pg17-chat-live-models-and-connection", testPg17ChatLiveModelsAndConnection],
+  ["chat-engine-speed-and-ctx-estimates", testChatEngineSpeedAndCtxEstimates],
+  ["chat-startup-device-warning-once", testChatShowsStartupDeviceWarningOnce],
   ["think-toggle", testThinkToggle],
   ["keyboard-history-delete-confirmation", testKeyboardHistoryAndDeleteConfirmation],
   ["mobile-composer-font", testMobileComposerFont],
   ["reply-ready-announcement", testReplyReadyAnnouncement],
   ["structured-load-failure", testStructuredLoadFailure],
   ["refresh-preserves-edits", testRefreshPreservesEdits],
+  ["draft-survives-switch-and-slash-path", testDraftSurvivesModelSwitchAndSlashPath],
   ["keyboard-navigation", testKeyboardNavigation],
   ["settings-survive-status-poll", testSettingsSurviveStatusPoll],
   ["per-model-runtime-settings", testPerModelRuntimeSettings],
@@ -236,6 +286,11 @@ const TESTS = [
   ["dashboard-fit-and-empty-measurements", testDashboardFitAndEmptyMeasurements],
   ["dashboard-navigation-and-blocked-model", testDashboardNavigationAndBlockedModel],
   ["dashboard-generation-trend", testDashboardGenerationTrend],
+  ["work-undo-retry-after-failure", testWorkUndoRetryAfterFailure],
+  ["work-undo-reload-before-persist", testWorkUndoReloadBeforePersistShowsRestored],
+  ["system-readiness-skips-disabled-gpu", testSystemReadinessSkipsDisabledGpu],
+  ["startup-device-warning-models", testStartupDeviceWarningOnModelsPage],
+  ["model-card-backend-details", testModelCardBackendDetails],
   ["compatibility-abandoned-checks", testCompatibilityAbandonedChecks],
   ["runtime-compatibility-guidance", testRuntimeCompatibilityGuidance],
   ["library-publisher-avatars", testLibraryPublisherAvatars],
@@ -243,7 +298,10 @@ const TESTS = [
   ["discover-shelves", testDiscoverShelves],
   ["discover-shelves-offline", testDiscoverShelvesOffline],
   ["discover-waits-for-admin-token", testDiscoverWaitsForAdminToken],
+  ["discover-scope-and-refresh", testDiscoverScopeAndRefresh],
+  ["discover-draft-option", testDiscoverDraftOptionOnMainCard],
   ["bline-asks-before-downloading", testBLineAsksBeforeDownloading],
+  ["library-disk-delete-messages", testLibraryDiskDeleteMessages],
   ["dashboard-plugin-layout-controller", testDashboardPluginLayoutController],
   ["frontend-integration-controller", testFrontendIntegrationController],
   ["frontend-recipes", testFrontendRecipes],
@@ -254,6 +312,7 @@ const TESTS = [
   ["text-attachment-extension-fallback", testTextAttachmentExtensionFallback],
   ["images-need-vision-model", testImagesNeedVisionModel],
   ["work-hidden-unless-experimental", testWorkViewHiddenUnlessExperimental],
+  ["work-draft-survives-reload", testWorkDraftSurvivesReload],
   ["work-approval-and-undo", testWorkModeApprovalAndUndo],
   ["work-denied-and-stopped", testWorkModeDeniedAndStopped],
   ["work-model-asks-a-question", testWorkModeModelAsksAQuestion],
@@ -285,6 +344,21 @@ const TESTS = [
   ["system-agents-panel", testSystemAgentsPanel],
   ["system-work-setting", testSystemWorkSetting],
   ["system-agents-off-without-experimental", testSystemAgentsOffWithoutExperimental],
+  ["unreadable-attachments-blocked-and-visible", testUnreadableAttachmentsBlockedAndVisible],
+  ["chat-hides-embedding-and-reranker-models", testChatHidesEmbeddingAndRerankerModels],
+  ["work-warns-on-model-without-tool-support", testWorkWarnsOnModelWithoutToolSupport],
+  ["pg28-work-approval-retry-and-delete-confirm", testPg28WorkApprovalRetryAndDeleteConfirm],
+  ["interrupted-download-resume-and-delete", testInterruptedDownloadResumeAndDelete],
+  ["c10-reload-mid-answer-recovers", testReloadMidAnswerRecovers],
+  ["c10-switch-models-and-chat", testSwitchModelsAndChat],
+  ["c10-setting-sticks-after-reload", testSettingSticksAfterReload],
+  ["c10-chat-engine-error-clear-message", testChatEngineErrorClearMessage],
+  ["think-switch-adapts-to-model", testThinkSwitchAdaptsToModel],
+  ["chat-failed-read-keeps-messages-and-retries", testChatFailedReadKeepsMessagesAndRetries],
+  ["chat-two-tabs-and-rename-versioning", testChatTwoTabsAndRenameVersioning],
+  ["chat-reload-keeps-open-chat-and-partial", testChatReloadKeepsOpenChatAndPartial],
+  ["chat-titles-no-empties-and-new-folder", testChatTitlesNoEmptiesAndNewFolder],
+  ["chat-history-shows-all-and-restores-model", testChatHistoryShowsAllAndRestoresModel],
 ];
 
 // ---------------------------------------------------------------------------

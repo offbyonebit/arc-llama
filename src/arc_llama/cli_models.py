@@ -19,12 +19,11 @@ from arc_llama.config import (
     Config,
     GPUConfig,
     ModelConfig,
-    _filter_fields,
     read_config_file,
 )
 from arc_llama.gguf_meta import (
     estimate_weight_vram_bytes,
-    gguf_total_bytes,
+    gguf_weight_bytes,
     kv_bytes_per_token_f16,
     missing_shards,
     trained_context_length,
@@ -34,6 +33,20 @@ from arc_llama.models import parse_hf_spec, scan_models
 from arc_llama.recipes import KV_PER_TOKEN_F16_BYTES, KVCacheType, estimate_kv_bytes, suggest_ctx
 from arc_llama.router import estimate_model_vram_quick_mb
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
+
+
+def tell_running_server(cfg: Config) -> None:
+    """Best effort: a running server takes a new model, or another B-Line version, without a restart."""
+    from arc_llama.http_client import sync_http_client
+    from arc_llama.integration import client_host
+
+    headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+    url = f"http://{client_host(cfg.server.host)}:{cfg.server.port}/admin/models/reload"
+    try:
+        with sync_http_client(url, timeout=2.0) as client:
+            client.post(url, headers=headers).raise_for_status()
+    except Exception:
+        pass  # not running (it reads config.toml at start) or started with other host/port/token
 
 
 def register_model_commands(
@@ -56,12 +69,42 @@ def register_model_commands(
     # ===========================================================================
 
     @cli.command("gpus")
-    def gpus_cmd() -> None:
+    @click.option(
+        "--refresh",
+        is_flag=True,
+        help="Update configured GPUs to match detected hardware without losing model settings.",
+    )
+    @click.pass_context
+    def gpus_cmd(ctx: click.Context, refresh: bool) -> None:
         """List detected Intel GPUs."""
         gpus = detect_gpus()
         if not gpus:
             console.print("[red]No Intel GPUs detected.[/red]")
             sys.exit(2)
+        if refresh:
+            from arc_llama.config import init_config_from_detection
+            from arc_llama.gpu_refresh import refresh_config_gpus
+
+            config_path = ctx.obj["config_path"]
+            cfg = load_config(config_path)
+            if not cfg.gpus:
+                cfg.gpus = init_config_from_detection(gpus).gpus
+                save_or_die(cfg, config_path)
+                print_gpu_table(gpus)
+                console.print(f"Saved {len(cfg.gpus)} detected GPU(s) to {config_path}.", markup=False)
+                return
+            report = refresh_config_gpus(cfg, gpus)
+            if report.has_changes or report.backfilled_device_ids:
+                save_or_die(cfg, config_path)
+            print_gpu_table(gpus)
+            if report.has_changes:
+                for line in report.summary_lines():
+                    console.print(line, markup=False)
+            elif report.backfilled_device_ids:
+                console.print("Configured GPUs match detected hardware (saved PCI device IDs).")
+            else:
+                console.print("Configured GPUs already match detected hardware.")
+            return
         print_gpu_table(gpus)
 
     def _print_gpu_table(gpus) -> None:
@@ -114,15 +157,21 @@ def register_model_commands(
         base = local_server_url(cfg, server_url)
         path = f"/admin/stop/{name}" if name else "/admin/stop-all"
         headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+        from arc_llama.http_client import sync_http_client
+
         try:
-            r = httpx_module.post(
-                base + path,
-                params={"force": "true"} if force else None,
-                headers=headers,
+            with sync_http_client(
+                base,
                 # The server may wait out its stop grace twice (signal, then
                 # force kill), so outlast that instead of giving up first.
                 timeout=httpx_module.Timeout(2 * default_stop_grace() + 30.0, connect=5.0),
-            )
+                httpx_module=httpx_module,
+            ) as client:
+                r = client.post(
+                    base + path,
+                    params={"force": "true"} if force else None,
+                    headers=headers,
+                )
         except httpx_module.ReadTimeout:
             console.print(
                 f"[yellow]The server at {base} is still stopping the model.[/yellow] "
@@ -192,8 +241,13 @@ def register_model_commands(
         headers = {}
         if cfg.server.admin_token:
             headers["Authorization"] = f"Bearer {cfg.server.admin_token}"
+        from arc_llama.http_client import sync_http_client
+
         try:
-            r = httpx_module.get(status_url, timeout=2.0, headers=headers)
+            with sync_http_client(
+                status_url, timeout=2.0, httpx_module=httpx_module
+            ) as client:
+                r = client.get(status_url, headers=headers)
             r.raise_for_status()
             loaded = {m["name"] for m in r.json().get("models", []) if m.get("loaded")}
             status_connected = True
@@ -259,14 +313,27 @@ def register_model_commands(
         cfg = Config()
         config_path: Path = ctx.obj["config_path"]
         if config_path.exists():
+            from arc_llama.config import _build_dataclass, _entry_label
+
             raw = read_config_file(config_path)
             cfg = Config(
-                models=[ModelConfig(**_filter_fields(ModelConfig, m)) for m in raw.get("models", [])],
-                gpus=[GPUConfig(**_filter_fields(GPUConfig, g)) for g in raw.get("gpus", [])],
+                models=[
+                    _build_dataclass(ModelConfig, m, _entry_label("models", m, i), config_path)
+                    for i, m in enumerate(raw.get("models", []), start=1)
+                ],
+                gpus=[
+                    _build_dataclass(GPUConfig, g, _entry_label("gpus", g, i), config_path)
+                    for i, g in enumerate(raw.get("gpus", []), start=1)
+                ],
             )
         selected = cfg.find_model(model)
         if selected is None:
             raise click.ClickException(f"Unknown model: {model}")
+        from arc_llama.engines import engine_capabilities
+
+        engine_caps = engine_capabilities(selected)
+        if not engine_caps.supports_context_estimate:
+            raise click.ClickException(engine_caps.settings_reason)
         missing = missing_shards(Path(selected.path).expanduser())
         if missing:
             raise click.ClickException(
@@ -289,7 +356,7 @@ def register_model_commands(
                 else None
             )
         else:
-            weight_bytes = gguf_total_bytes(selected.path)
+            weight_bytes = gguf_weight_bytes(selected.path)
         f16_per_token = kv_bytes_per_token_f16(selected.path)
         source = "gguf_metadata" if f16_per_token is not None else "family_estimate"
         if f16_per_token is None:
@@ -387,7 +454,8 @@ def register_model_commands(
             console.print(f"Dry run: {len(candidates)} candidate(s); no config or file changes.")
             return
         if not candidates:
-            console.print("No importable GGUF models found.")
+            hint = " If your models are in another folder, pass --root PATH." if root is None else ""
+            console.print(f"No importable GGUF models found.{hint}")
             return
         path = ctx.obj["config_path"]
         cfg = load_config(path)
@@ -400,6 +468,89 @@ def register_model_commands(
             console.print(f"Imported: {model.name} -> {model.path}", markup=False)
         console.print(f"Added {len(added)} model(s); existing entries reused. Imported files are protected from library deletion.")
 
+    def _unload_gpu_on_running_server(cfg: Config, pci_slot: str) -> None:
+        from urllib.parse import quote
+
+        import httpx
+
+        from arc_llama import bline_runtime as bline
+        from arc_llama.gpu_ownership import _pci_slot
+        from arc_llama.http_client import sync_http_client
+        from arc_llama.launcher import resolve_split_gpus
+        from arc_llama.network_info import own_url
+
+        base_url = own_url(cfg.server).rstrip("/")
+        headers = (
+            {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+        )
+        with sync_http_client(base_url, timeout=5.0, headers=headers) as client:
+            try:
+                status_resp = client.get(f"{base_url}/admin/status")
+                if status_resp.status_code != 200:
+                    return
+                status_payload = status_resp.json()
+            except (httpx.HTTPError, ValueError):
+                return
+            if not isinstance(status_payload, dict):
+                return
+            models = status_payload.get("models", [])
+            if not isinstance(models, list):
+                return
+            target = _pci_slot(pci_slot)
+            to_stop: list[str] = []
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                if not (m.get("loaded") or m.get("state") in {"loading", "draining"}):
+                    continue
+                raw_name = m.get("name")
+                if not raw_name:
+                    continue
+                model_name = str(raw_name)
+                slots: set[str] = set()
+                if m.get("gpu_pci_slot"):
+                    slots.add(_pci_slot(str(m.get("gpu_pci_slot"))))
+                cfg_model = next((item for item in cfg.models if item.name == model_name), None)
+                if cfg_model is not None:
+                    for g in resolve_split_gpus(cfg, cfg_model) or []:
+                        if g.pci_slot:
+                            slots.add(_pci_slot(g.pci_slot))
+                    if cfg_model.gpu_pci_slot:
+                        slots.add(_pci_slot(cfg_model.gpu_pci_slot))
+                if target in slots:
+                    to_stop.append(model_name)
+            for model_name in to_stop:
+                try:
+                    stop_resp = client.post(
+                        f"{base_url}/admin/stop/{quote(model_name, safe='')}",
+                        timeout=65.0,
+                    )
+                except httpx.HTTPError as exc:
+                    raise bline.BLineError(
+                        f"Could not stop {model_name} on GPU {pci_slot}: {exc}"
+                    ) from exc
+                if stop_resp.status_code != 200:
+                    detail = ""
+                    try:
+                        payload = stop_resp.json()
+                        if isinstance(payload, dict):
+                            raw_detail = payload.get("detail")
+                            error_obj = payload.get("error")
+                            if isinstance(raw_detail, str) and raw_detail.strip():
+                                detail = raw_detail.strip()
+                            elif isinstance(error_obj, dict) and isinstance(error_obj.get("message"), str):
+                                detail = error_obj["message"].strip()
+                    except ValueError:
+                        detail = stop_resp.text.strip()
+                    if stop_resp.status_code == 409:
+                        raise bline.BLineError(
+                            detail or f"Model {model_name} is busy and could not be stopped."
+                        )
+                    raise bline.BLineError(
+                        detail
+                        or f"Could not stop {model_name} on GPU {pci_slot} (HTTP {stop_resp.status_code})."
+                    )
+
     def _add_bline(
         cfg: Config, cfg_path: Path, source: str, name: str | None, drafter: Path | None,
         gpu: GPUConfig | None, port: int | None, *, dry_run: bool, yes: bool,
@@ -410,37 +561,47 @@ def register_model_commands(
         folder = Path(source).expanduser()
         try:
             if folder.is_dir():
-                entry = bline.BLINE_MODELS[0]
                 own["model"] = folder.resolve()
+                entry = bline.model_in(own["model"])
             else:
                 entry = bline.bline_model(source)
             name = name or entry.id
             if any(m.name == name for m in cfg.models):
                 raise bline.BLineError(f"You already have a model named {name}.")
+            bline.refresh_releases(cfg)
             plan = bline.install_plan(cfg, entry, own=own, name=name, gpu=gpu)
-            console.print(f"[bold]{entry.display_name}[/bold], {bline.BLINE_VERSION}")
+            console.print(f"[bold]{entry.display_name}[/bold], {plan['version']}")
             console.print(f"  Made by {plan['maker']}, not by Arc Llama ({plan['license']})")
+            console.print(f"  Tried by us on {plan['tried']}, but we didn't read all of its code")
             console.print(f"  From {', '.join(plan['sources'])}")
+            console.print(f"  To {plan['folders']['model']}", markup=False)
             console.print(f"  Download {plan['download_bytes'] / 1e9:.1f} GB, {plan['free_bytes'] / 1e9:.0f} GB free")
+            if plan["updates"]:
+                console.print("  This updates B-Line for your other B-Line models too")
+            if plan.get("kernel_warning"):
+                console.print(f"  Warning: {plan['kernel_warning']}", style="yellow", markup=False)
             if plan["problem"]:
                 raise bline.BLineError(plan["problem"])
             if dry_run:
                 return
             if not yes:
                 click.confirm("Download and add it?", abort=True)
+            if plan.get("gpu_pci_slot"):
+                _unload_gpu_on_running_server(cfg, plan["gpu_pci_slot"])
             with console.status("Starting") as status:
 
                 def progress(step: str, done: int | None, total: int | None) -> None:
                     status.update(f"{step} {100 * (done or 0) // total}%" if total else step)
 
-                bline.install_bline(cfg, entry, folders=own, progress=progress)
+                bline.install_bline(cfg, entry, image=plan["image"], folders=own, progress=progress)
             assert gpu is not None  # the plan refuses without one
             cfg = load_config(cfg_path)  # a lot can change during a 45 GB download
             model = bline.register_bline_model(cfg, entry, name=name, folders=own, gpu=gpu, port=port)
         except bline.BLineError as exc:
             raise click.ClickException(str(exc)) from exc
-        cfg.bline.image = bline.BLINE_IMAGE
+        cfg.bline.image = plan["image"]
         save_or_die(cfg, cfg_path)
+        tell_running_server(cfg)
         console.print(f"[green]Registered[/green] [bold]{model.name}[/bold] on port {model.port}")
         console.print(f"  [dim]{bline.BLINE_ATTRIBUTION}[/dim]")
 
@@ -540,7 +701,7 @@ def register_model_commands(
         type=click.Choice(["llama_cpp", "bline"]),
         default="llama_cpp",
         show_default=True,
-        help="bline: SOURCE is qwen4-35b-a3b-24gb, or a folder that already holds that model.",
+        help="bline: SOURCE is qwen4-35b-a3b-24gb, muse-glimmer-1.5-30b-24gb, or a folder that already holds one of them.",
     )
     @click.option(
         "--drafter", type=click.Path(path_type=Path), default=None,
@@ -682,7 +843,7 @@ def register_model_commands(
                         f"but {bin_path} appears to be a '{bin_backend.value}' binary.[/yellow]"
                     )
         save_or_die(cfg, cfg_path)
-        _tell_running_server(cfg)
+        tell_running_server(cfg)
         recipe = mc.launch_recipe()
         ctx_info = f"ctx={recipe.ctx}"
         batch_info = ""
@@ -694,17 +855,6 @@ def register_model_commands(
             f"[green]Registered {mc.name}[/green] on {gpu_pci_slot}, port {mc.port} "
             f"({ctx_info}{batch_info})"
         )
-
-    def _tell_running_server(cfg: Config) -> None:
-        """Best effort: a running server loads the new entry without a restart."""
-        from arc_llama.integration import client_host
-
-        headers = {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
-        url = f"http://{client_host(cfg.server.host)}:{cfg.server.port}/admin/models/reload"
-        try:
-            httpx_module.post(url, timeout=2.0, headers=headers).raise_for_status()
-        except Exception:
-            pass  # not running (it reads config.toml at start) or started with other host/port/token
 
     def _slugify_for_name(parent: str, file: str) -> str:
         import re
@@ -729,12 +879,18 @@ def register_model_commands(
     def model_runtime(ctx, name, llama_server, variables, unset_env, oneapi_setvars, reset):
         """Show or configure one model's runtime without changing global defaults."""
         from arc_llama.config import validate_model_runtime
+        from arc_llama.engines import engine_capabilities
         from arc_llama.launcher import model_backend
 
         cfg = load_config(ctx.obj["config_path"])
         model = cfg.find_model(name)
         if model is None:
             raise click.ClickException(unknown_model_message(cfg, name))
+        engine_caps = engine_capabilities(model)
+        if not engine_caps.supports_llama_settings and (
+            llama_server is not None or oneapi_setvars is not None
+        ):
+            raise click.ClickException(engine_caps.settings_reason)
         binary = "" if reset else model.llama_server
         env = {} if reset else dict(model.env)
         setvars = "" if reset else model.oneapi_setvars
@@ -757,14 +913,22 @@ def register_model_commands(
             model.llama_server, model.env, model.oneapi_setvars = binary, env, setvars
             gpu = cfg.find_gpu(model.gpu_pci_slot)
             recipe = model.recipe or {}
-            if gpu is not None and recipe.get("flash_attn") == "off" and model_backend(cfg, model, gpu) == Backend.SYCL:
+            if (
+                engine_caps.supports_llama_settings
+                and gpu is not None
+                and recipe.get("flash_attn") == "off"
+                and model_backend(cfg, model, gpu) == Backend.SYCL
+            ):
                 # A recipe sized for Vulkan's scalar FA; SYCL needs FA for its compute buffer to fit.
                 model.recipe = {**recipe, "flash_attn": "on"}
                 console.print("Flash attention set to on for this model's SYCL runtime.", markup=False)
             save_or_die(cfg, ctx.obj["config_path"])
             console.print("[green]Saved. Reload the service config to activate; only this model's override changes.[/green]")
-        console.print(f"Runtime: {cfg.model_llama_server(model)}", markup=False)
-        console.print(f"oneAPI: {model.oneapi_setvars or 'global default'}", markup=False)
+        if engine_caps.supports_llama_settings:
+            console.print(f"Runtime: {cfg.model_llama_server(model)}", markup=False)
+            console.print(f"oneAPI: {model.oneapi_setvars or 'global default'}", markup=False)
+        else:
+            console.print(f"Engine: {engine_caps.label}", markup=False)
         console.print("Environment overrides: " + (", ".join(sorted(env)) or "none"), markup=False)
 
     # ===========================================================================

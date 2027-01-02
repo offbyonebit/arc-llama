@@ -317,3 +317,143 @@ def test_hf_filename_spec_is_not_misclassified_as_local_file(tmp_path):
     from arc_llama.cli import _validate_run_source
 
     _validate_run_source(_config(tmp_path), "org/repo:model.gguf")
+
+
+def _capture_serve_banner(cfg: Config, detected: list[DetectedGPU], monkeypatch) -> str:
+    from rich.console import Console
+
+    from arc_llama.cli import _print_serve_banner
+
+    buf = Console(record=True, width=160)
+    monkeypatch.setattr("arc_llama.cli.console", buf)
+    monkeypatch.setattr("arc_llama.cli._IS_WINDOWS", False)
+    monkeypatch.setattr("arc_llama.cli.detect_gpus", lambda **_kw: detected)
+    _print_serve_banner(cfg)
+    return buf.export_text()
+
+
+def _sycl_cfg(arch: str) -> Config:
+    return Config(
+        gpus=[
+            GPUConfig(
+                pci_slot="0000:03:00.0",
+                sycl_index=0,
+                arch=arch,
+                vram_mb=24576,
+                enabled=True,
+                name="Test GPU",
+                backend="sycl",
+            )
+        ]
+    )
+
+
+def test_serve_banner_battlemage_without_live_pci_omits_bmg_g21_hint(monkeypatch):
+    out = _capture_serve_banner(_sycl_cfg("battlemage"), [], monkeypatch)
+    assert "first/uncached JIT launch" in out
+    assert "bmg-g21" not in out
+    assert "DGGML_SYCL_DEVICE_ARCH" not in out
+
+
+def _det(device_id: int, name: str, vram_mb: int) -> DetectedGPU:
+    return DetectedGPU(
+        pci_slot="0000:03:00.0",
+        device_id=device_id,
+        arch=Arch.BATTLEMAGE,
+        name=name,
+        driver="xe",
+        vram_mb=vram_mb,
+        drm_card=None,
+        drm_render=None,
+        sysfs_path="",
+    )
+
+
+def test_serve_banner_battlemage_unknown_live_device_omits_bmg_g21_hint(monkeypatch):
+    det = _det(0x9999, "Unknown Battlemage", 24576)
+    out = _capture_serve_banner(_sycl_cfg("battlemage"), [det], monkeypatch)
+    assert "first/uncached JIT launch" in out
+    assert "bmg-g21" not in out
+
+
+def test_serve_banner_battlemage_known_live_devices_emit_exact_aot_target(monkeypatch):
+    b580 = _det(0xE20B, "Arc B580", 12288)
+    b70 = _det(0xE222, "Arc Pro B70", 32768)
+    assert "-DGGML_SYCL_DEVICE_ARCH=bmg-g21" in _capture_serve_banner(
+        _sycl_cfg("battlemage"), [b580], monkeypatch
+    )
+    assert "-DGGML_SYCL_DEVICE_ARCH=bmg-g31" in _capture_serve_banner(
+        _sycl_cfg("battlemage"), [b70], monkeypatch
+    )
+
+
+def test_serve_banner_alchemist_without_live_pci_keeps_acm_g10_hint(monkeypatch):
+    out = _capture_serve_banner(_sycl_cfg("alchemist"), [], monkeypatch)
+    assert "-DGGML_SYCL_DEVICE_ARCH=acm-g10" in out
+
+
+def test_setup_and_run_stop_before_download_when_no_intel_gpu_listed(tmp_path, monkeypatch):
+    import subprocess
+
+    for subcommand in (["setup", "hf/some-model"], ["run", "hf/some-model", "--setup-only"]):
+        cfg = _config(tmp_path)
+        prepare = MagicMock(side_effect=AssertionError("model download should not start"))
+        monkeypatch.setattr("arc_llama.cli.load_config", lambda _path, _c=cfg: _c)
+        monkeypatch.setattr("arc_llama.cli.detect_backends", lambda _path: {Backend.VULKAN})
+        monkeypatch.setattr("arc_llama.cli._prepare_run_model", prepare)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a, 0, stdout="Available devices:\n  (none)\n", stderr=""
+            ),
+        )
+
+        result = CliRunner().invoke(
+            cli,
+            ["--config", str(tmp_path / "config.toml"), *subcommand],
+        )
+
+        assert result.exit_code != 0, result.output
+        assert "mesa-vulkan-drivers" in result.output
+        assert "/dev/dri/renderD*" in result.output
+        assert "No model weights were downloaded." in result.output
+        prepare.assert_not_called()
+
+
+def test_setup_proceeds_when_intel_gpu_listed_or_probe_crashes(tmp_path, monkeypatch):
+    import subprocess
+
+    for proc in (
+        subprocess.CompletedProcess(
+            ["llama-server", "--list-devices"],
+            0,
+            stdout=(
+                "Available devices:\n"
+                "  Vulkan0: Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (24480 MiB, 21994 MiB free)\n"
+            ),
+            stderr="",
+        ),
+        subprocess.CompletedProcess(
+            ["llama-server", "--list-devices"],
+            1,
+            stdout="Available devices:\n  (none)\n",
+            stderr="crash",
+        ),
+    ):
+        cfg = _config(tmp_path)
+        monkeypatch.setattr("arc_llama.cli.load_config", lambda _path, _c=cfg: _c)
+        monkeypatch.setattr("arc_llama.cli.detect_backends", lambda _path: {Backend.VULKAN})
+        monkeypatch.setattr(
+            "arc_llama.router.estimate_model_vram_quick_mb", lambda _model, **_kw: 12288
+        )
+        monkeypatch.setattr(subprocess, "run", lambda *a, _p=proc, **kw: _p)
+
+        result = CliRunner().invoke(
+            cli,
+            ["--config", str(tmp_path / "config.toml"), "setup", "model-0"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Arc inference is ready" in result.output
+

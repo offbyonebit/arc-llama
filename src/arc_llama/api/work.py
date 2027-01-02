@@ -8,6 +8,8 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
+from arc_llama.agent.context import model_context_tokens
+from arc_llama.network_info import own_url
 from arc_llama.workbench import files, sandbox
 from arc_llama.workbench.runner import WorkManager
 from arc_llama.workbench.store import WorkOwnerError
@@ -17,13 +19,18 @@ async def ensure_work(app: FastAPI) -> WorkManager:
     manager = getattr(app.state, "work", None)
     if manager is None:
         cfg = app.state.cfg
-        host = cfg.server.host
-        host = "127.0.0.1" if host in ("0.0.0.0", "localhost") else "::1" if host == "::" else host
-        host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        def _context_for_model(name: str) -> int | None:
+            model = app.state.cfg.find_model(name) if name else None
+            return model_context_tokens(model)
+
         manager = WorkManager(
             Path(cfg.paths.state_dir).expanduser() / "work",
-            f"http://{host}:{cfg.server.port}",
+            own_url(cfg.server),
             cfg.server.admin_token,
+            model_load_seconds=cfg.server.model_load_seconds,
+            inference_first_response_seconds=cfg.server.inference_first_response_seconds,
+            inference_stream_idle_seconds=cfg.server.inference_stream_idle_seconds,
+            context_for_model=_context_for_model,
         )
         try:
             await manager.start()

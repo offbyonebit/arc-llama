@@ -1,0 +1,11 @@
+{
+  "serial": 1,
+  "releases": [
+    {
+      "version": "v1.5.12",
+      "image": "ghcr.io/nxtlvlyt/b-line@sha256:7dad4326f031e68b0ba0e4618669cf7fe6f32f78c396d42dfda411b5f73382ca",
+      "size": 1069546346,
+      "tried": "2026-12-28"
+    }
+  ]
+}

@@ -13,6 +13,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from arc_llama import runtime_update
 
 
+def _config_lock(app: Any) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(app.state, "config_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.config_lock = lock
+    return lock
+
+
 def _busy_reason(state: Any, *, own_lease: bool = False) -> str | None:
     rt = state.router
     if not own_lease and getattr(state, "runtime_rollback_running", False):
@@ -22,7 +30,7 @@ def _busy_reason(state: Any, *, own_lease: bool = False) -> str | None:
     ):
         return "A model is loading. Wait for it to finish before rolling back."
     downloads = getattr(state, "downloads", None)
-    if downloads and any(job.status in {"queued", "downloading", "registering", "cancelling"}
+    if downloads and any(job.status in {"queued", "downloading", "registering", "cancelling", "deleting"}
                          for job in downloads.jobs.values()):
         return "A download is running or queued. Finish or cancel it before rolling back."
     setup = getattr(state, "first_answer", None)
@@ -39,6 +47,15 @@ def _busy_reason(state: Any, *, own_lease: bool = False) -> str | None:
     return None
 
 
+def _extra_disk_configs(config_path: Path) -> list[Any]:
+    from arc_llama.config import load_config
+
+    try:
+        return [load_config(config_path)] if config_path.is_file() else []
+    except Exception:  # noqa: BLE001 - best-effort extra protection against concurrent config writes
+        return []
+
+
 def register_runtime_routes(
     app: FastAPI, *, require_admin: Callable[..., Any],
     read_json_body: Callable[[Request], Awaitable[dict[str, Any]]], config_path: Path,
@@ -48,9 +65,45 @@ def register_runtime_routes(
     @app.get("/admin/runtime/history")
     async def history(request: Request, _auth: None = Depends(require_admin)) -> dict[str, Any]:
         state = request.app.state
-        result = await asyncio.to_thread(runtime_update.runtime_history, state.cfg)
+        extra = await asyncio.to_thread(_extra_disk_configs, config_path)
+        result = await asyncio.to_thread(
+            runtime_update.runtime_history,
+            state.cfg,
+            running_server_path=state.cfg.paths.llama_server,
+            extra_configs=extra,
+        )
         result["busy_reason"] = _busy_reason(state)
         return result
+
+    @app.post("/admin/runtime/remove")
+    async def remove(request: Request, _auth: None = Depends(require_admin)) -> dict[str, Any]:
+        body = await read_json_body(request)
+        path = body.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise HTTPException(status_code=400, detail="path must be a non-empty string")
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="Another runtime operation is already running.")
+        async with lock:
+            state = request.app.state
+            extra = await asyncio.to_thread(_extra_disk_configs, config_path)
+            try:
+                removed = await asyncio.to_thread(
+                    runtime_update.remove_runtime,
+                    state.cfg,
+                    path,
+                    running_server_path=state.cfg.paths.llama_server,
+                    extra_configs=extra,
+                )
+            except runtime_update.RuntimeRemoveError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            history_after = await asyncio.to_thread(
+                runtime_update.runtime_history,
+                state.cfg,
+                running_server_path=state.cfg.paths.llama_server,
+                extra_configs=extra,
+            )
+            history_after["busy_reason"] = _busy_reason(state)
+            return {**removed, "history": history_after}
 
     @app.post("/admin/runtime/rollback")
     async def rollback(request: Request, _auth: None = Depends(require_admin)) -> dict[str, Any]:
@@ -82,18 +135,19 @@ def register_runtime_routes(
                         raise HTTPException(status_code=409, detail=reason)
                     # The synchronous local switch keeps config edits atomic on
                     # the event loop. Only publish live fields after it succeeds.
-                    candidate = copy.deepcopy(state.cfg)
-                    try:
-                        restored = runtime_update.rollback_runtime(candidate, config_path)
-                    except (OSError, ValueError) as exc:
-                        raise HTTPException(status_code=500, detail=f"Could not restore the runtime: {exc}") from exc
-                    if restored is None:
-                        raise HTTPException(status_code=409, detail="The earlier runtime is no longer available.")
-                    state.cfg.paths.llama_server = candidate.paths.llama_server
-                    for gpu, restored_gpu in zip(state.cfg.gpus, candidate.gpus, strict=True):
-                        gpu.backend = restored_gpu.backend
-                    rt._servers.clear()
-                    rt._build_servers()
+                    async with _config_lock(request.app):
+                        candidate = copy.deepcopy(state.cfg)
+                        try:
+                            restored = runtime_update.rollback_runtime(candidate, config_path)
+                        except (OSError, ValueError) as exc:
+                            raise HTTPException(status_code=500, detail=f"Could not restore the runtime: {exc}") from exc
+                        if restored is None:
+                            raise HTTPException(status_code=409, detail="The earlier runtime is no longer available.")
+                        state.cfg.paths.llama_server = candidate.paths.llama_server
+                        for gpu, restored_gpu in zip(state.cfg.gpus, candidate.gpus, strict=True):
+                            gpu.backend = restored_gpu.backend
+                        rt._servers.clear()
+                        rt._build_servers()
                     for name in names:
                         try:
                             # This operation owns the exclusive lease already;

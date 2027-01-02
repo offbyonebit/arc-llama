@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -126,11 +127,27 @@ async def _list_all_tools(session: Any) -> list[Any]:
     return tools
 
 
+@dataclass
+class _ServerEntry:
+    cfg: MCPServerConfig
+    status: str = "pending"
+    error: str | None = None
+    session: Any | None = None
+    task: asyncio.Task[None] | None = None
+    stop_event: asyncio.Event | None = None
+    done_event: asyncio.Event | None = None
+
+
 class MCPClientManager:
-    """Loads configured MCP servers and registers their tools."""
+    """Loads configured MCP servers and registers their tools.
+
+    Each server runs in its own owner task so its stdio/session contexts are
+    entered and closed in the same task, as required by the MCP SDK.
+    """
 
     def __init__(self, servers: list[MCPServerConfig]) -> None:
         self.servers = servers
+        self._entries: list[_ServerEntry] = [_ServerEntry(cfg=cfg) for cfg in servers]
         self._clients: list[Any] = []
         self._sessions: list[Any] = []
         self._registered_tools: list[str] = []
@@ -201,66 +218,197 @@ class MCPClientManager:
         finally:
             self._refresh_tasks.pop(session, None)
 
-    async def start(self) -> None:
-        self._closing = False
-        if not self.servers:
-            return
-        if not _MCP_AVAILABLE:
-            raise RuntimeError(
-                "MCP support requires the 'mcp' extra. Install with: pip install 'arc-llama[mcp]'"
-            ) from _MCP_IMPORT_ERROR
+    def _entry_status(self, entry: _ServerEntry) -> dict[str, Any]:
+        tools = (
+            sorted(
+                name
+                for name, owned in self._session_tools.get(entry.session, {}).items()
+                if TOOLS.get(name) is owned
+            )
+            if entry.session is not None
+            else []
+        )
+        return {
+            "name": entry.cfg.name,
+            "command": entry.cfg.command,
+            "status": entry.status,
+            "error": entry.error,
+            "tools": tools,
+        }
 
+    def status(self) -> list[dict[str, Any]]:
+        """Current status of each configured MCP server (without secrets)."""
+        return [self._entry_status(entry) for entry in self._entries]
+
+    def _launch_server(self, entry: _ServerEntry) -> None:
+        if entry.task is not None and not entry.task.done():
+            return
+        stop_event = asyncio.Event()
+        done_event = asyncio.Event()
+        entry.stop_event = stop_event
+        entry.done_event = done_event
+        entry.status = "starting"
+        entry.error = None
+        entry.task = asyncio.create_task(self._run_server(entry, stop_event, done_event))
+
+    async def _run_server(
+        self,
+        entry: _ServerEntry,
+        stop_event: asyncio.Event,
+        done_event: asyncio.Event,
+    ) -> None:
+        cfg = entry.cfg
+        if not _MCP_AVAILABLE:
+            from arc_llama.install_hint import install_command
+
+            entry.status = "error"
+            entry.error = f"MCP support requires the 'mcp' extra. Install with: {install_command('mcp')}"
+            log.warning("Skipping MCP server %s: %s", cfg.name or "<unnamed>", entry.error)
+            entry.task = None
+            done_event.set()
+            return
+        if not cfg.name or not cfg.command:
+            entry.status = "error"
+            entry.error = "Missing server name or command."
+            log.warning("Skipping invalid MCP server config: %s", cfg)
+            entry.task = None
+            done_event.set()
+            return
+
+        client_ctx: Any = None
+        client_entered = False
+        session: Any = None
+        session_entered = False
+        current_task = asyncio.current_task()
         try:
-            for cfg in self.servers:
-                if not cfg.name or not cfg.command:
-                    log.warning("Skipping invalid MCP server config: %s", cfg)
-                    continue
-                params = StdioServerParameters(
-                    command=cfg.command,
-                    args=cfg.args,
-                    env=cfg.env or None,
-                )
-                client_ctx = stdio_client(params)
-                read, write = await client_ctx.__aenter__()
-                self._clients.append(client_ctx)
-                holder: dict[str, Any] = {}
-                session = ClientSession(read, write, read_timeout_seconds=REQUEST_TIMEOUT,
-                                        message_handler=self._message_handler(cfg, holder))
-                holder["session"] = session
-                self._versions[session] = 0
-                await session.__aenter__()
-                self._sessions.append(session)
-                await session.initialize()
-                version = self._versions[session]
-                listed = await asyncio.wait_for(_list_all_tools(session), timeout=REQUEST_TIMEOUT.total_seconds())
-                if version == self._versions[session]:
-                    self._register_tools(cfg, session, listed, version)
-        except BaseException:
-            # SDK stdio/session contexts must unwind in the same task that
-            # entered them, including when initialize or tool discovery fails.
-            await self.stop()
-            raise
+            params = StdioServerParameters(
+                command=cfg.command,
+                args=cfg.args,
+                env=cfg.env or None,
+            )
+            client_ctx = stdio_client(params)
+            read, write = await client_ctx.__aenter__()
+            client_entered = True
+            self._clients.append(client_ctx)
+            holder: dict[str, Any] = {}
+            session = ClientSession(
+                read,
+                write,
+                read_timeout_seconds=REQUEST_TIMEOUT,
+                message_handler=self._message_handler(cfg, holder),
+            )
+            holder["session"] = session
+            entry.session = session
+            self._versions[session] = 0
+            await session.__aenter__()
+            session_entered = True
+            self._sessions.append(session)
+            if self._closing or stop_event.is_set():
+                return
+            await session.initialize()
+            version = self._versions[session]
+            listed = await asyncio.wait_for(_list_all_tools(session), timeout=REQUEST_TIMEOUT.total_seconds())
+            if self._closing or stop_event.is_set():
+                return
+            if version == self._versions[session]:
+                self._register_tools(cfg, session, listed, version)
+            entry.status = "ready"
+            entry.error = None
+            done_event.set()
+            await stop_event.wait()
+        except asyncio.CancelledError:
+            # Clean shutdown/retry while starting or running; unwind in finally.
+            pass
+        except Exception as exc:
+            entry.status = "error"
+            entry.error = str(exc) or type(exc).__name__
+            log.warning("MCP server %s failed to start: %s", cfg.name, entry.error)
+        finally:
+            if session is not None:
+                refresh_task = self._refresh_tasks.pop(session, None)
+                if refresh_task is not None:
+                    refresh_task.cancel()
+                    await asyncio.gather(refresh_task, return_exceptions=True)
+                self._forget_tools(session)
+                self._versions.pop(session, None)
+            if session_entered and session is not None:
+                try:
+                    await session.__aexit__(None, None, None)
+                except Exception as e:
+                    log.warning("Error closing MCP session: %s", e)
+            if session in self._sessions:
+                self._sessions.remove(session)
+            if client_entered and client_ctx is not None:
+                try:
+                    await client_ctx.__aexit__(None, None, None)
+                except Exception as e:
+                    log.warning("Error closing MCP client: %s", e)
+            if client_ctx in self._clients:
+                self._clients.remove(client_ctx)
+            if entry.session is session:
+                entry.session = None
+            if entry.status in ("pending", "starting") or (
+                entry.status == "ready" and (self._closing or stop_event.is_set())
+            ):
+                entry.status = "stopped"
+            if entry.task is current_task:
+                entry.task = None
+            done_event.set()
+
+    def start_background(self) -> None:
+        """Launch each configured MCP server in its own background owner task."""
+        self._closing = False
+        for entry in self._entries:
+            self._launch_server(entry)
+
+    async def start(self) -> None:
+        """Start all configured MCP servers and wait for each attempt to finish.
+
+        A failing server or missing ``mcp`` package is logged and recorded in
+        :meth:`status` without preventing other servers or the caller from
+        continuing.
+        """
+        self.start_background()
+        events = [entry.done_event for entry in self._entries if entry.done_event is not None]
+        if events:
+            await asyncio.gather(*(event.wait() for event in events))
+
+    async def retry(self, name: str, *, wait: bool = False) -> dict[str, Any]:
+        """Restart one configured MCP server in a fresh owner task."""
+        entry = next((item for item in self._entries if item.cfg.name == name), None)
+        if entry is None:
+            raise KeyError(name)
+        if entry.stop_event is not None:
+            entry.stop_event.set()
+        if entry.task is not None and not entry.task.done():
+            entry.task.cancel()
+            await asyncio.gather(entry.task, return_exceptions=True)
+        if not self._closing:
+            self._launch_server(entry)
+            if wait and entry.done_event is not None:
+                await entry.done_event.wait()
+        return self._entry_status(entry)
 
     async def stop(self) -> None:
         self._closing = True
-        tasks = list(self._refresh_tasks.values())
-        for task in tasks:
+        refresh_tasks = list(self._refresh_tasks.values())
+        for task in refresh_tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if refresh_tasks:
+            await asyncio.gather(*refresh_tasks, return_exceptions=True)
         self._refresh_tasks.clear()
+
+        owner_tasks: list[asyncio.Task[None]] = []
+        for entry in self._entries:
+            if entry.stop_event is not None:
+                entry.stop_event.set()
+            if entry.task is not None and not entry.task.done():
+                entry.task.cancel()
+                owner_tasks.append(entry.task)
+        if owner_tasks:
+            await asyncio.gather(*owner_tasks, return_exceptions=True)
         for session in list(self._session_tools):
             self._forget_tools(session)
         self._versions.clear()
-        for session in reversed(self._sessions):
-            try:
-                await session.__aexit__(None, None, None)
-            except Exception as e:
-                log.warning("Error closing MCP session: %s", e)
         self._sessions.clear()
-        for client in reversed(self._clients):
-            try:
-                await client.__aexit__(None, None, None)
-            except Exception as e:
-                log.warning("Error closing MCP client: %s", e)
         self._clients.clear()

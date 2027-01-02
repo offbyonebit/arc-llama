@@ -117,7 +117,7 @@ export async function testLibrarySearchAndDownload({ page, origin }) {
   if (await page.locator(".library-technical").first().evaluate(node => node.open)) throw new Error("technical detail was expanded by default");
   await page.locator(".library-technical summary").first().click();
   if (!(await page.locator(".library-technical").first().innerText()).includes("Q4_K_M")) throw new Error("exact encoding missing from expandable details");
-  if (!(await page.locator(".library-options").innerText()).includes("extra size is not included")) throw new Error("projector download cost was not explained");
+  if (!(await page.locator(".library-options").innerText()).includes("size is included in the download totals")) throw new Error("projector download cost was not explained");
   await page.locator(".library-option button", { hasText: "Download" }).first().click();
   await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("downloaded and added"));
   if (downloads.length !== 1 || downloads[0].file !== "Qwen3-Q4_K_M.gguf" || downloads[0].size_mb !== 5000) throw new Error("download request was wrong");
@@ -434,9 +434,10 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
   const installs = [];
   let job = { status: "idle" };
   await page.route("**/api/bline/catalog", route => route.fulfill(reply({ available: true, models: [
-    { id: "q", display_name: "Qwen4 35B A3B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: false }] })));
+    { id: "q", display_name: "Qwen4 35B A3B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: false },
+    { id: "g", display_name: "Muse Glimmer 1.5 30B (B-Line)", needs: "A Battlemage card with 24 GB", notes: "Text only.", added: true }] })));
   await page.route("**/admin/bline/plan**", route => route.fulfill(reply({ model: "q", image: "i@sha256:1", version: "v1.5.12",
-    maker: "nxtlvltech", download_bytes: 46.1e9, free_bytes: 90e9, problem: "" })));
+    maker: "nxtlvltech", download_bytes: 46.1e9, free_bytes: 90e9, problem: "", license: "Apache-2.0", tried: "2026-12-28", folders: { model: "/models/q" } })));
   await page.route("**/admin/bline/job", route => route.fulfill(reply(job)));
   await page.route("**/admin/bline/install", route => {
     installs.push(route.request().postDataJSON());
@@ -446,13 +447,15 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
   await page.route("**/admin/bline/cancel", route => { job = { status: "cancelled" }; return route.fulfill(reply({ cancelling: true })); });
   await page.goto(origin);
   await page.locator('.paper-rail a[aria-label="Discover"]').click();
-  await page.click("#bline-install");
+  const button = page.getByRole("button", { name: "Install Qwen4 35B A3B (B-Line)" });
+  if (await page.locator("#bline-models button:visible").count() !== 1) throw new Error("a model that is added can be installed again");
+  await button.click();
   await page.waitForSelector("#bline-confirm", { state: "visible" });
   const question = await page.innerText("#bline-question");
   if (!question.includes("46.1 GB") || !question.includes("not by Arc Llama")) throw new Error("the question left out the size or the maker");
   await page.click("#bline-no");
   if (installs.length) throw new Error("Not now started a download");
-  await page.click("#bline-install");
+  await button.click();
   await page.click("#bline-yes");
   await page.waitForSelector("#bline-progress", { state: "visible" });
   if (installs.length !== 1 || installs[0].image !== "i@sha256:1") throw new Error("sent the wrong install");
@@ -461,5 +464,281 @@ export async function testBLineAsksBeforeDownloading({ page, origin }) {
   await page.waitForSelector("#bline-progress", { state: "visible" });
   await page.click("#bline-cancel");
   await page.waitForFunction(() => document.querySelector("#bline-status").textContent.startsWith("Cancelled."));
-  if (!await page.isVisible("#bline-install")) throw new Error("no way to try again after a cancel");
+  if (!await button.isVisible()) throw new Error("no way to try again after a cancel");
 }
+
+export async function testLibraryDiskDeleteMessages({ page, origin }) {
+  const json = (body, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  let deleteMode = "fail";
+  const models = [
+    { name: "qwen", size_mb: 2048, files: 1, missing: false, managed: true },
+    { name: "gemma", size_mb: 100, files: 1, missing: false, managed: false },
+  ];
+  await page.route("**/admin/status", route => route.fulfill(json({
+    server: { host: "127.0.0.1", port: 11437 },
+    gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, vram_mb: 24576, name: "Arc Pro B60", backend: "vulkan", enabled: true }],
+    models: [
+      { name: "qwen", display_name: "Qwen 3", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 8192 },
+      { name: "gemma", display_name: "Gemma", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 4096 },
+    ],
+  })));
+  await page.route("**/admin/library/disk", route => route.fulfill(json({
+    models_dir: "/models", free_mb: 4096, total_mb: 8192, models,
+  })));
+  await page.route("**/admin/library/models/**", route => {
+    if (deleteMode === "fail") {
+      return route.fulfill(json({ error: { message: "Permission denied" } }, 500));
+    }
+    return route.fulfill(json({ freed_mb: 1024, failed: ["/models/qwen.gguf"] }, 200));
+  });
+  page.on("dialog", dialog => dialog.accept());
+
+  await page.goto(origin);
+  await page.locator("#library-disk-details summary").click();
+  const disk = page.locator("#library-disk");
+  await disk.getByRole("button", { name: "Delete" }).click();
+  await disk.locator(".library-note.error").waitFor({ timeout: 2000 });
+  const errText = await disk.locator(".library-note.error").textContent();
+  if (!errText.includes("Permission denied")) throw new Error(`expected Permission denied message, got: ${errText}`);
+  if (await disk.getByRole("button", { name: "Delete" }).isDisabled()) throw new Error("delete button stayed disabled after failure");
+
+  deleteMode = "partial";
+  await disk.getByRole("button", { name: "Delete" }).click();
+  await page.waitForFunction(() => document.querySelector("#library-disk .library-note.error")?.textContent.includes("1 file(s) could not be deleted"), { timeout: 2000 });
+}
+
+export async function testDiscoverScopeAndRefresh({ page, origin }) {
+  const requests = [];
+  await page.route("**/admin/library/featured**", route => {
+    const url = new URL(route.request().url());
+    requests.push(url.pathname + url.search);
+    const scope = url.searchParams.get("scope") || "verified";
+    const entry = scope === "all"
+      ? {
+          id: "community/cool-model-GGUF",
+          repo: "community/cool-model-GGUF",
+          name: "Cool Model",
+          author: "community",
+          author_name: "community",
+          converter: null,
+          params: "",
+          description: "4-bit GGUF (Q4_K_M) from Hugging Face",
+          downloads: 1200,
+          likes: 45,
+          license: "mit",
+          vision: false,
+          pick: { file: "cool-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 4200, shards: 1, fit: "fits", need_mb: 5800 },
+        }
+      : {
+          id: "google/gemma-4-12B-it-GGUF",
+          repo: "google/gemma-4-12B-it-GGUF",
+          name: "Gemma 4 12B",
+          author: "google",
+          author_name: "Google",
+          converter: null,
+          params: "12B",
+          description: "4-bit GGUF (Q4_K_M) from Hugging Face",
+          downloads: 50000,
+          likes: 300,
+          license: "gemma",
+          vision: false,
+          pick: { file: "gemma-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 7000, shards: 1, fit: "fits", need_mb: 9000 },
+        };
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        vram_mb: 24576,
+        gpu_name: "Arc Pro B60",
+        offline: false,
+        live: true,
+        live_offline: false,
+        scope,
+        publishers: [{ id: "google", name: "Google", families: "Gemma" }],
+        shelves: [{ id: "trending", title: "Trending for your GPU capacity", subtitle: "Popular Hugging Face GGUF models", entries: [entry.id] }],
+        entries: [entry],
+      }),
+    });
+  });
+
+  await page.goto(`${origin}/#discover`);
+  await page.waitForFunction(() => document.querySelector("#discover-featured")?.textContent.includes("Trending for your GPU capacity"));
+  if (requests[0] !== "/admin/library/featured") throw new Error(`expected clean initial URL, got: ${requests[0]}`);
+  if (!(await page.locator(".discover-card").innerText()).includes("300 likes")) throw new Error("likes count missing on dynamic card");
+
+  await page.getByRole("button", { name: "All Hugging Face" }).click();
+  await page.waitForFunction(() => document.querySelector(".discover-card")?.textContent.includes("Cool Model"));
+  if (requests[1] !== "/admin/library/featured?scope=all") throw new Error(`expected scope=all URL, got: ${requests[1]}`);
+  if (await page.locator(".discover-params").count() !== 0) throw new Error("empty params rendered parameters badge");
+
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await page.waitForFunction(() => document.querySelector(".discover-refresh")?.textContent === "Refresh");
+  if (requests.length !== 3) throw new Error(`expected 3 requests after refresh, got ${requests.length}: ${requests}`);
+  if (requests[2] !== "/admin/library/featured?scope=all&refresh=true") throw new Error(`expected refresh URL, got: ${requests[2]}`);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("Discover controls overflow on mobile");
+}
+
+export async function testDiscoverDraftOptionOnMainCard({ page, origin }) {
+  const downloads = [];
+  let repoCalls = 0;
+  await page.route("**/admin/library/featured", route => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      vram_mb: 24576,
+      gpu_name: "Arc Pro B60",
+      offline: false,
+      live: true,
+      live_offline: false,
+      scope: "verified",
+      publishers: [{ id: "LiquidAI", name: "Liquid AI", families: "LFM" }],
+      shelves: [{ id: "trending", title: "Trending for your GPU capacity", subtitle: "Popular GGUFs", entries: ["LiquidAI/LFM3-1.7B-GGUF"] }],
+      entries: [{
+        id: "LiquidAI/LFM3-1.7B-GGUF",
+        repo: "LiquidAI/LFM3-1.7B-GGUF",
+        name: "LFM3 1.7B",
+        author: "LiquidAI",
+        author_name: "Liquid AI",
+        converter: null,
+        params: "1.7B",
+        description: "4-bit GGUF (Q4_K_M) from Hugging Face",
+        downloads: 5000,
+        likes: 90,
+        license: "other",
+        vision: false,
+        pick: { file: "LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 1048, shards: 1, fit: "fits", need_mb: 2500 },
+        draft: { file: "LFM3-1.7B-DFlash2-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 229, kind: "dflash", repo: "LiquidAI/LFM3-1.7B-DFlash2-GGUF" },
+      }],
+    }),
+  }));
+  await page.route("**/admin/library/repo**", route => {
+    repoCalls++;
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        repo: "LiquidAI/LFM3-1.7B-GGUF",
+        vision: false,
+        vram_mb: 24576,
+        options: [{ file: "LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 1048, shards: 1, fit: "fits", need_mb: 2500 }],
+        drafts: [{ file: "MTP/dflash-LFM3-1.7B-Q4_K_M.gguf", quant: "Q4_K_M", size_mb: 229, kind: "dflash", repo: "LiquidAI/LFM3-1.7B-GGUF" }],
+      }),
+    });
+  });
+  await page.route("**/admin/library/download", route => {
+    downloads.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ id: `j${downloads.length}`, status: "queued" }) });
+  });
+
+  await page.goto(`${origin}/#discover`);
+  await page.waitForSelector(".discover-draft");
+  const draftLabel = await page.locator(".discover-draft").innerText();
+  if (!draftLabel.includes("Include draft model · 229 MB (DFlash)")) throw new Error(`unexpected draft label: ${draftLabel}`);
+  const checkbox = page.locator(".discover-draft input[type=checkbox]");
+  if (await checkbox.isChecked()) throw new Error("draft checkbox should be unchecked by default");
+  await checkbox.check();
+  await page.locator(".discover-card").getByRole("button", { name: /Download LFM3 1\.7B/ }).click();
+  await page.waitForFunction(() => document.querySelectorAll(".discover-draft").length === 1);
+  const start = Date.now();
+  while (downloads.length < 2 && Date.now() - start < 2000) await page.waitForTimeout(25);
+  if (downloads.length !== 2) throw new Error(`expected 2 downloads (main + draft), got ${downloads.length}`);
+  if (downloads[0].repo !== "LiquidAI/LFM3-1.7B-GGUF" || downloads[0].file !== "LFM3-1.7B-Q4_K_M.gguf") throw new Error("wrong main download payload");
+  if (downloads[1].repo !== "LiquidAI/LFM3-1.7B-DFlash2-GGUF" || downloads[1].file !== "LFM3-1.7B-DFlash2-Q4_K_M.gguf") throw new Error("wrong draft download payload");
+
+  await page.locator(".discover-card").getByRole("button", { name: /Other versions/ }).click();
+  await page.waitForSelector(".library-drafts");
+  if (!(await page.locator(".library-drafts").innerText()).includes("Optional draft models")) throw new Error("draft section missing in Other versions");
+  const toggleBtn = page.locator(".library-repo-actions").getByRole("button", { name: "Hide versions" });
+  if ((await toggleBtn.getAttribute("aria-expanded")) !== "true") throw new Error("Hide versions button missing aria-expanded=true");
+  await page.locator(".library-draft-row").getByRole("button", { name: "Download draft" }).click();
+  await page.waitForFunction(() => document.querySelector(".library-draft-row button")?.textContent === "Queued");
+  if (downloads.length !== 3 || downloads[2].file !== "MTP/dflash-LFM3-1.7B-Q4_K_M.gguf") throw new Error("draft button in Other versions sent wrong payload");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("Discover draft option overflows mobile layout");
+
+  // Collapse and re-expand the versions panel (without refetching), then close it and restore focus.
+  await toggleBtn.click();
+  if (await page.locator(".library-options").isVisible()) throw new Error("versions panel stayed visible after Hide versions");
+  const expandBtn = page.locator(".library-repo-actions").getByRole("button", { name: "Compare versions" });
+  if ((await expandBtn.getAttribute("aria-expanded")) !== "false") throw new Error("Compare versions button missing aria-expanded=false");
+  const controlsId = await expandBtn.getAttribute("aria-controls");
+  if (!controlsId || (await page.locator(".library-options").getAttribute("id")) !== controlsId) throw new Error("toggle missing matching aria-controls");
+  await expandBtn.click();
+  if (!(await page.locator(".library-options").isVisible())) throw new Error("versions panel did not reopen on Compare versions");
+  if (repoCalls !== 1) throw new Error(`re-expanding refetched repo (${repoCalls} calls)`);
+  await page.locator(".library-repo-actions").getByRole("button", { name: "Close other versions" }).click();
+  if (await page.locator("#library-results .library-repo").count() !== 0) throw new Error("Close button did not dismiss other versions card");
+  const focusedLabel = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") || "");
+  if (!focusedLabel.includes("Other versions of LFM3")) throw new Error(`focus not restored on close (got: ${focusedLabel})`);
+}
+
+export async function testInterruptedDownloadResumeAndDelete({ page, origin }) {
+  const actions = [];
+  const gb = 1024 ** 3;
+  let jobs = [{
+    id: "cut-1",
+    repo: "org/BigModel-GGUF",
+    file: "BigModel-Q4_K_M.gguf",
+    status: "interrupted",
+    bytes_done: 15 * gb,
+    bytes_total: 20 * gb,
+    started_at: 10,
+  }];
+  let failResume = true;
+  await page.route("**/admin/library/jobs", route => route.fulfill({
+    status: 200, contentType: "application/json", body: JSON.stringify({ jobs }),
+  }));
+  await page.route("**/admin/library/jobs/cut-1/resume", route => {
+    if (failResume) {
+      failResume = false;
+      actions.push("resume-fail");
+      return route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ detail: "Not enough disk space" }) });
+    }
+    actions.push("resume");
+    jobs = [{ ...jobs[0], status: "queued" }];
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(jobs[0]) });
+  });
+  await page.route("**/admin/library/jobs/cut-1", route => {
+    if (route.request().method() === "DELETE") {
+      actions.push("delete");
+      jobs = [];
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ deleted: "cut-1", freed_mb: 15360, freed_bytes: 15 * gb }) });
+    }
+    return route.fallback();
+  });
+  let diskLeftover = { leftover_mb: 0, leftover_bytes: 512 };
+  await page.route("**/admin/library/disk", route => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ models_dir: "/models", free_mb: 51200, total_mb: 102400, models: [], ...diskLeftover, leftovers: [] }),
+  }));
+
+  await page.goto(origin);
+  await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("Interrupted, 15 of 20 GB"));
+  await page.locator("#library-disk-details summary").click();
+  await page.waitForFunction(() => document.querySelector("#library-disk")?.textContent.includes("<1 MB in partial downloads"));
+  diskLeftover = { leftover_mb: 15360, leftover_bytes: 15 * gb };
+  await page.evaluate(() => libraryController.loadDisk());
+  await page.waitForFunction(() => document.querySelector("#library-disk")?.textContent.includes("15.0 GB in partial downloads"));
+
+  const deleteBtn = page.getByRole("button", { name: "Delete partial download BigModel-Q4_K_M.gguf" });
+  const resumeBtn = page.getByRole("button", { name: "Resume download BigModel-Q4_K_M.gguf" });
+  if (!(await deleteBtn.isVisible()) || !(await resumeBtn.isVisible())) {
+    throw new Error("interrupted row missing Resume or Delete button");
+  }
+  await resumeBtn.click();
+  await page.waitForFunction(() => document.querySelector("#library-recovery-status")?.textContent.includes("Could not resume download: Not enough disk space"));
+  await page.getByRole("button", { name: "Resume download BigModel-Q4_K_M.gguf" }).click();
+  await page.waitForFunction(() => document.querySelector("#library-jobs")?.textContent.includes("queued"));
+  if (actions[0] !== "resume-fail" || actions[1] !== "resume") throw new Error(`expected resume-fail then resume, got ${actions}`);
+
+  // Switch back to interrupted to exercise Delete as well.
+  jobs = [{ id: "cut-1", repo: "org/BigModel-GGUF", file: "BigModel-Q4_K_M.gguf", status: "interrupted", bytes_done: 15 * gb, bytes_total: 20 * gb, started_at: 10 }];
+  await page.evaluate(() => pollLibraryJobs({ refreshStatus: false }));
+  await page.getByRole("button", { name: "Delete partial download BigModel-Q4_K_M.gguf" }).click();
+  await page.waitForFunction(() => document.querySelector("#library-recovery-status")?.textContent.includes("Removed partial download files."));
+  if (!actions.includes("delete")) throw new Error(`expected delete action, got ${actions}`);
+}
+

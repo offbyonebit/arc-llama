@@ -6,25 +6,34 @@
 
 > Run local LLMs on your Intel Arc GPU with one command.
 
-Arc Llama detects your Arc card, installs a verified portable `llama.cpp`
-runtime (Vulkan by default, SYCL when you ask for it), downloads a model that
-fits your VRAM, and serves it with a web UI and OpenAI and Ollama compatible
-APIs. It handles the Arc specific gotchas so you don't have to find them the
-hard way.
+Arc Llama is the easy way to run llama.cpp on an Intel Arc GPU. It detects your
+card (A770, B580, Pro B60, Pro B70 and the rest of the Alchemist, Battlemage
+and Lunar Lake lineup), installs a verified portable llama.cpp runtime (Vulkan
+by default, SYCL when you ask for it), downloads a model that fits your VRAM,
+and serves it with a web UI and OpenAI and Ollama compatible APIs. Think of it
+as an Ollama alternative built for Arc: it handles the Arc specific gotchas so
+you don't have to find them the hard way.
 
 ```bash
-pip install arc-llama
+# Linux (Ubuntu/Mint/Debian: sudo apt install pipx; Fedora: sudo dnf install pipx; Arch: sudo pacman -S python-pipx)
+pipx install arc-llama
+# Or with uv (https://docs.astral.sh/uv/):
+uv tool install arc-llama
 arc-llama start
 ```
 
-That opens a browser page that walks you from "card detected" to your first
-answer. Prefer the terminal? `arc-llama run unsloth/Qwen3-8B-GGUF:Q4_K_M`
-does the same in one line. See [Quick start](#quick-start) for more.
+If your shell says `arc-llama: command not found`, run `pipx ensurepath` (or
+`uv tool update-shell`) and open a new terminal. If you prefer a virtual
+environment: `python3 -m venv .venv && .venv/bin/pip install arc-llama` on Linux,
+or `py -m venv .venv; .\.venv\Scripts\pip install arc-llama` on Windows PowerShell
+(`python -m arc_llama` only works inside that venv). See [Quick start](#quick-start)
+for more.
 
-**Works with:** Arc B-series (Battlemage), A-series (Alchemist) and Lunar Lake,
+**Works with:** Arc B-series (Battlemage) and A-series (Alchemist) discrete cards,
 on Linux and Windows 11, Python 3.10 or newer. Validated hardware is listed in
-[Tested hardware](#tested-hardware). Integrated GPUs without a known VRAM
-budget get no guided starter; choose a model manually in Discover.
+[Tested hardware](#tested-hardware). Integrated Intel graphics (such as Lunar Lake,
+Panther Lake, and Arrow Lake) are detected but not tuned for yet; they get no guided
+starter, though you can still pick a small model manually in Discover.
 
 **Something broke?** Click **Report a problem** on the System page, or run
 `arc-llama report`. It opens a GitHub issue with your version, GPU, backend and
@@ -44,9 +53,10 @@ Release notes for every version are in the [changelog](https://github.com/offbyo
 
 ## What you get
 
-- **Finds your GPUs and models.** `arc-llama init` detects every Intel GPU
-  (Alchemist, Battlemage, Lunar Lake) and registers every `.gguf` under your
-  scan paths with a recipe sized to your VRAM.
+- **Finds your GPUs and models.** `arc-llama init` detects discrete Intel Arc
+  GPUs (Alchemist, Battlemage) — and notes integrated graphics (Lunar Lake, Panther
+  Lake, Arrow Lake) when no discrete card is present — and registers every `.gguf`
+  under your scan paths with a recipe sized to your VRAM.
 - **Arc gotchas handled.** Per-arch SYCL profiles set the right env vars and
   strip known-bad ones. Context, KV cache type and `-ngl` default from detected
   VRAM and model size.
@@ -60,7 +70,7 @@ Release notes for every version are in the [changelog](https://github.com/offbyo
 - **Background autotune** measures a faster recipe in the next idle window and
   steps aside when a real request arrives.
 - **B-Line for Battlemage (Linux).** One click adds [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, an
-  engine made for these cards, with Qwen4 35B on a 24 GB card. See [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md).
+  engine made for these cards, with Qwen4 35B or Muse Glimmer 1.5 30B on a 24 GB card. See [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md).
 - **No lock-in.** It uses your `llama-server` binary, and plugins add routes
   without touching the inference core.
 
@@ -69,9 +79,26 @@ The full list is in [What you get](https://github.com/offbyonebit/arc-llama/blob
 ## Quick start
 
 ```bash
-pip install arc-llama
+# Option 1: pipx (recommended on Linux)
+sudo apt install pipx          # Ubuntu / Mint / Debian (Fedora: sudo dnf install pipx; Arch: sudo pacman -S python-pipx)
+pipx install arc-llama
+
+# Option 2: uv (https://docs.astral.sh/uv/)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"   # or open a new terminal
+uv tool install arc-llama
+
+# Option 3: pip inside a virtual environment
+python3 -m venv .venv && .venv/bin/pip install arc-llama
+# Windows (PowerShell):
+# py -m venv .venv; .\.venv\Scripts\pip install arc-llama
+
 arc-llama start            # guided browser setup, from card detected to first answer
 ```
+
+If `arc-llama` is not found after installing, run `pipx ensurepath` or
+`uv tool update-shell`, then open a new terminal. `python -m arc_llama` only
+works inside the virtual environment from option 3.
 
 Or step by step:
 
@@ -96,14 +123,16 @@ not establish validation for every driver, model, or later release.
 
 | GPU | Platform | Backend | Recorded validation |
 | --- | --- | --- | --- |
-| Arc Pro B60 (24 GiB) | Linux | Vulkan and SYCL | [Native release validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-linux-2026-10-03.md) |
-| Alchemist (A-series) | Linux / Windows | Vulkan / SYCL | Hardware reports [requested](https://github.com/offbyonebit/arc-llama/issues/71) |
-| Lunar Lake | Linux / Windows | Vulkan / SYCL | Hardware reports [requested](https://github.com/offbyonebit/arc-llama/issues/71) |
-| Arc Pro B60 (24 GiB) | Windows 11 | Vulkan | [Native Windows validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-windows-2026-10-22.md) |
+| Arc Pro B60 (24 GiB) | Linux | Vulkan and SYCL | Tested — [Native release validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/history/release-validation-linux-2026-10-03.md) |
+| Arc Pro B60 (24 GiB) | Windows 11 | Vulkan | Tested — [Native Windows validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/history/release-validation-windows-2026-10-22.md) |
+| Other Battlemage discrete (B570, B580, Pro B50, Pro B65, Pro B70) | Linux / Windows | Vulkan / SYCL | Not tested yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
+| Alchemist (A-series) | Linux / Windows | Vulkan / SYCL | Not tested yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
+| Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake) | Linux / Windows | Vulkan / SYCL | Detected, not tuned for yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
 
-Alchemist and Lunar Lake are detected and use the same runtimes, so they are
-expected to work, but they stay outside the [compatibility
+Other Battlemage discrete cards and Alchemist discrete cards stay outside the [compatibility
 contract](https://github.com/offbyonebit/arc-llama/blob/main/docs/compatibility.md) until a native result is recorded.
+Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake, etc.) are detected
+when no discrete Arc card is present, but are not tuned for yet.
 
 Have one of these devices? [Submit a hardware validation report](https://github.com/offbyonebit/arc-llama/issues/new?template=hardware-validation.yml)
 with your environment, configuration, and observed results. Reports can include
@@ -123,7 +152,7 @@ install, are in [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/d
 
 ## Docs
 
-- <a name="updating-llamacpp-safely"></a><a name="thinking-models"></a><a name="starting-at-windows-login"></a><a name="keeping-long-chats-usable"></a><a name="context-budgets-and-interrupted-answers"></a><a name="choosing-a-model-download-disk"></a><a name="chat-from-a-phone"></a>[Using Arc Llama](https://github.com/offbyonebit/arc-llama/blob/main/docs/usage.md): full quick start, updating llama.cpp, thinking models, Windows login, long chats, context budgets, download folders, chat from a phone, the model watchdog
+- <a name="updating-llamacpp-safely"></a><a name="thinking-models"></a><a name="starting-at-windows-login"></a><a name="keeping-long-chats-usable"></a><a name="context-budgets-and-interrupted-answers"></a><a name="choosing-a-model-download-disk"></a><a name="chat-from-a-phone"></a><a name="uninstalling"></a>[Using Arc Llama](https://github.com/offbyonebit/arc-llama/blob/main/docs/usage.md): full quick start, updating llama.cpp, thinking models, Windows login, long chats, context budgets, download folders, chat from a phone, the model watchdog, uninstalling
 - <a name="work-local-project-conversations"></a><a name="supported-agents"></a><a name="resume-context-and-file-changes"></a><a name="copy-based-project-jobs"></a>[Work: local project conversations](https://github.com/offbyonebit/arc-llama/blob/main/docs/work-overview.md): agents, sessions, undo and the command sandbox. More in [Work details](https://github.com/offbyonebit/arc-llama/blob/main/docs/work.md) and [Work harness details](https://github.com/offbyonebit/arc-llama/blob/main/docs/work-harnesses.md)
 - <a name="benchmark--autotune"></a>[Benchmark & autotune](https://github.com/offbyonebit/arc-llama/blob/main/docs/benchmarks-and-autotune.md)
 - <a name="multi-gpu"></a><a name="speculative-decoding"></a><a name="tune-mtp-speculation-on-your-hardware"></a>[Multi-GPU and speculative decoding](https://github.com/offbyonebit/arc-llama/blob/main/docs/multi-gpu-and-speculative.md), including MTP tuning
@@ -133,8 +162,9 @@ install, are in [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/d
 - [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/docs/gpu-setup.md), [security](https://github.com/offbyonebit/arc-llama/blob/main/docs/security.md) and [upgrading](https://github.com/offbyonebit/arc-llama/blob/main/docs/upgrading.md)
 - [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md): what it needs, what it does on your PC, how to remove it
 - <a name="architecture"></a>[Architecture](https://github.com/offbyonebit/arc-llama/blob/main/docs/architecture.md)
+- [All docs](https://github.com/offbyonebit/arc-llama/blob/main/docs/README.md) and [troubleshooting by symptom](https://github.com/offbyonebit/arc-llama/blob/main/docs/troubleshooting.md)
 - <a name="why-not-just-use-ollama--vllm"></a>[Why not just use Ollama / vLLM?](https://github.com/offbyonebit/arc-llama/blob/main/docs/comparison.md)
-- <a name="path-to-10"></a>[1.0 release plan](https://github.com/offbyonebit/arc-llama/blob/main/docs/1.0-plan.md) and the [changelog](https://github.com/offbyonebit/arc-llama/blob/main/CHANGELOG.md)
+- <a name="path-to-10"></a>[1.0 release plan](https://github.com/offbyonebit/arc-llama/blob/main/docs/history/1.0-plan.md) and the [changelog](https://github.com/offbyonebit/arc-llama/blob/main/CHANGELOG.md)
 
 ## Contributing
 
@@ -167,4 +197,6 @@ If you'd like to support development, you can [sponsor me on GitHub](https://git
 
 ## License
 
-MIT , see [LICENSE](https://github.com/offbyonebit/arc-llama/blob/main/LICENSE).
+Apache-2.0, see [LICENSE](https://github.com/offbyonebit/arc-llama/blob/main/LICENSE) and [NOTICE](https://github.com/offbyonebit/arc-llama/blob/main/NOTICE).
+Code from before the switch (releases 1.3.2 and older) came in under the MIT License; see [LICENSES/MIT.txt](https://github.com/offbyonebit/arc-llama/blob/main/LICENSES/MIT.txt).
+Forks and products built on Arc Llama should credit it and not use its name as their own.

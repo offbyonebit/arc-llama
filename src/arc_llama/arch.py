@@ -15,7 +15,15 @@ class Arch(str, Enum):
     ALCHEMIST = "alchemist"  # Xe-HPG, A-series (A310/A380/A580/A750/A770)
     BATTLEMAGE = "battlemage"  # Xe2, B-series (B570/B580, Pro B60)
     LUNAR_LAKE = "lunar_lake"  # Xe2-LPG iGPU
+    PANTHER_LAKE = "panther_lake"  # Xe3 iGPU
+    WILDCAT_LAKE = "wildcat_lake"  # Xe3 iGPU
     UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Arch | None:
+        if isinstance(value, str):
+            return cls.UNKNOWN
+        return None
 
 
 class Backend(str, Enum):
@@ -37,7 +45,13 @@ def hardware_support(device_id: int, arch: Arch, backend: Backend) -> HardwareSu
     """Return conservative support status without equating detection to validation."""
     if device_id == 0xE211:
         return HardwareSupport("validated", f"Arc Pro B60 {backend.value} path tested")
-    if arch in (Arch.ALCHEMIST, Arch.BATTLEMAGE, Arch.LUNAR_LAKE):
+    if arch in (
+        Arch.ALCHEMIST,
+        Arch.BATTLEMAGE,
+        Arch.LUNAR_LAKE,
+        Arch.PANTHER_LAKE,
+        Arch.WILDCAT_LAKE,
+    ):
         return HardwareSupport(
             "detected", f"{arch.value} detected; this exact SKU/backend needs confirmation"
         )
@@ -136,6 +150,31 @@ LUNAR_LAKE_IDS: dict[int, str] = {
     0x64B0: "Lunar Lake iGPU",
 }
 
+# Panther Lake iGPU (Xe3) — Linux include/drm/intel/pciids.h INTEL_PTL_IDS
+# at commit 9df91865624421ad5c71a2d7514c77b3205f55c9.
+PANTHER_LAKE_IDS: dict[int, str] = {
+    0xB080: "Panther Lake iGPU",
+    0xB081: "Panther Lake iGPU",
+    0xB082: "Panther Lake iGPU",
+    0xB083: "Panther Lake iGPU",
+    0xB084: "Panther Lake iGPU",
+    0xB085: "Panther Lake iGPU",
+    0xB086: "Panther Lake iGPU",
+    0xB087: "Panther Lake iGPU",
+    0xB08F: "Panther Lake iGPU",
+    0xB090: "Panther Lake iGPU",
+    0xB0A0: "Panther Lake iGPU",
+    0xB0A1: "Panther Lake iGPU",
+    0xB0B0: "Panther Lake iGPU",
+}
+
+# Wildcat Lake iGPU (Xe3) — Linux include/drm/intel/pciids.h INTEL_WCL_IDS
+# at commit 9df91865624421ad5c71a2d7514c77b3205f55c9.
+WILDCAT_LAKE_IDS: dict[int, str] = {
+    0xFD80: "Wildcat Lake iGPU",
+    0xFD81: "Wildcat Lake iGPU",
+}
+
 
 # ---------------------------------------------------------------------------
 # Known VRAM by PCI device ID (MiB). Fallback when the kernel driver doesn't
@@ -170,13 +209,16 @@ VRAM_BY_DEVICE_ID: dict[int, int] = {
     0xE20C: 10240,  # Arc B570
     0xE211: 24576,  # Arc Pro B60
     0xE212: 16384,  # Arc Pro B50
+    0xE222: 32768,  # Arc Pro B65 (32 GB GDDR6, 256-bit)
+    0xE223: 32768,  # Arc Pro B70 (32 GB GDDR6, 256-bit)
 }
 
 # ocloc -device strings for AOT (ahead-of-time) SYCL compilation, keyed by PCI
 # device ID. Building llama-server with -DGGML_SYCL_DEVICE_ARCH=<string> bakes
 # device code for your GPU generation and eliminates the ~20s SYCL JIT
-# recompile paid on every cold start — doubly important on Battlemage, where
-# the JIT cache is disabled (SYCL_CACHE_PERSISTENT=0) to dodge a SIGSEGV.
+# compile paid on uncached cold starts — especially helpful on Battlemage,
+# where SYCL's own cache is disabled (SYCL_CACHE_PERSISTENT=0) to dodge a
+# SIGSEGV (Intel compute-runtime's neo_compiler_cache remains enabled).
 # Source: Intel oneAPI ocloc device naming.
 AOT_ARCH_BY_DEVICE_ID: dict[int, str] = {
     # Alchemist ACM-G10 (A770 / A750 / A580)
@@ -192,11 +234,14 @@ AOT_ARCH_BY_DEVICE_ID: dict[int, str] = {
     0x56A6: "acm-g11",
     0x56BA: "acm-g11",
     0x56BB: "acm-g11",
-    # Battlemage BMG-G21 (B570 / B580 / Pro B60)
+    # Battlemage BMG-G21 (B570 / B580 / Pro B60 / Pro B50)
     0xE20B: "bmg-g21",
     0xE20C: "bmg-g21",
     0xE211: "bmg-g21",
     0xE212: "bmg-g21",
+    # Battlemage BMG-G31 (Pro B65 / Pro B70)
+    0xE222: "bmg-g31",
+    0xE223: "bmg-g31",
 }
 
 
@@ -209,7 +254,7 @@ def aot_arch_for(device_id: int) -> str | None:
     """Return the ocloc -device string for AOT SYCL compilation, or None.
 
     Falls back to a generation-level default when the exact device ID isn't
-    listed (all known Battlemage dies are BMG-G21; Alchemist splits across
+    listed (Battlemage falls back to BMG-G21; Alchemist splits across
     ACM-G10 and ACM-G11, so the fallback uses the device-ID range heuristic).
     """
     exact = AOT_ARCH_BY_DEVICE_ID.get(device_id)
@@ -260,8 +305,9 @@ BATTLEMAGE_PROFILE = ArchProfile(
         "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
         "ZES_ENABLE_SYSMAN": "1",
         # =1 reproducibly SIGSEGVs in PersistentDeviceCodeCache::getItemFromDisc
-        # on Battlemage with libsycl.so.9 from oneAPI 2026.0. Cost of =0 is a
-        # ~20s JIT recompile per cold start.
+        # on Battlemage with libsycl.so.9 from oneAPI 2026.0. The first
+        # launch (or a launch with uncached kernels) can take ~20s longer
+        # for JIT compile; compute-runtime's neo_compiler_cache stays on.
         "SYCL_CACHE_PERSISTENT": "0",
     },
     sycl_env_remove=[
@@ -278,8 +324,9 @@ BATTLEMAGE_PROFILE = ArchProfile(
     notes=[
         "Requires kernel 6.14+ and Mesa 24.x+ for stable `xe` driver.",
         "ReBAR REQUIRED — without it llama.cpp will fall back to slow paths.",
-        "First inference per cold start pays ~20s of SYCL JIT compile. An AOT "
-        "build (-DGGML_SYCL_DEVICE_ARCH=bmg-g21) eliminates it entirely.",
+        "First launch, or a launch where kernels aren't cached, can take ~20s "
+        "longer for SYCL JIT compile. An AOT build (-DGGML_SYCL_DEVICE_ARCH=bmg-g21) "
+        "avoids it.",
         "q8_0 K/V cache works correctly but on some builds underutilises memory "
         "bandwidth on dense models. Run `arc-llama tune MODEL` to measure.",
         "Compare SYCL vs Vulkan and draft-mtp with `arc-llama benchmark` — "
@@ -312,6 +359,44 @@ LUNAR_LAKE_PROFILE = ArchProfile(
     prefer_uniform_quants=True,
 )
 
+PANTHER_LAKE_PROFILE = ArchProfile(
+    arch=Arch.PANTHER_LAKE,
+    display_name="Panther Lake iGPU (Xe3)",
+    sycl_env={
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "ZES_ENABLE_SYSMAN": "1",
+        "SYCL_CACHE_PERSISTENT": "0",
+    },
+    sycl_env_remove=[],
+    notes=[
+        "iGPU shares system RAM as VRAM — total budget is system memory minus "
+        "what the OS and apps already hold.",
+        "Xe3 iGPU detected; applying conservative defaults until hardware "
+        "validation is complete.",
+    ],
+    safe_kv_q8=True,
+    prefer_uniform_quants=True,
+)
+
+WILDCAT_LAKE_PROFILE = ArchProfile(
+    arch=Arch.WILDCAT_LAKE,
+    display_name="Wildcat Lake iGPU (Xe3)",
+    sycl_env={
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "ZES_ENABLE_SYSMAN": "1",
+        "SYCL_CACHE_PERSISTENT": "0",
+    },
+    sycl_env_remove=[],
+    notes=[
+        "iGPU shares system RAM as VRAM — total budget is system memory minus "
+        "what the OS and apps already hold.",
+        "Xe3 iGPU detected; applying conservative defaults until hardware "
+        "validation is complete.",
+    ],
+    safe_kv_q8=True,
+    prefer_uniform_quants=True,
+)
+
 UNKNOWN_PROFILE = ArchProfile(
     arch=Arch.UNKNOWN,
     display_name="Unknown Intel GPU",
@@ -334,6 +419,8 @@ PROFILES: dict[Arch, ArchProfile] = {
     Arch.ALCHEMIST: ALCHEMIST_PROFILE,
     Arch.BATTLEMAGE: BATTLEMAGE_PROFILE,
     Arch.LUNAR_LAKE: LUNAR_LAKE_PROFILE,
+    Arch.PANTHER_LAKE: PANTHER_LAKE_PROFILE,
+    Arch.WILDCAT_LAKE: WILDCAT_LAKE_PROFILE,
     Arch.UNKNOWN: UNKNOWN_PROFILE,
 }
 
@@ -346,6 +433,10 @@ def arch_for_device_id(device_id: int) -> tuple[Arch, str]:
         return Arch.ALCHEMIST, ALCHEMIST_IDS[device_id]
     if device_id in LUNAR_LAKE_IDS:
         return Arch.LUNAR_LAKE, LUNAR_LAKE_IDS[device_id]
+    if device_id in PANTHER_LAKE_IDS:
+        return Arch.PANTHER_LAKE, PANTHER_LAKE_IDS[device_id]
+    if device_id in WILDCAT_LAKE_IDS:
+        return Arch.WILDCAT_LAKE, WILDCAT_LAKE_IDS[device_id]
     # Heuristic ranges for IDs we don't list explicitly.
     if 0xE200 <= device_id <= 0xE2FF:
         return Arch.BATTLEMAGE, f"Arc B-series (unrecognised ID 0x{device_id:04X})"

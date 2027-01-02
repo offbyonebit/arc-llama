@@ -32,6 +32,7 @@ def test_start_opens_local_ui_without_requiring_model_or_runtime(
     run = Mock()
     monkeypatch.setattr("arc_llama.server.create_app", lambda *a, **kw: app)
     monkeypatch.setattr("arc_llama.browser_launch.serve_in_browser", browser)
+    monkeypatch.setattr("arc_llama.browser_launch.probe_local_port", lambda _port: "free")
     monkeypatch.setattr("uvicorn.run", run)
     with patch("signal.signal"), patch("atexit.register"):
         args = ["--config", str(path), "start", "--port", "11438"]
@@ -63,6 +64,7 @@ def test_missing_hardware_still_opens_diagnostics_ui(tmp_path, monkeypatch, dete
         return_value=detection,
     )
     monkeypatch.setattr("arc_llama.cli.detect_gpus", probe)
+    monkeypatch.setattr("arc_llama.browser_launch.probe_local_port", lambda _port: "free")
     with patch("arc_llama.cli.serve.callback") as serve:
         result = CliRunner().invoke(cli, ["--config", str(path), "start"])
     assert result.exit_code == 0, result.output
@@ -113,6 +115,7 @@ def test_start_scan_save_keeps_saved_lan_host_and_port(tmp_path, monkeypatch):
         return [model]
 
     monkeypatch.setattr("arc_llama.cli._do_scan", fake_scan)
+    monkeypatch.setattr("arc_llama.browser_launch.probe_local_port", lambda _port: "free")
     monkeypatch.setattr(
         "arc_llama.server.create_app",
         lambda *a, **kw: SimpleNamespace(state=SimpleNamespace(router=None)),
@@ -141,6 +144,7 @@ def _serve_output(tmp_path, monkeypatch, args, *, models=False, write_config=Tru
         monkeypatch.setattr("arc_llama.cli.load_config", lambda p: cfg)
     monkeypatch.delenv("ARC_LLAMA_ADMIN_TOKEN", raising=False)
     monkeypatch.setattr("arc_llama.cli.detect_gpus", lambda **kw: [])
+    monkeypatch.setattr("arc_llama.browser_launch.probe_local_port", lambda _port: "free")
     monkeypatch.setattr(
         "arc_llama.server.create_app", lambda *a, **kw: SimpleNamespace(state=SimpleNamespace(router=None))
     )

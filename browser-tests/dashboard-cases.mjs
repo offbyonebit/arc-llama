@@ -513,3 +513,99 @@ export async function testFrontendRecipes({ page, origin }) {
   await page.setViewportSize({width:390,height:844});
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Recipes overflowed on phone');
 }
+
+export async function testModelCardBackendDetails({ page, origin }) {
+  let backend = "vulkan";
+  const status = () => ({
+    server: { host: "127.0.0.1", port: 11437 },
+    gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, arch: "battlemage", vram_mb: 24576, name: "Arc Pro B60", backend, enabled: true }],
+    models: [
+      { name: "qwen", display_name: "Qwen 3", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 8192 },
+      { name: "custom", display_name: "Custom", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 4096, llama_server: "/opt/custom/llama-server" },
+    ],
+  });
+  await page.route("**/admin/status", route => route.fulfill({ json: status() }));
+  await page.goto(origin);
+
+  const qwen = page.locator('.model-card[data-model-name="qwen"]');
+  const custom = page.locator('.model-card[data-model-name="custom"]');
+  await qwen.waitFor();
+  await qwen.locator("details summary").click();
+  await custom.locator("details summary").click();
+
+  const readTerms = (card) => card.locator("details dl dt").allTextContents();
+  const readPairs = (card) => card.locator("details dl").evaluate(dl => {
+    const out = {};
+    const dts = dl.querySelectorAll("dt");
+    const dds = dl.querySelectorAll("dd");
+    for (let i = 0; i < dts.length; i++) out[dts[i].textContent] = dds[i]?.textContent;
+    return out;
+  });
+
+  const vulkanPairs = await readPairs(qwen);
+  if (vulkanPairs["SYCL device"] !== undefined) throw new Error(`Vulkan card showed SYCL device: ${JSON.stringify(vulkanPairs)}`);
+  if (vulkanPairs["Backend"] !== "Vulkan") throw new Error(`expected Backend=Vulkan, got: ${JSON.stringify(vulkanPairs)}`);
+
+  const customTerms = await readTerms(custom);
+  if (customTerms.includes("SYCL device") || customTerms.includes("Backend")) {
+    throw new Error(`custom llama_server card should omit backend row, got: ${customTerms}`);
+  }
+
+  backend = "sycl";
+  await page.evaluate(() => fetchStatus(true));
+  await page.waitForFunction(() => {
+    const dts = [...document.querySelectorAll('.model-card[data-model-name="qwen"] details dt')];
+    return dts.some(dt => dt.textContent === "SYCL device");
+  });
+  const syclPairs = await readPairs(qwen);
+  if (syclPairs["SYCL device"] !== "level_zero:0") throw new Error(`expected SYCL device=level_zero:0, got: ${JSON.stringify(syclPairs)}`);
+  if (syclPairs["Backend"] !== undefined) throw new Error(`SYCL card should not show Backend row: ${JSON.stringify(syclPairs)}`);
+}
+
+export async function testSystemReadinessSkipsDisabledGpu({ page, origin }) {
+  let models = [];
+  const gpus = [
+    { pci_slot: "0000:01:00.0", sycl_index: 0, arch: "alchemist", vram_mb: 6144, name: "Intel Arc A380", backend: "vulkan", enabled: false },
+    { pci_slot: "0000:03:00.0", sycl_index: 1, arch: "battlemage", vram_mb: 24576, name: "Intel Arc Pro B60", backend: "vulkan", enabled: true },
+  ];
+  await page.route("**/admin/status", route => route.fulfill({ json: { server: { host: "127.0.0.1", port: 11437 }, gpus, models } }));
+
+  for (const [state, expectText] of [
+    [[], "None found"],
+    [[{ name: "qwen", display_name: "Qwen 3", loaded: false, state: "stopped", gpu_pci_slot: "0000:03:00.0", ctx: 8192 }], "0 loaded"],
+    [[{ name: "qwen", display_name: "Qwen 3", loaded: true, state: "running", gpu_pci_slot: "0000:03:00.0", ctx: 8192 }], "1 loaded"],
+  ]) {
+    models = state;
+    await page.goto("about:blank");
+    await page.goto(`${origin}/#system`);
+    await page.waitForFunction((needle) => document.querySelector("#system-readiness")?.textContent.includes(needle), expectText);
+    const text = await page.locator("#system-readiness").innerText();
+    if (!text.includes("Intel Arc Pro B60 configured") || text.includes("A380")) {
+      throw new Error(`expected enabled B60 in System Readiness (models=${state.length}), got: ${text}`);
+    }
+  }
+}
+
+export async function testStartupDeviceWarningOnModelsPage({ page, origin }) {
+  let warning = "0/33 layers were offloaded to the GPU, so the model runs on the CPU";
+  await page.route("**/admin/status", route => route.fulfill({
+    json: {
+      server: { host: "127.0.0.1", port: 11437 },
+      gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, arch: "battlemage", vram_mb: 24576, name: "Intel Arc Pro B60", backend: "vulkan", enabled: true }],
+      models: [{ name: "qwen", display_name: "Qwen 3", loaded: true, state: "ready", gpu_pci_slot: "0000:03:00.0", ctx: 8192, startup_device_warning: warning }],
+    },
+  }));
+  await page.goto(origin);
+  await page.waitForSelector('.model-card[data-model-name="qwen"]');
+  const cardText = await page.locator('.model-card[data-model-name="qwen"]').innerText();
+  if (!cardText.includes("0/33 layers") || (!cardText.includes("System") && !cardText.includes("arc-llama doctor"))) {
+    throw new Error("model card missing CPU fallback warning or next step: " + cardText);
+  }
+  const detailText = await page.locator("#readiness-card").innerText();
+  if (!detailText.includes("0/33 layers")) {
+    throw new Error("selected model details missing CPU fallback warning: " + detailText);
+  }
+  warning = null;
+  await page.evaluate(() => fetchStatus(true));
+  await page.waitForFunction(() => !document.querySelector('.model-card[data-model-name="qwen"]')?.textContent.includes("0/33 layers"));
+}

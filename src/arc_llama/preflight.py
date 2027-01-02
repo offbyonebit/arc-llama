@@ -15,12 +15,12 @@ from arc_llama.gpu_ownership import check_gpu_ownership
 from arc_llama.launcher import LaunchPlan
 
 
-def _argv_value(argv: list[str], flag: str) -> str | None:
-    try:
-        index = argv.index(flag)
-    except ValueError:
-        return None
-    return argv[index + 1] if index + 1 < len(argv) else None
+def _argv_value(argv: list[str], *flags: str) -> str | None:
+    flag_set = set(flags)
+    for index, token in enumerate(argv):
+        if token in flag_set:
+            return argv[index + 1] if index + 1 < len(argv) else None
+    return None
 
 
 _GGUF_KINDS = {
@@ -93,6 +93,18 @@ def _check_model_dir(path_value: str, *, kind: str = "model") -> None:
         )
 
 
+def check_bline_files(model: ModelConfig, plan: LaunchPlan) -> None:
+    from arc_llama.bline_runtime import CHECKED_FILES, BLineError, check_files
+
+    if plan.key_file is None:
+        return
+    try:
+        check_files(model, plan.key_file.parent.with_name(CHECKED_FILES))
+    except BLineError as exc:
+        action = "Fix that, then load the model again."
+        raise StartupFailureError("model_missing", f"{exc} {action}", action, details={"model": model.name}) from exc
+
+
 def _check_shards(path_value: str) -> None:
     """A split model needs every shard; llama.cpp only reports this late."""
     missing = missing_shards(Path(path_value).expanduser())
@@ -134,7 +146,7 @@ def _check_runtime(command: str) -> None:
         )
 
 
-def _check_port(host: str, port: int) -> None:
+def _check_port(host: str, port: int, *, managed_pids: set[int] | None = None) -> None:
     bind_host = host
     if host in {"localhost", ""}:
         bind_host = "127.0.0.1"
@@ -160,6 +172,24 @@ def _check_port(host: str, port: int) -> None:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(sockaddr)
         except OSError as exc:
+            from arc_llama.gpu_ownership import find_leftover_engine_on_port
+
+            leftover = find_leftover_engine_on_port(port, managed_pids=managed_pids)
+            if leftover is not None:
+                pid, name = leftover
+                raise StartupFailureError(
+                    "port_in_use",
+                    f"Model port {host}:{port} is held by a leftover {name} process (PID {pid}).",
+                    f"Stop the leftover {name} process (PID {pid}) via POST /admin/stop-leftover/{pid} or manually, then retry.",
+                    details={
+                        "host": host,
+                        "port": port,
+                        "leftover_pid": pid,
+                        "leftover_name": name,
+                        "can_stop_leftover": True,
+                        "reason": str(exc),
+                    },
+                ) from exc
             raise StartupFailureError(
                 "port_in_use",
                 f"Model port is already in use: {host}:{port}.",
@@ -198,14 +228,14 @@ def preflight_launch(
     else:
         _check_gguf(model.path)
         _check_shards(model.path)
-        mmproj_path = _argv_value(plan.argv, "--mmproj")
+        mmproj_path = _argv_value(plan.argv, "--mmproj", "-mm")
         if mmproj_path:
             _check_gguf(mmproj_path, kind="mmproj")
-        draft_path = _argv_value(plan.argv, "--spec-draft-model")
+        draft_path = _argv_value(plan.argv, "--spec-draft-model", "-md", "--model-draft")
         if draft_path:
             _check_gguf(draft_path, draft=True)
     # Managed residents are intentionally excluded: the router drains them
     # after this preflight. External conflicts must not evict a healthy one.
     check_gpu_ownership(gpu.pci_slot, managed_pids)
     host = urlsplit(plan.backend_url).hostname or "127.0.0.1"
-    _check_port(host, model.port)
+    _check_port(host, model.port, managed_pids=managed_pids)

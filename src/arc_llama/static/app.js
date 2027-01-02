@@ -28,7 +28,10 @@ function applyTheme(theme) {
   const dark = theme !== "light";
   if (document.documentElement) document.documentElement.dataset.theme = dark ? "dark" : "light";
   const toggle = $("#theme-toggle");
-  if (toggle) { toggle.textContent = dark ? "Light theme" : "Dark theme"; toggle.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme"); }
+  if (toggle) {
+    if (!toggle.querySelector("svg")) toggle.textContent = dark ? "Light theme" : "Dark theme";
+    toggle.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+  }
   if (document.querySelectorAll) document.querySelectorAll(".brand-logo").forEach((logo) => { logo.src = logo.dataset[dark ? "dark" : "light"] || logo.src; });
 }
 applyTheme(typeof localStorage === "undefined" ? "dark" : (localStorage.getItem(THEME_KEY) || (typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")));
@@ -61,6 +64,15 @@ function authHeaders(headers = {}) {
 let adminTokenReady = null;
 let runtimeHistory = null;
 let runtimeBusy = false;
+let pendingRuntimeRemove = null;
+
+function fmtBytes(bytes) {
+  if (bytes == null) return "size unknown";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(0)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
 
 async function loadRuntimeHistory() {
   if (runtimeBusy) return;
@@ -73,9 +85,28 @@ async function loadRuntimeHistory() {
     $("#runtime-builds").replaceChildren();
     for (const build of runtimeHistory.builds) {
       const item = document.createElement("li");
+      item.className = "runtime-build-row";
       const date = build.installed_at == null ? "Install date not recorded" :
         `${new Date(build.installed_at * 1000).toLocaleString()} (${build.date_source})`;
-      item.textContent = `${build.build} · ${date} · ${build.path}`;
+      const label = document.createElement("span");
+      const sizeText = fmtBytes(build.size_bytes);
+      const kept = !build.removable && build.keep_reason ? ` · kept: ${build.keep_reason}` : "";
+      label.textContent = `${build.build} · ${sizeText} · ${date} · ${build.path}${kept}`;
+      item.appendChild(label);
+      if (build.removable) {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "ghost runtime-remove-btn";
+        removeBtn.textContent = "Remove";
+        removeBtn.addEventListener("click", () => {
+          if (runtimeBusy) return;
+          pendingRuntimeRemove = build;
+          $("#runtime-remove-question").textContent = `Remove ${build.build} (${fmtBytes(build.size_bytes)}) from disk?`;
+          $("#runtime-remove-confirm").hidden = false;
+          $("#runtime-remove-confirm-cancel").focus();
+        });
+        item.appendChild(removeBtn);
+      }
       $("#runtime-builds").appendChild(item);
     }
     const previous = runtimeHistory.previous;
@@ -89,6 +120,10 @@ async function loadRuntimeHistory() {
 }
 
 function bindRuntimeControls() {
+  const controlIds = [
+    "runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel",
+    "runtime-remove-confirm-yes", "runtime-remove-confirm-cancel",
+  ];
   $("#runtime-refresh").addEventListener("click", loadRuntimeHistory);
   $("#runtime-rollback").addEventListener("click", () => {
     if (runtimeBusy || !runtimeHistory?.previous) return;
@@ -100,14 +135,51 @@ function bindRuntimeControls() {
     $("#runtime-confirm").hidden = true;
     $("#runtime-rollback").focus();
   }
+  function cancelRuntimeRemove() {
+    if (runtimeBusy) return;
+    pendingRuntimeRemove = null;
+    $("#runtime-remove-confirm").hidden = true;
+    $("#runtime-refresh").focus();
+  }
   $("#runtime-confirm-cancel").addEventListener("click", cancelRuntimeRollback);
   $("#runtime-confirm").addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); cancelRuntimeRollback(); }
   });
+  $("#runtime-remove-confirm-cancel").addEventListener("click", cancelRuntimeRemove);
+  $("#runtime-remove-confirm").addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.preventDefault(); cancelRuntimeRemove(); }
+  });
+  $("#runtime-remove-confirm-yes").addEventListener("click", async () => {
+    if (runtimeBusy || !pendingRuntimeRemove) return;
+    const target = pendingRuntimeRemove;
+    runtimeBusy = true;
+    for (const id of controlIds) $("#" + id).disabled = true;
+    $("#runtime-action-status").textContent = `Removing ${target.build}…`;
+    try {
+      const response = await fetch("/admin/runtime/remove", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path: target.path }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not remove runtime.");
+      $("#runtime-action-status").textContent = `Removed ${data.tag} (${fmtBytes(data.size_bytes)}).`;
+    } catch (error) {
+      $("#runtime-action-status").textContent = error.message;
+    } finally {
+      runtimeBusy = false;
+      pendingRuntimeRemove = null;
+      $("#runtime-remove-confirm").hidden = true;
+      for (const id of controlIds) $("#" + id).disabled = false;
+      await loadRuntimeHistory();
+      $("#runtime-action-status").tabIndex = -1;
+      $("#runtime-action-status").focus();
+    }
+  });
   $("#runtime-confirm-yes").addEventListener("click", async () => {
     if (runtimeBusy || !runtimeHistory?.previous) return;
     runtimeBusy = true;
-    for (const id of ["runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel"]) $("#" + id).disabled = true;
+    for (const id of controlIds) $("#" + id).disabled = true;
     $("#runtime-action-status").textContent = "Stopping loaded models and restoring the previous runtime…";
     try {
       const response = await fetch("/admin/runtime/rollback", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
@@ -124,7 +196,7 @@ function bindRuntimeControls() {
     } finally {
       runtimeBusy = false;
       $("#runtime-confirm").hidden = true;
-      for (const id of ["runtime-refresh", "runtime-rollback", "runtime-confirm-yes", "runtime-confirm-cancel"]) $("#" + id).disabled = false;
+      for (const id of controlIds) $("#" + id).disabled = false;
       await loadRuntimeHistory();
       $("#runtime-action-status").tabIndex = -1;
       $("#runtime-action-status").focus();
@@ -243,6 +315,21 @@ function libraryMessage(host, text, cls = "library-note") {
   host.replaceChildren(p);
 }
 
+function deviceWarningElement(text) {
+  const warning = document.createElement("p");
+  warning.className = "model-card-file-warning";
+  warning.setAttribute("role", "status");
+  warning.append(`${text}. Check `);
+  const link = document.createElement("a");
+  link.href = "/#system";
+  link.textContent = "System";
+  warning.append(link, " or run ");
+  const cmd = document.createElement("code");
+  cmd.textContent = "arc-llama doctor";
+  warning.append(cmd, ".");
+  return warning;
+}
+
 function createDetails(model, gpu) {
   const details = document.createElement("details");
   details.className = "advanced-details";
@@ -257,17 +344,30 @@ function createDetails(model, gpu) {
   const summary = document.createElement("summary");
   summary.textContent = "Advanced details";
   details.appendChild(summary);
-  const rows = [
-    ["GPU", gpu?.name || "Not assigned"],
-    ["PCI slot", model.gpu_pci_slot || "Not set"],
-    ["SYCL device", gpu ? `level_zero:${gpu.sycl_index}` : "Not set"],
-    ["GPU memory", fmtGiB(gpu?.vram_mb)],
-    ["Context", fmtCtx(model.ctx)],
-    ["KV cache", `${model.cache_type_k || "default"} / ${model.cache_type_v || "default"}`],
-    ["Port", model.port || "Not set"],
-    ["Model path", model.path || "Not set"],
-    ["Runtime", model.effective_llama_server || "Global default"],
-  ];
+  const supportsLlama = model.engine_capabilities
+    ? model.engine_capabilities.supports_llama_settings !== false
+    : (!model.engine || model.engine === "llama_cpp");
+  const rows = supportsLlama
+    ? [
+        ["GPU", gpu?.name || "Not assigned"],
+        ["PCI slot", model.gpu_pci_slot || "Not set"],
+        ...(!model.llama_server ? [gpu?.backend === "sycl" ? ["SYCL device", `level_zero:${gpu.sycl_index}`] : ["Backend", gpu ? "Vulkan" : "Not set"]] : []),
+        ["GPU memory", fmtGiB(gpu?.vram_mb)],
+        ["Context", fmtCtx(model.ctx)],
+        ["KV cache", `${model.cache_type_k || "default"} / ${model.cache_type_v || "default"}`],
+        ["Port", model.port || "Not set"],
+        ["Model path", model.path || "Not set"],
+        ["Runtime", model.effective_llama_server || "Global default"],
+      ]
+    : [
+        ["Engine", model.engine_capabilities?.label || model.engine],
+        ...(model.bline_preset ? [["Preset", model.bline_preset]] : []),
+        ["GPU", gpu?.name || "Not assigned"],
+        ["PCI slot", model.gpu_pci_slot || "Not set"],
+        ["GPU memory", fmtGiB(gpu?.vram_mb)],
+        ["Port", model.port || "Not set"],
+        ["Model folder", model.path || "Not set"],
+      ];
   const list = document.createElement("dl");
   for (const [term, value] of rows) {
     const dt = document.createElement("dt");
@@ -277,6 +377,12 @@ function createDetails(model, gpu) {
     list.append(dt, dd);
   }
   details.appendChild(list);
+  if (!supportsLlama) {
+    const hint = document.createElement("p");
+    hint.className = "library-note";
+    hint.textContent = model.engine_capabilities?.settings_hint || "Managed by this engine's own settings.";
+    details.appendChild(hint);
+  }
   const configure = document.createElement("a");
   configure.className = "advanced-edit";
   configure.href = `/chat?model=${encodeURIComponent(model.name)}&settings=1`;
@@ -321,11 +427,24 @@ function createModelCard(model) {
     gpu?.name || "GPU assignment unavailable",
   ].join(" · ");
   body.append(title, meta);
+  if (model.startup_device_warning) {
+    body.append(deviceWarningElement(model.startup_device_warning));
+  }
   if (model.correctness_check?.status === "warning") {
+    const isBlineWarning = model.engine === "bline" || model.correctness_check.engine === "bline";
     const warning = document.createElement("p");
     warning.className = "model-card-file-warning";
-    warning.textContent = `Runtime self-check warning (${model.correctness_check.build}): ${model.correctness_check.detail} ${model.loaded ? "The model remains running." : "This warning is from the last self-check."} Consider arc-llama runtime rollback. `;
-    const link = document.createElement("a"); link.href = "/#system"; link.textContent = "System details";
+    if (model.correctness_check.kind === "new_model") {
+      warning.textContent = `${model.correctness_check.detail}${model.loaded ? " The model remains running." : ""} `;
+    } else {
+      const advice = isBlineWarning
+        ? "Consider updating or reinstalling B-Line."
+        : "Consider arc-llama runtime rollback.";
+      warning.textContent = `Runtime self-check warning (${model.correctness_check.build}): ${model.correctness_check.detail} ${model.loaded ? "The model remains running." : "This warning is from the last self-check."} ${advice} `;
+    }
+    const link = document.createElement("a");
+    link.href = isBlineWarning ? "/#bline" : "/#system";
+    link.textContent = isBlineWarning ? "B-Line settings" : "System details";
     warning.append(link); body.append(warning);
   }
   const fileState = readiness(model);
@@ -375,8 +494,8 @@ function createModelCard(model) {
 function renderModels() {
   const list = $("#model-list");
   const models = snapshot?.models || [];
-  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate"];
-  const signature = JSON.stringify([selectedModel, models.map(model => fields.map(key => model[key])), (snapshot?.gpus || []).map(gpu => [gpu.pci_slot, gpu.name, gpu.sycl_index, gpu.vram_mb])]);
+  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "startup_device_warning", "llama_server", "engine", "engine_capabilities", "bline_preset", "capabilities"];
+  const signature = JSON.stringify([selectedModel, models.map(model => fields.map(key => model[key])), (snapshot?.gpus || []).map(gpu => [gpu.pci_slot, gpu.name, gpu.sycl_index, gpu.vram_mb, gpu.backend])]);
   if (signature === renderedModelsSignature) return;
   list.replaceChildren();
   list.setAttribute("aria-busy", "false");
@@ -447,12 +566,18 @@ function renderReadiness() {
     }
   }
   const fileState = readiness(model);
+  const supportsLlama = model.engine_capabilities
+    ? model.engine_capabilities.supports_llama_settings !== false
+    : (!model.engine || model.engine === "llama_cpp");
+  const contextValue = !supportsLlama && model.ctx == null
+    ? `Managed by ${model.engine_capabilities?.label || model.engine}`
+    : fmtCtx(model.ctx);
   const values = [
     ["Model size", model.model_file_mb != null ? `${fmtGiB(model.model_file_mb)} on disk` : "Unavailable"],
     ["GPU capacity", gpu ? `${gpu.name} · ${fmtGiB(gpu.vram_mb)}` : "GPU assignment unavailable"],
     ["Memory fit", fitValue],
   ["Estimate basis", fit?.confidence === "estimated_from_file_size" ? "File size + KV and overhead (approximate)" : fit ? "Model metadata and heuristic overhead (approximate)" : "Unavailable"],
-    ["Context", fmtCtx(model.ctx)],
+    ["Context", contextValue],
     ["Status", modelStatus(model).label],
   ];
   for (const [label, value] of values) {
@@ -475,6 +600,9 @@ function renderReadiness() {
     : fileState.available === true ? "The first message loads this model. File contents and inference have not been checked."
     : "File availability has not been reported. The first message attempts to load this model.";
   container.append(heading, metrics, note);
+  if (model.startup_device_warning) {
+    container.appendChild(deviceWarningElement(model.startup_device_warning));
+  }
   if (model.watchdog_error) {
     const warning = document.createElement("p");
     warning.className = "model-card-file-warning";
@@ -539,6 +667,13 @@ function renderSystemReadiness() {
   container.replaceChildren();
   const models = snapshot?.models || [];
   const gpus = snapshot?.gpus || [];
+  const activeGpu = gpus.find((gpu) => gpu.enabled !== false);
+  const gpuLabel = activeGpu?.name
+    ? `${activeGpu.name} configured`
+    : gpus.length
+      ? "No GPU enabled"
+      : "GPU configuration unavailable";
+  const gpuTone = activeGpu?.name ? "ok" : "warn";
   const loaded = models.filter((model) => model.loaded);
   const metrics = document.createElement("div");
   metrics.className = "readiness-metrics";
@@ -564,7 +699,7 @@ function renderSystemReadiness() {
     container.className = "system-readiness degraded";
     metrics.append(
       metricRow("Server", "Running", "ok"),
-      metricRow("GPU", gpus[0]?.name ? `${gpus[0].name} configured` : "GPU configuration unavailable", gpus[0]?.name ? "ok" : "warn"),
+      metricRow("GPU", gpuLabel, gpuTone),
       metricRow("Models", "None found", "warn"),
     );
     container.appendChild(metrics);
@@ -581,7 +716,7 @@ function renderSystemReadiness() {
     container.className = "system-readiness degraded";
     metrics.append(
       metricRow("Server", "Running", "ok"),
-      metricRow("GPU", gpus[0]?.name ? `${gpus[0].name} configured` : "GPU configuration unavailable", gpus[0]?.name ? "ok" : "warn"),
+      metricRow("GPU", gpuLabel, gpuTone),
       metricRow("Models", modelRegistrySummary(models, 0), null),
     );
     container.appendChild(metrics);
@@ -602,7 +737,7 @@ function renderSystemReadiness() {
   container.className = "system-readiness ok";
   metrics.append(
     metricRow("Server", "Running", "ok"),
-    metricRow("GPU", gpus[0]?.name ? `${gpus[0].name} configured` : "GPU configuration unavailable", gpus[0]?.name ? "ok" : "warn"),
+    metricRow("GPU", gpuLabel, gpuTone),
     metricRow("Models", modelRegistrySummary(models, loaded.length), "ok"),
   );
   container.appendChild(metrics);
@@ -739,7 +874,7 @@ function updateDashboardView() {
   const dashboard = $(".dashboard");
   if (!dashboard) return;
   const system = location.hash === "#system";
-  const discover = location.hash === "#discover" || location.hash.startsWith("#library");
+  const discover = location.hash === "#discover" || location.hash === "#bline" || location.hash.startsWith("#library");
   const view = system ? "system" : discover ? "discover" : "models";
   const label = system ? "System" : discover ? "Discover" : "Models";
   window.ArcPaper?.view(view);
@@ -848,6 +983,13 @@ const pluginsController = window.ArcDashboard.createPluginsController({
 });
 function fetchPlugins() { return pluginsController.poll(); }
 function renderPlugins() { return pluginsController.render(); }
+
+const mcpController = window.ArcDashboard.createMcpController?.({
+  document,
+  request: (...args) => fetch(...args),
+  authHeaders,
+  makeButton: button,
+});
 
 const harnessPanel = window.ArcHarnesses?.createPanel({
   document,
@@ -990,7 +1132,13 @@ async function scanModels() {
   setScanStatus("Scanning your folders for models. This may take a moment.", { busy: true, showProgress: true });
   try {
     const response = await fetch("/admin/scan", { method: "POST", headers: authHeaders() });
-    if (!response.ok) throw new Error(`Scan failed (${response.status})`);
+    if (!response.ok) {
+      const payload = typeof response.json === "function" ? await response.json().catch(() => null) : null;
+      const detail = typeof payload?.detail === "string" && payload.detail.trim()
+        ? payload.detail.trim()
+        : `HTTP ${response.status}`;
+      throw new Error(detail);
+    }
     const result = await response.json();
     const added = result.added?.length || 0;
     setScanStatus(added ? `Scan finished: found ${result.found}, added ${added} model${added === 1 ? "" : "s"}.` : "Scan finished: no new models found.");
@@ -1190,6 +1338,7 @@ $("#theme-toggle").addEventListener("click", () => { const next = document.docum
   await fetchStatus(true);
   await pluginsController.start();
   pluginsController.bind();
+  void mcpController?.start();
   harnessPanel?.refresh();
   await fetchMeasurements();
   libraryController.start();

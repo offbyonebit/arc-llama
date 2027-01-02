@@ -35,11 +35,13 @@
   include load/stop, **inline ctx + KV-quant editing**, and GPU/VRAM information.
   Pure HTML/JS, no build step.
 - **A terminal UI** (`arc-llama tui`) using Textual , same load/stop/edit
-  controls, no browser needed. Optional install: `pip install 'arc-llama[tui]'`.
+  controls, no browser needed. Optional install: `pipx install --force "arc-llama[tui]"`,
+  `uv tool install --force "arc-llama[tui]"`, or (inside a venv) `pip install "arc-llama[tui]"`
+  (with `pipx` or `uv`, include any other extras you already use, e.g. `arc-llama[tui,documents]`).
 - **Background autotune.** Drop in a GGUF, use it once, and `arc-llama serve`
   measures a faster recipe in the next idle window — no manual `tune`. Sweeps
   abort at the next cancellation check if a real request arrives.
-- **B-Line as a second engine** on Linux with a 24 GB Battlemage card, installed from
-  the Discover page. See [B-Line](b-line.md).
+- **B-Line as a second engine** on Linux with a 24 GB Battlemage card, for Qwen4 35B and
+  Muse Glimmer 1.5 30B, installed from the Discover page. See [B-Line](b-line.md).
 - **No magic with your existing stack.** It uses your `llama-server` binary;
   you're never locked into a specific build.

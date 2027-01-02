@@ -12,6 +12,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from arc_llama.onboarding import FirstAnswerSetup
 
 
+def _config_lock(app: Any) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(app.state, "config_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.config_lock = lock
+    return lock
+
+
 def register_onboarding_routes(
     app: FastAPI,
     *,
@@ -54,20 +62,30 @@ def register_onboarding_routes(
                 # existing user's GPU choices, models, settings or unknown keys.
                 if not manager.cfg.gpus:
                     from arc_llama.config import init_config_from_detection
-                    from arc_llama.detect import detect_gpus
+                    from arc_llama.detect import (
+                        WSL_INSTALL_ON_WINDOWS_HINT,
+                        detect_gpus,
+                        is_wsl,
+                    )
 
                     detected = await asyncio.to_thread(detect_gpus)
                     if not detected:
+                        if is_wsl():
+                            raise ValueError(
+                                f"No Intel GPU was detected. {WSL_INSTALL_ON_WINDOWS_HINT}"
+                            )
                         raise ValueError(
                             "No Intel GPU was detected. Run arc-llama doctor for driver and device-permission guidance."
                         )
-                    previous = manager.cfg.gpus
-                    manager.cfg.gpus = init_config_from_detection(detected).gpus
-                    try:
-                        manager.cfg.save(config_path)
-                    except OSError:
-                        manager.cfg.gpus = previous
-                        raise
+                    async with _config_lock(request.app):
+                        if not manager.cfg.gpus:
+                            previous = manager.cfg.gpus
+                            manager.cfg.gpus = init_config_from_detection(detected).gpus
+                            try:
+                                manager.cfg.save(config_path)
+                            except OSError:
+                                manager.cfg.gpus = previous
+                                raise
                 manager.refresh(force=True)
             elif action == "start":
                 starter = body.get("starter")

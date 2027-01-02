@@ -236,19 +236,29 @@ def test_list_models_sends_admin_bearer(runner, tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_get(url, *, timeout, headers=None):
-        calls.append((url, headers))
+    class FakeClient:
+        def __init__(self, *, timeout, trust_env=None):
+            assert trust_env is False
 
-        class Resp:
-            def raise_for_status(self):
-                pass
+        def __enter__(self):
+            return self
 
-            def json(self):
-                return {"models": [{"name": "qwen", "loaded": True}]}
+        def __exit__(self, *_exc):
+            return None
 
-        return Resp()
+        def get(self, url, *, headers=None):
+            calls.append((url, headers))
 
-    monkeypatch.setattr("arc_llama.cli.httpx.get", fake_get)
+            class Resp:
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return {"models": [{"name": "qwen", "loaded": True}]}
+
+            return Resp()
+
+    monkeypatch.setattr("arc_llama.cli.httpx.Client", FakeClient)
     result = runner.invoke(cli, ["--config", str(cfg_path), "list"])
 
     assert result.exit_code == 0, result.output
@@ -293,3 +303,19 @@ def test_serve_exits_3_when_llama_server_is_missing(runner, tmp_path, monkeypatc
     assert result.exit_code == 3, result.output
     assert "llama-server binary not found" in result.output
     run.assert_not_called()
+
+
+def test_serve_starts_without_llama_server_when_every_model_runs_on_b_line(runner, tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path / "models")
+    cfg.paths.llama_server = str(tmp_path / "gone" / "llama-server")
+    cfg.models = [ModelConfig(name="b", path=str(tmp_path), port=18080, gpu_pci_slot="0000:03:00.0", engine="bline")]
+    monkeypatch.setattr("arc_llama.cli.load_config", lambda path: cfg)
+    with (
+        patch("arc_llama.server.create_app", return_value=_fake_app()),
+        patch("uvicorn.run") as run,
+        patch("signal.signal"),
+        patch("atexit.register"),
+    ):
+        result = runner.invoke(cli, ["--config", str(tmp_path / "config.toml"), "serve", "--no-scan"])
+    assert result.exit_code == 0, result.output
+    run.assert_called_once()

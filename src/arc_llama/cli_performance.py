@@ -10,8 +10,8 @@ from typing import Any
 
 import click
 
-from arc_llama.bline_runtime import NO_TUNING
 from arc_llama.cli_support import unknown_model_message
+from arc_llama.engines import engine_capabilities
 
 
 def register_performance_commands(
@@ -138,6 +138,7 @@ def register_performance_commands(
                     url, model, runnable, gen_tokens=gen_tokens,
                     headers={"Authorization": f"Bearer {token}"} if token else None,
                     idle_unload_minutes=model_cfg.idle_unload_minutes,
+                    engine=model_cfg.engine,
                 )
                 if as_json:
                     click.echo(
@@ -149,6 +150,22 @@ def register_performance_commands(
                     benchmark_mod.print_depth_table(model, rows, skipped)
                 return 1 if all(r.error for r in rows) else 0
             if ctx_values or kv_values:
+                engine_caps = engine_capabilities(model_cfg)
+                if not engine_caps.supports_benchmark_sweep:
+                    if as_json:
+                        results = await benchmark_mod.benchmark_sweep(
+                            url,
+                            model,
+                            ctx_values=ctx_values or [0],
+                            kv_types=kv_values or ["?"],
+                            prompt_tokens=prompt_tokens,
+                            gen_tokens=gen_tokens,
+                            cfg=cfg,
+                        )
+                        click.echo(json.dumps([r.to_dict() for r in results], indent=2))
+                    else:
+                        console.print(f"[red]{engine_caps.no_tuning_reason}[/red]")
+                    return 1
                 recipe = model_cfg.recipe or {}
                 results = await benchmark_mod.benchmark_sweep(
                     url,
@@ -201,8 +218,11 @@ def register_performance_commands(
         """
         cfg = load_config(ctx.obj["config_path"])
         url = server_url_from(ctx, server_url)
+        from arc_llama.http_client import sync_http_client
+
         try:
-            health = httpx.get(f"{url}/health", timeout=10).json()
+            with sync_http_client(url, timeout=10, httpx_module=httpx) as client:
+                health = client.get(f"{url}/health").json()
         except (httpx.HTTPError, ValueError):
             raise click.ClickException(
                 "No arc-llama server answered. Start it with `arc-llama serve`, "
@@ -224,14 +244,32 @@ def register_performance_commands(
             list(benchmark_mod.BENCH_DEPTHS), (model_cfg.recipe or {}).get("ctx"), gen
         )
         token = cfg.server.admin_token
+        auth_headers = {"Authorization": f"Bearer {token}"} if token else None
+        build_out: list[str] | None = [] if model_cfg.engine != "llama_cpp" else None
+        depth_kwargs: dict[str, Any] = {
+            "gen_tokens": gen,
+            "headers": auth_headers,
+            "idle_unload_minutes": model_cfg.idle_unload_minutes,
+            "engine": model_cfg.engine,
+        }
+        if build_out is not None:
+            depth_kwargs["engine_build_out"] = build_out
         rows = asyncio.run(
             benchmark_mod.benchmark_depths(
-                url, model_cfg.name, runnable, gen_tokens=gen,
-                headers={"Authorization": f"Bearer {token}"} if token else None,
-                idle_unload_minutes=model_cfg.idle_unload_minutes,
+                url,
+                model_cfg.name,
+                runnable,
+                **depth_kwargs,
             )
         )
-        click.echo("\n".join(benchmark_mod.bench_lines(cfg, model_cfg.name, rows, skipped)))
+        engine_build = build_out[0] if build_out else None
+        click.echo(
+            "\n".join(
+                benchmark_mod.bench_lines(
+                    cfg, model_cfg.name, rows, skipped, engine_build=engine_build
+                )
+            )
+        )
         if rows and all(r.error for r in rows):
             sys.exit(1)
 
@@ -326,10 +364,23 @@ def register_performance_commands(
 
         try:
             if all_models:
-                model_names = [m.name for m in cfg.models if m.engine == "llama_cpp"]
+                model_names = [
+                    m.name for m in cfg.models if engine_capabilities(m).supports_tuning
+                ]
+                skipped_non_tunable = [
+                    m for m in cfg.models if not engine_capabilities(m).supports_tuning
+                ]
                 if not model_names:
-                    console.print("[yellow]No models registered.[/yellow]")
+                    if skipped_non_tunable:
+                        names = ", ".join(m.name for m in skipped_non_tunable)
+                        reason = engine_capabilities(skipped_non_tunable[0]).no_tuning_reason
+                        console.print(f"[yellow]Skipped {names}: {reason}[/yellow]")
+                    else:
+                        console.print("[yellow]No models registered.[/yellow]")
                     sys.exit(0)
+                if skipped_non_tunable and not as_json:
+                    names = ", ".join(m.name for m in skipped_non_tunable)
+                    console.print(f"[dim]Skipping non-tunable model(s): {names}[/dim]")
 
                 def on_start(name: str, i: int, total: int) -> None:
                     console.print(f"[bold]\\[{i}/{total}] tuning {name}[/bold]")
@@ -502,8 +553,17 @@ def register_performance_commands(
         target = cfg.find_model(model)
         if target is None:
             raise click.ClickException(unknown_model_message(cfg, model))
-        if target.engine == "bline":
-            raise click.ClickException(NO_TUNING)
+        target_caps = engine_capabilities(target)
+        if not target_caps.supports_speculative:
+            raise click.ClickException(target_caps.no_tuning_reason)
+        if draft_name:
+            draft_model = cfg.find_model(draft_name)
+            if draft_model is not None and not engine_capabilities(draft_model).supports_speculative:
+                draft_label = engine_capabilities(draft_model).label
+                raise click.ClickException(
+                    f"Draft model {draft_name!r} uses {draft_label}; "
+                    "llama.cpp speculation requires a llama.cpp draft model."
+                )
         caps = probe_model_caps(cfg, target)
         if tune_mtp:
             from dataclasses import asdict
@@ -520,7 +580,10 @@ def register_performance_commands(
                 raise click.ClickException("MTP tuning requires --min-speedup >= 0.05")
             try:
                 validate_mtp(target, caps)
-                prompt = prompt_file.read_text() if prompt_file else DEFAULT_PROMPT
+                try:
+                    prompt = prompt_file.read_text(encoding="utf-8-sig") if prompt_file else DEFAULT_PROMPT
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"Prompt file is not valid UTF-8: {prompt_file}") from exc
                 if not prompt.strip():
                     raise ValueError("Benchmark prompt must not be empty")
                 if dry_run:
@@ -660,6 +723,7 @@ def register_performance_commands(
                 else:
                     recipe[key] = value
             recipe.pop("spec_draft_model", None)
+            recipe.pop("spec_draft_ngl", None)
             recipe["speculation_result"] = result
             save_or_die(cfg, cfg_path)
 
@@ -678,12 +742,16 @@ def register_performance_commands(
             "spec_type": original.get("spec_type"),
             "spec_draft_name": original.get("spec_draft_name"),
             "spec_draft_n_max": original.get("spec_draft_n_max"),
+            "spec_draft_model": original.get("spec_draft_model"),
+            "spec_draft_ngl": original.get("spec_draft_ngl"),
             "speculation_result": original.get("speculation_result"),
         }
         target_only = {
             "spec_type": None,
             "spec_draft_name": None,
             "spec_draft_n_max": None,
+            "spec_draft_model": None,
+            "spec_draft_ngl": None,
             "speculation_result": None,
         }
 
@@ -701,7 +769,11 @@ def register_performance_commands(
             outcomes: list[tuple[str, float | None, str | None]] = []
             winner: int | None = None
             changed = False
-            async with httpx.AsyncClient(base_url=url, timeout=600.0, headers=headers) as client:
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(
+                base_url=url, timeout=600.0, headers=headers, httpx_module=httpx
+            ) as client:
                 try:
                     error = await _apply_edits(client, target.name, target_only)
                     if error:

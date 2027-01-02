@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -145,6 +146,8 @@ class LaunchRecipe:
     saves its VRAM at the cost of slower image encoding."""
     reranking: bool = False
     """Serve /v1/rerank (--reranking) for reranker models."""
+    embedding: bool = False
+    """Serve /v1/embeddings (--embeddings) for embedding models."""
     tensor_split: list[float] | None = None
     """Proportions for spreading one model across several GPUs
     (--tensor-split), e.g. [1, 1] for two equal cards."""
@@ -162,6 +165,7 @@ class LaunchRecipe:
     """
 
     def to_argv(self, fa_takes_value: bool = True, load_mode_flag: bool = False) -> list[str]:
+        non_chat = self.embedding or self.reranking
         argv = [
             "-ngl",
             str(self.n_gpu_layers),
@@ -180,7 +184,7 @@ class LaunchRecipe:
             argv += ["--rope-scale", str(self.rope_scale)]
         if self.yarn_orig_ctx is not None:
             argv += ["--yarn-orig-ctx", str(self.yarn_orig_ctx)]
-        if self.reasoning_budget is not None:
+        if not non_chat and self.reasoning_budget is not None:
             argv += ["--reasoning-budget", str(self.reasoning_budget)]
         if self.threads is not None:
             argv += ["-t", str(self.threads)]
@@ -190,18 +194,21 @@ class LaunchRecipe:
             argv += ["--top-p", str(self.top_p)]
         if self.top_k is not None:
             argv += ["--top-k", str(self.top_k)]
-        if self.spec_type:
-            argv += ["--spec-type", self.spec_type]
-        if self.spec_draft_model:
-            argv += ["--spec-draft-model", self.spec_draft_model]
-        if self.spec_draft_ngl is not None:
-            argv += ["--spec-draft-ngl", str(self.spec_draft_ngl)]
-        if self.spec_type and self.spec_draft_n_max is not None:
-            argv += ["--spec-draft-n-max", str(self.spec_draft_n_max)]
-        if self.ubatch_size is not None:
-            argv += ["-ub", str(self.ubatch_size)]
-        if self.batch_size is not None:
-            argv += ["-b", str(self.batch_size)]
+        if not non_chat:
+            if self.spec_type:
+                argv += ["--spec-type", self.spec_type]
+            if self.spec_draft_model:
+                argv += ["--spec-draft-model", self.spec_draft_model]
+            if self.spec_draft_ngl is not None:
+                argv += ["--spec-draft-ngl", str(self.spec_draft_ngl)]
+            if self.spec_type and self.spec_draft_n_max is not None:
+                argv += ["--spec-draft-n-max", str(self.spec_draft_n_max)]
+        ub = self.ubatch_size if self.ubatch_size is not None else (self.ctx if non_chat else None)
+        b = self.batch_size if self.batch_size is not None else (self.ctx if non_chat else None)
+        if ub is not None:
+            argv += ["-ub", str(ub)]
+        if b is not None:
+            argv += ["-b", str(b)]
         if self.flash_attn in FLASH_ATTN_VALUES:
             if fa_takes_value:
                 argv += ["-fa", self.flash_attn]
@@ -239,12 +246,14 @@ class LaunchRecipe:
                 argv += ["--no-mmproj-offload"]
         if self.reranking:
             argv += ["--reranking"]
+        elif self.embedding:
+            argv += ["--embeddings"]
         if self.tensor_split:
             argv += ["--tensor-split", ",".join(_fmt_ratio(v) for v in self.tensor_split)]
             if self.split_mode in SPLIT_MODES:
                 argv += ["--split-mode", self.split_mode]
         extra = list(self.extra_flags)
-        if self.spec_type and self.spec_draft_p_min is not None:
+        if not non_chat and self.spec_type and self.spec_draft_p_min is not None:
             from arc_llama.speculation import confidence_value, without_confidence_flags
 
             value = confidence_value(self.spec_draft_p_min)
@@ -289,6 +298,8 @@ def suggest_ctx(
     parallel: int = 1,
     f16_bytes_per_token: int | None = None,
     rope_scale: float | None = None,
+    kv_f16_at_ctx: Callable[[int, int, int], int | None] | None = None,
+    ubatch_size: int = 512,
 ) -> int:
     """Pick the largest power-of-2-ish context that fits comfortably in VRAM.
 
@@ -296,25 +307,16 @@ def suggest_ctx(
     If `trained_ctx` is known, it also caps the result, extended by an
     explicitly supplied `rope_scale` greater than one for YaRN recipes.
 
-    The KV cache scales linearly with the number of parallel sequences, so
-    `parallel` multiplies the per-token estimate.
+    When `kv_f16_at_ctx` is supplied, sizes context using the exact KV bytes
+    at each candidate context (so non-linear sliding-window caches are sized
+    accurately). Otherwise assumes linear scaling per token and `parallel`.
     """
     free_for_kv = vram_mb - model_file_mb - compute_buffer_mb - safety_margin_mb
     if free_for_kv <= 0:
         return 4096  # last-resort minimum; user should pick a smaller quant
-    f16_per_token = (
-        f16_bytes_per_token
-        if f16_bytes_per_token is not None and f16_bytes_per_token > 0
-        else KV_PER_TOKEN_F16_BYTES.get(kv_class, KV_PER_TOKEN_F16_BYTES["default"])
-    )
     scale = KV_TYPE_F16_SCALE.get(kv_type, 1.0)
     if parallel < 1:
         parallel = 1
-    bytes_per_token = int(f16_per_token * scale) * parallel
-    if bytes_per_token <= 0:
-        return 4096
-    max_tokens = (free_for_kv * 1024 * 1024) // bytes_per_token
-    rounded = (max_tokens // 4096) * 4096
     # Clamp to the smallest applicable ceiling: trained context, then ctx_cap.
     ceiling = ctx_cap
     if trained_ctx is not None:
@@ -322,6 +324,44 @@ def suggest_ctx(
             int(trained_ctx * rope_scale) if rope_scale is not None and rope_scale > 1 else trained_ctx
         )
         ceiling = min(ceiling, trained_ceiling)
+    if kv_f16_at_ctx is not None:
+        budget_bytes = free_for_kv * 1024 * 1024
+        probe_min = kv_f16_at_ctx(4096, ubatch_size, parallel)
+        if probe_min is not None:
+            if int(probe_min * scale) > budget_bytes:
+                return 4096
+            if ceiling >= 4096 and ceiling % 4096 != 0:
+                probe_ceil = kv_f16_at_ctx(ceiling, ubatch_size, parallel)
+                if probe_ceil is not None and int(probe_ceil * scale) <= budget_bytes:
+                    return ceiling
+            hi = max(1, ceiling // 4096)
+            lo = 1
+            best = 4096
+            mid_search_failed = False
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = mid * 4096
+                kv_bytes = kv_f16_at_ctx(cand, ubatch_size, parallel)
+                if kv_bytes is None:
+                    mid_search_failed = True
+                    break
+                if int(kv_bytes * scale) <= budget_bytes:
+                    best = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if not mid_search_failed:
+                return max(4096, min(best, ceiling))
+    f16_per_token = (
+        f16_bytes_per_token
+        if f16_bytes_per_token is not None and f16_bytes_per_token > 0
+        else KV_PER_TOKEN_F16_BYTES.get(kv_class, KV_PER_TOKEN_F16_BYTES["default"])
+    )
+    bytes_per_token = int(f16_per_token * scale) * parallel
+    if bytes_per_token <= 0:
+        return 4096
+    max_tokens = (free_for_kv * 1024 * 1024) // bytes_per_token
+    rounded = (max_tokens // 4096) * 4096
     return max(4096, min(rounded, ceiling))
 
 
@@ -351,6 +391,8 @@ def _xmx_sdpa_worth_it(
     model_file_mb: int,
     kv_class: str,
     f16_bytes_per_token: int | None = None,
+    kv_f16_at_ctx: Callable[[int, int, int], int | None] | None = None,
+    ubatch_size: int = 512,
 ) -> bool:
     """True when this binary can use the XMX SDPA path *and* f16 KV still fits.
 
@@ -378,6 +420,8 @@ def _xmx_sdpa_worth_it(
         kv_class=kv_class,
         compute_buffer_mb=(PERF_COMPUTE_BUFFER_MB if vram_mb >= PERF_UBATCH_MIN_VRAM_MB else 768),
         f16_bytes_per_token=f16_bytes_per_token,
+        kv_f16_at_ctx=kv_f16_at_ctx,
+        ubatch_size=ubatch_size,
     )
     if ctx_f16 < XMX_SDPA_MIN_CTX:
         log.debug(
@@ -437,6 +481,7 @@ def default_recipe(
     parallel: int = 1,
     llama_server: str | None = None,
     f16_bytes_per_token: int | None = None,
+    kv_f16_at_ctx: Callable[[int, int, int], int | None] | None = None,
 ) -> LaunchRecipe:
     """A safe starting recipe for a freshly added model on a given arch/backend.
 
@@ -476,6 +521,8 @@ def default_recipe(
     else:
         use_q8 = prefer_q8_kv and profile.safe_kv_q8
 
+    perf_batching = vram_mb >= PERF_UBATCH_MIN_VRAM_MB
+    ubatch_size = PERF_UBATCH if perf_batching else 512
     if (
         backend == Backend.SYCL
         and arch in XMX_ARCHES
@@ -486,6 +533,8 @@ def default_recipe(
             model_file_mb=model_file_mb,
             kv_class=kv_class,
             f16_bytes_per_token=f16_bytes_per_token,
+            kv_f16_at_ctx=kv_f16_at_ctx,
+            ubatch_size=ubatch_size,
         )
     ):
         # Binary provably has oneDNN and f16 KV still affords a usable context:
@@ -494,9 +543,6 @@ def default_recipe(
         flash_attn = "on"
 
     kv_type = KVCacheType.Q8_0 if use_q8 else KVCacheType.F16
-    # Bump ubatch above llama.cpp's stock 512 when the card can absorb the
-    # bigger compute buffer; budget the larger buffer into the ctx suggestion.
-    perf_batching = vram_mb >= PERF_UBATCH_MIN_VRAM_MB
     # Allow users to cap auto-suggested context length via an env var. This is
     # a global ceiling, applied before the trained-context clamp, so it can be
     # used to keep configs portable across cards with different VRAM.
@@ -518,6 +564,8 @@ def default_recipe(
         parallel=parallel,
         ctx_cap=ctx_cap,
         f16_bytes_per_token=f16_bytes_per_token,
+        kv_f16_at_ctx=kv_f16_at_ctx,
+        ubatch_size=ubatch_size,
     )
     return LaunchRecipe(
         n_gpu_layers=999,
@@ -588,6 +636,8 @@ def recipe_to_dict(recipe: LaunchRecipe) -> dict:
             d["mmproj_offload"] = False
     if recipe.reranking:
         d["reranking"] = True
+    if recipe.embedding:
+        d["embedding"] = True
     if recipe.tensor_split:
         d["tensor_split"] = list(recipe.tensor_split)
         if recipe.split_mode:

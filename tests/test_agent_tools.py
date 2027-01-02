@@ -420,3 +420,361 @@ def test_search_files_stays_inside_the_project(tmp_path: Path) -> None:
     for glob in ("*", "../*", "../*.txt", "sub/../../*"):
         assert "outside" not in search_files("needle", root, glob).content
     assert "sub/a.txt:1: needle inside" in search_files("needle", root).content
+
+
+def _allow_own_process_signals(monkeypatch):
+    """Allow real POSIX kill/killpg strictly on process groups spawned by this test."""
+    import os
+    import posix
+
+    allowed: set[int] = set()
+    real_kill = posix.kill
+    real_killpg = posix.killpg
+
+    def scoped_kill(pid: int, sig: int) -> None:
+        if pid in allowed or -pid in allowed:
+            real_kill(pid, sig)
+            return
+        raise AssertionError(f"Refusing to signal unexpected pid {pid}")
+
+    def scoped_killpg(pgid: int, sig: int) -> None:
+        if pgid in allowed:
+            real_killpg(pgid, sig)
+            return
+        raise AssertionError(f"Refusing to signal unexpected pgid {pgid}")
+
+    monkeypatch.setattr(os, "kill", scoped_kill)
+    monkeypatch.setattr(os, "killpg", scoped_killpg)
+    return allowed, real_kill
+
+
+def _pid_alive_real(pid: int, real_kill) -> bool:
+    try:
+        real_kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        return ") Z " not in stat
+    except OSError:
+        return True
+
+
+@pytest.mark.asyncio
+async def test_execute_sync_tool_does_not_block_event_loop(tmp_root: Path) -> None:
+    import asyncio
+    import time
+
+    from arc_llama.agent.tools import Tool, ToolContext, ToolRegistry, ToolResult
+
+    reg = ToolRegistry()
+
+    def slow(_args: dict, _ctx: ToolContext) -> ToolResult:
+        time.sleep(0.5)
+        return ToolResult("done")
+
+    reg.register(Tool(name="slow", description="slow sync tool", parameters={"type": "object"}, handler=slow))
+    ctx = ToolContext(root=tmp_root, client=None)  # type: ignore[arg-type]
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not task.done():
+            await asyncio.sleep(0.05)
+            ticks += 1
+
+    task = asyncio.create_task(reg.execute("slow", {}, ctx))
+    tick_task = asyncio.create_task(ticker())
+    res = await task
+    await tick_task
+    assert res.content == "done"
+    assert ticks >= 3
+
+
+@pytest.mark.asyncio
+async def test_run_command_tool_does_not_block_event_loop(tmp_root: Path) -> None:
+    import asyncio
+    import time
+
+    from arc_llama.agent.tools import TOOLS, ToolContext
+
+    cmd = f'"{sys.executable}" -c "import time; time.sleep(1.0); print(1)"'
+    ctx = ToolContext(root=tmp_root, client=None)  # type: ignore[arg-type]
+    t0 = time.monotonic()
+    cmd_task = asyncio.create_task(TOOLS.execute("run_command", {"command": cmd}, ctx))
+    await asyncio.sleep(0.1)
+    loop_elapsed = time.monotonic() - t0
+    assert not cmd_task.done()
+    assert loop_elapsed < 0.5
+    res = await cmd_task
+    assert not res.error
+    assert res.content.strip() == "1"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group check")
+def test_run_command_timeout_kills_child_process(tmp_root: Path, monkeypatch) -> None:
+    import subprocess
+    import time
+
+    allowed, real_kill = _allow_own_process_signals(monkeypatch)
+    real_popen = subprocess.Popen
+
+    def track_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        allowed.add(proc.pid)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", track_popen)
+    pid_file = tmp_root / "child.pid"
+    cmd = f'"{sys.executable}" -c "import time; time.sleep(30)" & echo $! > "{pid_file}.tmp" && mv "{pid_file}.tmp" "{pid_file}"; wait'
+    res = run_command(cmd, tmp_root, timeout=0.5)
+    assert res.error
+    assert "timed out" in res.content.lower()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and _pid_alive_real(child_pid, real_kill):
+        time.sleep(0.05)
+    assert not _pid_alive_real(child_pid, real_kill), f"child process {child_pid} survived timeout"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group check")
+@pytest.mark.asyncio
+async def test_run_command_cancel_kills_child_process(tmp_root: Path, monkeypatch) -> None:
+    import asyncio
+    import time
+
+    from arc_llama.agent.tools import TOOLS, ToolContext
+
+    allowed, real_kill = _allow_own_process_signals(monkeypatch)
+    real_shell = asyncio.create_subprocess_shell
+    real_exec = asyncio.create_subprocess_exec
+
+    async def track_shell(*args, **kwargs):
+        proc = await real_shell(*args, **kwargs)
+        allowed.add(proc.pid)
+        return proc
+
+    async def track_exec(*args, **kwargs):
+        proc = await real_exec(*args, **kwargs)
+        allowed.add(proc.pid)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", track_shell)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", track_exec)
+    pid_file = tmp_root / "child.pid"
+    cmd = f'"{sys.executable}" -c "import time; time.sleep(30)" & echo $! > "{pid_file}.tmp" && mv "{pid_file}.tmp" "{pid_file}"; wait'
+    task = asyncio.create_task(
+        TOOLS.execute("run_command", {"command": cmd}, ToolContext(root=tmp_root, client=None))  # type: ignore[arg-type]
+    )
+    deadline = time.monotonic() + 3.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and _pid_alive_real(child_pid, real_kill):
+        await asyncio.sleep(0.05)
+    assert not _pid_alive_real(child_pid, real_kill), f"child process {child_pid} survived cancel"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group check")
+@pytest.mark.asyncio
+async def test_run_command_cancel_escalates_sigkill_for_sigterm_ignoring_child(
+    tmp_root: Path, monkeypatch
+) -> None:
+    import asyncio
+    import os
+    import shlex
+    import signal
+    import time
+
+    from arc_llama.agent.tools import TOOLS, ToolContext
+
+    allowed, real_kill = _allow_own_process_signals(monkeypatch)
+    prev_killpg = os.killpg
+    killpg_calls: list[tuple[int, int]] = []
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+        prev_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", recording_killpg)
+    real_shell = asyncio.create_subprocess_shell
+    real_exec = asyncio.create_subprocess_exec
+
+    async def track_shell(*args, **kwargs):
+        proc = await real_shell(*args, **kwargs)
+        allowed.add(proc.pid)
+        return proc
+
+    async def track_exec(*args, **kwargs):
+        proc = await real_exec(*args, **kwargs)
+        allowed.add(proc.pid)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", track_shell)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", track_exec)
+    pid_file = tmp_root / "child.pid"
+    tmp_pid = f"{pid_file}.tmp"
+    inner = (
+        f'trap "" TERM; '
+        f"echo $$ > {shlex.quote(tmp_pid)} && mv {shlex.quote(tmp_pid)} {shlex.quote(str(pid_file))}; "
+        f'exec {shlex.quote(sys.executable)} -c "import time; time.sleep(30)"'
+    )
+    cmd = f"sh -c {shlex.quote(inner)} & wait"
+    task = asyncio.create_task(
+        TOOLS.execute("run_command", {"command": cmd}, ToolContext(root=tmp_root, client=None))  # type: ignore[arg-type]
+    )
+    deadline = time.monotonic() + 3.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    try:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and _pid_alive_real(child_pid, real_kill):
+            await asyncio.sleep(0.05)
+        if _pid_alive_real(child_pid, real_kill):
+            try:
+                child_pgid: int | str = os.getpgid(child_pid)
+            except OSError as exc:
+                child_pgid = f"err:{exc}"
+            try:
+                stat = Path(f"/proc/{child_pid}/stat").read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                stat = f"err:{exc}"
+            pytest.fail(
+                f"SIGTERM-ignoring child {child_pid} survived cancel "
+                f"(allowed={sorted(allowed)}, killpg_calls={killpg_calls}, "
+                f"child_pgid={child_pgid}, stat={stat!r})"
+            )
+    finally:
+        if _pid_alive_real(child_pid, real_kill):
+            try:
+                real_kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_run_command_handles_non_utf8_output(tmp_root: Path) -> None:
+    cmd = f'"{sys.executable}" -c "import sys; sys.stdout.buffer.write(b\\"ok-\\xff-\\xfe\\n\\")"'
+    res = run_command(cmd, tmp_root)
+    assert not res.error
+    assert "ok-" in res.content
+    assert "\ufffd" in res.content
+
+
+@pytest.mark.asyncio
+async def test_write_file_in_flight_finishes_before_cancel_returns(tmp_root: Path, monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    from arc_llama.agent import tools as tools_mod
+
+    started = threading.Event()
+    release = threading.Event()
+    real_write_file = tools_mod.write_file
+
+    def slow_write(path: str, content: str, root: Path):
+        started.set()
+        release.wait(timeout=3.0)
+        return real_write_file(path, content, root)
+
+    monkeypatch.setattr(tools_mod, "write_file", slow_write)
+    task = asyncio.create_task(
+        tools_mod.TOOLS.execute(
+            "write_file",
+            {"path": "kept.txt", "content": "saved"},
+            tools_mod.ToolContext(root=tmp_root, client=None),  # type: ignore[arg-type]
+        )
+    )
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done(), "cancel returned before in-flight file edit completed"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (tmp_root / "kept.txt").read_text(encoding="utf-8") == "saved"
+
+
+@pytest.mark.asyncio
+async def test_run_command_cancel_during_spawn_still_kills_process(
+    tmp_root: Path, monkeypatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from arc_llama.agent import tools as tools_mod
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    reaped: list[int] = []
+    fake_proc = SimpleNamespace(pid=424242)
+
+    async def delayed_spawn(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return fake_proc
+
+    async def fake_reap(proc) -> None:
+        reaped.append(proc.pid)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", delayed_spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+    monkeypatch.setattr(tools_mod, "_kill_and_reap_async", fake_reap)
+
+    task = asyncio.create_task(tools_mod.run_command_async("echo hi", tmp_root))
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert reaped == [424242]
+
+
+@pytest.mark.asyncio
+async def test_run_command_spawn_oserror_with_and_without_cancel(
+    tmp_root: Path, monkeypatch
+) -> None:
+    import asyncio
+
+    from arc_llama.agent import tools as tools_mod
+
+    async def fail_immediate(*_args, **_kwargs):
+        raise FileNotFoundError("no such binary")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", fail_immediate)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_immediate)
+    res = await tools_mod.run_command_async("echo hi", tmp_root)
+    assert res.error is True
+    assert "Error running command: no such binary" in res.content
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail_after_wait(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        raise OSError("boom")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", fail_after_wait)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_after_wait)
+    task = asyncio.create_task(tools_mod.run_command_async("echo hi", tmp_root))
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task

@@ -15,12 +15,20 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from arc_llama import __version__
 from arc_llama.arch import Arch, Backend, aot_arch_for, hardware_support
 from arc_llama.binary import detect_backends, detect_llama_server_backend
 from arc_llama.config import Config
-from arc_llama.detect import lspci_intel_gpus
+from arc_llama.detect import (
+    WSL_INSTALL_ON_WINDOWS_HINT,
+    integrated_gpu_notice,
+    is_integrated_gpu,
+    is_wsl,
+    lspci_intel_gpus,
+    only_integrated_gpus,
+)
 from arc_llama.platform_checks import (
     DoctorReport,
     format_bytes,
@@ -32,6 +40,7 @@ from arc_llama.platform_checks import (
     old_mesa_vulkan_warning,
     old_windows_arc_driver_warning,
     oneapi_setvars_path,
+    oneapi_setvars_version,
     parse_kernel_version,
     pcie_link_warning,
     rebar_likely_enabled,
@@ -42,7 +51,31 @@ from arc_llama.runtime import older_runtime_notice
 from arc_llama.runtime_pin import LLAMA_CPP_BUILD
 
 
+def _render_nodes_accessible(dri_dir: Path = Path("/dev/dri")) -> tuple[bool | None, list[str]]:
+    """Return ``(accessible, nodes)`` for ``/dev/dri/renderD*``.
+
+    ``None`` means no render nodes exist on disk; ``True`` means at least one
+    could be opened read/write (so missing group names don't block GPU access).
+    """
+    try:
+        nodes = sorted(str(p) for p in dri_dir.glob("renderD*"))
+    except OSError:
+        return None, []
+    if not nodes:
+        return None, []
+    for node in nodes:
+        try:
+            fd = os.open(node, os.O_RDWR | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            continue
+        else:
+            os.close(fd)
+            return True, nodes
+    return False, nodes
+
+
 def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> dict[str, Any]:
+    from arc_llama.bline_support import collect_bline_secrets
     from arc_llama.issue_report import redact
 
     sources = [os.environ, *(model.env for model in cfg.models)] if cfg else [os.environ]
@@ -50,13 +83,14 @@ def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> d
         value for source in sources for key, value in source.items()
         if re.search(r"key|token|secret|password|credential", key, re.I) and isinstance(value, str) and len(value) >= 8
     }
+    secret_values.update(collect_bline_secrets(cfg))
     if cfg:
         secret_values.update(value for value in (cfg.server.admin_token, cfg.file_admin_token)
                              if isinstance(value, str) and value)
 
     def clean(value: Any) -> Any:
         if isinstance(value, str):
-            value = redact(value).replace("$HOME", "~")
+            value = redact(value, extra_secrets=secret_values).replace("$HOME", "~")
             value = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", value)
             for secret in sorted(secret_values, key=len, reverse=True):
                 value = value.replace(secret, "[REDACTED]")
@@ -64,7 +98,7 @@ def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> d
         if isinstance(value, list):
             return [clean(item) for item in value]
         if isinstance(value, dict):
-            return {key: clean(item) for key, item in value.items()}
+            return {clean(str(key)): clean(item) for key, item in value.items()}
         return value
 
     data = clean({
@@ -129,11 +163,13 @@ def register_diagnostic_commands(
         report = DoctorReport()
 
         cfg: Config | None = None
+        cfg_error: str | None = None
         if config_path.exists():
             try:
                 cfg = load_config(config_path)
-            except Exception:
-                console.print("[yellow]  warning: could not read config[/yellow]")
+            except Exception as exc:
+                cfg_error = str(exc) or exc.__class__.__name__
+                console.print(f"  warning: could not read config: {cfg_error}", markup=False, style="red")
 
         # Kernel + driver (Linux-only diagnostics)
         if is_windows():
@@ -211,8 +247,14 @@ def register_diagnostic_commands(
                             hint="The slot is likely chipset-wired or lane-limited; check the board manual and BIOS slot setting. "
                             "If it should run full width, reseat the card. Idle power saving can lower speed, so confirm under load.",
                         )
-                # ReBAR aperture — critical for Arc llama.cpp performance
-                if not is_windows() and g.sysfs_path:
+                # ReBAR aperture — critical for discrete Arc llama.cpp performance.
+                # Skip integrated graphics (never by "unknown card").
+                if is_integrated_gpu(g.arch, g.pci_slot):
+                    console.print(
+                        f"        ReBAR:   [dim]skipped (integrated graphics @ {escape(g.pci_slot)})[/dim]"
+                    )
+                    report.add("rebar", None, f"{g.pci_slot} skipped (integrated graphics)")
+                elif not is_windows() and g.sysfs_path:
                     bar = max_memory_bar_bytes(g.sysfs_path)
                     rebar = rebar_likely_enabled(g.sysfs_path, g.vram_mb)
                     bar_txt = format_bytes(bar) if bar is not None else "unknown"
@@ -250,9 +292,10 @@ def register_diagnostic_commands(
                             severity="warn",
                             hint="Kernel 6.14+ recommended for stable xe on Battlemage.",
                         )
-                # AOT build guidance — eliminates the ~20s SYCL JIT cold start
-                # that every model swap pays on Battlemage (where the JIT cache is
-                # disabled to dodge a SIGSEGV). Compute the ocloc -device string
+                # AOT build guidance — avoids the ~20s SYCL JIT compile on a
+                # first or uncached launch on Battlemage (SYCL's own cache is
+                # disabled to dodge a SIGSEGV; compute-runtime's cache stays
+                # on). Compute the ocloc -device string
                 # from the user's actual detected device ID rather than a static
                 # hint, so an A770 owner sees `acm-g10` and a B580 owner sees
                 # `bmg-g21`.
@@ -261,19 +304,40 @@ def register_diagnostic_commands(
                     console.print(
                         f"        AOT:      [dim]build with "
                         f"-DGGML_SYCL_DEVICE_ARCH={aot} "
-                        f"(ocloc -device {aot}) to skip the ~20s JIT cold start[/dim]"
+                        f"(ocloc -device {aot}) to avoid the ~20s compile on uncached launches[/dim]"
                     )
-            report.add("gpus", True, f"{len(gpus)} Intel GPU(s)")
+            if only_integrated_gpus(gpus):
+                notice = integrated_gpu_notice(gpus)
+                console.print(f"\n  [yellow]{escape(notice)}[/yellow]")
+                report.add("gpus", False, notice, severity="warn")
+            else:
+                report.add("gpus", True, f"{len(gpus)} Intel GPU(s)")
         else:
             console.print("\n  [red]no Intel GPUs detected via sysfs[/red]")
-            report.add("gpus", False, "no Intel GPUs via sysfs", severity="fail")
-            raw = lspci_intel_gpus()
-            if raw:
-                console.print("\n  raw lspci output for Intel display devices:")
-                for line in raw.splitlines():
-                    console.print(f"    {line}")
+            if is_wsl():
+                console.print(f"  [yellow]{WSL_INSTALL_ON_WINDOWS_HINT}[/yellow]")
+                report.add(
+                    "gpus",
+                    False,
+                    "no Intel GPUs via sysfs",
+                    severity="fail",
+                    hint=WSL_INSTALL_ON_WINDOWS_HINT,
+                )
             else:
-                console.print("    lspci shows no Intel display devices either.")
+                report.add("gpus", False, "no Intel GPUs via sysfs", severity="fail")
+            if not is_windows():
+                if shutil.which("lspci") is None:
+                    console.print(
+                        "    lspci is not installed (install pciutils to double-check PCI devices)."
+                    )
+                else:
+                    raw = lspci_intel_gpus()
+                    if raw:
+                        console.print("\n  raw lspci output for Intel display devices:")
+                        for line in raw.splitlines():
+                            console.print(f"    {line}")
+                    else:
+                        console.print("    lspci shows no Intel display devices either.")
 
         # External tools
         console.print("\n  external tools:")
@@ -282,13 +346,18 @@ def register_diagnostic_commands(
             console.print(f"    {tool:<14} {path or '— missing —'}")
             report.add(f"tool_{tool}", True if path else None, path or "Optional tool not found")
 
+        uses_sycl = bool(
+            cfg is not None
+            and any(g.enabled and g.backend == Backend.SYCL.value for g in cfg.gpus)
+        )
+
         # Level Zero loader (required for SYCL)
         console.print("\n  Level Zero:")
         lz_ok, lz_path = level_zero_loader_present()
         if lz_ok:
             console.print(f"    loader:      {_doctor_marker(True)}  {lz_path}")
             report.add("level_zero", True, lz_path)
-        else:
+        elif uses_sycl:
             console.print(
                 f"    loader:      {_doctor_marker(False, 'warn')}  not found "
                 f"(install intel-level-zero-gpu / compute-runtime for SYCL)"
@@ -300,6 +369,15 @@ def register_diagnostic_commands(
                 severity="warn",
                 hint="Install intel-level-zero-gpu / intel-compute-runtime packages.",
             )
+        else:
+            console.print(
+                "    loader:      [dim]not found (only needed for SYCL)[/dim]"
+            )
+            report.add(
+                "level_zero",
+                None,
+                "Level Zero loader not found (only needed for SYCL)",
+            )
 
         # Permissions (Linux-only)
         if is_windows():
@@ -309,32 +387,70 @@ def register_diagnostic_commands(
                 report.add(f"group_{group}", None, "Group checks are not available on Windows.")
         else:
             console.print("\n  user groups:")
+            dri_ok, dri_nodes = _render_nodes_accessible()
+            if dri_ok is True:
+                console.print(f"    render nodes: {_doctor_marker(True)}  accessible ({', '.join(dri_nodes)})")
             membership = user_in_groups("render", "video")
             for needed, ok in membership.items():
-                console.print(
-                    f"    {needed:<14} {_doctor_marker(ok, 'warn' if not ok else 'info')}"
-                )
-                report.add(
-                    f"group_{needed}",
-                    ok,
-                    needed,
-                    severity="warn" if not ok else "info",
-                    hint=("sudo usermod -aG render,video $USER && re-login" if not ok else ""),
-                )
-            if not all(membership.values()):
+                if not ok and dri_ok is True:
+                    console.print(
+                        f"    {needed:<14} [dim]not in group (render device already accessible)[/dim]"
+                    )
+                    report.add(
+                        f"group_{needed}",
+                        None,
+                        f"{needed} (not in group, but /dev/dri/renderD* is accessible)",
+                    )
+                else:
+                    console.print(
+                        f"    {needed:<14} {_doctor_marker(ok, 'warn' if not ok else 'info')}"
+                    )
+                    report.add(
+                        f"group_{needed}",
+                        ok,
+                        needed,
+                        severity="warn" if not ok else "info",
+                        hint=("sudo usermod -aG render,video $USER && re-login" if not ok else ""),
+                    )
+            if not all(membership.values()) and dri_ok is not True:
                 console.print(
                     "    [yellow]→ add yourself with `sudo usermod -aG render,video $USER` "
                     "and re-login.[/yellow]"
                 )
+
+        llama_server: Path | None = None
+        backends: set[Backend] = set()
+        primary: Backend | None = None
+        sycl_hint: str | None = None
+        if cfg is not None and cfg.paths.llama_server:
+            llama_server = Path(shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server).expanduser()
+            if llama_server.exists():
+                backends = detect_backends(llama_server)
+                primary = detect_llama_server_backend(llama_server)
+                if Backend.SYCL in backends:
+                    from arc_llama.server_caps import probe_server_caps
+
+                    caps = probe_server_caps(
+                        str(llama_server),
+                        oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None),
+                    )
+                    sycl_hint = sycl_runtime_error_hint(caps.probe_error)
 
         # oneAPI
         console.print("\n  oneAPI:")
         configured = Path(cfg.paths.oneapi_setvars).expanduser() if cfg is not None and cfg.paths.oneapi_setvars else None
         setvars = configured if configured is not None and configured.exists() else oneapi_setvars_path()
         if setvars is not None:
-            console.print(f"    setvars:     {_doctor_marker(True)}  {setvars}")
-            report.add("oneapi_setvars", True, str(setvars))
-        else:
+            setvars_version = oneapi_setvars_version(setvars)
+            if sycl_hint and (setvars_version is None or setvars_version < (2026, 2)):
+                found = f"{setvars_version[0]}.{setvars_version[1]}" if setvars_version else "version unknown"
+                detail = f"{setvars} ({found}; installed runtime needs oneAPI 2026.2)"
+                console.print(f"    setvars:     {_doctor_marker(False, 'warn')}  {escape(detail)}")
+                report.add("oneapi_setvars", False, detail, severity="warn", hint=sycl_hint)
+            else:
+                console.print(f"    setvars:     {_doctor_marker(True)}  {setvars}")
+                report.add("oneapi_setvars", True, str(setvars))
+        elif uses_sycl:
             console.print(
                 f"    setvars:     {_doctor_marker(False, 'warn')}  not found — "
                 f"install Intel oneAPI Base Toolkit if building llama.cpp from source"
@@ -346,26 +462,40 @@ def register_diagnostic_commands(
                 severity="warn",
                 hint="Install Intel oneAPI Base Toolkit to build a SYCL llama-server.",
             )
+        else:
+            console.print(
+                "    setvars:     [dim]not found (only needed for SYCL)[/dim]"
+            )
+            report.add(
+                "oneapi_setvars",
+                None,
+                "setvars not found (only needed for SYCL)",
+            )
 
         # llama-server binary
         console.print("\n  llama-server binary:")
-        if cfg is not None:
-            llama_server = Path(shutil.which(cfg.paths.llama_server) or cfg.paths.llama_server).expanduser()
+        if cfg is not None and llama_server is not None:
             if llama_server.exists():
-                backends = detect_backends(llama_server)
-                primary = detect_llama_server_backend(llama_server)
+                if is_windows() and cfg.paths.llama_server:
+                    from arc_llama.runtime import VC_REDIST_URL, check_windows_runtime_dlls
+
+                    dll_error = check_windows_runtime_dlls(llama_server)
+                    if dll_error:
+                        console.print(f"    {dll_error}", markup=False, style="red")
+                        report.add(
+                            "windows_vc_redist",
+                            False,
+                            dll_error,
+                            severity="fail",
+                            hint=VC_REDIST_URL,
+                        )
                 backend_list = (
                     ", ".join(sorted(b.value for b in backends)) if backends else "unknown"
                 )
                 console.print(f"    path:        {llama_server}")
                 console.print(f"    backends:    {backend_list}")
-                if Backend.SYCL in backends:
-                    from arc_llama.server_caps import probe_server_caps
-
-                    caps = probe_server_caps(str(llama_server), oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None))
-                    hint = sycl_runtime_error_hint(caps.probe_error)
-                    if hint:
-                        report.add("sycl_runtime", False, "SYCL runtime ABI mismatch", severity="fail", hint=hint)
+                if sycl_hint:
+                    report.add("sycl_runtime", False, "SYCL runtime ABI mismatch", severity="fail", hint=sycl_hint)
                 from arc_llama.known_bad_runtimes import installed_runtime_warning
 
                 warning = installed_runtime_warning(llama_server, "windows" if is_windows() else "linux",
@@ -415,7 +545,7 @@ def register_diagnostic_commands(
                     hint="Run arc-llama install-runtime, or point paths.llama_server at a build.",
                 )
         else:
-            console.print("    [dim]no config loaded[/dim]")
+            console.print("    [dim]no config loaded (run arc-llama init or arc-llama start first)[/dim]")
             report.add("llama_server", None, "No config loaded")
 
         runtime_notice = older_runtime_notice(cfg.paths.llama_server) if cfg is not None else None
@@ -439,11 +569,31 @@ def register_diagnostic_commands(
             from arc_llama.runtime_correctness import read_checks
 
             for name, record in read_checks(cfg).items():
-                if record.get("status") == "warning" and cfg.find_model(name) is not None:
+                model_cfg = next((m for m in cfg.models if m.name == name), None)
+                if record.get("status") == "warning" and model_cfg is not None:
+                    is_bline = model_cfg.engine == "bline" or record.get("engine") == "bline"
                     detail = f"{name} on {record.get('build', 'build not reported')}: {record.get('detail', '')}"
-                    console.print(f"    [yellow]runtime self-check: {detail}[/yellow]")
-                    report.add(f"runtime_correctness_{name}", False, detail, severity="warn",
-                               hint="Model remains available. Consider arc-llama runtime rollback.")
+                    if record.get("kind") == "new_model":
+                        hint = "Model remains available."
+                    elif is_bline:
+                        hint = "Model remains available. Consider updating or reinstalling B-Line."
+                    else:
+                        hint = "Model remains available. Consider arc-llama runtime rollback."
+                    console.print(f"    [yellow]runtime self-check: {escape(detail)}[/yellow]")
+                    report.add(f"runtime_correctness_{name}", False, detail, severity="warn", hint=hint)
+            if not is_windows() and (cfg.bline.image or any(m.engine == "bline" for m in cfg.models)):
+                from arc_llama.bline_runtime import bline_kernel_status
+
+                k_status, k_msg = bline_kernel_status()
+                if k_status == "warning":
+                    console.print(f"    [yellow]B-Line kernel: {escape(k_msg)}[/yellow]")
+                    report.add(
+                        "bline_kernel",
+                        False,
+                        k_msg,
+                        severity="warn",
+                        hint="Move off Linux kernel 7.0 (for example to Linux 7.3.8 or newer).",
+                    )
 
         console.print("\n  config:")
         if cfg is not None:
@@ -457,6 +607,15 @@ def register_diagnostic_commands(
                         f"      - {gpu_cfg.pci_slot}  {gpu_cfg.name or gpu_cfg.arch}  "
                         f"backend={gpu_cfg.backend}  [{status}]"
                     )
+        elif cfg_error is not None:
+            console.print(f"    invalid/unreadable at {config_path}: {cfg_error}", markup=False, style="red")
+            report.add(
+                "config",
+                False,
+                f"invalid/unreadable at {config_path}: {cfg_error}",
+                severity="fail",
+                hint=f"Fix or restore {config_path}.",
+            )
         else:
             console.print(
                 f"    [yellow]missing[/yellow] at {config_path} — run [bold]arc-llama init[/bold]."
@@ -512,9 +671,9 @@ def register_diagnostic_commands(
             console.print("    [green]all checked gates look good[/green]")
         else:
             for c in fails + warns:
-                console.print(f"    {_doctor_marker(c.ok, c.severity)}  {c.name}: {c.detail}")
+                console.print(f"    {_doctor_marker(c.ok, c.severity)}  {c.name}: {escape(c.detail)}")
                 if c.hint:
-                    console.print(f"        → {c.hint}")
+                    console.print(f"        → {escape(c.hint)}")
         return report, gpus, cfg
 
     @cli.command("report")
@@ -524,6 +683,7 @@ def register_diagnostic_commands(
         help="Start a GitHub Discussion instead of an issue.",
     )
     @click.option("--title", default="", help="Short summary of the problem.")
+    @click.option("--model", "model_name", default=None, help="Include logs and version for this model.")
     @click.option(
         "--no-open",
         is_flag=True,
@@ -536,13 +696,20 @@ def register_diagnostic_commands(
         help="Print a plain hardware report to paste anywhere instead of opening GitHub.",
     )
     @click.pass_context
-    def report_cmd(ctx: click.Context, discussion: bool, title: str, no_open: bool, as_text: bool) -> None:
+    def report_cmd(
+        ctx: click.Context,
+        discussion: bool,
+        title: str,
+        model_name: str | None,
+        no_open: bool,
+        as_text: bool,
+    ) -> None:
         """Open a prefilled GitHub problem report in your browser.
 
         Version, OS, Python, GPU, driver stack, Mesa, RAM, the device
-        llama-server would use, and the end of the newest llama-server log are
-        filled in after removing home paths and tokens. Nothing is sent until
-        you review it and submit it on GitHub.
+        llama-server would use, and the end of the newest engine log are
+        filled in after removing home paths, private addresses, and tokens.
+        Nothing is sent until you review it and submit it on GitHub.
         """
         import webbrowser
 
@@ -557,13 +724,21 @@ def register_diagnostic_commands(
             gpus = detect_gpus(enrich=False)
         except Exception:
             gpus = []
-        context = collect_context(cfg, detected_gpus=gpus)
+        context = collect_context(
+            cfg,
+            detected_gpus=gpus,
+            model=model_name,
+            run_bline_doctor=True,
+        )
         context.hardware = hardware_lines(cfg)
         if as_text:
             click.echo(context.environment_text())
             click.echo(context.gpu_text())
             return
         link = build_report_link(context, kind="discussion" if discussion else "issue", title=title)
+        if context.routing_lines:
+            for line in context.routing_lines:
+                console.print(f"[dim]{escape(line)}[/dim]")
         if link.trimmed:
             console.print(
                 f"[dim]Kept the last {link.log_lines_included} log lines so the link "
@@ -587,29 +762,48 @@ def register_diagnostic_commands(
         "--output",
         type=click.Path(path_type=Path, dir_okay=False),
         default=None,
-        help="Output zip path (default: ./arc-llama-support-bundle.zip).",
+        help="Output zip path (default: ./arc-llama-support-bundle-<timestamp>.zip).",
     )
     @click.pass_context
     def support_bundle_cmd(ctx: click.Context, output: Path | None) -> None:
         """Write a redacted diagnostic bundle for troubleshooting."""
+        from datetime import datetime, timezone
+
         from arc_llama.support_bundle import create_support_bundle
 
         config_path: Path = ctx.obj["config_path"]
+        doctor_report: dict[str, Any] | None = None
+        cfg: Config | None = None
+        gpus: list[Any] = []
         try:
-            cfg = load_config(config_path) if config_path.exists() else None
+            with console.capture(), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                report, gpus, cfg = collect_doctor(ctx)
+            doctor_report = _doctor_json(report, gpus, cfg)
         except Exception:
-            cfg = None
-        try:
-            gpus = detect_gpus(enrich=True)
-        except Exception:
-            gpus = []
-        destination = output or Path.cwd() / "arc-llama-support-bundle.zip"
+            try:
+                cfg = load_config(config_path) if config_path.exists() else None
+            except Exception:
+                cfg = None
+            try:
+                gpus = detect_gpus(enrich=True)
+            except Exception:
+                gpus = []
+        if output is not None:
+            destination = output
+        else:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            destination = Path.cwd() / f"arc-llama-support-bundle-{stamp}.zip"
+            suffix = 2
+            while destination.exists():
+                destination = Path.cwd() / f"arc-llama-support-bundle-{stamp}-{suffix}.zip"
+                suffix += 1
         try:
             bundle = create_support_bundle(
                 destination,
                 config_path=config_path,
                 cfg=cfg,
                 gpus=gpus,
+                doctor_report=doctor_report,
             )
         except FileExistsError as exc:
             raise click.ClickException(f"Output already exists: {destination}") from exc

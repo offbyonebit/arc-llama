@@ -22,6 +22,8 @@ from urllib.parse import quote, urlencode
 
 from huggingface_hub import constants, hf_hub_url
 
+from arc_llama.arch import Backend
+from arc_llama.binary import verify_intel_gpu_visible
 from arc_llama.compatibility_io import _hub_read
 from arc_llama.gguf_meta import gguf_shards, split_info
 from arc_llama.model_compatibility import (
@@ -293,7 +295,18 @@ async def validate(
         )
 
 
-async def check_runtime(starter: Starter, command: str) -> None:
+async def check_runtime(
+    starter: Starter,
+    command: str,
+    *,
+    backend: str = Backend.VULKAN.value,
+    env: dict[str, str] | None = None,
+) -> None:
+    from arc_llama.runtime import check_windows_runtime_dlls
+
+    dll_error = await asyncio.to_thread(check_windows_runtime_dlls, command)
+    if dll_error:
+        raise ValueError(dll_error)
     identity = await asyncio.to_thread(runtime_identity, command)
     if (
         identity is None
@@ -302,6 +315,9 @@ async def check_runtime(starter: Starter, command: str) -> None:
         raise ValueError(
             "This runtime could not confirm the model architecture. No model weights were downloaded. Choose another model or check your runtime in System."
         )
+    await asyncio.to_thread(
+        verify_intel_gpu_visible, command, backend, env=env, before_download=True
+    )
 
 
 def source(starter: Starter) -> str:

@@ -5,9 +5,23 @@
 The guided launcher has been available since 1.1. Open the guided browser setup:
 
 ```bash
-pip install arc-llama
+# Linux — pipx (Ubuntu/Mint/Debian: sudo apt install pipx; Fedora: sudo dnf install pipx; Arch: sudo pacman -S python-pipx)
+pipx install arc-llama
+
+# Or uv (curl -LsSf https://astral.sh/uv/install.sh | sh && source "$HOME/.local/bin/env")
+uv tool install arc-llama
+
+# Or pip inside a virtual environment (Linux)
+python3 -m venv .venv && .venv/bin/pip install arc-llama
+# Windows (PowerShell):
+# py -m venv .venv; .\.venv\Scripts\pip install arc-llama
+
 arc-llama start
 ```
+
+If your shell says `arc-llama: command not found`, run `pipx ensurepath` (or
+`uv tool update-shell`) and open a new terminal. `python -m arc_llama` only
+works inside the virtual environment from the third option.
 
 Keep the terminal open while you use it. The browser shows your detected GPU,
 searches the current public Hugging Face catalog for a chat model with known
@@ -43,7 +57,7 @@ If you already know which model you want, `run` still accepts a registered
 model name, local GGUF, or explicit Hugging Face GGUF/quant specification:
 
 ```bash
-pip install arc-llama
+pipx install arc-llama   # or: uv tool install arc-llama (or pip inside a venv)
 arc-llama run /path/to/Qwen3-8B-Q4_K_M.gguf
 
 # Also valid after registration, or for a Hugging Face download:
@@ -86,8 +100,12 @@ referenced model; a hardlinked model keeps its own directory entry until deleted
 The individual steps remain available when you want explicit control:
 
 ```bash
-# 1. Install
-pip install arc-llama
+# 1. Install (Linux: pipx or uv; or pip inside a virtual environment)
+pipx install arc-llama
+# Or: uv tool install arc-llama
+# Or: python3 -m venv .venv && .venv/bin/pip install arc-llama
+# Windows (PowerShell):
+# py -m venv .venv; .\.venv\Scripts\pip install arc-llama
 
 # Or install in editable mode for development:
 # git clone https://github.com/offbyonebit/arc-llama
@@ -198,16 +216,28 @@ It still has to pass the flag check and the canary before it switches, and
 a pass doesn't prove MoE models load. `install-runtime` has no override.
 
 The list ships inside Arc Llama and is never fetched online. Once llama.cpp
-fixes the crash, a later Arc Llama release lifts the block: run
-`pip install -U arc-llama`, then `arc-llama runtime update`.
+fixes the crash, a later Arc Llama release lifts the block: upgrade with
+`pipx upgrade arc-llama`, `uv tool upgrade arc-llama`, or (inside a venv)
+`pip install -U arc-llama`, then run `arc-llama runtime update`.
 
 ## Thinking models
 
-The **Think** checkbox beside the chat composer remembers its choice per chat.
-It defaults on, preserving the model's configured behavior. Off asks compatible
-thinking templates for a direct answer using `enable_thinking: false`; templates
-that do not support this setting can ignore it. Work mode and model recipes are
-unaffected.
+The **Think** checkbox beside the chat composer adapts to the selected model's
+chat template and remembers its choice per chat. It defaults on, preserving the
+model's configured behavior:
+
+- Templates with `enable_thinking`: **Think** unchecked sends both
+  `enable_thinking: false` and `reasoning_effort: "none"`.
+- Templates with `reasoning_effort` or `reasoning_strength` that support
+  `"none"`: **Think** unchecked sends `reasoning_effort: "none"`.
+- Templates with `reasoning_effort` or `reasoning_strength` without `"none"`
+  (such as gpt-oss and Muse Glimmer): the switch is labeled **Think less**
+  (unchecked by default); checking it sends `reasoning_effort: "low"`.
+- Models without thinking controls in their template hide the switch.
+
+Ollama `/api/chat` and `/api/generate` requests also translate `think`
+(`true`, `false`, or an effort level such as `"low"` or `"none"`) the same
+way. Work mode and model recipes are unaffected.
 
 After a runtime update, rollback or a model's runtime/backend change, its next
 load runs two short greedy correctness prompts for chat models. Embedding and
@@ -219,9 +249,11 @@ The check never rolls back automatically. Set `runtime_self_check = false` in
 `[server]` to disable these prompts (default `true`). Results are saved in the
 state directory; these simple checks are not a general model-quality test.
 
-## Starting at Windows login
+<a name="starting-at-windows-login"></a>
+## Starting at login
 
-Use the current Python environment and config to register login startup:
+Use the current Python environment and config to register login startup (Task
+Scheduler on Windows, `systemd --user` on Linux):
 
 ```bash
 arc-llama autostart enable
@@ -229,18 +261,22 @@ arc-llama autostart status
 arc-llama autostart disable
 ```
 
-The task starts `serve` at your next login for your user, with no elevated run
-level or password. `--config PATH` before `autostart` selects another config;
-each user/config pair has its own task. Status shows the registered command.
-Disable removes only this command's task; a server already running continues
-until stopped. Task Scheduler keeps the startup command inspectable without a
-Startup-folder shortcut.
+On Windows, the task starts `serve` at your next login for your user, with no
+elevated run level or password. `--config PATH` before `autostart` selects
+another config; each user/config pair has its own task. Status shows the
+registered command. Disable removes only this command's task; a server already
+running continues until stopped. Task Scheduler keeps the startup command
+inspectable without a Startup-folder shortcut.
 
-Startup prefers the current environment's `pythonw.exe`. If it is absent,
+Windows startup prefers the current environment's `pythonw.exe`. If it is absent,
 Windows PowerShell starts the same Python with a hidden window and waits for
 the server. Output goes to the log path printed by enable, under the state
 directory's `autostart` folder. Relative paths use the config folder when it
-exists. On Linux these commands print the `arc-llama systemd` alternative.
+exists.
+
+On Linux, `autostart` writes and manages `~/.config/systemd/user/arc-llama.service`
+(or the active `XDG_CONFIG_HOME` systemd user unit path). Use `arc-llama systemd`
+to print or write a unit file with a custom service name or description.
 
 ## Keeping long chats usable
 
@@ -260,10 +296,12 @@ start a new chat.
 ## Context budgets and interrupted answers
 
 The chat meter includes the reply token limit (1024 by default). Change it in
-**Settings → Chat preset → Reply token limit**. For a resident local text model,
-Arc Llama applies its chat template and tokenizer and reads its actual per-slot
-context, including parallel inference limits. An exact over-budget request offers
-compaction or settings changes before generation. The saved transcript stays intact.
+**Settings → Chat preset → Reply token limit**. For a resident local text model
+(llama.cpp via `/props`, `/apply-template` and `/tokenize`; B-Line via
+`/v1/models` and `/v1/messages/count_tokens`), Arc Llama reads its actual
+per-slot context, including parallel inference limits.
+An exact over-budget request offers compaction or settings changes before
+generation. The saved transcript stays intact.
 Upstream models, images, unloaded models, and runtimes without counting endpoints
 show an explicitly approximate budget; image token costs depend on the projector.
 Counting never loads a model or sends chat text to an external upstream.
@@ -272,11 +310,11 @@ Stopped and interrupted answers retain their partial text and reasoning, with a
 status label that survives reopening and exporting the chat. A disconnected or
 unfinished stream is marked interrupted; it is not presented as a completed answer.
 
-Local streaming requests have separate deadlines after model loading completes:
+Local requests have deadlines after model loading completes:
 
 ```toml
 [server]
-inference_first_response_seconds = 600.0  # headers and first streamed bytes
+inference_first_response_seconds = 600.0  # first streamed bytes, or a whole answer without streaming
 inference_stream_idle_seconds = 120.0     # gap between subsequent chunks
 ```
 
@@ -284,7 +322,16 @@ Set either value to `0` for an intentional unlimited deadline. Long prefills use
 the first-response allowance; active streams can run longer than either deadline.
 A timeout closes the backend request and releases its request/resource counters,
 so a later request can proceed. Connection establishment has a separate 10-second
-limit. Non-streaming requests retain their existing 600-second network timeout.
+limit. A request without streaming has to finish within the first-response allowance.
+
+With streaming on, a request that's quiet for 15 seconds (a model load, a long prompt, a
+turn in the queue) gets a comment line every 15 seconds, so coding tools don't take the
+silence for a lost connection. An error after that arrives inside the stream as
+`data: {"error": ...}`, and Claude apps get Anthropic's `ping` and `error` events instead.
+Ollama's `/api` paths have no such line and stay quiet.
+
+When an app hangs up, its request is dropped and the model stops writing. A model that
+was loading for it keeps loading, so the next try is quick.
 
 Loading a model has its own budget: reading the weights and, on the first load
 after a runtime install or update, compiling GPU kernels. It's 300 seconds by
@@ -367,5 +414,21 @@ one hour, further automatic recovery pauses until you explicitly stop and load
 the model (or restart Arc Llama). Recovery failures and the pause reason appear
 on the model card. Set `[server] watchdog = false` in config and restart Arc
 Llama to disable all watchdog probes and restarts. Recovery history is local to
-the running router, not persisted across restarts. Long-running B60 soak tests
-on Linux and Windows are still required before shipping this feature.
+the running router, not persisted across restarts. Watchdog recovery is covered
+by automated tests; long-running B60 soak results are not yet recorded.
+
+## Uninstalling
+
+1. Stop any running `arc-llama` server and disable login startup if you turned it on:
+   - **Windows:** `arc-llama autostart disable`
+   - **Linux:** `arc-llama autostart disable` (or `systemctl --user disable --now arc-llama.service`, then remove `~/.config/systemd/user/arc-llama.service` and run `systemctl --user daemon-reload`)
+2. Remove the package:
+   - **pipx:** `pipx uninstall arc-llama`
+   - **uv:** `uv tool uninstall arc-llama`
+   - **pip / virtualenv:** `pip uninstall arc-llama` (or delete the `.venv` folder)
+3. *(Optional)* Delete leftover configuration, data, runtimes and downloaded models:
+   - **Config:** `~/.config/arc-llama` on Linux (`$XDG_CONFIG_HOME/arc-llama`), or `%APPDATA%\arc-llama` on Windows.
+   - **State (chats, Work jobs, harnesses, installed runtimes, caches):** `~/.local/state/arc-llama` on Linux (`$XDG_STATE_HOME/arc-llama`), or `%LOCALAPPDATA%\arc-llama` on Windows.
+   - **Models:** the folder configured as `paths.models_dir` (defaults: `~/.local/share/arc-llama/models` on Linux, `%LOCALAPPDATA%\arc-llama\models` on Windows). Keep this folder if you want to reuse your `.gguf` files later. On Windows, the default `models` folder sits **inside** `%LOCALAPPDATA%\arc-llama`, so move or spare `models` before deleting the state folder.
+
+Uninstalling the package leaves these folders intact so upgrading or reinstalling keeps your settings and chats.

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from arc_llama.config import Config, ModelConfig
-from arc_llama.gguf_meta import kv_bytes_per_token_f16, tokenizer_fingerprint
+from arc_llama.gguf_meta import gguf_total_bytes, kv_bytes_per_token_f16, tokenizer_fingerprint
 from arc_llama.recipes import estimate_kv_bytes
 
 _FAMILY_RE = re.compile(r"(qwen[\w.-]*|llama[\w.-]*|gemma[\w.-]*|mistral[\w.-]*|phi[\w.-]*)", re.I)
@@ -39,14 +39,20 @@ def _family(model: ModelConfig) -> str:
 
 
 def _weight_mb(model: ModelConfig) -> int:
+    path = Path(model.path)
     try:
-        return max(1, Path(model.path).stat().st_size // (1024 * 1024))
+        path.stat()
     except OSError:
         return 0
+    return max(1, gguf_total_bytes(path) // (1024 * 1024))
 
 
 def discover_drafts(cfg: Config, target: ModelConfig) -> list[DraftCandidate]:
     """Return conservative same-family draft candidates, smallest first."""
+    from arc_llama.engines import engine_capabilities
+
+    if not engine_capabilities(target).supports_speculative:
+        return []
     gpu = cfg.find_gpu(target.gpu_pci_slot)
     family = _family(target)
     recipe = target.launch_recipe()
@@ -61,6 +67,8 @@ def discover_drafts(cfg: Config, target: ModelConfig) -> list[DraftCandidate]:
     result: list[DraftCandidate] = []
     for candidate in cfg.models:
         if candidate.name == target.name:
+            continue
+        if not engine_capabilities(candidate).supports_speculative:
             continue
         candidate_family = _family(candidate)
         weight_mb = _weight_mb(candidate)
@@ -102,10 +110,10 @@ _CONFIDENCE_FLAGS = {"--spec-draft-p-min", "--draft-p-min"}
 
 def confidence_value(value: object) -> float:
     """Validate config/API confidence without accepting booleans or nonfinite floats."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1:
         raise ValueError("spec_draft_p_min must be a finite number in [0, 1]")
     result = float(value)
-    if not math.isfinite(result) or not 0 <= result <= 1:
+    if not math.isfinite(result):
         raise ValueError("spec_draft_p_min must be a finite number in [0, 1]")
     return result
 

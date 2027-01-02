@@ -97,6 +97,9 @@ class StartupFailureError(RuntimeError):
         error: dict[str, Any] = {
             "category": self.category,
             "message": self.message,
+            # What OpenAI-style apps look for next to the message.
+            "type": "server_error" if self.http_status >= 500 else "invalid_request_error",
+            "code": self.category,
             "action": self.action,
             "diagnostics_id": self.diagnostics_id,
         }

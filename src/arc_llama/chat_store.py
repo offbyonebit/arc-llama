@@ -117,6 +117,8 @@ class Chat:
     folder: str = ""
     compaction: dict[str, Any] | None = None
     thinking_enabled: bool = True
+    version: int = 1
+    model: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,6 +130,8 @@ class Chat:
             "folder": self.folder,
             "compaction": self.compaction,
             "thinking_enabled": self.thinking_enabled,
+            "version": self.version,
+            "model": self.model,
         }
 
     @classmethod
@@ -135,10 +139,15 @@ class Chat:
         _validate_record(data, ("id", "title"), ("created_at", "updated_at"))
         if data.get("folder") is not None and not isinstance(data["folder"], str):
             raise ValueError("folder must be a string")
+        if data.get("model") is not None and not isinstance(data["model"], str):
+            raise ValueError("model must be a string")
         if not isinstance(data.get("messages", []), list):
             raise ValueError("messages must be an array")
         if not isinstance(data.get("thinking_enabled", True), bool):
             raise ValueError("thinking_enabled must be a boolean")
+        version = data.get("version", 1)
+        if type(version) is not int or version < 1:
+            raise ValueError("version must be a positive integer")
         return cls(
             id=data.get("id", ""),
             title=data.get("title", "Untitled chat"),
@@ -148,6 +157,8 @@ class Chat:
             folder=data.get("folder", "") or "",
             compaction=validate_compaction(data.get("compaction"), len(data.get("messages", []))),
             thinking_enabled=data.get("thinking_enabled", True),
+            version=version,
+            model=data.get("model", "") or "",
         )
 
     def summary(self) -> dict[str, Any]:
@@ -159,6 +170,8 @@ class Chat:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "message_count": len(self.messages),
+            "version": self.version,
+            "model": self.model,
         }
 
 
@@ -225,6 +238,7 @@ class ChatStore:
         *,
         folder: str = "",
         thinking_enabled: bool = True,
+        model: str = "",
     ) -> Chat:
         """Create a new chat. Raises ``FileExistsError`` if it already exists."""
         if self._find_chat_path(chat_id) is not None:
@@ -238,6 +252,7 @@ class ChatStore:
             messages=list(messages or []),
             folder=folder,
             thinking_enabled=thinking_enabled,
+            model=model,
         )
         self._save(chat)
         return chat
@@ -254,16 +269,24 @@ class ChatStore:
             return None
 
     def save(self, chat: Chat) -> None:
-        """Persist a chat, updating ``updated_at``.
+        """Persist a chat, updating ``updated_at`` and incrementing ``version``.
 
         If the chat has been moved to a different folder, the old file is
         removed.
         """
+        prev_updated_at = chat.updated_at
+        prev_version = chat.version
         chat.updated_at = time.time()
-        old_path = self._find_chat_path(chat.id)
-        new_path = self._chat_path(chat.id, chat.folder)
-        new_path.parent.mkdir(parents=True, exist_ok=True)
-        self._write(new_path, chat)
+        chat.version = prev_version + 1
+        try:
+            old_path = self._find_chat_path(chat.id)
+            new_path = self._chat_path(chat.id, chat.folder)
+            new_path.parent.mkdir(parents=True, exist_ok=True)
+            self._write(new_path, chat)
+        except Exception:
+            chat.updated_at = prev_updated_at
+            chat.version = prev_version
+            raise
         if old_path is not None and old_path != new_path:
             old_path.unlink()
             self._summary_cache.pop(old_path, None)
@@ -451,6 +474,9 @@ class ChatStore:
                     skipped += 1
                     continue
                 if existing_path is not None:
+                    existing = self.get(chat_id)
+                    if existing is not None:
+                        chat.version = max(chat.version, existing.version)
                     self.save(chat)
                 else:
                     self._save(chat)

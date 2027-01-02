@@ -3,8 +3,23 @@
    crisp copy sits tilted in the corner like a record sleeve. Uses paper-tokens.css. */
 
 .discover-featured { display:grid; gap:22px; margin-top:6px; }
+.discover-head { display:flex; justify-content:space-between; align-items:center; gap:10px 14px; flex-wrap:wrap; }
 .discover-hardware { margin:0; font-size:12.5px; color:var(--t3); font-variant-numeric:tabular-nums; }
 .discover-hardware b { color:var(--t2); font-weight:500; }
+.discover-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.discover-scope {
+  display:inline-flex; align-items:center; padding:2px; gap:2px;
+  border:1px solid var(--ln); border-radius:999px; background:var(--cc, var(--pn));
+}
+.paper button.discover-scope-btn, .discover-scope-btn {
+  border:0; border-radius:999px; padding:4px 10px; background:transparent; color:var(--t2);
+  font:inherit; font-size:12px; font-weight:500; line-height:1.2; cursor:pointer; white-space:nowrap;
+}
+.paper button.discover-scope-btn[aria-pressed="true"], .discover-scope-btn[aria-pressed="true"] {
+  background:var(--pn); color:var(--tx); box-shadow:0 1px 2px rgba(10,20,40,.08);
+}
+.discover-scope-btn:hover:not([aria-pressed="true"]) { color:var(--tx); }
+.paper button.discover-refresh, .discover-refresh { font-size:12px; padding:5px 10px; white-space:nowrap; }
 
 /* Publisher row */
 .discover-publishers { display:flex; gap:10px; overflow-x:auto; padding:2px 2px 4px; scrollbar-width:thin; }
@@ -50,19 +65,19 @@
 .discover-cover { position:relative; height:104px; }
 .discover-wash {
   position:absolute; z-index:-2; left:-40px; top:-60px; width:calc(100% + 80px); height:280px;
-  object-fit:cover; filter:blur(34px) saturate(1.8); opacity:.85; transform:scale(1.15); pointer-events:none;
+  object-fit:cover; filter:blur(28px) saturate(1.1); opacity:.42; transform:scale(1.1); pointer-events:none;
 }
 .discover-sleeve {
-  position:absolute; right:16px; top:18px; width:84px; height:84px; border-radius:16px;
+  position:absolute; right:16px; top:18px; width:84px; height:84px; border-radius:12px;
   object-fit:cover; background:#fff;
-  box-shadow:0 10px 24px rgba(10,20,40,.28), 0 2px 6px rgba(10,20,40,.18);
-  transform:rotate(7deg); transition:transform .3s;
+  box-shadow:0 6px 16px rgba(10,20,40,.14), 0 1px 3px rgba(10,20,40,.10);
+  transform:none; transition:transform .2s cubic-bezier(0.2, 0, 0, 1);
 }
 .discover-sleeve-initial { display:grid; place-items:center; font-size:34px; font-weight:600; color:var(--t2); background:var(--cc); }
 .discover-params { position:absolute; left:14px; top:14px; font:600 30px/1 var(--font-mono); letter-spacing:-.04em; color:var(--tx); opacity:.85; font-variant-numeric:tabular-nums; }
 .discover-params small { font:500 11px var(--font-ui); letter-spacing:.02em; opacity:.8; }
 
-.discover-body { position:relative; display:grid; gap:9px; align-content:start; padding:4px 14px 14px; grid-template-rows:auto auto 1fr auto auto auto; }
+.discover-body { position:relative; display:flex; flex-direction:column; gap:9px; padding:4px 14px 14px; }
 .discover-by { margin:0; font-size:12px; color:var(--t2); }
 .discover-by b { color:var(--tx); font-weight:500; }
 .discover-by span { color:var(--t3); }
@@ -79,10 +94,26 @@
 .discover-meter .discover-meter-chat { opacity:.4; }
 
 .discover-facts { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:11.5px; color:var(--t3); font-variant-numeric:tabular-nums; }
-.discover-foot { display:flex; justify-content:flex-end; align-items:center; gap:8px; border-top:1px solid var(--ln); padding-top:10px; }
+.discover-draft { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--t2); cursor:pointer; }
+.discover-draft input { margin:0; accent-color:var(--ac); }
+.discover-draft:hover { color:var(--tx); }
+.discover-foot { display:flex; justify-content:flex-end; align-items:center; gap:8px; border-top:1px solid var(--ln); padding-top:10px; margin-top:auto; }
 .discover-foot button { white-space:nowrap; font-size:12.5px; }
 .discover-status { margin:0; font-size:12px; color:var(--bd); }
 .discover-status:empty { display:none; }
+
+.library-drafts { display:grid; gap:8px; margin-top:12px; padding-top:12px; border-top:1px solid var(--ln); }
+.library-drafts-title { margin:0; font-size:13px; font-weight:600; color:var(--t2); }
+.library-draft-row { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; gap:8px 12px; padding:10px 12px; border:1px solid var(--ln); border-radius:8px; font-size:12px; }
+.library-draft-row .plugin-meta { margin:4px 0 0; overflow-wrap:anywhere; }
+.library-repo-actions { display:flex; align-items:center; align-self:start; gap:6px; flex-wrap:wrap; }
+.library-options[hidden] { display:none; }
+@media (max-width: 520px) {
+  .library-repo { grid-template-columns:1fr; }
+  .library-repo-actions { justify-self:start; }
+  .library-draft-row { grid-template-columns:1fr; }
+  .library-draft-row > button { justify-self:start; }
+}
 
 .discover-card:hover { transform:translateY(-2px); box-shadow:0 14px 34px var(--sh); border-color:color-mix(in srgb, var(--ln) 60%, var(--tx)); }
 .discover-card:hover .discover-sleeve { transform:rotate(0deg) scale(1.04); }
@@ -92,4 +123,6 @@
 }
 @media (max-width: 520px) {
   .discover-cards { grid-template-columns:minmax(0, 1fr); }
+  .discover-controls { width:100%; justify-content:space-between; }
+  .discover-scope { max-width:100%; overflow-x:auto; }
 }

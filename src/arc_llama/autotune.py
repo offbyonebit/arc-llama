@@ -28,7 +28,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
+from arc_llama.engines import engine_capabilities
+from arc_llama.network_info import own_url
 
 if TYPE_CHECKING:
     from arc_llama.config import Config, GPUConfig, ModelConfig
@@ -47,12 +48,18 @@ LOOP_INTERVAL_SECONDS = 15
 
 
 def _file_fingerprint(path: str) -> str:
-    """Stable identifier for a file: size + mtime, or empty if missing."""
-    try:
-        st = os.stat(path)
-        return f"{st.st_size}:{st.st_mtime}"
-    except OSError:
-        return ""
+    """Stable identifier for a file or split GGUF shards: size + mtime, or empty if missing."""
+    from arc_llama.gguf_meta import gguf_shards
+
+    shards = gguf_shards(Path(path).expanduser())
+    parts: list[str] = []
+    for shard in shards:
+        try:
+            st = os.stat(shard)
+        except OSError:
+            return ""
+        parts.append(f"{st.st_size}:{st.st_mtime}")
+    return ";".join(parts)
 
 
 # Libraries whose upgrade changes kernel code generation or scheduling, and
@@ -208,7 +215,7 @@ def reset_tuned_state_if_stale(
     startup even when auto-tuning is off. The tuned values stay in place until
     a new sweep succeeds. An upstream model is always left untouched.
     """
-    if not cfg.tune.retune_on_fingerprint_change:
+    if not cfg.tune.retune_on_fingerprint_change or not engine_capabilities(model).supports_tuning:
         return
     from arc_llama import workload
 
@@ -231,6 +238,10 @@ def reset_tuned_state_if_stale(
         model.tune_fingerprint = ""
         model.tuned_at = None
         model.tune_error = ""
+
+
+# How long a model is left alone after its first, second and later interrupted sweeps.
+_INTERRUPTED_WAITS = (30 * 60.0, 2 * 3600.0, 12 * 3600.0)
 
 
 def _now() -> float:
@@ -262,6 +273,8 @@ class Autotuner:
         self._lock = asyncio.Lock()
         self._use_counts: dict[str, int] = {}
         self._last_used: dict[str, float] = {}
+        # Interrupted sweeps in a row, and when the next one may start.
+        self._interrupted: dict[str, tuple[int, float]] = {}
         self.last_results: dict[str, dict[str, Any]] = {}
 
     def bump_use(self, model_name: str) -> None:
@@ -336,12 +349,13 @@ class Autotuner:
         model is treated as if its use_count were already high enough.
         """
         m = self.cfg.find_model(model_name)
-        if m is None or m.tune_state == "failed":
+        if m is None or m.tune_state == "failed" or not engine_capabilities(m).supports_tuning:
             return False
         self._use_counts[model_name] = max(
             self._use_counts.get(model_name, 0),
             self.cfg.tune.min_uses,
         )
+        self._interrupted.pop(m.name, None)
         return True
 
     def abort_sweep(self) -> bool:
@@ -442,9 +456,11 @@ class Autotuner:
         for m in self.cfg.models:
             if self.cfg.find_gpu(m.gpu_pci_slot) is None:
                 continue
-            if m.tune_state == "failed" or m.engine != "llama_cpp":
+            if m.tune_state == "failed" or not engine_capabilities(m).supports_tuning:
                 continue
             if self._use_count(m.name) < self.cfg.tune.min_uses:
+                continue
+            if _now() < self._interrupted.get(m.name, (0, 0.0))[1]:
                 continue
             if not self._fingerprint_outdated(m):
                 continue
@@ -493,6 +509,9 @@ class Autotuner:
                     log.warning("autotune: save after skip failed: %s", exc)
 
     async def _run_sweep(self, model: ModelConfig) -> None:
+        if not engine_capabilities(model).supports_tuning:
+            log.info("autotune: skipping %s (%s)", model.name, engine_capabilities(model).no_tuning_reason)
+            return
         from arc_llama import workload
         from arc_llama.tune import tune_model as _tune_model
 
@@ -557,14 +576,20 @@ class Autotuner:
             headers: dict[str, str] = {}
             if self.cfg.server.admin_token:
                 headers["Authorization"] = f"Bearer {self.cfg.server.admin_token}"
-            async with httpx.AsyncClient(
-                base_url=f"http://{self.cfg.server.host}:{self.cfg.server.port}",
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(
+                base_url=own_url(self.cfg.server),
                 timeout=600.0,
                 headers=headers,
+                trust_env=False,
             ) as client:
                 from arc_llama.tune import _apply_edits
 
-                err = await _apply_edits(client, model.name, final_state)
+                # The restore stops the model. Load it again for the person who came
+                # back, unless that would push out what they are using now.
+                reload = bool(final_state) and self.router.inflight == 0 and not self._other_model_running(model.name)
+                err = await _apply_edits(client, model.name, {**final_state, "reload": True} if reload else final_state)
                 restore_bodies.append(dict(final_state))
                 if err:
                     log.warning("autotune: deferred restore failed: %s", err)
@@ -573,7 +598,7 @@ class Autotuner:
         error: str | None = None
         try:
             report = await _tune_model(
-                f"http://{self.cfg.server.host}:{self.cfg.server.port}",
+                own_url(self.cfg.server),
                 model.name,
                 target=workload.tune_target(self.cfg),
                 prompt_tokens=self.cfg.tune.prompt_tokens,
@@ -589,6 +614,9 @@ class Autotuner:
                 model.tune_state = "untuned"
                 model.tuned_at = None
                 model.tune_error = ""
+                count = self._interrupted.get(model.name, (0, 0.0))[0]
+                wait = _INTERRUPTED_WAITS[min(count, len(_INTERRUPTED_WAITS) - 1)]
+                self._interrupted[model.name] = (count + 1, _now() + wait)
             elif report.error:
                 error = report.error
                 log.warning("autotune: sweep of %s failed: %s", model.name, error)
@@ -603,6 +631,7 @@ class Autotuner:
                     workload.fingerprint_key(self.cfg.workload),
                 )
                 set_tuned_state(self.cfg, model, fp)
+                self._interrupted.pop(model.name, None)
                 settings = ", ".join(f"{k}={v}" for k, v in report.best_edits.items())
                 log.info(
                     "autotune: finished tuning %s: %s",

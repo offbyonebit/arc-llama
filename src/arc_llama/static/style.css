@@ -33,7 +33,7 @@
 [data-theme="light"] .danger { color: #a63f32; }
 
 * { box-sizing: border-box; }
-html, body, body * { transition: background-color .28s ease, color .28s ease, border-color .28s ease, box-shadow .28s ease; }
+button, a, .model-card, .nav-link { transition: background-color .14s cubic-bezier(0.2, 0, 0, 1), color .14s cubic-bezier(0.2, 0, 0, 1), border-color .14s cubic-bezier(0.2, 0, 0, 1); }
 html, body { min-height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
 button, a { font: inherit; }
@@ -302,6 +302,8 @@ footer.error .status-dot { background: var(--red); }
 .update-notice[hidden] { display: none; }
 .runtime-confirm { margin-block: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; }
 .runtime-confirm[hidden], #runtime-rollback[hidden] { display: none; }
+.runtime-build-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+.runtime-remove-btn { padding: 2px 8px; font-size: 12px; }
 
 .network-addresses { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:20px; }
 .network-address { display:grid; gap:10px; justify-items:start; min-width:0; }
@@ -316,4 +318,5 @@ footer.error .status-dot { background: var(--red); }
 .bline h3 { margin: 0 0 6px; font-size: 15px; }
 .bline a { color: inherit; text-decoration: underline; }
 .bline progress { width: min(100%, 320px); }
-.bline[hidden], #bline-job[hidden], #bline-install[hidden] { display: none; }
+.bline-model { margin-bottom: 14px; }
+.bline[hidden], .bline [hidden] { display: none; }

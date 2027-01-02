@@ -45,6 +45,12 @@ def register_recipe_commands(
         if m is None:
             console.print(f"[red]{unknown_model_message(cfg, model)}[/red]")
             sys.exit(1)
+        from arc_llama.engines import engine_capabilities
+
+        engine_caps = engine_capabilities(m)
+        if not engine_caps.supports_recipe_share:
+            console.print(f"[red]{engine_caps.no_tuning_reason}[/red]")
+            sys.exit(1)
         gpu = cfg.find_gpu(m.gpu_pci_slot)
         fp = share_fingerprint(
             gpu_arch=(gpu.arch if gpu else "unknown"),
@@ -140,6 +146,11 @@ def register_recipe_commands(
         m = cfg.find_model(model)
         if m is None:
             raise click.ClickException(unknown_model_message(cfg, model))
+        from arc_llama.engines import engine_capabilities
+
+        engine_caps = engine_capabilities(m)
+        if not engine_caps.supports_recipe_share:
+            raise click.ClickException(engine_caps.no_tuning_reason)
         gpu = cfg.find_gpu(m.gpu_pci_slot)
         fp = share_fingerprint(
             gpu_arch=(gpu.arch if gpu else "unknown"),
@@ -205,7 +216,11 @@ def register_recipe_commands(
                 if baseline.error:
                     return False, None, f"baseline benchmark failed: {baseline.error}"
 
-            async with httpx.AsyncClient(base_url=url, timeout=600.0, headers=headers) as client:
+            from arc_llama.http_client import async_http_client
+
+            async with async_http_client(
+                base_url=url, timeout=600.0, headers=headers, httpx_module=httpx
+            ) as client:
                 try:
                     failure = await _apply_edits(client, model, edits)
                     if failure:

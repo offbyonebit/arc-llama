@@ -171,9 +171,10 @@ def test_status_accepts_utf16_without_bom_and_reports_disabled(scheduler):
 
 
 @pytest.mark.parametrize("action", ["enable", "disable", "status"])
-def test_non_windows_prints_systemd_hint_without_subprocess(monkeypatch, action):
+def test_non_windows_non_linux_prints_systemd_hint_without_subprocess(monkeypatch, action):
     monkeypatch.setattr(cli_mod, "_IS_WINDOWS", False)
-    monkeypatch.setattr(auto.subprocess, "run", lambda *a, **k: pytest.fail("non-Windows scheduler call"))
+    monkeypatch.setattr(auto.sys, "platform", "darwin")
+    monkeypatch.setattr(auto.subprocess, "run", lambda *a, **k: pytest.fail("unexpected subprocess call"))
     result = CliRunner().invoke(cli, ["autostart", action])
     assert result.exit_code == 0 and "arc-llama systemd" in result.output
 
@@ -197,3 +198,189 @@ def test_background_entry_sets_streams_and_config_before_serve(tmp_path, monkeyp
         assert sys.stdout is None and sys.stderr is None
     assert seen == [["arc-llama", "--config", str(path), "serve"]]
     assert "controlled background startup" in log.read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def linux_systemctl(tmp_path, monkeypatch):
+    home = tmp_path / "fakehome"
+    home.mkdir()
+    config = tmp_path / "My Configs" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[server]\nport = 11437\n", encoding="utf-8")
+    exe = "/opt/My Apps/bin/arc-llama"
+    monkeypatch.setattr(cli_mod, "_IS_WINDOWS", False)
+    monkeypatch.setattr(auto.sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(
+        auto.shutil,
+        "which",
+        lambda name: exe if name == "arc-llama" else ("/usr/bin/systemctl" if name == "systemctl" else None),
+    )
+    calls: list[list[str]] = []
+    state: dict[str, object] = {
+        "unit_paths": [str(home / ".config" / "systemd" / "user"), "/etc/systemd/user"],
+        "enabled": "disabled",
+        "active": "inactive",
+        "unit_path_rc": 0,
+    }
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args))
+        assert args[:2] == ["/usr/bin/systemctl", "--user"]
+        assert kwargs["check"] is False and kwargs["capture_output"] is True and kwargs["text"] is True
+        sub = args[2:]
+        if sub == ["show", "-p", "UnitPath"]:
+            if state["unit_path_rc"] != 0:
+                return subprocess.CompletedProcess(args, int(state["unit_path_rc"]), "", "No bus")
+            joined = " ".join(state["unit_paths"])  # type: ignore[arg-type]
+            return subprocess.CompletedProcess(args, 0, f"UnitPath={joined}\n", "")
+        if sub == ["daemon-reload"]:
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if sub == ["enable", "--now", auto.SYSTEMD_SERVICE_NAME]:
+            state["enabled"] = "enabled"
+            state["active"] = "active"
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if sub == ["disable", "--now", auto.SYSTEMD_SERVICE_NAME]:
+            state["enabled"] = "disabled"
+            state["active"] = "inactive"
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if sub == ["is-enabled", auto.SYSTEMD_SERVICE_NAME]:
+            rc = 0 if state["enabled"] == "enabled" else 1
+            return subprocess.CompletedProcess(args, rc, f"{state['enabled']}\n", "")
+        if sub == ["is-active", auto.SYSTEMD_SERVICE_NAME]:
+            rc = 0 if state["active"] == "active" else 3
+            return subprocess.CompletedProcess(args, rc, f"{state['active']}\n", "")
+        pytest.fail(f"Unexpected systemctl call: {args}")
+
+    monkeypatch.setattr(auto.subprocess, "run", fake_run)
+
+    def invoke(action, path=config):
+        return CliRunner().invoke(cli, ["--config", str(path), "autostart", action])
+
+    return SimpleNamespace(
+        home=home,
+        unit_file=home / ".config" / "systemd" / "user" / auto.SYSTEMD_SERVICE_NAME,
+        config=config,
+        exe=exe,
+        calls=calls,
+        state=state,
+        invoke=invoke,
+    )
+
+
+def _legacy_unit(exe: str, description: str = "custom description") -> str:
+    return (
+        "[Unit]\n"
+        f"Description={description}\n"
+        "After=network.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={auto.systemd_quote(exe)} serve\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def test_linux_enable_config_with_spaces_and_linger_hint(linux_systemctl):
+    s = linux_systemctl
+    result = s.invoke("enable")
+    assert result.exit_code == 0, result.output
+    assert s.unit_file.is_file()
+    text = s.unit_file.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert lines[0] == auto.SYSTEMD_MARKER
+    assert f"ExecStart={auto.systemd_quote(s.exe)} --config {auto.systemd_quote(str(s.config.resolve()))} serve" in lines
+    assert "loginctl enable-linger" in result.output
+    assert s.calls == [
+        ["/usr/bin/systemctl", "--user", "daemon-reload"],
+        ["/usr/bin/systemctl", "--user", "enable", "--now", auto.SYSTEMD_SERVICE_NAME],
+    ]
+
+
+def test_linux_enable_twice_succeeds_and_updates_unit(linux_systemctl, tmp_path):
+    s = linux_systemctl
+    assert s.invoke("enable").exit_code == 0
+    second_cfg = tmp_path / "Other Dir" / "second.toml"
+    second_cfg.parent.mkdir(parents=True)
+    s.calls.clear()
+    result = s.invoke("enable", second_cfg)
+    assert result.exit_code == 0, result.output
+    text = s.unit_file.read_text(encoding="utf-8")
+    assert f"ExecStart={auto.systemd_quote(s.exe)} --config {auto.systemd_quote(str(second_cfg.resolve()))} serve" in text.splitlines()
+    assert s.calls == [
+        ["/usr/bin/systemctl", "--user", "daemon-reload"],
+        ["/usr/bin/systemctl", "--user", "enable", "--now", auto.SYSTEMD_SERVICE_NAME],
+    ]
+
+
+def test_linux_status_not_installed_and_installed(linux_systemctl):
+    s = linux_systemctl
+    missing = s.invoke("status")
+    assert missing.exit_code == 0 and "not installed" in missing.output
+    assert s.invoke("enable").exit_code == 0
+    status = s.invoke("status")
+    assert status.exit_code == 0, status.output
+    assert "exists, enabled, active (managed)" in status.output
+    assert auto.systemd_quote(str(s.config.resolve())) in status.output
+
+
+def test_linux_legacy_unit_is_recognized_for_status_enable_and_disable(linux_systemctl):
+    s = linux_systemctl
+    s.unit_file.parent.mkdir(parents=True)
+    s.unit_file.write_text(_legacy_unit("/old/path/arc-llama", "My custom router"), encoding="utf-8")
+    status = s.invoke("status")
+    assert status.exit_code == 0 and "(managed)" in status.output
+
+    s.calls.clear()
+    assert s.invoke("enable").exit_code == 0
+    assert s.unit_file.read_text(encoding="utf-8").splitlines()[0] == auto.SYSTEMD_MARKER
+
+    s.unit_file.write_text(_legacy_unit("/another/arc-llama", "Old desc"), encoding="utf-8")
+    s.calls.clear()
+    disable = s.invoke("disable")
+    assert disable.exit_code == 0, disable.output
+    assert not s.unit_file.exists()
+    assert s.calls == [
+        ["/usr/bin/systemctl", "--user", "disable", "--now", auto.SYSTEMD_SERVICE_NAME],
+        ["/usr/bin/systemctl", "--user", "daemon-reload"],
+    ]
+
+
+@pytest.mark.parametrize("action", ["enable", "disable"])
+def test_linux_foreign_unit_is_left_alone(linux_systemctl, action):
+    s = linux_systemctl
+    s.unit_file.parent.mkdir(parents=True)
+    foreign = (
+        "[Unit]\n"
+        "Description=arc-llama OpenAI-compatible router\n"
+        "After=network.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        'ExecStart="/opt/other/arc-llama" serve --extra\n'
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    s.unit_file.write_text(foreign, encoding="utf-8")
+    result = s.invoke(action)
+    assert result.exit_code == 1 and "unmanaged" in result.output
+    assert s.unit_file.read_text(encoding="utf-8") == foreign
+    assert s.calls == []
+
+
+def test_linux_unknown_xdg_config_home_falls_back_to_dot_config(linux_systemctl, monkeypatch, tmp_path):
+    s = linux_systemctl
+    unknown_xdg = tmp_path / "unknown-xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(unknown_xdg))
+    result = s.invoke("enable")
+    assert result.exit_code == 0, result.output
+    assert s.unit_file.is_file()
+    assert not (unknown_xdg / "systemd" / "user" / auto.SYSTEMD_SERVICE_NAME).exists()

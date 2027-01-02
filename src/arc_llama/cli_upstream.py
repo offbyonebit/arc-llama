@@ -28,8 +28,9 @@ def register_upstream_commands(
     @upstream_group.command("add")
     @click.argument("name")
     @click.argument("url")
+    @click.option("--api-key", default="", help="Optional Bearer API key for this upstream.")
     @click.pass_context
-    def upstream_add(ctx: click.Context, name: str, url: str) -> None:
+    def upstream_add(ctx: click.Context, name: str, url: str, api_key: str) -> None:
         """Register an upstream endpoint. URL should be the base URL
         (e.g. http://127.0.0.1:11434 or http://192.168.1.50:8080)."""
         cfg_path: Path = ctx.obj["config_path"]
@@ -42,9 +43,10 @@ def register_upstream_commands(
             console.print(f"[yellow]Upstream '{name}' already exists. Remove it first.[/yellow]")
             sys.exit(1)
 
-        cfg.upstreams.append(UpstreamConfig(name=name, url=url.rstrip("/")))
+        cfg.upstreams.append(UpstreamConfig(name=name, url=url.rstrip("/"), api_key=api_key))
         save_or_die(cfg, cfg_path)
-        console.print(f"[green]Added upstream '{name}' at {url}[/green]")
+        suffix = " (API key configured)" if api_key else ""
+        console.print(f"[green]Added upstream '{name}' at {url}{suffix}[/green]")
 
     @upstream_group.command("list")
     @click.pass_context
@@ -57,8 +59,9 @@ def register_upstream_commands(
         table = Table(title="Upstreams")
         table.add_column("Name")
         table.add_column("URL")
+        table.add_column("Key")
         for upstream in cfg.upstreams:
-            table.add_row(upstream.name, upstream.url)
+            table.add_row(upstream.name, upstream.url, "configured" if upstream.api_key else "-")
         console.print(table)
 
     @upstream_group.command("remove")

@@ -343,10 +343,12 @@ async def test_tuner_refines_n_cpu_moe_with_override_tensor(tmp_path, monkeypatc
     _patch_reader(monkeypatch, _moe_scale_tensors())
     table = weight_tensor_table(cfg.models[0].path)
 
-    # The 2-layer n_cpu_moe winner is slower than the cheap -ot pattern.
+    # The n_cpu_moe winner (n=1, 2, or 3 on Windows WDDM) is clearly slower than the cheap -ot pattern.
     perf = {
+        "n=3": (400.0, 30.0),
         "n=2": (400.0, 30.0),
-        str([_CHEAPEST_PATTERN]): (600.0, 35.0),
+        "n=1": (400.0, 30.0),
+        str([_CHEAPEST_PATTERN]): (700.0, 45.0),
         str([_CATCH_ALL_PATTERN]): (300.0, 25.0),
     }
     fake = _MoeMeasurements(cfg, table, perf)

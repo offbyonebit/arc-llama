@@ -9,11 +9,14 @@ benchmark inherits the correct SYCL env, arch profile, and router policy.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import random
 import re
 import statistics
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,6 +68,10 @@ class BenchmarkResult:
     vram_total_mb: int | None = None
     jit_warmup_s: float | None = None
     error: str | None = None
+    engine: str = "llama_cpp"
+    engine_build: str | None = None
+    prompt_eval_estimated: bool = False
+    generation_estimated: bool = False
 
     @property
     def vram_pct(self) -> float | None:
@@ -162,7 +169,7 @@ def _read_pid_vram_mb(pid: int, proc_root: Path = Path("/proc")) -> int | None:
     anon = 0
     for entry in entries:
         try:
-            text = entry.read_text()
+            text = entry.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         if "drm-client-id" not in text and "drm-" not in text:
@@ -244,6 +251,14 @@ _PROSE_LEAD = (
 # ------------------------------------------------------------------
 
 
+def _salted_prompt(base: str, run_index: int, *, preserve_length: bool = False) -> str:
+    """Prepend a unique per-run prefix so prefix-caching engines cannot reuse prior runs."""
+    prefix = f"{uuid.uuid4().hex[:8]}-{run_index}: "
+    if preserve_length and len(base) > len(prefix) + 16:
+        return prefix + base[: len(base) - len(prefix)]
+    return f"{prefix}{base}"
+
+
 @dataclass(frozen=True)
 class MeasurementSummary:
     """Robust summary of repeated measurements for one benchmark axis."""
@@ -252,22 +267,50 @@ class MeasurementSummary:
     elapsed_ms: float
     token_count: int
     samples: list[float]
+    estimated: bool = False
+    skipped_cached: int = 0
 
     @property
-    def minimum(self) -> float:
-        return min(self.samples)
+    def minimum(self) -> float | None:
+        return min(self.samples) if self.samples else None
 
     @property
-    def maximum(self) -> float:
-        return max(self.samples)
+    def maximum(self) -> float | None:
+        return max(self.samples) if self.samples else None
 
 
 def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def _cached_prompt_tokens(obj: dict[str, Any]) -> int:
+    """Return cached prompt token count reported in OpenAI usage metadata, or 0."""
+    usage = obj.get("usage")
+    if not isinstance(usage, dict):
+        return 0
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        cached = _positive_int(details.get("cached_tokens"))
+        if cached is not None:
+            return cached
+    return _positive_int(usage.get("cached_tokens")) or 0
 
 
 def _measured_tokens(obj: dict[str, Any], timing_key: str, usage_key: str, fallback: int) -> int:
@@ -278,17 +321,36 @@ def _measured_tokens(obj: dict[str, Any], timing_key: str, usage_key: str, fallb
 
 
 def _summarise_measurements(
-    rates: list[float], elapsed_ms: list[float], token_counts: list[int]
+    rates: list[float],
+    elapsed_ms: list[float],
+    token_counts: list[int],
+    *,
+    estimated: bool = False,
+    skipped_cached: int = 0,
 ) -> MeasurementSummary:
     """Return medians, avoiding the upward bias of best-of-N selection."""
     if not rates:
-        return MeasurementSummary(0.0, 0.0, 0, [])
+        return MeasurementSummary(
+            0.0, 0.0, 0, [], estimated=estimated, skipped_cached=skipped_cached
+        )
     return MeasurementSummary(
         tok_s=float(statistics.median(rates)),
         elapsed_ms=float(statistics.median(elapsed_ms)),
         token_count=int(statistics.median(token_counts)),
         samples=list(rates),
+        estimated=estimated,
+        skipped_cached=skipped_cached,
     )
+
+
+@dataclass(frozen=True)
+class _StreamMeasurement:
+    wall: float
+    ttft: float
+    decode_s: float | None
+    usage: dict[str, Any]
+    timings: dict[str, Any]
+    content_chunks: int
 
 
 async def _complete(
@@ -343,6 +405,104 @@ async def _complete(
     return wall, resp.json()
 
 
+async def _complete_stream(
+    client: httpx.AsyncClient,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    *,
+    ignore_eos: bool = False,
+    cache_prompt: bool = True,
+    is_chat: bool = True,
+    temperature: float | None = None,
+    seed: int | None = None,
+) -> _StreamMeasurement:
+    """Stream one completion to separate TTFT (prefill) from decode duration."""
+    from arc_llama.stream_metrics import has_generated_content
+
+    attempts = [is_chat] if is_chat else [False, True]
+    for idx, use_chat in enumerate(attempts):
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if temperature is not None:
+            body["temperature"] = temperature
+        if seed is not None:
+            body["seed"] = seed
+        if use_chat:
+            body["messages"] = [{"role": "user", "content": prompt}]
+        else:
+            body["prompt"] = prompt
+        if ignore_eos:
+            body["ignore_eos"] = True
+        if not cache_prompt:
+            body["cache_prompt"] = False
+        path = "/v1/chat/completions" if use_chat else "/v1/completions"
+        t0 = time.perf_counter()
+        first_token_at: float | None = None
+        last_token_at: float | None = None
+        content_chunks = 0
+        usage: dict[str, Any] = {}
+        timings: dict[str, Any] = {}
+        async with client.stream("POST", path, json=body) as resp:
+            if not use_chat and idx == 0 and resp.status_code in (404, 405, 501):
+                continue
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                if not data:
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except (ValueError, UnicodeError, RecursionError):
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                now = time.perf_counter()
+                if has_generated_content(chunk):
+                    if first_token_at is None:
+                        first_token_at = now
+                    last_token_at = now
+                    content_chunks += 1
+                raw_usage = chunk.get("usage")
+                if isinstance(raw_usage, dict) and raw_usage:
+                    usage = {**usage, **raw_usage}
+                raw_timings = chunk.get("timings")
+                if not isinstance(raw_timings, dict) or not raw_timings:
+                    raw_timings = usage.get("timings") if isinstance(usage, dict) else None
+                if isinstance(raw_timings, dict) and raw_timings:
+                    timings = raw_timings
+        finished_at = time.perf_counter()
+        wall = max(0.0, finished_at - t0)
+        ttft = max(0.0, first_token_at - t0) if first_token_at is not None else wall
+        decode_s: float | None = None
+        if (
+            content_chunks >= 2
+            and first_token_at is not None
+            and last_token_at is not None
+            and last_token_at > first_token_at
+        ):
+            decode_s = last_token_at - first_token_at
+        elif first_token_at is not None and (finished_at - first_token_at) >= 0.01:
+            decode_s = finished_at - first_token_at
+        return _StreamMeasurement(
+            wall=wall,
+            ttft=ttft,
+            decode_s=decode_s,
+            usage=usage,
+            timings=timings,
+            content_chunks=content_chunks,
+        )
+    raise RuntimeError("No completion endpoint accepted the benchmark stream.")
+
+
 async def _measure_prompt_eval(
     client: httpx.AsyncClient,
     model: str,
@@ -363,26 +523,64 @@ async def _measure_prompt_eval_summary(
     model: str,
     prompt_tokens: int,
     repeats: int = REPEAT_PROMPT_EVAL,
+    *,
+    stream: bool = False,
 ) -> MeasurementSummary:
-    prompt = _build_prompt(prompt_tokens)
+    base_prompt = _build_prompt(prompt_tokens)
     rates: list[float] = []
     elapsed: list[float] = []
     counts: list[int] = []
-    for _ in range(repeats):
-        # cache_prompt=False so every run does a real full prefill.
-        wall, obj = await _complete(client, model, prompt, max_tokens=1, cache_prompt=False)
-        t = obj.get("timings") or {}
-        exact_tokens = _measured_tokens(obj, "prompt_n", "prompt_tokens", prompt_tokens)
-        if t.get("prompt_per_second"):
-            tok_s = float(t["prompt_per_second"])
-            ms = float(t.get("prompt_ms", wall * 1000))
+    any_estimated = False
+    skipped_cached = 0
+    for run_idx in range(repeats):
+        prompt = _salted_prompt(base_prompt, run_idx, preserve_length=True)
+        if stream:
+            m = await _complete_stream(
+                client, model, prompt, max_tokens=1, cache_prompt=False, is_chat=True
+            )
+            obj: dict[str, Any] = {"timings": m.timings, "usage": m.usage}
+            fallback_s = m.ttft
         else:
-            tok_s = exact_tokens / wall if wall > 0 else 0.0
-            ms = wall * 1000
+            # cache_prompt=False so every run does a real full prefill.
+            wall, obj = await _complete(client, model, prompt, max_tokens=1, cache_prompt=False)
+            fallback_s = wall
+        cached = _cached_prompt_tokens(obj)
+        if cached > 0:
+            log.warning(
+                "skipping cached prompt-eval run %d/%d for %s (%d cached tokens)",
+                run_idx + 1,
+                repeats,
+                model,
+                cached,
+            )
+            skipped_cached += 1
+            continue
+        raw_timings = obj.get("timings")
+        t = raw_timings if isinstance(raw_timings, dict) else {}
+        exact_tokens = _measured_tokens(obj, "prompt_n", "prompt_tokens", prompt_tokens)
+        exact_rate = _positive_float(t.get("prompt_per_second"))
+        if exact_rate is not None:
+            tok_s = exact_rate
+            exact_ms = _positive_float(t.get("prompt_ms"))
+            ms = exact_ms if exact_ms is not None else fallback_s * 1000
+        elif fallback_s > 0:
+            tok_s = exact_tokens / fallback_s
+            ms = fallback_s * 1000
+            any_estimated = True
+        else:
+            log.warning(
+                "skipping prompt-eval run %d/%d for %s (non-positive elapsed time)",
+                run_idx + 1,
+                repeats,
+                model,
+            )
+            continue
         rates.append(tok_s)
         elapsed.append(ms)
         counts.append(exact_tokens)
-    return _summarise_measurements(rates, elapsed, counts)
+    return _summarise_measurements(
+        rates, elapsed, counts, estimated=any_estimated, skipped_cached=skipped_cached
+    )
 
 
 async def _measure_generation(
@@ -407,29 +605,113 @@ async def _measure_generation_summary(
     model: str,
     gen_tokens: int,
     repeats: int = REPEAT_GENERATION,
+    *,
+    prompt_tokens: int = 0,
+    stream: bool = False,
 ) -> MeasurementSummary:
-    prompt = "Hello"
+    base = (
+        _varied_prompt(prompt_tokens, seed=prompt_tokens) + _PROSE_LEAD
+        if prompt_tokens > 0
+        else "Hello"
+    )
     rates: list[float] = []
     elapsed: list[float] = []
     counts: list[int] = []
-    for _ in range(repeats):
-        # Use the raw completions endpoint: ignore_eos past a chat template's
-        # EOS can produce output that /v1/chat/completions refuses to parse.
-        wall, obj = await _complete(
-            client, model, prompt, max_tokens=gen_tokens, ignore_eos=True, is_chat=False
-        )
-        t = obj.get("timings") or {}
-        exact_tokens = _measured_tokens(obj, "predicted_n", "completion_tokens", gen_tokens)
-        if t.get("predicted_per_second"):
-            tok_s = float(t["predicted_per_second"])
-            ms = float(t.get("predicted_ms", wall * 1000))
+    any_estimated = False
+    skipped_cached = 0
+    for run_idx in range(repeats):
+        prompt = _salted_prompt(base, run_idx, preserve_length=False)
+        fallback_s: float | None
+        if stream:
+            m = await _complete_stream(
+                client,
+                model,
+                prompt,
+                max_tokens=gen_tokens,
+                ignore_eos=True,
+                cache_prompt=False,
+                is_chat=False,
+            )
+            obj: dict[str, Any] = {"timings": m.timings, "usage": m.usage}
+            # Never fold prefill (m.wall) back into decode when chunk timing is absent.
+            fallback_s = m.decode_s
         else:
-            tok_s = exact_tokens / wall if wall > 0 else 0.0
-            ms = wall * 1000
+            # Use the raw completions endpoint: ignore_eos past a chat template's
+            # EOS can produce output that /v1/chat/completions refuses to parse.
+            # cache_prompt=False ensures repeated runs do not time a cached prompt as fresh.
+            wall, obj = await _complete(
+                client,
+                model,
+                prompt,
+                max_tokens=gen_tokens,
+                ignore_eos=True,
+                cache_prompt=False,
+                is_chat=False,
+            )
+            fallback_s = wall
+        cached = _cached_prompt_tokens(obj)
+        if cached > 0:
+            log.warning(
+                "skipping cached generation run %d/%d for %s (%d cached tokens)",
+                run_idx + 1,
+                repeats,
+                model,
+                cached,
+            )
+            skipped_cached += 1
+            continue
+        raw_timings = obj.get("timings")
+        t = raw_timings if isinstance(raw_timings, dict) else {}
+        exact_tokens = _measured_tokens(obj, "predicted_n", "completion_tokens", gen_tokens)
+        exact_rate = _positive_float(t.get("predicted_per_second"))
+        if exact_rate is not None:
+            tok_s = exact_rate
+            exact_ms = _positive_float(t.get("predicted_ms"))
+            ms = exact_ms if exact_ms is not None else (fallback_s or 0.0) * 1000
+        elif fallback_s is not None and fallback_s > 0:
+            tok_s = exact_tokens / fallback_s
+            ms = fallback_s * 1000
+            any_estimated = True
+        else:
+            log.warning(
+                "skipping generation run %d/%d for %s (decode duration unavailable)",
+                run_idx + 1,
+                repeats,
+                model,
+            )
+            continue
         rates.append(tok_s)
         elapsed.append(ms)
         counts.append(exact_tokens)
-    return _summarise_measurements(rates, elapsed, counts)
+    return _summarise_measurements(
+        rates, elapsed, counts, estimated=any_estimated, skipped_cached=skipped_cached
+    )
+
+
+async def _warmup_probe(
+    client: httpx.AsyncClient,
+    model: str,
+    prompt_tokens: int = 32,
+    gen_tokens: int = 8,
+) -> tuple[float, bool | None]:
+    """Run a tiny completion to warm the engine and detect whether it reports timings.
+
+    Returns ``None`` for ``has_timings`` when warmup fails so a transient error
+    does not flip a llama.cpp engine into streamed fallback mode.
+    """
+    t0 = time.perf_counter()
+    prompt = _build_prompt(prompt_tokens)
+    has_timings: bool | None = None
+    try:
+        _, obj = await _complete(client, model, prompt, max_tokens=gen_tokens)
+        timings = obj.get("timings") if isinstance(obj, dict) else None
+        has_timings = isinstance(timings, dict) and (
+            _positive_float(timings.get("prompt_per_second")) is not None
+            or _positive_float(timings.get("predicted_per_second")) is not None
+        )
+    except Exception as e:
+        log.warning("warmup failed: %s", e)
+    return time.perf_counter() - t0, has_timings
 
 
 async def _warmup(
@@ -439,13 +721,8 @@ async def _warmup(
     gen_tokens: int = 8,
 ) -> float:
     """Run a tiny completion to absorb SYCL JIT. Returns elapsed seconds."""
-    t0 = time.perf_counter()
-    prompt = _build_prompt(prompt_tokens)
-    try:
-        await _complete(client, model, prompt, max_tokens=gen_tokens)
-    except Exception as e:
-        log.warning("warmup failed: %s", e)
-    return time.perf_counter() - t0
+    elapsed, _ = await _warmup_probe(client, model, prompt_tokens, gen_tokens)
+    return elapsed
 
 
 # ------------------------------------------------------------------
@@ -459,6 +736,7 @@ async def benchmark_model(
     *,
     prompt_tokens: int = DEFAULT_PROMPT_TOKENS,
     gen_tokens: int = DEFAULT_GEN_TOKENS,
+    gen_prompt_tokens: int = 0,
     load: bool = True,
     cfg: Config | None = None,
 ) -> BenchmarkResult:
@@ -469,6 +747,7 @@ async def benchmark_model(
         model_name: Registered model name
         prompt_tokens: Approximate prompt length to benchmark
         gen_tokens: Number of tokens to generate
+        gen_prompt_tokens: Varied prompt length preceding generation (0 uses "Hello")
         load: Whether to preload the model via /admin/load
         cfg: Optional pre-loaded Config (used to read GPU info for VRAM)
     """
@@ -495,6 +774,7 @@ async def benchmark_model(
         cache_type_v=recipe.cache_type_v.value,
         prompt_tokens=prompt_tokens,
         gen_tokens=gen_tokens,
+        engine=model.engine,
     )
 
     gpu = cfg.find_gpu(model.gpu_pci_slot)
@@ -509,8 +789,10 @@ async def benchmark_model(
         {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
     )
     headers[BENCHMARK_HEADER] = "1"
+    from arc_llama.http_client import async_http_client
+
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
+        async_http_client(base_url=server_url, timeout=330.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
         # Ensure model is loaded
@@ -521,29 +803,47 @@ async def benchmark_model(
                 result.error = f"Failed to load model: {r.status_code} {r.text}"
                 return result
 
-        # Warm-up (SYCL JIT)
+        # Warm-up (SYCL JIT) and probe whether the engine reports timings.
         log.info("warming up %s ...", model_name)
-        result.jit_warmup_s = await _warmup(client, model_name)
+        result.jit_warmup_s, engine_has_timings = await _warmup_probe(client, model_name)
+        use_stream = (model.engine != "llama_cpp" or engine_has_timings is False) and hasattr(
+            client, "stream"
+        )
 
         # Prompt eval
         log.info("benchmarking prompt-eval (%d tokens) ...", prompt_tokens)
-        prompt_summary = await _measure_prompt_eval_summary(client, model_name, prompt_tokens)
-        result.prompt_eval_tok_s = prompt_summary.tok_s
-        result.prompt_eval_ms = prompt_summary.elapsed_ms
-        result.measured_prompt_tokens = prompt_summary.token_count
-        result.prompt_eval_samples = prompt_summary.samples
-        result.prompt_eval_min_tok_s = prompt_summary.minimum
-        result.prompt_eval_max_tok_s = prompt_summary.maximum
+        prompt_summary = await _measure_prompt_eval_summary(
+            client, model_name, prompt_tokens, stream=use_stream
+        )
+        result.prompt_eval_estimated = prompt_summary.estimated
+        if prompt_summary.samples:
+            result.prompt_eval_tok_s = prompt_summary.tok_s
+            result.prompt_eval_ms = prompt_summary.elapsed_ms
+            result.measured_prompt_tokens = prompt_summary.token_count
+            result.prompt_eval_samples = prompt_summary.samples
+            result.prompt_eval_min_tok_s = prompt_summary.minimum
+            result.prompt_eval_max_tok_s = prompt_summary.maximum
 
         # Generation
         log.info("benchmarking generation (%d tokens) ...", gen_tokens)
-        generation_summary = await _measure_generation_summary(client, model_name, gen_tokens)
-        result.generation_tok_s = generation_summary.tok_s
-        result.generation_ms = generation_summary.elapsed_ms
-        result.measured_gen_tokens = generation_summary.token_count
-        result.generation_samples = generation_summary.samples
-        result.generation_min_tok_s = generation_summary.minimum
-        result.generation_max_tok_s = generation_summary.maximum
+        generation_summary = await _measure_generation_summary(
+            client, model_name, gen_tokens, prompt_tokens=gen_prompt_tokens, stream=use_stream
+        )
+        result.generation_estimated = generation_summary.estimated
+        if generation_summary.samples:
+            result.generation_tok_s = generation_summary.tok_s
+            result.generation_ms = generation_summary.elapsed_ms
+            result.measured_gen_tokens = generation_summary.token_count
+            result.generation_samples = generation_summary.samples
+            result.generation_min_tok_s = generation_summary.minimum
+            result.generation_max_tok_s = generation_summary.maximum
+
+        # Best-effort server status lookup for pid (VRAM readout) and engine build.
+        pid, engine_build = await _backend_status_info(
+            client, model.name, include_models_fallback=(model.engine != "llama_cpp")
+        )
+        if model.engine != "llama_cpp":
+            result.engine_build = engine_build
 
         # VRAM after. amdgpu has a card-global counter; on Intel (xe/i915)
         # there is none, so fall back to the backend process's DRM fdinfo.
@@ -552,31 +852,65 @@ async def benchmark_model(
             result.vram_used_mb = vram_after - vram_before
         elif vram_after is not None:
             result.vram_used_mb = vram_after
-        else:
-            pid = await _backend_pid(client, model.name)
-            if pid is not None:
-                result.vram_used_mb = _read_pid_vram_mb(pid)
+        elif pid is not None:
+            result.vram_used_mb = _read_pid_vram_mb(pid)
 
     return result
 
 
-async def _backend_pid(client: httpx.AsyncClient, model_name: str) -> int | None:
-    """Ask the running arc-llama serve for the llama-server pid of a model.
+async def _backend_status_info(
+    client: httpx.AsyncClient,
+    model_name: str,
+    *,
+    include_models_fallback: bool = False,
+) -> tuple[int | None, str | None]:
+    """Ask the running arc-llama serve for a model's backend pid and probed engine build.
 
-    Purely best-effort (feeds the VRAM readout, never the measurements), so
-    any failure — including a client without /admin/status — returns None.
+    Purely best-effort (feeds VRAM readout and non-llama.cpp build headers), so
+    any failure or unexpected JSON shape returns (None, None).
     """
+    pid: int | None = None
+    build: str | None = None
     try:
         r = await client.get("/admin/status")
-        if r.status_code != 200:
-            return None
-        for m in r.json().get("models", []):
-            if m.get("name") == model_name:
-                pid = m.get("pid")
-                return int(pid) if pid else None
+        if r.status_code == 200:
+            payload = r.json()
+            models = payload.get("models") if isinstance(payload, dict) else None
+            if isinstance(models, list):
+                for m in models:
+                    if isinstance(m, dict) and m.get("name") == model_name:
+                        raw_pid = m.get("pid")
+                        if not isinstance(raw_pid, bool) and isinstance(raw_pid, (int, str)):
+                            pid = _positive_int(raw_pid)
+                        raw_build = m.get("engine_build")
+                        if isinstance(raw_build, str) and raw_build.strip():
+                            build = raw_build.strip()
+                        break
     except Exception:
-        return None
-    return None
+        pass
+    if not build and include_models_fallback:
+        try:
+            r = await client.get("/v1/models")
+            if r.status_code == 200:
+                payload = r.json()
+                items = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and item.get("id") == model_name:
+                            meta = item.get("metadata")
+                            raw_build = meta.get("engine_build") if isinstance(meta, dict) else None
+                            if isinstance(raw_build, str) and raw_build.strip():
+                                build = raw_build.strip()
+                            break
+        except Exception:
+            pass
+    return pid, build
+
+
+async def _backend_pid(client: httpx.AsyncClient, model_name: str) -> int | None:
+    """Ask the running arc-llama serve for the backend pid of a model."""
+    pid, _ = await _backend_status_info(client, model_name)
+    return pid
 
 
 # ------------------------------------------------------------------
@@ -616,62 +950,107 @@ async def benchmark_sweep(
             )
         ]
 
+    from arc_llama.engines import engine_capabilities
+
+    engine_caps = engine_capabilities(model)
+    if not engine_caps.supports_benchmark_sweep:
+        return [
+            BenchmarkResult(
+                model=model_name,
+                ctx=0,
+                cache_type_k="?",
+                cache_type_v="?",
+                prompt_tokens=prompt_tokens,
+                gen_tokens=gen_tokens,
+                error=engine_caps.no_tuning_reason,
+            )
+        ]
+
     original_recipe = dict(model.recipe or {})
     results: list[BenchmarkResult] = []
 
     headers = (
         {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
     )
+    from arc_llama.http_client import async_http_client
+
     async with (
-        httpx.AsyncClient(base_url=server_url, timeout=330.0, headers=headers) as client,
+        async_http_client(base_url=server_url, timeout=330.0, headers=headers) as client,
         hold_model(client, model_name, enabled=bool(model.idle_unload_minutes)),
     ):
-        for ctx in ctx_values:
-            for kv in kv_types:
-                # Apply config
-                edit_body = {
-                    "ctx": ctx,
-                    "cache_type_k": kv,
-                    "cache_type_v": kv,
-                }
-                r = await client.post(f"/admin/models/{model_name}/edit", json=edit_body)
-                if r.status_code != 200:
-                    results.append(
-                        BenchmarkResult(
-                            model=model_name,
-                            ctx=ctx,
-                            cache_type_k=kv,
-                            cache_type_v=kv,
-                            prompt_tokens=prompt_tokens,
-                            gen_tokens=gen_tokens,
-                            error=f"Edit failed: {r.status_code} {r.text}",
+        edited = False
+        try:
+            for ctx in ctx_values:
+                for kv in kv_types:
+                    # Apply config as a non-persisted trial edit so an interrupted
+                    # sweep never overwrites the saved recipe on disk.
+                    edit_body = {
+                        "ctx": ctx,
+                        "cache_type_k": kv,
+                        "cache_type_v": kv,
+                        "persist": False,
+                    }
+                    r = await client.post(f"/admin/models/{model_name}/edit", json=edit_body)
+                    if r.status_code != 200:
+                        results.append(
+                            BenchmarkResult(
+                                model=model_name,
+                                ctx=ctx,
+                                cache_type_k=kv,
+                                cache_type_v=kv,
+                                prompt_tokens=prompt_tokens,
+                                gen_tokens=gen_tokens,
+                                error=f"Edit failed: {r.status_code} {r.text}",
+                            )
                         )
+                        continue
+                    edited = True
+
+                    # Benchmark
+                    res = await benchmark_model(
+                        server_url,
+                        model_name,
+                        prompt_tokens=prompt_tokens,
+                        gen_tokens=gen_tokens,
+                        load=True,
+                        cfg=cfg,
                     )
-                    continue
-
-                # Benchmark
-                res = await benchmark_model(
-                    server_url,
-                    model_name,
-                    prompt_tokens=prompt_tokens,
-                    gen_tokens=gen_tokens,
-                    load=True,
-                    cfg=cfg,
-                )
-                # Override result fields to reflect the sweep config, not the original recipe.
-                res.ctx = ctx
-                res.cache_type_k = kv
-                res.cache_type_v = kv
-                results.append(res)
-
-        # Restore original recipe
-        restore_body = {
-            k: v
-            for k, v in original_recipe.items()
-            if k in ("ctx", "cache_type_k", "cache_type_v", "parallel", "n_gpu_layers")
-        }
-        if restore_body:
-            await client.post(f"/admin/models/{model_name}/edit", json=restore_body)
+                    # Override result fields to reflect the sweep config, not the original recipe.
+                    res.ctx = ctx
+                    res.cache_type_k = kv
+                    res.cache_type_v = kv
+                    results.append(res)
+        finally:
+            if edited:
+                restore_keys = ("ctx", "cache_type_k", "cache_type_v", "parallel")
+                restore_body: dict[str, Any] = {
+                    k: v for k, v in original_recipe.items() if k in restore_keys
+                }
+                if restore_body:
+                    # Only persist when the original recipe already had every
+                    # swept key; otherwise keep disk untouched so omitted keys
+                    # are not written back with trial values.
+                    if not all(k in original_recipe for k in ("ctx", "cache_type_k", "cache_type_v")):
+                        restore_body["persist"] = False
+                    try:
+                        resp = await client.post(
+                            f"/admin/models/{model_name}/edit",
+                            json=restore_body,
+                            timeout=30.0,
+                        )
+                        if resp.status_code != 200:
+                            log.warning(
+                                "benchmark_sweep %s: failed to restore original recipe (%s %s)",
+                                model_name,
+                                resp.status_code,
+                                resp.text,
+                            )
+                    except Exception:  # noqa: BLE001 - best-effort restore must not mask original error
+                        log.warning(
+                            "benchmark_sweep %s: failed to restore original recipe",
+                            model_name,
+                            exc_info=True,
+                        )
 
     return results
 
@@ -681,9 +1060,11 @@ async def benchmark_sweep(
 # ------------------------------------------------------------------
 
 
-def _fmt_speed(tok_s: float | None) -> str:
+def _fmt_speed(tok_s: float | None, *, estimated: bool = False) -> str:
     if tok_s is None:
         return "—"
+    if estimated:
+        return f"{f'~{tok_s:.1f}':>7} tok/s"
     return f"{tok_s:>6.1f} tok/s"
 
 
@@ -719,6 +1100,9 @@ class DepthResult:
     generation_tok_s: float | None = None
     generated_tokens: int | None = None
     error: str | None = None
+    prompt_eval_estimated: bool = False
+    generation_estimated: bool = False
+    cached_prompt_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -749,6 +1133,8 @@ async def benchmark_depths(
     client: httpx.AsyncClient | None = None,
     headers: dict[str, str] | None = None,
     idle_unload_minutes: int = 0,
+    engine: str = "llama_cpp",
+    engine_build_out: list[str] | None = None,
 ) -> list[DepthResult]:
     """Measure generation speed after prefilling ``depth`` tokens.
 
@@ -756,45 +1142,91 @@ async def benchmark_depths(
     every model: attention cost grows with the context already in the KV
     cache, so real chats and agent loops slow down as they get longer. Each
     depth runs one uncached prefill followed by ``gen_tokens`` forced
-    tokens and reports llama-server's own prompt and decode rates.
+    tokens and reports llama-server's own prompt and decode rates (or
+    stream-separated clock estimates marked ``~`` when timings are omitted).
     """
+    from arc_llama.http_client import async_http_client
+
     own = client is None
-    http = client or httpx.AsyncClient(base_url=server_url, timeout=900.0, headers=headers)
+    http = client or async_http_client(base_url=server_url, timeout=900.0, headers=headers)
     results: list[DepthResult] = []
     try:
         async with hold_model(http, model_name, enabled=bool(idle_unload_minutes)):
-            await _warmup(http, model_name)
-            for depth in depths:
+            _, engine_has_timings = await _warmup_probe(http, model_name)
+            use_stream = (engine != "llama_cpp" or engine_has_timings is False) and hasattr(
+                http, "stream"
+            )
+            for idx, depth in enumerate(depths):
                 row = DepthResult(depth=depth)
-                prompt = _varied_prompt(depth, seed=depth) + _PROSE_LEAD if depth > 0 else "Hello"
+                base = _varied_prompt(depth, seed=depth) + _PROSE_LEAD if depth > 0 else "Hello"
+                prompt = _salted_prompt(base, idx, preserve_length=False)
                 try:
-                    wall, obj = await _complete(
-                        http,
-                        model_name,
-                        prompt,
-                        max_tokens=gen_tokens,
-                        ignore_eos=True,
-                        cache_prompt=False,
-                        is_chat=False,
+                    fallback_pp: float | None = None
+                    fallback_tg: float | None = None
+                    if use_stream:
+                        m = await _complete_stream(
+                            http,
+                            model_name,
+                            prompt,
+                            max_tokens=gen_tokens,
+                            ignore_eos=True,
+                            cache_prompt=False,
+                            is_chat=False,
+                        )
+                        obj: dict[str, Any] = {"timings": m.timings, "usage": m.usage}
+                        fallback_pp = m.ttft
+                        # Never fold prefill (m.wall) back into decode when chunk timing is absent.
+                        fallback_tg = m.decode_s
+                    else:
+                        wall, obj = await _complete(
+                            http,
+                            model_name,
+                            prompt,
+                            max_tokens=gen_tokens,
+                            ignore_eos=True,
+                            cache_prompt=False,
+                            is_chat=False,
+                        )
+                        fallback_tg = wall
+                    raw_timings = obj.get("timings")
+                    timings = raw_timings if isinstance(raw_timings, dict) else {}
+                    cached = _cached_prompt_tokens(obj)
+                    row.measured_depth = _measured_tokens(obj, "prompt_n", "prompt_tokens", depth)
+                    row.generated_tokens = _measured_tokens(
+                        obj, "predicted_n", "completion_tokens", gen_tokens
                     )
+                    if depth > 0 and cached > 0:
+                        log.warning(
+                            "depth %d for %s reported %d cached prompt tokens; excluding prefill speed",
+                            depth,
+                            model_name,
+                            cached,
+                        )
+                        row.cached_prompt_tokens = cached
+                    else:
+                        exact_pp = _positive_float(timings.get("prompt_per_second"))
+                        if exact_pp is not None:
+                            row.prompt_eval_tok_s = exact_pp
+                        elif fallback_pp is not None and fallback_pp > 0 and row.measured_depth:
+                            row.prompt_eval_tok_s = row.measured_depth / fallback_pp
+                            row.prompt_eval_estimated = True
+                    exact_tg = _positive_float(timings.get("predicted_per_second"))
+                    if exact_tg is not None:
+                        row.generation_tok_s = exact_tg
+                    elif fallback_tg is not None and fallback_tg > 0 and row.generated_tokens:
+                        row.generation_tok_s = row.generated_tokens / fallback_tg
+                        row.generation_estimated = True
                 except Exception as exc:  # noqa: BLE001 - report per depth, keep going
                     row.error = str(exc)[:200]
                     results.append(row)
                     continue
-                timings = obj.get("timings") or {}
-                row.measured_depth = _measured_tokens(obj, "prompt_n", "prompt_tokens", depth)
-                row.generated_tokens = _measured_tokens(
-                    obj, "predicted_n", "completion_tokens", gen_tokens
-                )
-                if timings.get("prompt_per_second"):
-                    row.prompt_eval_tok_s = float(timings["prompt_per_second"])
-                if timings.get("predicted_per_second"):
-                    row.generation_tok_s = float(timings["predicted_per_second"])
-                elif wall > 0 and row.generated_tokens:
-                    # Without engine timings the wall clock includes the prefill,
-                    # so this understates decode speed; flagged in the table.
-                    row.generation_tok_s = row.generated_tokens / wall
                 results.append(row)
+            if engine != "llama_cpp" and engine_build_out is not None:
+                _, build = await _backend_status_info(
+                    http, model_name, include_models_fallback=True
+                )
+                if build:
+                    engine_build_out.append(build)
             return results
     finally:
         if own:
@@ -819,8 +1251,8 @@ def print_depth_table(model: str, results: list[DepthResult], skipped: list[int]
         ratio = f"{r.generation_tok_s / base * 100:.0f}%" if base and r.generation_tok_s else "-"
         table.add_row(
             f"{r.measured_depth or r.depth:,}",
-            _fmt_speed(r.prompt_eval_tok_s),
-            _fmt_speed(r.generation_tok_s),
+            _fmt_speed(r.prompt_eval_tok_s, estimated=r.prompt_eval_estimated),
+            _fmt_speed(r.generation_tok_s, estimated=r.generation_estimated),
             ratio,
         )
     console.print(table)
@@ -834,35 +1266,45 @@ def print_result(result: BenchmarkResult) -> None:
     """Pretty-print a single BenchmarkResult to the console."""
     from rich.console import Console
 
+    from arc_llama.engines import engine_capabilities
+
     console = Console()
     if result.error:
         console.print(f"\n[red]Benchmark failed for {result.model}: {result.error}[/red]")
         return
 
     console.print(f"\n[bold]Benchmark: {result.model}[/bold]")
-    console.print(f"  Recipe:   ctx={result.ctx}, KV={result.cache_type_k}/{result.cache_type_v}")
+    if result.engine == "llama_cpp":
+        console.print(f"  Recipe:   ctx={result.ctx}, KV={result.cache_type_k}/{result.cache_type_v}")
+    else:
+        label = engine_capabilities(result.engine).label
+        if result.engine_build:
+            console.print(f"  Engine:   {label} ({result.engine_build})")
+        else:
+            console.print(f"  Engine:   {label}")
     prompt_count = result.measured_prompt_tokens or result.prompt_tokens
     gen_count = result.measured_gen_tokens or result.gen_tokens
     console.print(f"  Prompt:   {prompt_count} measured tokens")
     console.print(f"  Generate: {gen_count} measured tokens")
     if result.jit_warmup_s is not None:
-        console.print(f"  Warm-up:  {result.jit_warmup_s:.1f}s (SYCL JIT)")
+        suffix = " (SYCL JIT)" if result.engine == "llama_cpp" else ""
+        console.print(f"  Warm-up:  {result.jit_warmup_s:.1f}s{suffix}")
     console.print(
-        f"  Prompt-eval:  {_fmt_speed(result.prompt_eval_tok_s)}  |  {_fmt_time(result.prompt_eval_ms)}"
+        f"  Prompt-eval:  {_fmt_speed(result.prompt_eval_tok_s, estimated=result.prompt_eval_estimated)}  |  {_fmt_time(result.prompt_eval_ms)}"
     )
     console.print(
-        f"  Generation:   {_fmt_speed(result.generation_tok_s)}  |  {_fmt_time(result.generation_ms)}"
+        f"  Generation:   {_fmt_speed(result.generation_tok_s, estimated=result.generation_estimated)}  |  {_fmt_time(result.generation_ms)}"
     )
     if result.prompt_eval_samples:
         console.print(
-            f"  Prompt range: {_fmt_speed(result.prompt_eval_min_tok_s)} .. "
-            f"{_fmt_speed(result.prompt_eval_max_tok_s)} "
+            f"  Prompt range: {_fmt_speed(result.prompt_eval_min_tok_s, estimated=result.prompt_eval_estimated)} .. "
+            f"{_fmt_speed(result.prompt_eval_max_tok_s, estimated=result.prompt_eval_estimated)} "
             f"({len(result.prompt_eval_samples)} runs)"
         )
     if result.generation_samples:
         console.print(
-            f"  Gen range:    {_fmt_speed(result.generation_min_tok_s)} .. "
-            f"{_fmt_speed(result.generation_max_tok_s)} "
+            f"  Gen range:    {_fmt_speed(result.generation_min_tok_s, estimated=result.generation_estimated)} .. "
+            f"{_fmt_speed(result.generation_max_tok_s, estimated=result.generation_estimated)} "
             f"({len(result.generation_samples)} runs)"
         )
     console.print(f"  VRAM:         {_fmt_vram(result.vram_used_mb, result.vram_total_mb)}")
@@ -897,8 +1339,8 @@ def print_sweep_table(results: list[BenchmarkResult]) -> None:
         table.add_row(
             str(r.ctx),
             f"{r.cache_type_k}/{r.cache_type_v}",
-            _fmt_speed(r.prompt_eval_tok_s),
-            _fmt_speed(r.generation_tok_s),
+            _fmt_speed(r.prompt_eval_tok_s, estimated=r.prompt_eval_estimated),
+            _fmt_speed(r.generation_tok_s, estimated=r.generation_estimated),
             _fmt_vram(r.vram_used_mb, r.vram_total_mb),
             fit,
         )
@@ -952,38 +1394,56 @@ def llama_cpp_build(binary: str, *, oneapi_setvars: str | None = None) -> str | 
 
 
 def bench_lines(
-    cfg: Config, model_name: str, results: list[DepthResult], skipped: list[int]
+    cfg: Config,
+    model_name: str,
+    results: list[DepthResult],
+    skipped: list[int],
+    *,
+    engine_build: str | None = None,
 ) -> list[str]:
     """Plain text for `arc-llama bench`. No paths, user names or host names."""
     from arc_llama import __version__
+    from arc_llama.engines import engine_capabilities
     from arc_llama.launcher import model_backend
     from arc_llama.runtime_pin import LLAMA_CPP_BUILD
 
     model = cfg.find_model(model_name)
     assert model is not None
-    recipe = model.recipe or {}
     gpu = next((g for g in cfg.gpus if g.pci_slot == model.gpu_pci_slot), None)
-    backend = model_backend(cfg, model, gpu).value if gpu else "unknown"
-    binary = model.llama_server or cfg.paths.llama_server
-    build = (llama_cpp_build(binary, oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None)) if binary else None) or f"unknown (pinned {LLAMA_CPP_BUILD})"
-    kv = f"{recipe.get('cache_type_k', 'f16')}/{recipe.get('cache_type_v', 'f16')}"
-    spec = recipe.get("spec_type") or "off"
-    lines = [
-        f"Arc Llama: {__version__}",
-        f"Model: {model.name} ({Path(model.path).name})",
-        f"Backend: {backend} on "
-        + (f"{gpu.name or 'Intel GPU'} ({gpu.arch}, {gpu.vram_mb or '?'} MiB)" if gpu else "unknown GPU"),
-        f"llama.cpp: {build}",
-        f"Settings: ctx {recipe.get('ctx', 'default')}, KV {kv}, "
-        f"flash attention {recipe.get('flash_attn', 'auto')}, speculation {spec}",
-    ]
+    gpu_desc = f"{gpu.name or 'Intel GPU'} ({gpu.arch}, {gpu.vram_mb or '?'} MiB)" if gpu else "unknown GPU"
+    if model.engine != "llama_cpp":
+        label = engine_capabilities(model).label
+        build_label = engine_build.strip() if isinstance(engine_build, str) and engine_build.strip() else "build not reported"
+        lines = [
+            f"Arc Llama: {__version__}",
+            f"Model: {model.name} ({Path(model.path).name})",
+            f"Backend: {label} on {gpu_desc}",
+            f"{label}: {build_label}",
+        ]
+    else:
+        recipe = model.recipe or {}
+        backend = model_backend(cfg, model, gpu).value if gpu else "unknown"
+        binary = model.llama_server or cfg.paths.llama_server
+        build = (llama_cpp_build(binary, oneapi_setvars=getattr(cfg.paths, "oneapi_setvars", None)) if binary else None) or f"unknown (pinned {LLAMA_CPP_BUILD})"
+        kv = f"{recipe.get('cache_type_k', 'f16')}/{recipe.get('cache_type_v', 'f16')}"
+        spec = recipe.get("spec_type") or "off"
+        lines = [
+            f"Arc Llama: {__version__}",
+            f"Model: {model.name} ({Path(model.path).name})",
+            f"Backend: {backend} on {gpu_desc}",
+            f"llama.cpp: {build}",
+            f"Settings: ctx {recipe.get('ctx', 'default')}, KV {kv}, "
+            f"flash attention {recipe.get('flash_attn', 'auto')}, speculation {spec}",
+        ]
     for r in results:
         label = f"Prompt {r.measured_depth or r.depth}"
         if r.error:
             lines.append(f"{label}: failed ({r.error})")
             continue
-        pp = f"{r.prompt_eval_tok_s:.1f}" if r.prompt_eval_tok_s else "?"
-        tg = f"{r.generation_tok_s:.1f}" if r.generation_tok_s else "?"
+        pp_prefix = "~" if r.prompt_eval_estimated else ""
+        tg_prefix = "~" if r.generation_estimated else ""
+        pp = f"{pp_prefix}{r.prompt_eval_tok_s:.1f}" if r.prompt_eval_tok_s else "?"
+        tg = f"{tg_prefix}{r.generation_tok_s:.1f}" if r.generation_tok_s else "?"
         lines.append(f"{label}: prefill {pp} tok/s, decode {tg} tok/s")
     lines += [f"Prompt {d}: skipped, larger than the model's context" for d in skipped]
     return lines

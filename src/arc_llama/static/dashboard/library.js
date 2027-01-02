@@ -16,6 +16,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     switch (option.fit) {
       case "fits": return [need && card ? `Needs about ${need} of ${card}` : "Should fit in graphics memory", "ready", "Leaves room for a long conversation."];
       case "tight": return [need && card ? `Needs about ${need} of ${card} · short chats only` : "Short chats only", "warn", "Only a short conversation fits beside this file."];
+      case "offload": return ["Runs with part of it in normal RAM, slower", "warn", "This mixture model runs by placing part of its experts in normal system RAM, so replies are slower than a full-GPU fit."];
       case "too_big": return [need && card ? `Needs about ${need} · more than this card's ${card}` : "More than this card's memory", "error", "Needs more graphics memory, or part of the model running on the CPU."];
       default: return ["Graphics memory unknown", "warn", "The file size or the card's memory isn't reported, so fit can't be worked out."];
     }
@@ -149,7 +150,9 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(namespace) ? `https://huggingface.co/api/avatars/${encodeURIComponent(namespace)}` : null;
   }
 
-  function repoCard(item) {
+  let repoOptionsSeq = 0;
+
+  function repoCard(item, { onClose = null } = {}) {
     const card = doc.createElement("article");
     card.className = "plugin-card library-repo";
     const main = doc.createElement("div");
@@ -160,6 +163,8 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     meta.textContent = `${(item.downloads ?? 0).toLocaleString()} downloads · ${(item.likes ?? 0).toLocaleString()} likes`;
     const options = doc.createElement("div");
     options.className = "library-options";
+    options.id = `library-options-${++repoOptionsSeq}`;
+    options.hidden = true;
     const identity = doc.createElement("div");
     identity.className = "library-repo-identity";
     const publisher = String(item.repo || "").split("/")[0];
@@ -187,9 +192,34 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     identity.append(avatar, heading);
     main.append(identity, meta, options);
     const side = doc.createElement("div");
-    side.appendChild(makeButton("Compare versions", "secondary", () => libraryShowRepo(item.repo, options)));
+    side.className = "library-repo-actions";
+    let expanded = false;
+    let loaded = false;
+    let loadSeq = 0;
+    const toggle = makeButton("Compare versions", "secondary", () => setExpanded(!expanded));
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-controls", options.id);
+    function setExpanded(next) {
+      expanded = next;
+      options.hidden = !expanded;
+      toggle.textContent = expanded ? "Hide versions" : "Compare versions";
+      toggle.setAttribute("aria-expanded", String(expanded));
+      if (expanded && !loaded) {
+        loaded = true;
+        const seq = ++loadSeq;
+        Promise.resolve(libraryShowRepo(item.repo, options)).then((ok) => {
+          if (!ok && seq === loadSeq) loaded = false;
+        });
+      }
+    }
+    side.appendChild(toggle);
+    if (onClose) {
+      const close = makeButton("Close", "ghost", () => onClose());
+      close.setAttribute("aria-label", "Close other versions");
+      side.appendChild(close);
+    }
     card.append(main, side);
-    return { card, options };
+    return { card, options, open: () => setExpanded(true) };
   }
 
   // ---------------------------------------------------------------------------
@@ -198,7 +228,10 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
   // ---------------------------------------------------------------------------
 
   const LICENSES = { "apache-2.0": "Apache 2.0", mit: "MIT", gemma: "Gemma license", other: "Custom license" };
+  const DRAFT_LABELS = { dflash: "DFlash", mtp: "MTP", eagle: "EAGLE", medusa: "Medusa", draft: "Draft" };
   const gb = (mb) => mb >= 10240 ? `${Math.round(mb / 1024)} GB` : `${(mb / 1024).toFixed(1)} GB`;
+  const draftSize = (mb) => (mb > 0 ? (mb >= 1024 ? gb(mb) : `${mb} MB`) : "size unknown");
+  const draftKindLabel = (kind) => DRAFT_LABELS[String(kind || "").toLowerCase()] || "Draft";
   const compact = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n);
   function node(tag, className, text) {
     const element = doc.createElement(tag);
@@ -209,6 +242,9 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
 
   let featured = null;
   let featuredLoad = null;
+  let featuredSeq = 0;
+  let featuredRefreshing = false;
+  let discoverScope = "verified";
   let publisherFilter = null;
   const featuredButtons = new Map();
 
@@ -229,7 +265,8 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     const line = node("div", "discover-mem");
     const text = node("div", "discover-mem-text");
     if (!vram || !pick.need_mb) {
-      text.append(node("span", null, `${gb(pick.size_mb)} download`), node("span", null, "Graphics memory unknown"));
+      const totalMb = pick.download_size_mb || (pick.size_mb + (pick.mmproj_size_mb > 0 ? pick.mmproj_size_mb : 0));
+      text.append(node("span", null, `${gb(totalMb)} download`), node("span", null, "Graphics memory unknown"));
       line.append(text);
       return line;
     }
@@ -238,83 +275,126 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     const spare = vram - pick.need_mb;
     const right = pick.fit === "tight"
       ? node("span", "discover-mem-warn", "Room for short chats only")
+      : pick.fit === "offload" ? node("span", "discover-mem-warn", "Runs with part of it in normal RAM, slower")
       : pick.fit === "too_big" ? node("span", "discover-mem-warn", "More than this card has")
       : node("span", null, `${Math.max(0, Math.floor(spare / 1024))} GB to spare`);
     text.append(need, right);
     const meter = node("div", "discover-meter");
     meter.setAttribute("aria-hidden", "true");
+    const weightMb = (pick.gpu_size_mb > 0 ? pick.gpu_size_mb : pick.size_mb) + (pick.mmproj_size_mb > 0 ? Math.ceil(pick.mmproj_size_mb * 1.25) : 0);
     const file = node("i", "discover-meter-file");
-    file.style.width = `${Math.min(100, pick.size_mb / vram * 100)}%`;
+    file.style.width = `${Math.min(100, weightMb / vram * 100)}%`;
     const chat = node("i", "discover-meter-chat");
     chat.style.left = file.style.width;
-    chat.style.width = `${Math.max(0, Math.min(100 - pick.size_mb / vram * 100, (pick.need_mb - pick.size_mb) / vram * 100))}%`;
+    chat.style.width = `${Math.max(0, Math.min(100 - weightMb / vram * 100, (pick.need_mb - weightMb) / vram * 100))}%`;
     meter.append(file, chat);
     line.append(text, meter);
     return line;
   }
 
-  function showOtherVersions(repo) {
+  function showOtherVersions(repo, trigger = null) {
     const host = doc.querySelector("#library-results");
     if (!host) return;
-    const { card, options } = repoCard({ repo });
+    const { card, open } = repoCard({ repo }, {
+      onClose: () => {
+        host.replaceChildren();
+        if (trigger && trigger.isConnected) trigger.focus();
+      },
+    });
     host.replaceChildren(card);
-    libraryShowRepo(repo, options);
+    open();
     card.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function featuredCard(entry, vram) {
     const pick = entry.pick;
+    const authorName = entry.author_name || entry.author || "Unknown";
     const card = node("article", "discover-card");
-    card.setAttribute("aria-label", `${entry.name} by ${entry.author_name}`);
+    card.setAttribute("aria-label", `${entry.name} by ${authorName}`);
     const cover = node("div", "discover-cover");
     cover.setAttribute("aria-hidden", "true");
     const wash = avatarImage(entry.author, "discover-wash");
     const sleeve = avatarImage(entry.author, "discover-sleeve");
-    const initial = node("span", "discover-sleeve discover-sleeve-initial", entry.author_name.slice(0, 1));
+    const initial = node("span", "discover-sleeve discover-sleeve-initial", authorName.slice(0, 1));
     if (sleeve) sleeve.addEventListener("error", () => cover.append(initial), { once: true });
     cover.append(...[wash, sleeve || initial].filter(Boolean));
-    const params = node("span", "discover-params", entry.params);
-    params.append(node("small", null, " parameters"));
-    cover.append(params);
+    if (entry.params) {
+      const params = node("span", "discover-params", entry.params);
+      params.append(node("small", null, " parameters"));
+      cover.append(params);
+    }
 
     const body = node("div", "discover-body");
     const by = node("p", "discover-by");
-    by.append(node("b", null, entry.author_name));
+    by.append(node("b", null, authorName));
     if (entry.converter) by.append(node("span", null, ` · file by ${entry.converter}`));
     const name = node("h4", "discover-name", entry.name);
-    const description = node("p", "discover-desc", entry.description);
+    const description = entry.description ? node("p", "discover-desc", entry.description) : null;
     const facts = node("div", "discover-facts");
     if (entry.license) facts.append(node("span", null, LICENSES[entry.license] || entry.license));
     if (Number.isFinite(entry.downloads)) facts.append(node("span", null, `${compact(entry.downloads)} downloads`));
-    if (entry.vision) facts.append(node("span", null, "Reads images"));
+    if (Number.isFinite(entry.likes) && entry.likes > 0) facts.append(node("span", null, `${compact(entry.likes)} likes`));
+    if (entry.vision) facts.append(node("span", null, pick.mmproj_size_mb > 0 ? `Reads images (+${gb(pick.mmproj_size_mb)} for pictures)` : "Reads images"));
+    let draftCheck = null;
+    let draftControl = null;
+    if (entry.draft && entry.draft.file) {
+      draftControl = node("label", "discover-draft");
+      draftCheck = doc.createElement("input");
+      draftCheck.type = "checkbox";
+      const label = node(
+        "span",
+        null,
+        `Include draft model · ${draftSize(entry.draft.size_mb)} (${draftKindLabel(entry.draft.kind)})`
+      );
+      draftControl.append(draftCheck, label);
+    }
     const foot = node("div", "discover-foot");
-    const get = makeButton(`Get · ${gb(pick.size_mb)}`, "primary", async () => {
+    const totalPickMb = pick.size_mb + (pick.mmproj_size_mb > 0 ? pick.mmproj_size_mb : 0);
+    const get = makeButton(`Get · ${gb(totalPickMb)}`, "primary", async () => {
       get.disabled = true;
       get.textContent = "Starting…";
+      status.textContent = "";
       try {
         const response = await request("/admin/library/download", {
           method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ repo: entry.repo, file: pick.file, size_mb: pick.size_mb }),
+          body: JSON.stringify({ repo: entry.repo, file: pick.file, size_mb: totalPickMb }),
         });
         const job = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(job.detail || `HTTP ${response.status}`);
+        if (draftCheck && draftCheck.checked && entry.draft && entry.draft.file) {
+          try {
+            const dResp = await request("/admin/library/download", {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({
+                repo: entry.draft.repo || entry.repo,
+                file: entry.draft.file,
+                size_mb: entry.draft.size_mb,
+              }),
+            });
+            const dJob = await dResp.json().catch(() => ({}));
+            if (!dResp.ok) throw new Error(dJob.detail || `HTTP ${dResp.status}`);
+          } catch (draftErr) {
+            status.textContent = `Main download started; draft model did not start: ${draftErr.message}`;
+          }
+        }
         poll({ force: true });
       } catch (e) {
         get.disabled = false;
-        get.textContent = `Get · ${gb(pick.size_mb)}`;
+        get.textContent = `Get · ${gb(totalPickMb)}`;
         get.title = `Download did not start: ${e.message}`;
         status.textContent = `Download did not start: ${e.message}`;
       }
     });
-    get.setAttribute("aria-label", `Download ${entry.name}, ${gb(pick.size_mb)}`);
-    featuredButtons.set(JSON.stringify([entry.repo, pick.file]), { button: get, label: `Get · ${gb(pick.size_mb)}` });
-    const other = makeButton("Other versions", "ghost", () => showOtherVersions(entry.repo));
+    get.setAttribute("aria-label", `Download ${entry.name}, ${gb(totalPickMb)}`);
+    featuredButtons.set(JSON.stringify([entry.repo, pick.file]), { button: get, label: `Get · ${gb(totalPickMb)}` });
+    const other = makeButton("Other versions", "ghost", () => showOtherVersions(entry.repo, other));
     other.setAttribute("aria-label", `Other versions of ${entry.name}`);
     const status = node("p", "discover-status");
     status.setAttribute("role", "status");
     foot.append(other, get);
-    body.append(by, name, description, memoryLine(pick, vram), facts, foot, status);
+    body.append(...[by, name, description, memoryLine(pick, vram), facts, draftControl, foot, status].filter(Boolean));
     card.append(cover, body);
     return card;
   }
@@ -350,9 +430,36 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     } else {
       hardware.textContent = "Graphics memory is unknown, so sizes aren't checked against your card.";
     }
-    head.append(hardware);
+    if (featured.live_offline && !featured.offline) {
+      hardware.append(" · Hugging Face trending unavailable, showing small starter models");
+    }
+    const controls = node("div", "discover-controls");
+    const scopeGroup = node("div", "discover-scope");
+    scopeGroup.setAttribute("role", "group");
+    scopeGroup.setAttribute("aria-label", "Model source");
+    for (const [value, label] of [["verified", "Verified makers"], ["all", "All Hugging Face"]]) {
+      const btn = node("button", "discover-scope-btn", label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(discoverScope === value));
+      btn.addEventListener("click", () => {
+        if (discoverScope === value) return;
+        discoverScope = value;
+        publisherFilter = null;
+        loadFeatured({ force: true, scope: value });
+      });
+      scopeGroup.append(btn);
+    }
+    const refreshBtn = makeButton(featuredRefreshing ? "Refreshing…" : "Refresh", "ghost discover-refresh", () => {
+      loadFeatured({ force: true, refresh: true, scope: discoverScope });
+    });
+    refreshBtn.disabled = featuredRefreshing;
+    controls.append(scopeGroup, refreshBtn);
+    head.append(hardware, controls);
 
     const usable = featured.entries.filter((entry) => !entry.error && entry.pick && entry.pick.fit !== "too_big");
+    if (publisherFilter && (!featured.publishers.some((p) => p.id === publisherFilter) || !usable.some((e) => e.author === publisherFilter))) {
+      publisherFilter = null;
+    }
     const byId = new Map(usable.map((entry) => [entry.id, entry]));
     const publishers = node("div", "discover-publishers");
     publishers.setAttribute("role", "group");
@@ -388,14 +495,16 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     if (publisherFilter) {
       const publisher = featured.publishers.find((item) => item.id === publisherFilter);
       const entries = usable.filter((entry) => entry.author === publisherFilter);
-      const section = shelf(`From ${publisher.name}`, `${publisher.families} models that run on this card`, entries);
-      const more = makeButton(`Search Hugging Face for more ${publisher.families.split(",")[0]} models`, "ghost", () => {
-        const input = doc.querySelector("#library-query");
-        input.value = publisher.families.split(",")[0];
-        doc.querySelector("#library-search")?.requestSubmit();
-      });
-      section.append(more);
-      shelves.append(section);
+      if (publisher && entries.length) {
+        const section = shelf(`From ${publisher.name}`, `${publisher.families} models that run on this card`, entries);
+        const more = makeButton(`Search Hugging Face for more ${publisher.families.split(",")[0]} models`, "ghost", () => {
+          const input = doc.querySelector("#library-query");
+          input.value = publisher.families.split(",")[0];
+          doc.querySelector("#library-search")?.requestSubmit();
+        });
+        section.append(more);
+        shelves.append(section);
+      }
     } else {
       for (const item of featured.shelves) {
         const entries = item.entries.map((id) => byId.get(id)).filter(Boolean);
@@ -413,28 +522,55 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     updateFeaturedButtons();
   }
 
-  function loadFeatured({ force = false } = {}) {
+  function loadFeatured({ force = false, refresh = false, scope = discoverScope } = {}) {
     const host = doc.querySelector("#discover-featured");
     if (!host) return Promise.resolve();
-    if (featuredLoad) return featuredLoad;
-    if (featured && !featured.offline && !force) return Promise.resolve();
-    if (!featured) writeMessage(host, "Finding models for your graphics card…");
-    featuredLoad = (async () => {
+    const sameScope = scope === discoverScope;
+    if (featuredLoad && !force && !refresh && sameScope) return featuredLoad;
+    if (featured && !featured.offline && !force && !refresh && sameScope) return Promise.resolve();
+    discoverScope = scope;
+    const mySeq = ++featuredSeq;
+    const params = new URLSearchParams();
+    if (scope !== "verified") params.set("scope", scope);
+    if (refresh) params.set("refresh", "true");
+    const url = params.toString() ? `/admin/library/featured?${params.toString()}` : "/admin/library/featured";
+    host.setAttribute("aria-busy", "true");
+    if (!featured) {
+      writeMessage(host, "Finding models for your graphics card…");
+    } else {
+      featuredRefreshing = true;
+      renderFeatured();
+    }
+    const run = (async () => {
       try {
-        const response = await request("/admin/library/featured", { headers: authHeaders() });
+        const response = await request(url, { headers: authHeaders() });
         const data = await response.json().catch(() => ({}));
+        if (mySeq !== featuredSeq) return;
         if (!response.ok || !Array.isArray(data.entries)) throw new Error(data.detail || `HTTP ${response.status}`);
         featured = data;
+        featuredRefreshing = false;
+        host.setAttribute("aria-busy", "false");
         renderFeatured();
       } catch (e) {
+        if (mySeq !== featuredSeq) return;
+        featuredRefreshing = false;
         featured = null;
+        host.setAttribute("aria-busy", "false");
         writeMessage(host, `Recommendations are unavailable: ${e.message}. Search still works.`, "library-note error");
-        host.appendChild(makeButton("Try again", "secondary", () => loadFeatured({ force: true })));
+        host.appendChild(makeButton("Try again", "secondary", () => loadFeatured({ force: true, scope: discoverScope })));
+        if (discoverScope !== "verified") {
+          host.appendChild(makeButton("Back to Verified makers", "ghost", () => {
+            discoverScope = "verified";
+            publisherFilter = null;
+            loadFeatured({ force: true, scope: "verified" });
+          }));
+        }
       } finally {
-        featuredLoad = null;
+        if (mySeq === featuredSeq) featuredLoad = null;
       }
     })();
-    return featuredLoad;
+    featuredLoad = run;
+    return run;
   }
 
   // Folder the next download goes to. Remembered per browser; blank means the
@@ -504,10 +640,10 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
       if (data.vision) {
         const v = doc.createElement("p");
         v.className = "plugin-meta";
-        v.textContent = "Extra vision file: this repository includes an image adapter (projector). A matching adapter downloads automatically; its extra size is not included below. Review the pairing after download.";
+        v.textContent = "Extra vision file: this repository includes an image adapter (projector). A matching adapter downloads automatically and its size is included in the download totals and fit estimates below. Review the pairing after download.";
         host.appendChild(v);
       }
-      if (!data.options.length) { writeMessage(host, "No downloadable GGUF files."); return; }
+      if (!data.options.length) { writeMessage(host, "No downloadable GGUF files."); return true; }
       const folder = downloadFolderControl();
       host.appendChild(folder.node);
       for (const option of data.options) {
@@ -524,7 +660,13 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         summary.textContent = explanation;
         const size = doc.createElement("p");
         size.className = "library-option-size";
-        size.textContent = `Download: ${modelSize(option.size_mb)}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
+        const optTotalMb = option.download_size_mb || (option.size_mb + (option.mmproj_size_mb > 0 ? option.mmproj_size_mb : 0));
+        const totalFiles = (option.shards || 1) + (option.mmproj_size_mb > 0 ? 1 : 0);
+        size.textContent = !(option.size_mb > 0)
+          ? `Download: ${modelSize(option.size_mb)}${totalFiles > 1 ? ` (${totalFiles} files)` : ""}`
+          : option.mmproj_size_mb > 0
+            ? `Download: ${gb(option.size_mb)} (+${gb(option.mmproj_size_mb)} for pictures, ${gb(optTotalMb)} total${totalFiles > 1 ? ` across ${totalFiles} files` : ""})`
+            : `Download: ${modelSize(option.size_mb)}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
         const [label, tone, fitExplanation] = fitLabel(option, data.vram_mb);
         const badge = doc.createElement("span");
         badge.className = `status-pill ${tone}`;
@@ -549,7 +691,7 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
             const resp = await request("/admin/library/download", {
               method: "POST",
               headers: authHeaders({ "Content-Type": "application/json" }),
-              body: JSON.stringify({ repo, file: option.file, size_mb: option.size_mb, dest_dir: folder.value() || undefined }),
+              body: JSON.stringify({ repo, file: option.file, size_mb: optTotalMb, dest_dir: folder.value() || undefined }),
             });
             const job = await resp.json().catch(() => ({}));
             if (!resp.ok) throw new Error(job.detail || `HTTP ${resp.status}`);
@@ -564,8 +706,53 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         row.append(main, download);
         host.appendChild(row);
       }
+      if (Array.isArray(data.drafts) && data.drafts.length) {
+        const draftsSection = node("section", "library-drafts");
+        const heading = node("h4", "library-drafts-title", "Optional draft models (speculative decoding)");
+        draftsSection.append(heading);
+        for (const draft of data.drafts) {
+          const dRow = node("div", "library-draft-row");
+          const dMain = node("div", "library-option-main");
+          const dTitle = node("strong", "library-file", `${draftKindLabel(draft.kind)} · ${draft.quant || "unknown"} · ${draftSize(draft.size_mb)}`);
+          const dFile = node("p", "plugin-meta", draft.file);
+          const dStatus = node("p", "discover-status");
+          dStatus.setAttribute("role", "status");
+          dMain.append(dTitle, dFile, dStatus);
+          const dButton = makeButton("Download draft", "secondary", async () => {
+            dButton.disabled = true;
+            dButton.textContent = "Starting…";
+            dStatus.textContent = "";
+            try {
+              const resp = await request("/admin/library/download", {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({
+                  repo: draft.repo || repo,
+                  file: draft.file,
+                  size_mb: draft.size_mb,
+                  dest_dir: folder.value() || undefined,
+                }),
+              });
+              const job = await resp.json().catch(() => ({}));
+              if (!resp.ok) throw new Error(job.detail || `HTTP ${resp.status}`);
+              dButton.textContent = "Queued";
+              dStatus.textContent = "Draft download queued.";
+              poll({ force: true });
+            } catch (e) {
+              dButton.disabled = false;
+              dButton.textContent = "Download draft";
+              dStatus.textContent = `Draft download failed: ${e.message}`;
+            }
+          });
+          dRow.append(dMain, dButton);
+          draftsSection.append(dRow);
+        }
+        host.appendChild(draftsSection);
+      }
+      return true;
     } catch (e) {
       writeMessage(host, `Could not read ${repo}: ${e.message}`, "library-note error");
+      return false;
     }
   }
 
@@ -728,6 +915,47 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         row.append(name, state, actions);
         host.appendChild(row);
         continue;
+      } else if (job.status === "interrupted") {
+        state.textContent = formatInterruptedProgress(job.bytes_done, job.bytes_total);
+        const actions = doc.createElement("div");
+        actions.className = "library-job-actions";
+        const resume = makeButton("Resume", "secondary", async () => {
+          resume.disabled = true;
+          try {
+            const response = await request(`/admin/library/jobs/${encodeURIComponent(job.id)}/resume`, {
+              method: "POST", headers: authHeaders(),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+            recoveryMessage("Download resumed from retained partial files.");
+          } catch (error) {
+            resume.disabled = false;
+            recoveryMessage(`Could not resume download: ${error.message}`, true);
+          }
+          await poll({ force: true });
+        });
+        resume.setAttribute("aria-label", `Resume download ${job.file}`);
+        const remove = makeButton("Delete", "ghost", async () => {
+          remove.disabled = true;
+          try {
+            const response = await request(`/admin/library/jobs/${encodeURIComponent(job.id)}`, {
+              method: "DELETE", headers: authHeaders(),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+            recoveryMessage("Removed partial download files.");
+          } catch (error) {
+            remove.disabled = false;
+            recoveryMessage(`Could not delete partial download: ${error.message}`, true);
+          }
+          await poll({ force: true });
+          if (doc.querySelector("#library-disk-details")?.open) loadLibraryDisk();
+        });
+        remove.setAttribute("aria-label", `Delete partial download ${job.file}`);
+        actions.append(resume, remove);
+        row.append(name, state, actions);
+        host.appendChild(row);
+        continue;
       } else if (job.status === "error") {
         state.textContent = "Download did not finish";
         state.className = "library-error";
@@ -773,7 +1001,34 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
     renderedJobsSignature = signature;
   }
 
-  async function loadLibraryDisk() {
+  function formatInterruptedProgress(doneBytes, totalBytes) {
+    const done = Number.isFinite(doneBytes) && doneBytes > 0 ? doneBytes : 0;
+    const total = Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : 0;
+    const gb = 1024 ** 3;
+    const mb = 1024 ** 2;
+    const fmt = (val) => {
+      const rounded = Math.round(val * 10) / 10;
+      return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+    };
+    if (total >= gb) return `Interrupted, ${fmt(done / gb)} of ${fmt(total / gb)} GB`;
+    if (total > 0) return `Interrupted, ${fmt(done / mb)} of ${fmt(total / mb)} MB`;
+    if (done >= gb) return `Interrupted, ${fmt(done / gb)} GB downloaded`;
+    if (done > 0) return `Interrupted, ${done >= mb ? fmt(done / mb) + " MB" : "<1 MB"} downloaded`;
+    return "Interrupted";
+  }
+
+  function showDiskNotice(host, text, error = false) {
+    let note = host.querySelector(":scope > .library-note");
+    if (!note) {
+      note = doc.createElement("p");
+      note.setAttribute("role", "status");
+      host.prepend(note);
+    }
+    note.className = error ? "library-note error" : "library-note";
+    note.textContent = text;
+  }
+
+  async function loadLibraryDisk(notice = null) {
     const host = doc.querySelector("#library-disk");
     if (!host) return;
     try {
@@ -781,10 +1036,14 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
       host.replaceChildren();
+      if (notice) showDiskNotice(host, notice.text, notice.error);
       const summary = doc.createElement("p");
       summary.className = "plugin-meta";
       const used = data.models.reduce((n, m) => n + m.size_mb, 0);
-      summary.textContent = `${formatMb(used)} in ${data.models.length} model(s) · ${formatMb(data.free_mb)} free in ${data.models_dir}`;
+      const leftoverText = (data.leftover_mb > 0 || data.leftover_bytes > 0)
+        ? ` · ${data.leftover_mb > 0 ? formatMb(data.leftover_mb) : "<1 MB"} in partial downloads`
+        : "";
+      summary.textContent = `${formatMb(used)} in ${data.models.length} model(s)${leftoverText} · ${formatMb(data.free_mb)} free in ${data.models_dir}`;
       host.appendChild(summary);
       for (const m of data.models) {
         const row = doc.createElement("div");
@@ -796,11 +1055,20 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
           const verb = m.managed ? `Delete ${m.name} and its files` : `Unregister ${m.name} (files stay where they are)`;
           if (!confirm(`${verb}?`)) return;
           remove.disabled = true;
-          const resp = await request(`/admin/library/models/${encodeURIComponent(m.name)}?delete_files=${m.managed}`, {
-            method: "DELETE", headers: authHeaders(),
-          });
-          if (resp.ok) { await loadLibraryDisk(); fetchStatus(true); }
-          else remove.disabled = false;
+          try {
+            const resp = await request(`/admin/library/models/${encodeURIComponent(m.name)}?delete_files=${m.managed}`, {
+              method: "DELETE", headers: authHeaders(),
+            });
+            const result = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(result.error?.message || result.detail || `Delete failed (${resp.status})`);
+            const failed = result.failed?.length ? ` ${result.failed.length} file(s) could not be deleted.` : "";
+            const message = m.managed ? `Deleted ${m.name}; freed ${formatMb(result.freed_mb)}.${failed}` : `Unregistered ${m.name}.`;
+            await loadLibraryDisk({ text: message, error: !!failed });
+            fetchStatus(true);
+          } catch (e) {
+            remove.disabled = false;
+            showDiskNotice(host, e.message, true);
+          }
         });
         remove.title = m.managed ? "Files inside the models folder are deleted" : "Outside the models folder: only the registration is removed";
         const model = getSnapshot()?.models?.find(model => model.name === m.name);

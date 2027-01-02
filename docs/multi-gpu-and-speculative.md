@@ -83,7 +83,7 @@ llama.cpp chooses its default; ambiguous multi-device lists produce a warning.
 SYCL probes Level Zero devices by
 name before setting `ONEAPI_DEVICE_SELECTOR=level_zero:N`; if no unique match
 is found, it keeps the configured SYCL index. Explicit model selectors win. Add your second card,
-re-run `arc-llama init --force` to refresh `[[gpus]]`, then add models against
+run `arc-llama gpus --refresh` to update `[[gpus]]` without losing model settings, then add models against
 either GPU.
 
 The default swap policy is **single-resident across all GPUs**: pick a model,
@@ -105,7 +105,7 @@ For Qwen3.6 35B with a vision projector on a 24 GiB B60, the text model,
 `--no-mmproj-offload` to that model's existing `recipe.extra_flags` moves its
 vision projector to CPU while retaining image support and the text settings.
 This configuration passed live generation, streaming, vision, and model swaps
-under hard host-memory limits; see the [incident follow-up](incidents/2026-10-01-host-ram-oom-verified-investigation.md).
+under hard host-memory limits; see the [incident follow-up](history/incidents/2026-10-01-host-ram-oom-verified-investigation.md).
 It also passed a fresh 130429-token prompt in the configured 131072 context,
 followed by cached generation and image recognition. Larger images may encode
 more slowly on CPU. These results do not establish safety for the previous
