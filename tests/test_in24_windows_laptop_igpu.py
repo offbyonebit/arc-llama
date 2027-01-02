@@ -19,10 +19,12 @@ from arc_llama.arch import Arch
 from arc_llama.config import init_config_from_detection
 from arc_llama.onboarding import FirstAnswerSetup
 
-_FAKE_CLINFO_14GB = """\
+
+def _fake_clinfo_14gb_for(dev_id: int, label: str) -> str:
+    return f"""\
 Platform Name                                   Intel(R) OpenCL Graphics
 Number of devices                               1
-  Device Name                                   Intel(R) Graphics
+  Device Name                                   {label} [0x{dev_id:04x}]
   Global memory size                            15032385536 (14GiB)
 """
 
@@ -57,12 +59,13 @@ def _fake_clinfo_run(stdout: str):
 
 
 @pytest.mark.parametrize(
-    "dev_id,desc,expected_arch",
+    "dev_id,desc,clinfo_label,expected_arch",
     [
-        (0x64A0, "Intel Arc 140V (Lunar Lake)", Arch.LUNAR_LAKE),
-        (0xB080, "Intel Panther Lake Graphics", Arch.PANTHER_LAKE),
-        (0x7D51, "Intel Arrow Lake Graphics", Arch.UNKNOWN),
-        (0x7D67, "Intel Arrow Lake Graphics", Arch.UNKNOWN),
+        (0x64A0, "Intel Arc 140V (Lunar Lake)", "Intel(R) Arc(TM) 140V Graphics", Arch.LUNAR_LAKE),
+        (0xB080, "Intel Panther Lake Graphics", "Intel(R) Graphics", Arch.PANTHER_LAKE),
+        (0xFD80, "Intel Wildcat Lake Graphics", "Intel(R) Graphics", Arch.WILDCAT_LAKE),
+        (0x7D51, "Intel Arrow Lake Graphics", "Intel(R) Graphics", Arch.UNKNOWN),
+        (0x7D67, "Intel Arrow Lake Graphics", "Intel(R) Graphics", Arch.UNKNOWN),
     ],
 )
 @pytest.mark.parametrize(
@@ -78,6 +81,7 @@ async def test_windows_laptop_igpu_detected_without_vram_across_surfaces(
     monkeypatch: pytest.MonkeyPatch,
     dev_id: int,
     desc: str,
+    clinfo_label: str,
     expected_arch: Arch,
     vram_bytes: int | None,
 ) -> None:
@@ -92,13 +96,19 @@ async def test_windows_laptop_igpu_detected_without_vram_across_surfaces(
         lambda: [_win_slot(dev_id, "0000:00:02.0")],
     )
     monkeypatch.setattr(detect_mod, "_enrich_with_sycl_ls", lambda _gpus: None)
-    monkeypatch.setattr(detect_mod.subprocess, "run", _fake_clinfo_run(_FAKE_CLINFO_14GB))
+    monkeypatch.setattr(
+        detect_mod.subprocess,
+        "run",
+        _fake_clinfo_run(_fake_clinfo_14gb_for(dev_id, clinfo_label)),
+    )
     with monkeypatch.context() as mp:
         mp.setattr(detect_mod.sys, "platform", "win32")
         gpus = detect_mod.detect_gpus(enrich=True)
     assert len(gpus) == 1
     assert gpus[0].arch is expected_arch
     assert gpus[0].pci_slot == "0000:00:02.0"
+    # Prove clinfo actually matched this GPU and was still skipped for VRAM.
+    assert any(n.startswith("OpenCL:") for n in gpus[0].notes)
     assert gpus[0].vram_mb is None
     assert detect_mod.only_integrated_gpus(gpus) is True
 
@@ -116,13 +126,14 @@ async def test_windows_laptop_igpu_detected_without_vram_across_surfaces(
     assert "isn't tuned for" in init_res.output
     assert "Discover" in init_res.output
 
-    # run (both freshly bootstrapped and existing integrated-only config) prints the same truth.
+    # run (both freshly bootstrapped and existing integrated-only config) prints the same truth
+    # without attempting any network runtime download.
     boot_cfg_path = tmp_path / "boot.toml"
-    boot_res = runner.invoke(cli_mod.cli, ["-c", str(boot_cfg_path), "run"])
+    boot_res = runner.invoke(cli_mod.cli, ["-c", str(boot_cfg_path), "run", "--no-install-runtime"])
     assert "integrated Intel graphics" in boot_res.output
     assert "isn't tuned for" in boot_res.output
     assert "No Intel" not in boot_res.output
-    existing_res = runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "run"])
+    existing_res = runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "run", "--no-install-runtime"])
     assert "integrated Intel graphics" in existing_res.output
     assert "isn't tuned for" in existing_res.output
 
@@ -168,39 +179,59 @@ def test_linux_igpu_skips_sysfs_and_clinfo_14gb_vram(
 
     monkeypatch.setattr(detect_mod, "Path", fake_path)
     monkeypatch.setattr(detect_mod, "_IS_WINDOWS", False)
-    monkeypatch.setattr(detect_mod.sys, "platform", "linux")
-    monkeypatch.setattr(detect_mod.subprocess, "run", _fake_clinfo_run(_FAKE_CLINFO_14GB))
-
-    gpus = detect_mod.detect_gpus(enrich=True)
+    monkeypatch.setattr(
+        detect_mod.subprocess,
+        "run",
+        _fake_clinfo_run(_fake_clinfo_14gb_for(0x7D51, "Intel(R) Graphics")),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(detect_mod.sys, "platform", "linux")
+        gpus = detect_mod.detect_gpus(enrich=True)
     assert len(gpus) == 1
     assert gpus[0].pci_slot == "0000:00:02.0"
+    assert any(n.startswith("OpenCL:") for n in gpus[0].notes)
     assert gpus[0].vram_mb is None
     assert detect_mod.only_integrated_gpus(gpus) is True
+
+    cfg_path = tmp_path / "linux.toml"
+    monkeypatch.setattr(cli_mod, "detect_gpus", lambda **_kw: gpus)
+    monkeypatch.setattr(cli_mod, "_IS_WINDOWS", False)
+    monkeypatch.setattr(diagnostics_mod, "shutil", SimpleNamespace(which=lambda _n: None))
+    monkeypatch.setattr(diagnostics_mod, "level_zero_loader_present", lambda: (False, None))
+    monkeypatch.setattr(diagnostics_mod, "oneapi_setvars_path", lambda: None)
+    runner = CliRunner()
+    assert "integrated Intel graphics" in runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "init", "--no-scan"]).output
+    assert "integrated Intel graphics" in runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "run", "--no-install-runtime"]).output
+    assert "integrated Intel graphics" in runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "doctor"]).output
 
 
 def test_discrete_arc_plus_igpu_keeps_discrete_and_unknown_discrete_not_igpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Arc dGPU + integrated Lunar Lake -> only discrete returned.
-    monkeypatch.setattr(
-        detect_mod,
-        "_winreg_display_class_entries",
-        lambda: [
-            _win_entry(0x64A0, "Intel Lunar Lake Graphics", 2048 * 1024 * 1024),
-            _win_entry(0xE20B, "Intel Arc B580", 12 * 1024 * 1024 * 1024),
-        ],
-    )
-    monkeypatch.setattr(
-        detect_mod,
-        "_enum_pci_locations",
-        lambda: [
-            _win_slot(0x64A0, "0000:00:02.0"),
-            _win_slot(0xE20B, "0000:03:00.0"),
-        ],
-    )
-    gpus = detect_mod._scan_windows()
-    assert [g.device_id for g in gpus] == [0xE20B]
-    assert detect_mod.only_integrated_gpus(gpus) is False
+    # Arc dGPU + Lunar Lake / Arrow Lake iGPU -> only discrete returned.
+    for igpu_id, igpu_desc in (
+        (0x64A0, "Intel Lunar Lake Graphics"),
+        (0x7D51, "Intel Arrow Lake Graphics"),
+    ):
+        monkeypatch.setattr(
+            detect_mod,
+            "_winreg_display_class_entries",
+            lambda _id=igpu_id, _d=igpu_desc: [
+                _win_entry(_id, _d, 2048 * 1024 * 1024),
+                _win_entry(0xE20B, "Intel Arc B580", 12 * 1024 * 1024 * 1024),
+            ],
+        )
+        monkeypatch.setattr(
+            detect_mod,
+            "_enum_pci_locations",
+            lambda _id=igpu_id: [
+                _win_slot(_id, "0000:00:02.0"),
+                _win_slot(0xE20B, "0000:03:00.0"),
+            ],
+        )
+        gpus = detect_mod._scan_windows()
+        assert [g.device_id for g in gpus] == [0xE20B]
+        assert detect_mod.only_integrated_gpus(gpus) is False
 
     # Unknown future discrete Arc at 0000:03:00.0 is NOT classified as integrated.
     monkeypatch.setattr(
@@ -219,14 +250,53 @@ def test_discrete_arc_plus_igpu_keeps_discrete_and_unknown_discrete_not_igpu(
     assert detect_mod.is_integrated_gpu(unknown[0].arch, unknown[0].pci_slot) is False
     assert detect_mod.only_integrated_gpus(unknown) is False
 
+    # source=="unknown" with <512 MB stays excluded rather than creating an inconsistent iGPU.
+    monkeypatch.setattr(
+        detect_mod,
+        "_winreg_display_class_entries",
+        lambda: [_win_entry(0x7D51, "Intel Arrow Lake Graphics", 128 * 1024 * 1024)],
+    )
+    monkeypatch.setattr(
+        detect_mod,
+        "_enum_pci_locations",
+        lambda: [
+            {
+                "device_id": 0x7D51,
+                "pci_slot": "unknown:VEN_8086&DEV_7D51",
+                "bus": None,
+                "dev": None,
+                "func": None,
+                "source": "unknown",
+            }
+        ],
+    )
+    assert detect_mod._scan_windows() == []
+
 
 def test_no_intel_gpu_still_shows_driver_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli_mod, "detect_gpus", lambda **_kw: [])
     monkeypatch.setattr(cli_mod, "_IS_WINDOWS", True)
-    res = CliRunner().invoke(cli_mod.cli, ["-c", str(tmp_path / "c.toml"), "init", "--no-scan"])
-    assert res.exit_code == 2
-    assert "No Intel GPUs detected" in res.output
-    assert "driver" in res.output.lower()
-    assert "integrated" not in res.output.lower()
+    monkeypatch.setattr(diagnostics_mod, "shutil", SimpleNamespace(which=lambda _n: None))
+    monkeypatch.setattr(diagnostics_mod, "level_zero_loader_present", lambda: (False, None))
+    monkeypatch.setattr(diagnostics_mod, "oneapi_setvars_path", lambda: None)
+    runner = CliRunner()
+    cfg_path = tmp_path / "c.toml"
+
+    init_res = runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "init", "--no-scan"])
+    assert init_res.exit_code == 2
+    assert "No Intel GPUs detected" in init_res.output
+    assert "driver" in init_res.output.lower()
+    assert "integrated" not in init_res.output.lower()
+
+    run_res = runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "run", "--no-install-runtime"])
+    assert run_res.exit_code != 0
+    assert "No Intel Arc GPU was detected" in run_res.output
+    assert "integrated" not in run_res.output.lower()
+
+    doc_res = runner.invoke(cli_mod.cli, ["-c", str(cfg_path), "doctor", "--json"])
+    doc_data = json.loads(doc_res.output)
+    checks = {c["name"]: c for c in doc_data["checks"]}
+    assert checks["gpus"]["status"] == "fail"
+    assert "integrated" not in checks["gpus"]["message"].lower()

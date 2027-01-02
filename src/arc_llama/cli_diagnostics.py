@@ -250,7 +250,7 @@ def register_diagnostic_commands(
                 # Skip integrated graphics (never by "unknown card").
                 if is_integrated_gpu(g.arch, g.pci_slot):
                     console.print(
-                        f"        ReBAR:   [dim]skipped (integrated graphics @ {g.pci_slot})[/dim]"
+                        f"        ReBAR:   [dim]skipped (integrated graphics @ {escape(g.pci_slot)})[/dim]"
                     )
                     report.add("rebar", None, f"{g.pci_slot} skipped (integrated graphics)")
                 elif not is_windows() and g.sysfs_path:

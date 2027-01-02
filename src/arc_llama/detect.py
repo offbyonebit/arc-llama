@@ -76,7 +76,7 @@ def is_integrated_gpu(arch: Arch | str, pci_slot: str | None = None) -> bool:
     if resolved in INTEGRATED_ARCHES:
         return True
     return (
-        (pci_slot or "").lower() == INTEGRATED_PCI_SLOT
+        (pci_slot or "").strip().lower() == INTEGRATED_PCI_SLOT
         and resolved not in (Arch.ALCHEMIST, Arch.BATTLEMAGE)
     )
 
@@ -424,8 +424,10 @@ def _scan_windows() -> list[DetectedGPU]:
     PCI slots come from cfgmgr32 numeric properties (with a registry string
     fallback). VRAM comes from the display-class registry value
     ``HardwareInformation.qwMemorySize`` if present, then the device-ID table,
-    then None with a note. iGPUs and the Microsoft Basic Display Adapter are
-    filtered out. A missing driver is reported as driver=None with a note.
+    then None with a note. Integrated Intel GPUs are returned (with VRAM left
+    unset) only when no discrete Arc GPU is present; the Microsoft Basic
+    Display Adapter is filtered out. A missing driver is reported as
+    driver=None with a note.
     """
     class_entries = _winreg_display_class_entries()
     pci_slots = _enum_pci_locations()
@@ -485,10 +487,7 @@ def _scan_windows() -> list[DetectedGPU]:
 
             is_dgpu = arch in (Arch.ALCHEMIST, Arch.BATTLEMAGE)
             is_igpu = is_integrated_gpu(arch, slot_entry["pci_slot"])
-            if is_igpu or (
-                not is_dgpu and source == "unknown" and vram_mb is not None and vram_mb < 512
-            ):
-                is_igpu = True
+            if is_igpu:
                 vram_mb = None
                 vram_source = "integrated"
             else:

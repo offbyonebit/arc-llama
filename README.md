@@ -51,9 +51,10 @@ Release notes for every version are in the [changelog](https://github.com/offbyo
 
 ## What you get
 
-- **Finds your GPUs and models.** `arc-llama init` detects every Intel GPU
-  (Alchemist, Battlemage, Lunar Lake) and registers every `.gguf` under your
-  scan paths with a recipe sized to your VRAM.
+- **Finds your GPUs and models.** `arc-llama init` detects discrete Intel Arc
+  GPUs (Alchemist, Battlemage) — and notes integrated graphics (Lunar Lake, Panther
+  Lake, Arrow Lake) when no discrete card is present — and registers every `.gguf`
+  under your scan paths with a recipe sized to your VRAM.
 - **Arc gotchas handled.** Per-arch SYCL profiles set the right env vars and
   strip known-bad ones. Context, KV cache type and `-ngl` default from detected
   VRAM and model size.
