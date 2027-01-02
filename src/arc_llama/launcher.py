@@ -1161,10 +1161,19 @@ def build_plan(
         elif recipe.reasoning_budget > 0 and not caps.supports_positive_reasoning_budget:
             log.warning("[%s] %s only accepts reasoning budget -1 or 0; using -1 instead of %d", model.name, binary, recipe.reasoning_budget)
             recipe.reasoning_budget = -1
-    if "--reasoning" in recipe.extra_flags and not caps.supports_reasoning_off:
+    if any(a in ("--reasoning", "-rea") for a in recipe.extra_flags) and not caps.supports_reasoning_off:
         log.warning("[%s] %s has no --reasoning; thinking stays on", model.name, binary)
-        i = recipe.extra_flags.index("--reasoning")
-        recipe.extra_flags = recipe.extra_flags[:i] + recipe.extra_flags[i + 2 :]
+        cleaned: list[str] = []
+        skip_next = False
+        for flag in recipe.extra_flags:
+            if skip_next:
+                skip_next = False
+                continue
+            if flag in ("--reasoning", "-rea"):
+                skip_next = True
+                continue
+            cleaned.append(flag)
+        recipe.extra_flags = cleaned
 
     argv: list[str] = [
         binary,

@@ -172,8 +172,14 @@ def _ldd_has_onednn(target: Path) -> bool | None:
         return None
     if proc.returncode != 0:
         return None
-    blob = (proc.stdout + proc.stderr).lower()
-    return any(dep in blob for dep in _ONEDNN_DEPS)
+    for line in proc.stdout.splitlines():
+        head = line.split("=>", 1)[0].strip()
+        if not head:
+            continue
+        soname = head.split()[0].lower()
+        if any(dep in soname for dep in _ONEDNN_DEPS):
+            return True
+    return False
 
 
 def _scan(path: Path, needle_groups: Iterable[tuple[bytes, ...]]) -> list[bool]:

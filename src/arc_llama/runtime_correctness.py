@@ -259,12 +259,13 @@ def _build(cfg: Config, model: ModelConfig) -> str:
     from arc_llama.benchmark import llama_cpp_build
 
     binary = _binary(cfg, model)
-    try:
-        marker = json.loads((Path(binary).expanduser().resolve().parent / ".arc-llama-runtime.json").read_text(encoding="utf-8"))
+    for folder in list(Path(binary).expanduser().resolve().parents)[:3]:
+        try:
+            marker = json.loads((folder / ".arc-llama-runtime.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
         if isinstance(marker, dict) and isinstance(marker.get("tag"), str):
             return str(marker["tag"])
-    except (OSError, ValueError):
-        pass
     return llama_cpp_build(binary) or "build not reported"
 
 

@@ -15,12 +15,12 @@ from arc_llama.gpu_ownership import check_gpu_ownership
 from arc_llama.launcher import LaunchPlan
 
 
-def _argv_value(argv: list[str], flag: str) -> str | None:
-    try:
-        index = argv.index(flag)
-    except ValueError:
-        return None
-    return argv[index + 1] if index + 1 < len(argv) else None
+def _argv_value(argv: list[str], *flags: str) -> str | None:
+    flag_set = set(flags)
+    for index, token in enumerate(argv):
+        if token in flag_set:
+            return argv[index + 1] if index + 1 < len(argv) else None
+    return None
 
 
 _GGUF_KINDS = {
@@ -228,10 +228,10 @@ def preflight_launch(
     else:
         _check_gguf(model.path)
         _check_shards(model.path)
-        mmproj_path = _argv_value(plan.argv, "--mmproj")
+        mmproj_path = _argv_value(plan.argv, "--mmproj", "-mm")
         if mmproj_path:
             _check_gguf(mmproj_path, kind="mmproj")
-        draft_path = _argv_value(plan.argv, "--spec-draft-model")
+        draft_path = _argv_value(plan.argv, "--spec-draft-model", "-md", "--model-draft")
         if draft_path:
             _check_gguf(draft_path, draft=True)
     # Managed residents are intentionally excluded: the router drains them
