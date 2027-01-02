@@ -153,11 +153,13 @@
     }
 
     function appendChunk(container, text) {
-      const span = document.createElement("span");
-      span.className = "token-chunk";
-      span.textContent = text;
-      container.appendChild(span);
-      requestAnimationFrame(() => span.classList.add("revealed"));
+      if (!text) return;
+      const last = container.lastChild;
+      if (last && last.nodeType === 3 && typeof last.appendData === "function") {
+        last.appendData(text);
+      } else {
+        container.appendChild(document.createTextNode(text));
+      }
     }
 
     function renderMarkdown(container, text) {
@@ -200,6 +202,130 @@
       started = true;
       configureMarkdown();
     }
-    return { attachCopyButtons, createMessage, showError, parseThinking, appendChunk, renderMarkdown, escapeHtml, renderThinking, start };
+    return { attachCopyButtons, createMessage, showError, parseThinking, createThinkingParser, appendChunk, renderMarkdown, escapeHtml, renderThinking, start };
   };
+
+  function createThinkingParser() {
+    let thinking = "";
+    let content = "";
+    let inTag = null;
+    let pending = "";
+    let charsScanned = 0;
+    let thinkingHasNonWs = false;
+    let contentHasNonWs = false;
+
+    function appendThinking(text) {
+      if (!text) return;
+      thinking += text;
+      if (!thinkingHasNonWs && /\S/.test(text)) thinkingHasNonWs = true;
+    }
+
+    function appendContent(text) {
+      if (!text) return;
+      content += text;
+      if (!contentHasNonWs && /\S/.test(text)) contentHasNonWs = true;
+    }
+
+    function pushReasoning(chunk) {
+      if (!chunk) return { thinkingDelta: "", contentDelta: "", hasPartialTag: pending.length > 0 };
+      const s = String(chunk);
+      charsScanned += s.length;
+      appendThinking(s);
+      return { thinkingDelta: s, contentDelta: "", hasPartialTag: pending.length > 0 };
+    }
+
+    function pushContent(chunk) {
+      if (!chunk) return { thinkingDelta: "", contentDelta: "", hasPartialTag: pending.length > 0 };
+      const buf = pending + String(chunk);
+      pending = "";
+      charsScanned += buf.length;
+      let tDelta = "";
+      let cDelta = "";
+      let pos = 0;
+
+      function emit(text) {
+        if (!text) return;
+        if (inTag) {
+          appendThinking(text);
+          tDelta += text;
+        } else {
+          appendContent(text);
+          cDelta += text;
+        }
+      }
+
+      while (pos < buf.length) {
+        const lt = buf.indexOf("<", pos);
+        if (lt === -1) {
+          emit(buf.slice(pos));
+          break;
+        }
+        if (lt > pos) {
+          emit(buf.slice(pos, lt));
+          pos = lt;
+        }
+        const targets = inTag === "think"
+          ? ["</think>"]
+          : inTag === "thinking"
+            ? ["</thinking>"]
+            : ["<think>", "<thinking>"];
+        const remLen = buf.length - pos;
+        let matched = null;
+        let partial = false;
+        for (const tag of targets) {
+          if (remLen >= tag.length) {
+            if (buf.startsWith(tag, pos)) {
+              matched = tag;
+              break;
+            }
+          } else if (tag.startsWith(buf.slice(pos))) {
+            partial = true;
+          }
+        }
+        if (matched) {
+          inTag = inTag ? null : (matched === "<thinking>" ? "thinking" : "think");
+          pos += matched.length;
+        } else if (partial) {
+          pending = buf.slice(pos);
+          break;
+        } else {
+          const nextLt = buf.indexOf("<", pos + 1);
+          if (nextLt === -1) {
+            emit(buf.slice(pos));
+            break;
+          }
+          emit(buf.slice(pos, nextLt));
+          pos = nextLt;
+        }
+      }
+      return { thinkingDelta: tDelta, contentDelta: cDelta, hasPartialTag: pending.length > 0 };
+    }
+
+    function snapshot() {
+      return { thinking: thinking.trim(), content: content.trimEnd(), hasPartialTag: pending.length > 0 };
+    }
+
+    function finalize() {
+      if (pending) {
+        if (inTag) appendThinking(pending);
+        else appendContent(pending);
+        pending = "";
+      }
+      return { thinking: thinking.trim(), content: content.trimEnd(), hasPartialTag: false };
+    }
+
+    return {
+      pushReasoning,
+      pushContent,
+      snapshot,
+      finalize,
+      hasThinking: () => thinkingHasNonWs,
+      hasContent: () => contentHasNonWs,
+      inThinking: () => inTag !== null,
+      hasPartialTag: () => pending.length > 0,
+      stats: () => ({ charsScanned }),
+    };
+  }
+
+  ArcChat.createThinkingParser = createThinkingParser;
 })(window);
