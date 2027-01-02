@@ -41,7 +41,7 @@ _MANAGED_MODEL_FIELDS = frozenset(
     }
 )
 _MANAGED_RECIPE_FIELDS = frozenset({"speculation_result"})
-_EXTRA_USER_RECIPE_FIELDS = frozenset({"spec_draft_name", "split_gpus", "embedding"})
+_EXTRA_USER_RECIPE_FIELDS = frozenset({"spec_draft_name", "split_gpus"})
 _RUNTIME_ONLY_CONFIG_FIELDS = frozenset(
     {
         "unknown_keys",
@@ -54,10 +54,11 @@ _RUNTIME_ONLY_CONFIG_FIELDS = frozenset(
 )
 
 _ENV_READ_PATTERNS = (
-    re.compile(r"""os\.environ\.get\(\s*["'](ARC_LLAMA_[A-Z0-9_]+)["']"""),
-    re.compile(r"""os\.environ\[\s*["'](ARC_LLAMA_[A-Z0-9_]+)["']\s*\]"""),
-    re.compile(r"""os\.getenv\(\s*["'](ARC_LLAMA_[A-Z0-9_]+)["']"""),
-    re.compile(r"""envvar\s*=\s*["'](ARC_LLAMA_[A-Z0-9_]+)["']"""),
+    re.compile(r"""(?:os\.)?environ\.(?:get|pop|setdefault)\([^)]*?(ARC_LLAMA_[A-Z0-9_]+)"""),
+    re.compile(r"""(?:os\.)?environ\[\s*["'](ARC_LLAMA_[A-Z0-9_]+)["']\s*\]"""),
+    re.compile(r"""["'](ARC_LLAMA_[A-Z0-9_]+)["']\s+in\s+(?:os\.)?environ"""),
+    re.compile(r"""(?:os\.)?getenv\(\s*["'](ARC_LLAMA_[A-Z0-9_]+)["']"""),
+    re.compile(r"""envvar\s*=\s*(?:\[[^\]]*)?["'](ARC_LLAMA_[A-Z0-9_]+)["']"""),
     re.compile(r"""RUN_SWITCH\s*=\s*["'](ARC_LLAMA_[A-Z0-9_]+)["']"""),
 )
 
@@ -131,6 +132,8 @@ def _parse_managed_table(markdown: str) -> set[tuple[str, str]]:
                 section_m = re.fullmatch(r"`([^`]+)`", cells[1])
                 if setting_m and section_m:
                     entries.add((section_m.group(1), setting_m.group(1)))
+        elif in_table and stripped:
+            break
     return entries
 
 
@@ -155,8 +158,11 @@ def _check_docs(
     missing: list[str] = []
     stale: list[str] = []
 
-    if "version" not in tables.get("Top-level", set()):
+    top_level = tables.get("Top-level", set())
+    if "version" not in top_level:
         missing.append("Top-level.version")
+    for name in sorted(top_level - {"version"}):
+        stale.append(f"Top-level.{name}")
 
     for section, expected in section_fields.items():
         documented = tables.get(section)
@@ -256,3 +262,17 @@ def test_checker_catches_fake_undocumented_setting_and_ignores_prose() -> None:
 
     with pytest.raises(AssertionError):
         assert not missing
+
+    with_stale = markdown.replace(
+        "| `version` | `1` |",
+        "| `fake_top` | `0` | Fake. | Never. |\n| `version` | `1` |",
+        1,
+    )
+    missing2, stale2 = _check_docs(
+        with_stale,
+        section_fields=_expected_fields()[0],
+        managed_fields=managed_fields,
+        env_vars=_code_env_vars(),
+    )
+    assert not missing2
+    assert "Top-level.fake_top" in stale2

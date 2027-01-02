@@ -194,7 +194,7 @@ Controls the flags passed to `llama-server` for one model.
 | `batch_size` | `null` | Logical batch size (`-b`; must be >= `ubatch_size` when both are set). | Raise or lower together with `ubatch_size` when tuning prompt throughput. |
 | `flash_attn` | `null` | Flash Attention: `"on"`, `"off"`, `"auto"`, or `null` (binary default). | Turn `"on"`/`"off"` when benchmarking or working around a backend bug. |
 | `no_mmap` | `false` | Disables memory mapping (`--no-mmap` or `--load-mode none`). | Try `true` if mmap causes page-cache thrashing during hybrid CPU/GPU offload. |
-| `mlock` | `false` | Locks host-side model weights in RAM (`--mlock` or `--load-mode mlock`). | Try `true` on systems with plenty of RAM to prevent swapping. |
+| `mlock` | `false` | Locks host-side model weights in RAM (`--mlock`, `--load-mode mmap+mlock`, or `--load-mode mlock` with `no_mmap = true`). | Try `true` on systems with plenty of RAM to prevent swapping. |
 | `n_cpu_moe` | `null` | Number of MoE layers whose routed experts stay in system RAM (`--n-cpu-moe`). | Set (or let auto-sizing set it) when an MoE model is larger than VRAM. |
 | `extra_flags` | `[]` | Extra raw command-line arguments appended verbatim to `llama-server`. | Escape hatch for flags not modeled directly above. |
 | `mmproj` | `null` | Path to a multimodal vision projector GGUF (`--mmproj`). | Set manually only if auto-detection misses your projector file. |
@@ -213,7 +213,7 @@ OpenAI-compatible remote endpoints merged into the model list and proxied transp
 | Setting | Default | What it does | When to change it |
 | --- | --- | --- | --- |
 | `url` | required | Base URL of the upstream server (for example `"http://127.0.0.1:11434"`). | Update if the upstream host or port changes. |
-| `name` | `""` | Short label shown in the UI (defaults to URL hostname). | Set when distinguishing multiple upstreams on the same host. |
+| `name` | `""` | Short label shown in the UI (defaults to `url` when empty). | Set when distinguishing multiple upstreams or for a shorter display label. |
 | `api_key` | `""` | Optional Bearer token sent to the upstream server. | Set if the upstream requires authentication. |
 
 ## `[[mcp_servers]]`
@@ -258,17 +258,17 @@ are repairing a config or debugging state.
 | `ARC_LLAMA_ADMIN_TOKEN` | unset | Overrides `server.admin_token` for this run without writing it to `config.toml`. | Use in containers or systemd services so secrets stay out of config files. |
 | `ARC_LLAMA_CHECK_UPDATES` | unset | One-run override set by `arc-llama serve --check-updates` / `--no-check-updates`. | Prefer the CLI flags or `[server] check_updates` instead of setting directly. |
 | `ARC_LLAMA_COMMAND_SANDBOX` | `"landlock"` | Controls the Linux Work agent command sandbox (`"off"` disables Landlock). | Leave enabled unless debugging a kernel compatibility issue. |
-| `ARC_LLAMA_CORS_ORIGINS` | unset | Comma-separated allowlist of extra browser origins permitted to call `/v1` and `/api`. | Set when a trusted external web app hosted on another origin needs browser access. |
+| `ARC_LLAMA_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowlist replacing the default browser origins for CORS (and `/v1/` + `/api/` foreign-website checks). Set to `""` to disable cross-origin browser access. | Set when a trusted web app on another origin needs browser access, or clear it to allow none. |
 | `ARC_LLAMA_EXPERIMENTAL_AGENT` | unset | Set to `1`, `true`, or `yes` to force-enable experimental Work mode even when `server.work_mode = false`. | Use for temporary opt-in without editing `config.toml`. |
 | `ARC_LLAMA_HERMES_BIN` | unset | Fallback path to the Hermes Agent executable when `agent.hermes_bin` is unset. | Set if Hermes is installed outside `PATH`. |
 | `ARC_LLAMA_HOST` | unset | Overrides `server.host` for `serve` and local CLI client commands. | Use for one-off bind address changes or matching a running server. |
 | `ARC_LLAMA_LOG_JSON` | unset | Non-empty emits structured JSON logs to stderr. | Enable when collecting logs in a log aggregator or container runtime. |
-| `ARC_LLAMA_MAX_CTX` | unset | Caps the context length auto-suggested by `arc-llama add` (for example `8192`). | Set on tight-VRAM machines or repeatable test runs. |
+| `ARC_LLAMA_MAX_CTX` | unset | Caps the context length auto-suggested by `arc-llama add` (clamped to `4096`–`131072`). | Set on tight-VRAM machines or repeatable test runs. |
 | `ARC_LLAMA_OPENCODE_BIN` | unset | Fallback path to the OpenCode executable when `agent.opencode_bin` is unset. | Set if OpenCode is installed outside `PATH`. |
-| `ARC_LLAMA_PLUGINS` | unset | Comma-separated allowlist of installed plugin names to load (unset = load all discovered). | Use to disable or isolate specific plugins without uninstalling them. |
+| `ARC_LLAMA_PLUGINS` | unset | Comma-separated allowlist of installed plugin names to load (unset or `""` = load all discovered). | Use to disable or isolate specific plugins without uninstalling them. |
 | `ARC_LLAMA_PORT` | unset | Overrides `server.port` for `serve` and local CLI client commands. | Use for one-off port changes or pointing CLI commands at another port. |
-| `ARC_LLAMA_RECIPES_PATH` | `<state_dir>/recipes.json` | Overrides the path where community recipe registries are stored. | Change in tests or portable deployments. |
-| `ARC_LLAMA_SERVER` | unset | Fallback `llama-server` executable path checked before `PATH`. | Set when launching against a temporary build without modifying `config.toml`. |
+| `ARC_LLAMA_RECIPES_PATH` | `$XDG_STATE_HOME/arc-llama/recipes.json` (fallback `~/.local/state/arc-llama/recipes.json`) | Overrides the user community recipe registry path (ignores `paths.state_dir` and `%LOCALAPPDATA%`; falls back to bundled `data/recipes.json` if absent). | Change in tests or portable deployments. |
+| `ARC_LLAMA_SERVER` | unset | Fallback `llama-server` executable path checked by `arc-llama init` (after `--llama-server`, before `PATH`). Does not override `serve` launches. | Set when initializing a new config against a custom `llama-server` binary. |
 | `ARC_LLAMA_STARTER_CATALOG` | `"on"` | Set to `"off"` to skip the live Hugging Face starter catalog and always use the pinned fallback starter model. | Use for offline or repeatable clean-install runs. |
 | `ARC_LLAMA_STOP_GRACE` | `60.0` | Seconds to wait after SIGTERM/Ctrl+C before force-killing a stuck `llama-server`. | Raise only if a driver needs longer to release VRAM (default is generous to avoid wedging Arc GPUs). |
 
