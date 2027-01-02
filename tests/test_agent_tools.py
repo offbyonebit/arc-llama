@@ -685,3 +685,40 @@ async def test_write_file_in_flight_finishes_before_cancel_returns(tmp_root: Pat
     with pytest.raises(asyncio.CancelledError):
         await task
     assert (tmp_root / "kept.txt").read_text(encoding="utf-8") == "saved"
+
+
+@pytest.mark.asyncio
+async def test_run_command_cancel_during_spawn_still_kills_process(
+    tmp_root: Path, monkeypatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from arc_llama.agent import tools as tools_mod
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    reaped: list[int] = []
+    fake_proc = SimpleNamespace(pid=424242)
+
+    async def delayed_spawn(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return fake_proc
+
+    async def fake_reap(proc) -> None:
+        reaped.append(proc.pid)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", delayed_spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+    monkeypatch.setattr(tools_mod, "_kill_and_reap_async", fake_reap)
+
+    task = asyncio.create_task(tools_mod.run_command_async("echo hi", tmp_root))
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert reaped == [424242]

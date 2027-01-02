@@ -1211,29 +1211,55 @@ async def run_command_async(command: str, root: Path, timeout: float = 60.0) -> 
             error=True,
         )
     shell_command, use_shell, sandboxed, env = _prepare_command_invocation(command, root)
+    if use_shell:
+        assert isinstance(shell_command, str)
+        spawn_coro = asyncio.create_subprocess_shell(
+            shell_command,
+            cwd=root,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            **_process_group_kwargs(),
+        )
+    else:
+        assert isinstance(shell_command, list)
+        spawn_coro = asyncio.create_subprocess_exec(
+            *shell_command,
+            cwd=root,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            **_process_group_kwargs(),
+        )
+
+    spawn_task = asyncio.create_task(spawn_coro)
+    cancelled_during_spawn = False
+    while not spawn_task.done():
+        try:
+            await asyncio.shield(spawn_task)
+        except asyncio.CancelledError:
+            cancelled_during_spawn = True
     try:
-        if use_shell:
-            assert isinstance(shell_command, str)
-            proc = await asyncio.create_subprocess_shell(
-                shell_command,
-                cwd=root,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                **_process_group_kwargs(),
-            )
-        else:
-            assert isinstance(shell_command, list)
-            proc = await asyncio.create_subprocess_exec(
-                *shell_command,
-                cwd=root,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                **_process_group_kwargs(),
-            )
+        proc = spawn_task.result()
     except OSError as e:
+        if cancelled_during_spawn:
+            raise asyncio.CancelledError from e
         return ToolResult(f"Error running command: {e}", error=True)
+
+    async def _cancel_cleanup() -> None:
+        task = asyncio.create_task(_kill_and_reap_async(proc))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if sys.platform != "win32":
+                    _force_kill_process_tree(proc.pid)
+        if not task.cancelled():
+            task.exception()
+
+    if cancelled_during_spawn:
+        await _cancel_cleanup()
+        raise asyncio.CancelledError
 
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -1244,15 +1270,7 @@ async def run_command_async(command: str, root: Path, timeout: float = 60.0) -> 
             error=True,
         )
     except asyncio.CancelledError:
-        task = asyncio.create_task(_kill_and_reap_async(proc))
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if sys.platform != "win32":
-                    _force_kill_process_tree(proc.pid)
-        if not task.cancelled():
-            task.exception()
+        await _cancel_cleanup()
         raise
 
     return _format_command_result(
