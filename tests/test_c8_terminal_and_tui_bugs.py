@@ -90,3 +90,25 @@ async def test_m32_new_session_cancels_old_turn_and_isolates_history(tmp_path: P
         assert "late-stale-event" not in log_text
         assert "old-reply-for:first prompt" not in log_text
         assert "New session started." in log_text
+
+
+def test_m33_upstreams_status_reports_elapsed_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from arc_llama.config import UpstreamConfig
+    from arc_llama.upstream import UpstreamManager
+
+    u_fetched = UpstreamConfig(name="local", url="http://127.0.0.1:11434")
+    u_never = UpstreamConfig(name="remote", url="http://192.168.1.50:11434")
+    mgr = UpstreamManager([u_fetched, u_never])
+    mgr._last_fetch[u_fetched.label] = 690.0
+    monkeypatch.setattr(time, "monotonic", lambda: 695.0)
+
+    by_name = {entry["name"]: entry for entry in mgr.upstreams_status()}
+    assert by_name["local"]["last_fetch"] == pytest.approx(5.0)
+    assert by_name["remote"]["last_fetch"] is None
+
+    # Clock rollback / same-tick edge case clamps to >= 0.0.
+    monkeypatch.setattr(time, "monotonic", lambda: 689.0)
+    by_name = {entry["name"]: entry for entry in mgr.upstreams_status()}
+    assert by_name["local"]["last_fetch"] == 0.0
