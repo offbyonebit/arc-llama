@@ -1579,6 +1579,12 @@ class LlamaServer:
                         with contextlib.suppress(Exception):
                             await self.astop(drain_seconds=1.0)
                         raise busy_exc
+                    device_lost_exc = await asyncio.to_thread(self._device_lost_failure)
+                    if device_lost_exc is not None:
+                        log.warning("[%s] %s", self.name, device_lost_exc.message)
+                        with contextlib.suppress(Exception):
+                            await self.astop(drain_seconds=1.0)
+                        raise device_lost_exc
                 now = time.time()
                 if now - last_progress >= progress_interval:
                     remaining = max(0, deadline - now)

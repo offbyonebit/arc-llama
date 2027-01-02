@@ -189,3 +189,13 @@ await until(() => !view.el("bline-confirm").hidden);
 jobs = [{ status: "done", model: "q" }];
 view.el("bline-yes").click();
 await until(() => view.el("bline-status").textContent === "Added Qwen4 to Your models.");
+
+// Linux kernel 7.0 warning appears in the confirmation prompt without blocking install.
+view = page(path => (path === "/admin/bline/plan"
+  ? [200, { ...plan, kernel_warning: "Linux kernel 7.0 can drop the GPU (UR_RESULT_ERROR_DEVICE_LOST)." }]
+  : server(path)));
+await view.start();
+view.box(0).button.click();
+await until(() => !view.el("bline-confirm").hidden);
+assert.ok(view.el("bline-question").textContent.startsWith("Warning: Linux kernel 7.0 can drop the GPU (UR_RESULT_ERROR_DEVICE_LOST). "));
+assert.equal(view.el("bline-yes").disabled, false);

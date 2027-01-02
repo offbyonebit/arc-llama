@@ -1017,7 +1017,7 @@ def bline_kernel_status(release: str | None = None) -> tuple[str, str]:
     """
     from arc_llama.platform_checks import parse_kernel_version
 
-    rel = release if release is not None else platform.release()
+    rel = (release if release is not None else platform.release()).strip()
     kv = parse_kernel_version(rel)
     if kv is None:
         return "unknown", ""
