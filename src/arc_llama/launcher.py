@@ -472,6 +472,10 @@ class LaunchPlan:
     accept_empty_health: bool = False
     # Holds auth_token for the engine to read. Written on every start, removed on stop.
     key_file: Path | None = None
+    # Override the load-time host RAM reserve cap (MiB), e.g. B-Line emergency floor.
+    host_ram_reserve_mb: int | None = None
+    # Recorded by build_bline_launch_plan so _check_vram_fit validates the exact built mode.
+    bline_low_ram: bool | None = None
 
 
 # Environment variables that only make sense for the SYCL backend; they can
@@ -1245,9 +1249,20 @@ class LlamaServer:
                     log.exception("[%s] failed to stop subprocess during cancellation", self.name)
             raise
 
+    def _check_host_memory_pressure(self) -> dict[str, int] | None:
+        if self.plan.host_ram_reserve_mb is None:
+            return host_memory_pressure()
+        try:
+            return host_memory_pressure(
+                max_reserve_mb=self.plan.host_ram_reserve_mb,
+                reserve_fraction=(1, 1),
+            )
+        except TypeError:
+            return host_memory_pressure()
+
     async def _guard_host_memory(self, pressure_seen: asyncio.Event) -> None:
         while True:
-            pressure = host_memory_pressure()
+            pressure = self._check_host_memory_pressure()
             if pressure is not None:
                 pressure_seen.set()
                 self.ready = False

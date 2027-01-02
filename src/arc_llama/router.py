@@ -51,6 +51,7 @@ from arc_llama.gpu_ownership import (
     describe_busy_gpu_failure,
 )
 from arc_llama.launcher import (
+    LaunchPlan,
     LlamaServer,
     build_plan,
     load_timeout_hint,
@@ -267,6 +268,8 @@ def _sycl_fa_staging_mb(
 
 def guard_vram_mb(cfg: Config, model: ModelConfig, gpu: GPUConfig) -> int | None:
     """VRAM the load guard charges *model* for on *gpu*, or None if unknown."""
+    if model.engine == "bline":
+        return None
     estimated = _estimate_model_vram_mb(cfg.with_spec_draft(model))
     if estimated is None:
         return None
@@ -307,6 +310,8 @@ def estimate_model_vram_quick_mb(model: ModelConfig, *, backend: str | None = No
     Pass a known backend to include its SYCL flash-attention staging buffer;
     unknown backends leave the base estimate unchanged.
     """
+    if model.engine == "bline":
+        return None
     recipe = model.recipe or {}
     if recipe.get("n_cpu_moe") or recipe.get("override_tensor"):
         return None
@@ -1164,7 +1169,13 @@ class Router:
                 targets.add(name)
         return targets
 
-    def _check_vram_fit(self, target: ModelConfig, target_gpu: GPUConfig) -> None:
+    def _check_vram_fit(
+        self,
+        target: ModelConfig,
+        target_gpu: GPUConfig,
+        *,
+        plan: LaunchPlan | None = None,
+    ) -> None:
         """Refuse to load *target* if its estimated VRAM won't fit on target_gpu.
 
         Any running server that ``_evict_for`` will stop (single-resident mode,
@@ -1172,6 +1183,15 @@ class Router:
         ``_eviction_targets`` so valid model switches are not rejected before
         eviction runs.
         """
+        if target.engine == "bline":
+            from arc_llama.bline_runtime import check_bline_memory_fit
+
+            effective_plan = plan
+            if effective_plan is None:
+                srv = self._servers.get(target.name)
+                effective_plan = getattr(srv, "plan", None)
+            check_bline_memory_fit(target, target_gpu, plan=effective_plan)
+            return
         if not target_gpu.vram_mb:
             return
         capacity_mb = guard_capacity_mb(self.cfg, target, target_gpu)
@@ -1193,7 +1213,7 @@ class Router:
             if name == target.name or not srv.is_running or name in evicted:
                 continue
             other = next((m for m in self.cfg.models if m.name == name), None)
-            if other is None or other.gpu_pci_slot != target_gpu.pci_slot:
+            if other is None or other.gpu_pci_slot != target_gpu.pci_slot or other.engine == "bline":
                 continue
             other_mb = _estimate_model_vram_mb(self.cfg.with_spec_draft(other))
             if other_mb is None:

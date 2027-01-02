@@ -281,27 +281,43 @@ def describe_busy_gpu_failure(
     )
 
 
-def host_memory_pressure() -> dict[str, int] | None:
-    """Detect critically low available Linux RAM without querying the GPU.
-
-    Keep 40% of host RAM available during loading, bounded to 512 MiB–12 GiB.
-    Large GPU allocations can consume host-visible memory outside the model
-    process's cgroup, so a small reserve may not leave time for cleanup.
-    Missing OS counters disable this best-effort check.
-    """
+def host_memory_mb() -> tuple[int, int] | None:
+    """Return Linux ``(MemTotal, MemAvailable)`` in MiB, or None when unavailable."""
     if sys.platform != "linux":
         return None
     try:
         fields = {}
-        for line in (_PROC_ROOT / "meminfo").read_text().splitlines():
+        for line in (_PROC_ROOT / "meminfo").read_text(errors="replace").splitlines():
             key, _, value = line.partition(":")
             if key in {"MemAvailable", "MemTotal"}:
                 fields[key] = int(value.split()[0]) // 1024
-        total = fields["MemTotal"]
-        available = fields["MemAvailable"]
+        total, available = fields["MemTotal"], fields["MemAvailable"]
+        if total <= 0 or available < 0:
+            return None
+        return total, available
     except (OSError, KeyError, ValueError, IndexError):
         return None
-    reserve = max(512, min(12 * 1024, total * 2 // 5))
+
+
+def host_memory_pressure(
+    *,
+    max_reserve_mb: int = 12 * 1024,
+    reserve_fraction: tuple[int, int] = (2, 5),
+) -> dict[str, int] | None:
+    """Detect critically low available Linux RAM without querying the GPU.
+
+    By default keeps 40% of host RAM available during loading, bounded to
+    512 MiB–12 GiB. Large GPU allocations can consume host-visible memory
+    outside the model process's cgroup, so a small reserve may not leave time
+    for cleanup. Callers with explicit engine RAM budgets (such as B-Line)
+    may override the reserve bounds. Missing OS counters disable this check.
+    """
+    mem = host_memory_mb()
+    if mem is None:
+        return None
+    total, available = mem
+    num, den = reserve_fraction
+    reserve = max(512, min(max_reserve_mb, total * num // den))
     if available >= reserve:
         return None
     return {"available_host_mb": available, "reserved_host_mb": reserve}

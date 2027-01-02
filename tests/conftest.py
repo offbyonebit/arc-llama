@@ -168,7 +168,7 @@ def _block_host_lifecycle_signals(monkeypatch, request):
     monkeypatch.setattr(subprocess, "Popen", guarded_popen)
     monkeypatch.setattr(os, "kill", forbidden_signal)
     monkeypatch.setattr(os, "killpg", forbidden_signal, raising=False)
-    monkeypatch.setattr("arc_llama.launcher.host_memory_pressure", lambda: None)
+    monkeypatch.setattr("arc_llama.launcher.host_memory_pressure", lambda *_a, **_kw: None)
 
 
 @pytest.fixture(scope="session")
