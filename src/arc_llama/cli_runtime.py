@@ -42,6 +42,8 @@ def register_runtime_commands(
                 marker = json.loads(marker_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 marker = {}
+            if not isinstance(marker, dict):
+                marker = {}
             binary = _find_llama_server(install_dir)
             if binary is None:
                 continue

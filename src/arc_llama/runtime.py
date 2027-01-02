@@ -295,6 +295,8 @@ def older_runtime_notice(llama_server: str | Path) -> str | None:
             marker = json.loads((folder / ".arc-llama-runtime.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if not isinstance(marker, dict):
+            continue
         tag, backend = str(marker.get("tag", "")), str(marker.get("backend", ""))
         have, pinned = re.fullmatch(r"b(\d+)", tag), re.fullmatch(r"b(\d+)", LLAMA_CPP_BUILD)
         if have and pinned and int(have[1]) < int(pinned[1]) and backend in ("vulkan", "sycl"):

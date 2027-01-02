@@ -77,14 +77,21 @@ def _scan_with_strings(path: Path) -> set[Backend]:
 
 def _scan_with_python(path: Path, chunk_size: int = 1_048_576) -> set[Backend]:
     """Scan backend markers without materialising a binary's printable strings."""
+    overlap = max(
+        63,
+        max(len(marker) for markers in _BACKEND_MARKERS.values() for marker in markers) - 1,
+    )
     found: set[Backend] = set()
+    tail = b""
     with path.open("rb") as fh:
         while chunk := fh.read(chunk_size):
+            window = tail + chunk
             for backend, markers in _BACKEND_MARKERS.items():
                 if backend in found:
                     continue
-                if any(marker in chunk for marker in markers):
+                if any(marker in window for marker in markers):
                     found.add(backend)
+            tail = window[-overlap:]
     return found
 
 
