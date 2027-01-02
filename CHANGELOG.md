@@ -29,6 +29,10 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- `/v1/messages` now ignores harmless unknown client extras (while still rejecting `thread`, `mcp_servers`, and `container`),
+  passes assistant `thinking` blocks as `reasoning_content`, drops `redacted_thinking`, folds mid-history `system` messages
+  into user turns, returns thinking blocks in both non-streaming and streaming replies without doubling `reasoning_content`
+  and `reasoning`, and extracts text from inline text or base64 PDF `document` blocks (including inside `tool_result`).
 - In Work, each tool approval now has its own ID so a failed Allow/Don't Allow click comes back with the error for retry,
   an expired approval says the agent stopped waiting with a Close button, a late duplicate click cannot approve a later
   command, and deleting a saved Work session asks for confirmation and reports failures (including `deleted: false`).

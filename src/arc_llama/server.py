@@ -24,7 +24,6 @@ import base64
 import binascii
 import collections
 import copy
-import io
 import json
 import logging
 import math
@@ -1039,7 +1038,7 @@ def create_app(
 
         try:
             body = await _read_json_body(request)
-            payload = to_openai(body)
+            payload = await asyncio.to_thread(to_openai, body)
             request._body = json.dumps(payload).encode("utf-8")  # type: ignore[attr-defined]
             response = await _proxy_post(request, "/v1/chat/completions")
             return await from_openai(response, body["model"])
@@ -3007,13 +3006,9 @@ def create_app(
         The endpoint is lazy about importing pypdf so the rest of the server
         starts fine even when the optional dependency is missing.
         """
-        try:
-            from pypdf import PdfReader  # type: ignore[import-not-found]
-        except ImportError as e:
-            raise HTTPException(
-                status_code=501,
-                detail="PDF parsing is not available; install pypdf: pip install pypdf",
-            ) from e
+        from arc_llama.pdf import extract_pdf_text, load_pdf_reader
+
+        load_pdf_reader()
 
         async with uploaded_file(request) as file:
             if not file.filename or not file.filename.lower().endswith(".pdf"):
@@ -3021,19 +3016,7 @@ def create_app(
             content = await file.read(MAX_UPLOAD_BYTES + 1)
             if len(content) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="PDF must be under 50 MB")
-            def _extract_pdf(data: bytes) -> str:
-                reader = PdfReader(io.BytesIO(data))
-                return "\n".join(page.extract_text() or "" for page in reader.pages)
-
-            try:
-                text = await asyncio.to_thread(_extract_pdf, content)
-            except Exception as e:
-                raise HTTPException(status_code=422, detail=f"Could not parse PDF: {e}") from e
-            if not text.strip():
-                raise HTTPException(
-                    status_code=422,
-                    detail="This PDF is pictures only. Attach the pages as images.",
-                )
+            text = await asyncio.to_thread(extract_pdf_text, content)
             return {"filename": file.filename, "text": text}
 
     def _schedule_reload_task(app: FastAPI, rt: Router, name: str, gen: int) -> None:
