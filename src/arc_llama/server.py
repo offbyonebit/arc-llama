@@ -606,6 +606,9 @@ def create_app(
             downloads = getattr(app.state, "downloads", None)
             if downloads is not None:
                 await downloads.shutdown()
+            harness_installs = getattr(app.state, "harness_installs", None)
+            if harness_installs is not None:
+                await harness_installs.shutdown()
             await app.state.bline_installer.shutdown()
             await shutdown_plugins(app_plugins, app)
             if tuner is not None:

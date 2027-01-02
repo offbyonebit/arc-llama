@@ -33,6 +33,15 @@ from arc_llama.agent.context import (
     cap_tool_output,
     format_http_error,
 )
+from arc_llama.process_tree import (
+    force_kill_process_tree as _force_kill_process_tree,
+)
+from arc_llama.process_tree import (
+    kill_process_tree as _kill_process_tree,
+)
+from arc_llama.process_tree import (
+    process_group_kwargs as _process_group_kwargs,
+)
 
 GIT_MUTATION_COMMANDS = frozenset(
     {
@@ -1017,61 +1026,6 @@ def list_directory(path: str, root: Path) -> ToolResult:
 )
 def _list_directory_tool(arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
     return list_directory(arguments.get("path", "."), ctx.root)
-
-
-def _process_group_kwargs() -> dict[str, Any]:
-    if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-    return {"start_new_session": True}
-
-
-def _kill_process_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
-    """Terminate a command's entire process group (POSIX) or tree (Windows)."""
-    if pid <= 0:
-        return
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(pid)],
-                capture_output=True,
-                check=False,
-                timeout=5.0,
-            )
-            return
-        except (OSError, subprocess.SubprocessError):
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            return
-    try:
-        os.killpg(pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.monotonic() + 0.3
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        time.sleep(0.02)
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def _force_kill_process_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
-    if pid <= 0:
-        return
-    if sys.platform == "win32":
-        _kill_process_tree(pid, proc=proc)
-        return
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
 
 
 def _format_command_result(

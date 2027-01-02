@@ -339,6 +339,58 @@ def _wordcraft() -> str | None:
     return shutil.which("wordcraft-cli-local") or shutil.which("wordcraft-cli")
 
 
+def _run_in_group(cmd: list[str], *, timeout: float) -> None:
+    """Run *cmd* in its own process group and kill the whole group on timeout or error."""
+    from arc_llama.process_tree import kill_process_tree, process_group_kwargs
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **process_group_kwargs(),
+    )
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.communicate(timeout=5.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            raise
+        except BaseException:
+            kill_process_tree(proc.pid, proc=proc)
+            try:
+                proc.wait(timeout=5.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+
+
 def _wordcraft_page(source: Path, page: int, workdir: Path) -> bytes:
     """Render one page of a Word-type file with WordCraft; no LibreOffice needed."""
     binary = _wordcraft()
@@ -347,7 +399,7 @@ def _wordcraft_page(source: Path, page: int, workdir: Path) -> bytes:
     out = workdir / "page.png"
     cmd = [binary, "render", str(source), str(out), "--page", str(page), "--scale", "0.7"]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+        _run_in_group(cmd, timeout=120)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ToolError(f"Could not render page {page} of {source.name}: {exc}") from exc
     if not out.is_file():
@@ -365,7 +417,7 @@ def _to_pdf(source: Path, workdir: Path) -> Path:
         "--convert-to", "pdf", "--outdir", str(workdir), str(source),
     ]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+        _run_in_group(cmd, timeout=120)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ToolError(f"Could not convert {source.name} to PDF: {exc}") from exc
     pdf = workdir / (source.stem + ".pdf")
@@ -380,7 +432,7 @@ def _render_pdf_page(pdf: Path, page: int, workdir: Path) -> bytes:
     prefix = workdir / "page"
     cmd = ["pdftoppm", "-png", "-r", "80", "-f", str(page), "-l", str(page), "-singlefile", str(pdf), str(prefix)]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+        _run_in_group(cmd, timeout=60)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ToolError(f"Could not render page {page}: {exc}") from exc
     out = workdir / "page.png"
