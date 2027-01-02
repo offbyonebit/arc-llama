@@ -10,7 +10,7 @@ import { testWorkAgentInstallFlow, testWorkAgentInstallCancelKeepsSelection, tes
 import { testPaperPickerListVisibility, testPaperDiscoverNavigation, testPaperShellAndModelPicker, testPaperMobileSheets, testPaperRealClaimsAndContext, testPaperModelLoadStop, testPaperModelDelete, testPaperSystemSectionsAligned, testPaperWorkModelPicker, testThanksgivingTurkeyOnce, testDownloadCancel, testAmbientOnce } from "./paper-cases.mjs";
 import { testChatPollKeepsExactBudget, testChatPollKeepsSettingsOpen, testModelPanelKeepsFocusAcrossPolls, testActionResultSurvivesNextPoll, testWorkClockKeepsApprovalFocus } from "./smooth-cases.mjs";
 import { testPerModelRuntimeSettings, testRuntimeOverridesSurviveUnrelatedEdits, testModelThinkingBudgetSettings, testRuntimeRollback, testWatchdogRecoveryWarning, testPhoneNetworkAndManifest } from "./runtime-cases.mjs";
-import { testChatBasicsSearch, testChatBasicsCopy, testChatBasicsMarkdownExport } from "./chat-basics-cases.mjs";
+import { testChatBasicsSearch, testChatBasicsCopy, testChatBasicsMarkdownExport, testPg29LinksAndCopy } from "./chat-basics-cases.mjs";
 // Browser regression runner. Importing shared harness/cases starts no browser or server.
 import { chromium } from "playwright";
 import { testChatModelLinkMatchesNames, testChatModelLinkSkipsMalformedAliases, testChatSettingsFieldsDoNotOverlap, testDashboardFitHasNoStrayDot } from "./windows-run-cases.mjs";
@@ -207,6 +207,7 @@ const TESTS = [
   ["chat-basics-search", testChatBasicsSearch],
   ["chat-basics-copy", testChatBasicsCopy],
   ["chat-basics-markdown-export", testChatBasicsMarkdownExport],
+  ["pg29-links-and-copy", testPg29LinksAndCopy],
   ["chat-live-activity", testChatLiveActivity],
   ["work-resume-visible-context", testWorkResumeAndVisibleContext],
   ["work-context-stale-budgets", testWorkContextIgnoresStaleBudgets],

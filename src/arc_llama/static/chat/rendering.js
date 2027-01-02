@@ -3,6 +3,46 @@
   ArcChat.createRendering = function (ctx) {
     let mdRenderer = typeof marked !== "undefined" ? new marked.Renderer() : {};
 
+    const COPY_ICON = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/></svg>';
+    const CHECK_ICON = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>';
+
+    async function copyText(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(text);
+          return;
+        } catch (_) {
+          // Fall through to execCommand fallback (e.g. non-secure HTTP LAN or denied permission).
+        }
+      }
+      const focused = document.activeElement;
+      const field = document.createElement("textarea");
+      field.value = text;
+      field.setAttribute("readonly", "");
+      field.setAttribute("aria-hidden", "true");
+      field.style.position = "fixed";
+      field.style.top = "0";
+      field.style.left = "0";
+      field.style.pointerEvents = "none";
+      field.style.fontSize = "16px";
+      field.style.opacity = "0";
+      document.body.appendChild(field);
+      try {
+        field.select();
+        if (typeof field.setSelectionRange === "function") {
+          field.setSelectionRange(0, field.value.length);
+        }
+        if (typeof document.execCommand !== "function" || !document.execCommand("copy")) {
+          throw new Error("Clipboard unavailable");
+        }
+      } finally {
+        field.remove();
+        if (focused && typeof focused.focus === "function") {
+          try { focused.focus({ preventScroll: true }); } catch (_) { focused.focus(); }
+        }
+      }
+    }
+
     function configureMarkdown() {
       if (typeof marked !== "undefined") {
         marked.use({
@@ -18,7 +58,7 @@
           const validLang = language && hljs.getLanguage(language) ? language : "plaintext";
           const highlighted = hljs.highlight(code, { language: validLang }).value;
           const langLabel = validLang === "plaintext" ? "" : `<span class="code-lang">${escapeHtml(validLang)}</span>`;
-          return `<div class="code-block-wrapper">${langLabel}<pre><code class="hljs language-${escapeHtml(validLang)}">${highlighted}</code></pre><button class="copy-code-btn" title="Copy" aria-label="Copy code"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/></svg></button></div>`;
+          return `<div class="code-block-wrapper">${langLabel}<pre><code class="hljs language-${escapeHtml(validLang)}">${highlighted}</code></pre><button class="copy-code-btn" title="Copy" aria-label="Copy code">${COPY_ICON}</button></div>`;
         },
         blockquote(quote) {
           return `<blockquote>${quote}</blockquote>`;
@@ -36,20 +76,44 @@
     }
     function attachCopyButtons(root) {
       for (const btn of root.querySelectorAll(".copy-code-btn")) {
+        let resetTimer = null;
+        let seq = 0;
         btn.addEventListener("click", async () => {
-          const code = btn.closest(".code-block-wrapper").querySelector("code");
+          const code = btn.closest(".code-block-wrapper")?.querySelector("code");
           const text = code ? code.textContent : "";
+          const mine = ++seq;
+          if (resetTimer) { clearTimeout(resetTimer); resetTimer = null; }
+          let copied = false;
+          let err = null;
           try {
-            await navigator.clipboard.writeText(text);
-            btn.classList.add("copied");
-            btn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>`;
-            setTimeout(() => {
-              btn.classList.remove("copied");
-              btn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14"><path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/></svg>`;
-            }, 1500);
+            await copyText(text);
+            copied = true;
           } catch (e) {
-            console.warn("Copy failed", e);
+            err = e;
           }
+          if (mine !== seq) return;
+          if (copied) {
+            btn.classList.remove("copy-failed");
+            btn.classList.add("copied");
+            btn.title = "Copied";
+            btn.setAttribute("aria-label", "Copied");
+            btn.innerHTML = CHECK_ICON;
+          } else {
+            console.warn("Copy failed", err);
+            btn.classList.remove("copied");
+            btn.classList.add("copy-failed");
+            btn.title = "Copy failed";
+            btn.setAttribute("aria-label", "Copy failed");
+            btn.textContent = "Copy failed";
+          }
+          resetTimer = setTimeout(() => {
+            if (mine !== seq) return;
+            resetTimer = null;
+            btn.classList.remove("copied", "copy-failed");
+            btn.title = "Copy";
+            btn.setAttribute("aria-label", "Copy code");
+            btn.innerHTML = COPY_ICON;
+          }, 1500);
         });
       }
     }
@@ -89,21 +153,24 @@
         copy.className = "copy-reply";
         copy.textContent = "Copy";
         copy.setAttribute("aria-label", "Copy whole reply");
+        let resetTimer = null;
+        let seq = 0;
         copy.addEventListener("click", async () => {
           const text = content.dataset.markdown ?? content.textContent ?? "";
+          const mine = ++seq;
+          if (resetTimer) { clearTimeout(resetTimer); resetTimer = null; }
+          let copied = false;
           try {
-            if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
-            else {
-              const focused = document.activeElement;
-              const field = document.createElement("textarea");
-              field.value = text; field.style.position = "fixed"; field.style.opacity = "0";
-              document.body.appendChild(field); field.select();
-              try { if (!document.execCommand("copy")) throw new Error("Clipboard unavailable"); }
-              finally { field.remove(); focused?.focus(); }
-            }
-            copy.textContent = "Copied";
-          } catch (error) { copy.textContent = "Copy failed"; }
-          setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+            await copyText(text);
+            copied = true;
+          } catch (_) {}
+          if (mine !== seq) return;
+          copy.textContent = copied ? "Copied" : "Copy failed";
+          resetTimer = setTimeout(() => {
+            if (mine !== seq) return;
+            resetTimer = null;
+            copy.textContent = "Copy";
+          }, 1500);
         });
         div.appendChild(copy);
       }

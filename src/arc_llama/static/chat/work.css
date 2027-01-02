@@ -182,7 +182,7 @@ body.work-mode #chat-log, body.work-mode .ctx-meter, body.work-mode .input-area,
 .work-say hr { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
 .work-say :not(pre) > code { font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: .88em; background: rgba(127,127,127,.18); border-radius: 6px; padding: 1px 6px; }
 .work-say .code-block-wrapper { position: relative; margin: 0 0 14px; overflow: hidden; }
-.work-say .code-block-wrapper pre { margin: 0; padding: 14px 16px; overflow-x: auto; font-size: 13px; line-height: 1.55; white-space: pre; }
+.work-say .code-block-wrapper pre { margin: 0; padding: 34px 16px 14px; overflow-x: auto; font-size: 13px; line-height: 1.55; white-space: pre; }
 .work-say .code-block-wrapper pre code { font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); background: transparent; padding: 0; }
 .work-say table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 0 0 14px; font-size: 14px; }
 .work-say th, .work-say td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }

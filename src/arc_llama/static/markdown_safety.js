@@ -30,11 +30,18 @@
     }
   }
 
+  function opensInNewTab(url) {
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    return Boolean(trimmed) && !trimmed.startsWith("#") && !/^mailto:/i.test(trimmed);
+  }
+
   function link(href, title, text) {
     const url = safeUrl(href, true);
     if (!url) return `<span class="unsafe-link">${text}</span>`;
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-    return `<a href="${escapeHtml(url)}"${titleAttr} rel="noopener noreferrer">${text}</a>`;
+    const targetAttr = opensInNewTab(url) ? ' target="_blank"' : "";
+    return `<a href="${escapeHtml(url)}"${titleAttr}${targetAttr} rel="noopener noreferrer">${text}</a>`;
   }
 
   function image(href, title, alt) {
@@ -44,5 +51,5 @@
     return `<img src="${escapeHtml(url)}" alt="${escapeHtml(alt || "")}"${titleAttr}>`;
   }
 
-  return { escapeHtml, safeUrl, link, image };
+  return { escapeHtml, safeUrl, opensInNewTab, link, image };
 });

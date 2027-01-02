@@ -312,6 +312,44 @@ def test_markdown_url_policy_blocks_script_protocols():
 
 
 @pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_markdown_links_open_in_new_tab_except_anchors_and_mailto():
+    helper = STATIC / "markdown_safety.js"
+    program = f"""
+      const safety = require({json.dumps(str(helper))});
+      const result = {{
+        https: safety.link('https://example.com/a', 'Docs', 'ext'),
+        protocolRelative: safety.link('//other.site/path', null, 'proto'),
+        rootPath: safety.link('/home/x', null, 'path'),
+        anchor: safety.link('#heading', null, 'sec'),
+        anchorTrimmed: safety.link('  #heading  ', null, 'sec2'),
+        mailto: safety.link('mailto:a@b.test', null, 'mail'),
+        mailtoUpper: safety.link('MAILTO:a@b.test', null, 'MAIL'),
+        unsafe: safety.link('javascript:alert(1)', null, 'bad'),
+        openNull: safety.opensInNewTab(null),
+        openTrimAnchor: safety.opensInNewTab('  #heading '),
+        openTrimMailto: safety.opensInNewTab('  MAILTO:a@b.test '),
+        openProto: safety.opensInNewTab('//other.site/path'),
+      }};
+      process.stdout.write(JSON.stringify(result));
+    """
+    completed = subprocess.run([NODE, "-e", program], check=True, capture_output=True, text=True)
+    result = json.loads(completed.stdout)
+    for key in ("https", "protocolRelative", "rootPath"):
+        assert 'target="_blank"' in result[key], (key, result[key])
+        assert 'rel="noopener noreferrer"' in result[key], (key, result[key])
+    for key in ("anchor", "anchorTrimmed", "mailto", "mailtoUpper"):
+        assert "target=" not in result[key], (key, result[key])
+        assert 'rel="noopener noreferrer"' in result[key], (key, result[key])
+    assert 'class="unsafe-link"' in result["unsafe"]
+    assert "href=" not in result["unsafe"]
+    assert "target=" not in result["unsafe"]
+    assert result["openNull"] is False
+    assert result["openTrimAnchor"] is False
+    assert result["openTrimMailto"] is False
+    assert result["openProto"] is True
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
 def test_marked_renderer_handles_safe_and_hostile_markdown():
     """Exercise the renderer contract used by the pinned Marked 12 browser script."""
     marked = STATIC / "vendor" / "marked-12.0.2.min.js"
