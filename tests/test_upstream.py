@@ -201,6 +201,9 @@ class TestSwitchedOffUpstream:
         assert len(client.calls) == asked + 2  # both once, in the background
         status = {s["name"]: s["last_fetch"] for s in mgr.upstreams_status()}
         assert status == {"ollama": 0.0, "remote": None}
+        clock[0] += 5
+        status = {s["name"]: s["last_fetch"] for s in mgr.upstreams_status()}
+        assert status == {"ollama": 5.0, "remote": None}
         await asyncio.wait_for(mgr.close(), 2)
         assert not mgr._tries
 
