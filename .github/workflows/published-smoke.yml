@@ -23,8 +23,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install released wheel, tagged PyPI wheel, or latest PyPI wheel
@@ -67,7 +67,7 @@ jobs:
           "$VENV_PY" "$GITHUB_WORKSPACE/scripts/published_smoke.py" --work-dir "$RUNNER_TEMP/published-smoke" "${expected[@]}"
       - name: Retain diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: published-wheel-smoke-logs-${{ matrix.os }}-${{ matrix.python-version }}
           path: |
