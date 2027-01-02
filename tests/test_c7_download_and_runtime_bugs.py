@@ -157,3 +157,35 @@ def test_m16_update_runtime_restores_history_and_cfg_on_save_error(
     assert cfg2.paths.llama_server == str(old_bin)
     assert cfg2.gpus[0].backend == "sycl"
     assert read_history(cfg2) == prior
+
+
+def test_m28_prepare_windows_command_preserves_paths_and_quotes(monkeypatch: object) -> None:
+    import pytest
+
+    from arc_llama.agent import tools
+
+    mp: pytest.MonkeyPatch = monkeypatch  # type: ignore[assignment]
+    mp.setattr(tools.sys, "platform", "linux")
+    raw_linux = r"env FOO=1 C:\tools\pytest.exe tests\test_a.py"
+    assert tools._prepare_windows_command(raw_linux) == raw_linux
+
+    mp.setattr(tools.sys, "platform", "win32")
+    assert (
+        tools._prepare_windows_command(r"env FOO=1 C:\tools\pytest.exe tests\test_a.py")
+        == r'set "FOO=1" && C:\tools\pytest.exe tests\test_a.py'
+    )
+    assert (
+        tools._prepare_windows_command(
+            """env FOO="a b" BAR='c d' EMPTY= PYTHONPATH=C:\\a\\b python -c "print(1 > 0)" | findstr True"""
+        )
+        == 'set "FOO=a b" && set "BAR=c d" && set "EMPTY=" && set "PYTHONPATH=C:\\a\\b" '
+        '&& python -c "print(1 > 0)" | findstr True'
+    )
+    assert (
+        tools._prepare_windows_command('env python -c "print(1)"')
+        == 'python -c "print(1)"'
+    )
+    assert tools._prepare_windows_command("env") == "env"
+    assert tools._prepare_windows_command("env FOO=1") == "env FOO=1"
+    assert tools._prepare_windows_command("envfoo bar") == "envfoo bar"
+    assert tools._prepare_windows_command("echo hi") == "echo hi"
