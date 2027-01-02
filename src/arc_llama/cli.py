@@ -76,7 +76,9 @@ from arc_llama.detect import (
     WSL_INSTALL_ON_WINDOWS_HINT,
     DetectedGPU,
     detect_gpus,
+    integrated_gpu_notice,
     is_wsl,
+    only_integrated_gpus,
 )
 from arc_llama.gguf_meta import gguf_total_bytes
 from arc_llama.models import (
@@ -417,6 +419,8 @@ def init(
             console.print("[red]No Intel GPUs detected.[/red]")
             console.print("Run [bold]arc-llama doctor[/bold] for a diagnosis.")
         sys.exit(2)
+    if only_integrated_gpus(gpus):
+        console.print(integrated_gpu_notice(gpus), style="yellow", markup=False)
     kept_runtime = _configured_runtime(previous) if previous is not None else None
     server_path = _resolve_llama_server(
         llama_server, str(kept_runtime) if kept_runtime is not None else None
@@ -617,6 +621,8 @@ def _bootstrap_run_config(config_path: Path) -> Config:
     created = not config_path.exists()
     cfg = load_config(config_path)
     if cfg.gpus:
+        if only_integrated_gpus(cfg.gpus):
+            console.print(integrated_gpu_notice(cfg.gpus), style="yellow", markup=False)
         return cfg
 
     console.print("[bold blue]1/4[/bold blue] Detecting Intel Arc hardware ...")
@@ -639,6 +645,8 @@ def _bootstrap_run_config(config_path: Path) -> Config:
     _save_or_die(cfg, config_path)
     names = ", ".join(g.name or g.pci_slot for g in cfg.gpus if g.enabled)
     console.print(f"  [green]ready[/green] {names} · config {config_path}")
+    if only_integrated_gpus(cfg.gpus):
+        console.print(integrated_gpu_notice(cfg.gpus), style="yellow", markup=False)
     return cfg
 
 

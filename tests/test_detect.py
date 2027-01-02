@@ -827,19 +827,24 @@ def test_scan_windows_lists_panther_and_wildcat_lake_without_affecting_b580(monk
 
     ptl = _run([0xB080])
     assert len(ptl) == 1
-    assert (ptl[0].arch, ptl[0].name) == (Arch.PANTHER_LAKE.value, "Panther Lake iGPU")
+    assert (ptl[0].arch, ptl[0].name, ptl[0].vram_mb) == (
+        Arch.PANTHER_LAKE.value,
+        "Panther Lake iGPU",
+        None,
+    )
 
     wcl = _run([0xFD80])
     assert len(wcl) == 1
-    assert (wcl[0].arch, wcl[0].name) == (Arch.WILDCAT_LAKE.value, "Wildcat Lake iGPU")
+    assert (wcl[0].arch, wcl[0].name, wcl[0].vram_mb) == (
+        Arch.WILDCAT_LAKE.value,
+        "Wildcat Lake iGPU",
+        None,
+    )
 
     mixed = _run([0xB080, 0xFD80, 0xE20B])
-    by_id = {g.device_id: g for g in mixed}
-    assert set(by_id) == {0xB080, 0xFD80, 0xE20B}
-    assert (by_id[0xB080].arch, by_id[0xB080].name) == (Arch.PANTHER_LAKE.value, "Panther Lake iGPU")
-    assert (by_id[0xFD80].arch, by_id[0xFD80].name) == (Arch.WILDCAT_LAKE.value, "Wildcat Lake iGPU")
-    assert by_id[0xE20B].arch == Arch.BATTLEMAGE.value
-    assert by_id[0xE20B].name == "Arc B580"
+    assert [g.device_id for g in mixed] == [0xE20B]
+    assert mixed[0].arch == Arch.BATTLEMAGE.value
+    assert mixed[0].name == "Arc B580"
 
 
 def test_unknown_arch_falls_back_and_preserves_config_value(tmp_path):

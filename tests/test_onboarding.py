@@ -202,19 +202,24 @@ async def test_fresh_explicit_setup_prepares_registers_and_loads_exact_model(set
 
 
 @pytest.mark.parametrize(
-    "arch,expected",
+    "arch,pci_slot,expected",
     [
-        ("lunar_lake", "integrated"),
-        ("panther_lake", "integrated"),
-        ("wildcat_lake", "integrated"),
-        ("unknown", "integrated"),
-        ("future_xe4", "integrated"),
-        ("battlemage", "hardware"),
+        ("lunar_lake", "0000:00:02.0", "integrated"),
+        ("panther_lake", "0000:00:02.0", "integrated"),
+        ("wildcat_lake", "0000:00:02.0", "integrated"),
+        ("unknown", "0000:00:02.0", "integrated"),
+        ("future_xe4", "0000:00:02.0", "integrated"),
+        ("unknown", "0000:03:00.0", "hardware"),
+        ("future_xe4", "0000:03:00.0", "hardware"),
+        ("battlemage", "0000:03:00.0", "hardware"),
     ],
 )
-async def test_igpu_without_memory_says_integrated_not_supported(setup, arch, expected):
+async def test_igpu_without_memory_says_integrated_not_supported(
+    setup, arch, pci_slot, expected
+):
     manager, *_ = setup
     manager.cfg.gpus[0].arch = arch
+    manager.cfg.gpus[0].pci_slot = pci_slot
     manager.cfg.gpus[0].vram_mb = None
     manager.refresh(force=True)
     public = manager.public()
