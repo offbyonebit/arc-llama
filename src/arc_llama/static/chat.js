@@ -1484,6 +1484,10 @@ function refreshBudget() {
   }, 350);
 }
 
+function isContextLengthError(status, text) {
+  return status === 400 && /maximum context length/i.test(String(text || ""));
+}
+
 function offerBudgetChoices(budget, retry) {
   const { div, content } = createMessage("system", "This message and reply allowance exceed the model's usable context. Your transcript was kept.");
   div.classList.add("budget-warning");
@@ -2007,10 +2011,14 @@ async function runSend() {
       if (structured) {
         const err = new Error(structured.message);
         err.structured = structured;
+        err.status = r.status;
         throw err;
       }
       const t = await r.text();
-      throw new Error(`${r.status} ${t}`);
+      const err = new Error(`${r.status} ${t}`);
+      err.status = r.status;
+      err.responseText = t;
+      throw err;
     }
     const stream = window.ArcChat.createCompletionStream(event => {
       if (event.choices?.[0]?.finish_reason != null) replyFinished = event.choices[0].finish_reason === "stop";
@@ -2128,7 +2136,21 @@ async function runSend() {
       renderTurnActions();
     }
     if (e.name !== "AbortError") {
-      if (e.structured) showStartupFailure(e.structured, { onRetry: retryTurn, retryLabel: "Retry" });
+      if (!partial.content.trim() && !partial.thinking.trim() && isContextLengthError(e.status, e.responseText || e.structured?.message || e.message)) {
+        const modelInfo = models.find(m => m.id === selectedModel);
+        const fallbackReserved = Number.isFinite(preset.max_tokens) ? preset.max_tokens : 0;
+        const fallbackTotal = estimateBudget("").tokens + fallbackReserved;
+        const known = countedBudget?.value;
+        const overBudget = {
+          total_tokens: Number.isFinite(known?.total_tokens) ? known.total_tokens : fallbackTotal,
+          reserved_tokens: Number.isFinite(known?.reserved_tokens) ? known.reserved_tokens : fallbackReserved,
+          context_tokens: Number.isFinite(known?.context_tokens) ? known.context_tokens : (modelInfo?.usableCtx || modelInfo?.ctx || null),
+          exact: !!known?.exact,
+          over_budget: true,
+          reason: "The engine rejected this prompt because it exceeded the model's maximum context length.",
+        };
+        offerBudgetChoices(overBudget, retryTurn);
+      } else if (e.structured) showStartupFailure(e.structured, { onRetry: retryTurn, retryLabel: "Retry" });
       else showError("Generation failed: " + e.message);
     }
   } finally {
@@ -2430,7 +2452,6 @@ async function compactConversation(instruction = "") {
   const messages = JSON.parse(snapshot);
   const configuredCtx = models.find(m => m.id === modelId)?.ctx;
   let ctx = models.find(m => m.id === modelId)?.usableCtx || configuredCtx;
-  if (!ctx) { showError("Model context size is unknown; cannot compact safely."); return; }
   compacting = true;
   compactAbort = new AbortController();
   const signal = compactAbort.signal;
@@ -2446,6 +2467,7 @@ async function compactConversation(instruction = "") {
     if (!unchanged()) throw new Error("Chat changed; compaction discarded.");
     const measured = await countBudget(effectiveConversation());
     ctx = measured?.context_tokens || ctx;
+    if (!ctx) throw new Error("Model context size is unknown; cannot compact safely.");
     if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
     const summary = await compactor.summarize({ messages: messages.slice(0, boundary), ctx, instruction, signal,
       progress: calls => { status.textContent = `Summarizing older turns… (${calls} request${calls === 1 ? "" : "s"})`; },
