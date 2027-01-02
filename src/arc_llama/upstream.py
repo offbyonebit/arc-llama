@@ -196,16 +196,18 @@ class UpstreamManager:
 
     def upstreams_status(self) -> list[dict[str, Any]]:
         """Return a snapshot for /admin/status."""
+        now = time.monotonic()
         result: list[dict[str, Any]] = []
         for u in self._upstreams:
             models = self._cache.get(u.label, [])
             is_offline = u.label in self._offline
+            fetched = self._last_fetch.get(u.label)
             result.append(
                 {
                     "name": u.name,
                     "url": u.url,
                     "model_count": len(models),
-                    "last_fetch": self._last_fetch.get(u.label),
+                    "last_fetch": max(0.0, now - fetched) if fetched is not None else None,
                     "has_api_key": bool(u.api_key),
                     "online": not is_offline,
                     "offline": is_offline,

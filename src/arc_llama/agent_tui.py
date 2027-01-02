@@ -32,6 +32,8 @@ except ImportError as e:  # pragma: no cover
         f"arcllama requires textual. Install with: {install_command('tui')}"
     ) from e
 
+from rich.text import Text
+
 from arc_llama.agent.checkpoints import CheckpointStore
 from arc_llama.agent.interactive import InteractiveAgent
 from arc_llama.agent.mcp_client import MCPClientManager
@@ -44,9 +46,10 @@ from arc_llama.skills import load_skills
 class AgentEvent(Message):
     """Message carrying one agent loop event."""
 
-    def __init__(self, event: dict[str, Any]) -> None:
+    def __init__(self, event: dict[str, Any], *, chat_id: str | None = None) -> None:
         super().__init__()
         self.event = event
+        self.chat_id = chat_id
 
 
 class ConfirmToolScreen(ModalScreen[bool]):
@@ -82,10 +85,11 @@ class ConfirmToolScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label(f"Allow tool call: {self.tool}", classes="title")
+            yield Label(f"Allow tool call: {self.tool}", classes="title", markup=False)
             yield Static(
                 json.dumps(self.arguments, indent=2, ensure_ascii=False),
                 classes="args",
+                markup=False,
             )
             with Horizontal():
                 yield Button("Approve", id="approve", variant="primary")
@@ -132,7 +136,7 @@ class ApprovePlanScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Label("Approve plan", classes="title")
-            yield Static(self.plan_text, classes="plan")
+            yield Static(self.plan_text, classes="plan", markup=False)
             with Horizontal():
                 yield Button("Approve", id="approve", variant="primary")
                 yield Button("Deny", id="deny")
@@ -208,16 +212,17 @@ class AgentApp(App):
         )
         self.chat_log: RichLog | None = None
         self.chat_input: Input | None = None
+        self._active_turn_agents: list[Any] = []
 
     def compose(self) -> ComposeResult:
         with Vertical():
             with Horizontal(id="header"):
-                yield Static(f"Model: {self.model}", id="model-label")
-                yield Static(f"Root: {self.root}", id="root-label")
-                yield Static(f"Folder: {self.folder or 'default'}", id="folder-label")
+                yield Static(f"Model: {self.model}", id="model-label", markup=False)
+                yield Static(f"Root: {self.root}", id="root-label", markup=False)
+                yield Static(f"Folder: {self.folder or 'default'}", id="folder-label", markup=False)
                 yield Checkbox("Auto-confirm", id="auto-confirm", value=False)
                 yield Checkbox("Plan mode", id="plan-mode", value=False)
-            yield RichLog(id="chat-log", wrap=True, highlight=True)
+            yield RichLog(id="chat-log", wrap=True, highlight=True, markup=True)
             with Horizontal(id="input-row"):
                 yield Input(placeholder="Type a task and press Enter...", id="chat-input")
                 yield Button("Send", id="send-btn", variant="primary")
@@ -233,7 +238,7 @@ class AgentApp(App):
             "[yellow]Draft interface:[/yellow] still working on ergonomics and style — subject to change."
         )
 
-    def _write(self, text: str) -> None:
+    def _write(self, text: str | Text) -> None:
         if self.chat_log is not None:
             self.chat_log.write(text)
 
@@ -252,7 +257,7 @@ class AgentApp(App):
         if not text:
             return
         self.chat_input.value = ""
-        self._write(f"[b]You:[/b] {text}")
+        self._write(Text.assemble(("You: ", "bold"), text))
         self.run_agent_turn(text)
 
     @on(Checkbox.Changed, "#auto-confirm")
@@ -267,67 +272,105 @@ class AgentApp(App):
 
     @on(AgentEvent)
     def on_agent_event(self, message: AgentEvent) -> None:
+        if message.chat_id is not None and message.chat_id != self.session_chat.id:
+            return
         event = message.event
         t = event.get("type")
         if t == "status":
-            self._write(f"[dim]# {event.get('message', '')}[/dim]")
+            self._write(Text(f"# {event.get('message', '')}", style="dim"))
         elif t == "plan":
             self._write("[b cyan]Plan[/b cyan]")
-            self._write(event.get("content", ""))
+            self._write(Text(str(event.get("content", ""))))
         elif t == "assistant":
             content = event.get("content", "")
             if content:
-                self._write(f"[b]Agent:[/b] {content}")
+                self._write(Text.assemble(("Agent: ", "bold"), str(content)))
         elif t == "tool_call":
-            name = event.get("name", "tool")
-            args = event.get("arguments", {})
-            self._write(f"[b yellow]▶ {name}[/b yellow]")
-            self._write(f"[dim]{json.dumps(args, indent=2, ensure_ascii=False)}[/dim]")
+            name = str(event.get("name", "tool"))
+            args = json.dumps(event.get("arguments", {}), indent=2, ensure_ascii=False)
+            self._write(Text(f"▶ {name}", style="bold yellow"))
+            self._write(Text(args, style="dim"))
         elif t == "tool_result":
-            name = event.get("name", "tool")
+            name = str(event.get("name", "tool"))
             if event.get("error"):
-                self._write(f"[b red]✗ {name} failed[/b red]")
+                self._write(Text(f"✗ {name} failed", style="bold red"))
             else:
-                self._write(f"[b green]✓ {name} done[/b green]")
-            self._write(f"[dim]{event.get('content', '')}[/dim]")
+                self._write(Text(f"✓ {name} done", style="bold green"))
+            self._write(Text(str(event.get("content", "")), style="dim"))
         elif t == "checkpoint":
-            self._write(f"[dim]Checkpoint saved: {event.get('id', '')}[/dim]")
+            self._write(Text(f"Checkpoint saved: {event.get('id', '')}", style="dim"))
         elif t == "error":
-            self._write(f"[b red]Error: {event.get('message', '')}[/b red]")
+            self._write(Text(f"Error: {event.get('message', '')}", style="bold red"))
         elif t == "done":
             self._write("[dim]Done.[/dim]")
 
+    def _schedule_close_agent(self, agent: Any) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _close() -> None:
+            try:
+                await agent.close()
+            except Exception:
+                pass
+
+        self.run_worker(_close(), group="agent-cleanup", exclusive=False)
+
     @work(group="agent", exclusive=True)
     async def run_agent_turn(self, text: str) -> None:
+        chat_id = self.session_chat.id
+        agent = self.agent
+        self._active_turn_agents.append(agent)
+
         async def confirm_callback(call_id: str, tool: str, arguments: dict[str, Any]) -> bool:
+            if self.session_chat.id != chat_id:
+                return False
             return await self.push_screen_wait(ConfirmToolScreen(tool, arguments))
 
         async def plan_callback(plan_text: str) -> bool:
+            if self.session_chat.id != chat_id:
+                return False
             return await self.push_screen_wait(ApprovePlanScreen(plan_text))
 
         turn_messages: list[ChatMessage] = [ChatMessage(role="user", content=text)]
         try:
-            async for event in self.agent.chat(
+            async for event in agent.chat(
                 text,
                 confirm_callback=confirm_callback,
                 plan_callback=plan_callback,
             ):
-                self.post_message(AgentEvent(event))
+                if self.session_chat.id == chat_id:
+                    self.post_message(AgentEvent(event, chat_id=chat_id))
                 if event.get("type") == "assistant" and event.get("content"):
                     turn_messages.append(ChatMessage(role="assistant", content=event["content"]))
                 elif event.get("type") == "tool_result":
                     name = event.get("name", "tool")
                     content = event.get("content", "")
                     turn_messages.append(ChatMessage(role="tool", content=f"{name}:\n{content}"))
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            self.post_message(AgentEvent({"type": "error", "message": str(e)}))
+            if self.session_chat.id == chat_id:
+                self.post_message(AgentEvent({"type": "error", "message": str(e)}, chat_id=chat_id))
         finally:
-            chat = self.chat_store.get(self.session_chat.id)
+            for i, active in enumerate(self._active_turn_agents):
+                if active is agent:
+                    del self._active_turn_agents[i]
+                    break
+            chat = self.chat_store.get(chat_id)
             if chat is not None:
                 chat.messages.extend(turn_messages)
                 self.chat_store.save(chat)
+            if agent is not self.agent and not any(a is agent for a in self._active_turn_agents):
+                self._schedule_close_agent(agent)
 
     def action_new_session(self) -> None:
+        if self.screen_stack and isinstance(self.screen, (ConfirmToolScreen, ApprovePlanScreen)):
+            self.screen.dismiss(False)
+        self.workers.cancel_group(self, "agent")
+        old_agent = self.agent
         self.session_chat = self.chat_store.create(
             str(uuid.uuid4()), "TUI session", folder=self.folder
         )
@@ -335,12 +378,14 @@ class AgentApp(App):
             model=self.model,
             base_url=self.base_url,
             root=self.root,
-            auto_confirm=self.agent.auto_confirm,
-            plan_mode=self.agent.plan_mode,
+            auto_confirm=old_agent.auto_confirm,
+            plan_mode=old_agent.plan_mode,
             chat_store=self.chat_store,
             checkpoint_store=self.checkpoint_store,
             run_id=str(uuid.uuid4()),
         )
+        if not any(active is old_agent for active in self._active_turn_agents):
+            self._schedule_close_agent(old_agent)
         if self.chat_log is not None:
             self.chat_log.clear()
         self._write("[b]New session started.[/b]")
