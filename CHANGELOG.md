@@ -29,6 +29,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- Links in answers now open in a new tab (keeping `#` anchors and `mailto:` links in place), and code copy buttons
+  in Chat and Work use the same fallback when the Clipboard API is unavailable or blocked and show `"Copy failed"` if copying fails.
 - Long thinking and long answers no longer slow down the chat page while streaming: thinking and answer text are
   tracked incrementally and painted once per frame, with a synchronous final render on completion, Stop, or error.
 - Apps now show the real reason when a request fails, such as "Unknown model" or "too big", instead of a blank or
