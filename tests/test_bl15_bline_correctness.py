@@ -158,6 +158,9 @@ async def test_bline_wrong_answer_warns_without_rollback_and_doctor_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     cfg = _make_cfg(tmp_path)
+    fake_llama = tmp_path / "llama-server"
+    fake_llama.write_bytes(b"")
+    cfg.paths.llama_server = str(fake_llama)
     cfg_path = tmp_path / "config.toml"
     cfg.save(cfg_path)
     bline_model = cfg.models[0]
@@ -180,15 +183,36 @@ async def test_bline_wrong_answer_warns_without_rollback_and_doctor_matches(
     assert "updating or reinstalling B-Line" in caplog.text
     assert "runtime rollback" not in caplog.text
 
+    from arc_llama.arch import Arch
+    from arc_llama.detect import DetectedGPU
+
+    gpu = DetectedGPU(SLOT, 0xE212, Arch.BATTLEMAGE, "Arc B60", "test-driver", 24382, None, None, "")
     monkeypatch.setattr(cli_mod, "_IS_WINDOWS", True)
-    monkeypatch.setattr(cli_mod, "detect_gpus", lambda **_: [])
+    monkeypatch.setattr(cli_mod, "detect_gpus", lambda **_: [gpu])
     monkeypatch.setattr(diagnostics, "detect_backends", lambda _: {Backend.SYCL})
     monkeypatch.setattr(diagnostics, "detect_llama_server_backend", lambda _: Backend.SYCL)
     res = CliRunner().invoke(cli_mod.cli, ["--config", str(cfg_path), "doctor"])
+    assert res.exit_code == 0, res.output
     output = " ".join(res.output.split())
     assert "v1.5.14" in output
     assert "updating or reinstalling B-Line" in output
     assert "runtime rollback" not in output
+
+    # A warning keyed by a substring ("qwen") must not match "qwen4" in doctor.
+    checks._save(
+        cfg,
+        {
+            "qwen": {
+                "status": "warning",
+                "engine": "llama_cpp",
+                "build": "b999",
+                "detail": "stale [red]tag[/red]",
+            }
+        },
+    )
+    res2 = CliRunner().invoke(cli_mod.cli, ["--config", str(cfg_path), "doctor"])
+    assert res2.exit_code == 0, res2.output
+    assert "b999" not in res2.output
 
 
 @pytest.mark.parametrize(
@@ -248,3 +272,96 @@ def test_app_js_uses_bline_advice_and_keeps_llamacpp_rollback() -> None:
     assert 'model.engine === "bline" || model.correctness_check.engine === "bline"' in app_js
     assert "Consider updating or reinstalling B-Line." in app_js
     assert "Consider arc-llama runtime rollback." in app_js
+    assert 'link.href = isBlineWarning ? "/#bline" : "/#system";' in app_js
+
+
+async def test_bl15_r1_isolation_fetch_variants_and_concurrent_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    bline_model = cfg.models[0]
+    llama_model = cfg.models[1]
+
+    # 1. bline_fingerprint ignores gpu.backend so llama.cpp SYCL<->Vulkan switches don't recheck B-Line.
+    cfg.gpus[0].backend = "sycl"
+    fp_sycl = checks.bline_fingerprint(cfg, bline_model, "v1.5.12")
+    cfg.gpus[0].backend = "vulkan"
+    fp_vk = checks.bline_fingerprint(cfg, bline_model, "v1.5.12")
+    assert fp_sycl == fp_vk
+
+    # 2. fetch_bline_build supports model_name matching, meta.build, top-level build, auth_token=None, and rejects bad replies.
+    responses: list[httpx.Response] = [
+        httpx.Response(200, json={"data": [{"id": "other", "build": "wrong"}, {"id": "qwen4", "meta": {"build": "meta-1"}}]}),
+        httpx.Response(200, json={"build": "  top-2  "}),
+        httpx.Response(404),
+        httpx.Response(200, content=b"not-json"),
+        httpx.Response(200, json={"data": [{"id": "qwen4", "build": "   "}]}),
+    ]
+    seen_auth: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("authorization"))
+        return responses.pop(0)
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        checks.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    assert await checks.fetch_bline_build(URL, None, model_name="qwen4") == "meta-1"
+    assert await checks.fetch_bline_build(URL, TOKEN) == "top-2"
+    assert await checks.fetch_bline_build(URL, TOKEN) is None
+    assert await checks.fetch_bline_build(URL, TOKEN) is None
+    assert await checks.fetch_bline_build(URL, TOKEN) is None
+    assert seen_auth[0] is None
+    assert seen_auth[1] == f"Bearer {TOKEN}"
+
+    # 3. mark_runtime_changed(cfg, engine="bline") clears stale outcome and triggers a check without build bump.
+    checks._save(
+        cfg,
+        {
+            "qwen4": {
+                "fingerprint": fp_vk,
+                "pending": False,
+                "engine": "bline",
+                "status": "warning",
+                "outcome": "wrong_answer",
+                "build": "v1.5.12",
+            }
+        },
+    )
+    checks.mark_runtime_changed(cfg, engine="bline")
+    pending = checks.read_checks(cfg)["qwen4"]
+    assert pending["pending"] is True
+    assert "outcome" not in pending
+
+    # Concurrent update to "llama" during B-Line's _check must not be overwritten on save.
+    monkeypatch.setattr(checks.httpx, "AsyncClient", real_async_client)
+    state: dict[str, object] = {"build": "v1.5.12", "reply": "4 lantern"}
+    calls: list[tuple[str, str, str | None, dict[str, object] | None]] = []
+    _install_fake_bline(monkeypatch, state, calls)
+    rc = checks.RuntimeCorrectness(cfg)
+    real_check = rc._check
+
+    async def _check_with_concurrent_write(*args, **kwargs):
+        checks._save(cfg, {**checks.read_checks(cfg), "llama": {"status": "passed", "build": "b555"}})
+        return await real_check(*args, **kwargs)
+
+    monkeypatch.setattr(rc, "_check", _check_with_concurrent_write)
+    await rc.after_load(bline_model, URL, TOKEN)
+    after = checks.read_checks(cfg)
+    assert after["qwen4"]["status"] == "passed"
+    assert after["llama"] == {"status": "passed", "build": "b555"}
+
+    # 4. llama.cpp preserves status="warning" on HTTP error while recording outcome="unavailable".
+    monkeypatch.setattr(checks, "fingerprint", lambda _c, _m: "llama-fp-new")
+    monkeypatch.setattr(checks, "_build", lambda _c, _m: "b200")
+    checks._save(cfg, {**checks.read_checks(cfg), "llama": {"fingerprint": "llama-fp-old", "pending": True}})
+    state["chat_status"] = 401
+    rc_llama = checks.RuntimeCorrectness(cfg)
+    await rc_llama.after_load(llama_model, URL)
+    llama_rec = checks.read_checks(cfg)["llama"]
+    assert llama_rec["status"] == "warning"
+    assert llama_rec["outcome"] == "unavailable"
+    assert "HTTP 401" in llama_rec["detail"]

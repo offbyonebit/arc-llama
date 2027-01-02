@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shutil
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -41,14 +42,28 @@ def read_checks(cfg: Config) -> dict[str, dict[str, Any]]:
 
 
 def _save(cfg: Config, records: dict[str, dict[str, Any]]) -> None:
+    temp_path: Path | None = None
     try:
         path = _path(cfg)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps({"schema": 1, "models": records}, indent=2) + "\n", encoding="utf-8")
-        temp.replace(path)
+        payload = json.dumps({"schema": 1, "models": records}, indent=2) + "\n"
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=path.stem + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as temp:
+            temp_path = Path(temp.name)
+            temp.write(payload)
+        temp_path.replace(path)
+        temp_path = None
     except OSError:
         log.warning("Could not save runtime correctness checks", exc_info=True)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _checkable_model(model: ModelConfig, *, engine: str | None = None) -> bool:
@@ -112,7 +127,9 @@ def mark_runtime_changed(cfg: Config, *, engine: str = "llama_cpp") -> None:
     records = read_checks(cfg)
     for model in cfg.models:
         if _checkable_model(model, engine=engine):
-            records[model.name] = {**records.get(model.name, {}), "pending": True, "status": "pending"}
+            updated = {**records.get(model.name, {}), "pending": True, "status": "pending"}
+            updated.pop("outcome", None)
+            records[model.name] = updated
     _save(cfg, records)
 
 
@@ -131,12 +148,19 @@ def fingerprint(cfg: Config, model: ModelConfig) -> str | None:
 
 
 def bline_fingerprint(cfg: Config, model: ModelConfig, build: str) -> str:
-    gpu = cfg.find_gpu(model.gpu_pci_slot)
-    values = ("bline", build, model.gpu_pci_slot, gpu.backend if gpu else None)
+    _ = cfg
+    # B-Line runs in Docker via ZE_AFFINITY_MASK and never depends on gpu.backend,
+    # so llama.cpp SYCL<->Vulkan switches must not trigger B-Line checks.
+    values = ("bline", build, model.gpu_pci_slot)
     return hashlib.sha256(repr(values).encode()).hexdigest()
 
 
-async def fetch_bline_build(backend_url: str, auth_token: str | None = None) -> str | None:
+async def fetch_bline_build(
+    backend_url: str,
+    auth_token: str | None = None,
+    *,
+    model_name: str | None = None,
+) -> str | None:
     """Read B-Line's reported ``build`` string from ``GET /v1/models``."""
     from arc_llama.http_client import async_http_client
 
@@ -144,11 +168,7 @@ async def fetch_bline_build(backend_url: str, auth_token: str | None = None) -> 
     async with async_http_client(
         timeout=10.0, follow_redirects=False, httpx_module=httpx
     ) as client:
-        response = (
-            await client.get(f"{backend_url.rstrip('/')}/v1/models", headers=headers)
-            if headers
-            else await client.get(f"{backend_url.rstrip('/')}/v1/models")
-        )
+        response = await client.get(f"{backend_url.rstrip('/')}/v1/models", headers=headers)
     if response.status_code != 200 or not response.content.strip():
         return None
     try:
@@ -159,9 +179,10 @@ async def fetch_bline_build(backend_url: str, auth_token: str | None = None) -> 
         return None
     items = payload.get("data")
     if isinstance(items, list):
-        for item in items:
-            if not isinstance(item, dict):
-                continue
+        candidates = [item for item in items if isinstance(item, dict)]
+        if model_name:
+            candidates.sort(key=lambda item: item.get("id") != model_name)
+        for item in candidates:
             raw_build = item.get("build")
             if isinstance(raw_build, str) and raw_build.strip():
                 return raw_build.strip()
@@ -230,6 +251,39 @@ class RuntimeCorrectness:
         record = self.records.get(name, {})
         return record if record.get("status") == "warning" else None
 
+    def _save_record(self, model_name: str, record: dict[str, Any]) -> None:
+        disk = read_checks(self.cfg)
+        self.records = {**disk, model_name: record}
+        _save(self.cfg, self.records)
+
+    def _save_bline_unavailable(
+        self,
+        model_name: str,
+        current: str,
+        build: str,
+        detail: str,
+    ) -> None:
+        self._save_record(
+            model_name,
+            {
+                "fingerprint": current,
+                "pending": False,
+                "engine": "bline",
+                "kind": "runtime_change",
+                "status": "unavailable",
+                "outcome": "unavailable",
+                "build": build,
+                "detail": detail,
+                "checked_at": time.time(),
+            },
+        )
+        log.warning(
+            "Correctness check for %s on B-Line %s could not run: %s",
+            model_name,
+            build,
+            detail,
+        )
+
     async def after_load(
         self,
         model: ModelConfig,
@@ -265,27 +319,31 @@ class RuntimeCorrectness:
                         CHECK_TIMEOUT,
                     )
                 except Exception:
-                    self.records[model.name] = {
-                        "fingerprint": current,
-                        "pending": False,
-                        "engine": "llama_cpp",
-                        "status": "baseline",
-                        "build": build,
-                        "checked_at": time.time(),
-                    }
-                    _save(self.cfg, self.records)
+                    self._save_record(
+                        model.name,
+                        {
+                            "fingerprint": current,
+                            "pending": False,
+                            "engine": "llama_cpp",
+                            "status": "baseline",
+                            "build": build,
+                            "checked_at": time.time(),
+                        },
+                    )
                     return
                 if not found_garbage:
-                    self.records[model.name] = {
-                        "fingerprint": current,
-                        "pending": False,
-                        "engine": "llama_cpp",
-                        "status": "passed",
-                        "outcome": "passed",
-                        "build": build,
-                        "checked_at": time.time(),
-                    }
-                    _save(self.cfg, self.records)
+                    self._save_record(
+                        model.name,
+                        {
+                            "fingerprint": current,
+                            "pending": False,
+                            "engine": "llama_cpp",
+                            "status": "passed",
+                            "outcome": "passed",
+                            "build": build,
+                            "checked_at": time.time(),
+                        },
+                    )
                     return
                 driver = await asyncio.to_thread(_driver_version_for_model, self.cfg, model)
                 msg = "This model answers nonsense on your card"
@@ -296,19 +354,21 @@ class RuntimeCorrectness:
                     msg += ". Try setting GGML_VK_DISABLE_COOPMAT=1 in this model's settings."
                 else:
                     msg += "."
-                self.records[model.name] = {
-                    "fingerprint": current,
-                    "pending": False,
-                    "engine": "llama_cpp",
-                    "kind": "new_model",
-                    "status": "warning",
-                    "outcome": "wrong_answer",
-                    "build": build,
-                    "driver": driver,
-                    "detail": msg,
-                    "checked_at": time.time(),
-                }
-                _save(self.cfg, self.records)
+                self._save_record(
+                    model.name,
+                    {
+                        "fingerprint": current,
+                        "pending": False,
+                        "engine": "llama_cpp",
+                        "kind": "new_model",
+                        "status": "warning",
+                        "outcome": "wrong_answer",
+                        "build": build,
+                        "driver": driver,
+                        "detail": msg,
+                        "checked_at": time.time(),
+                    },
+                )
                 log.warning("First-load check for %s on %s: %s Model remains running.", model.name, build, msg)
                 return
             outcome = "passed"
@@ -327,18 +387,20 @@ class RuntimeCorrectness:
                 failures = ["check could not complete"]
                 outcome = "unavailable"
                 detail = f"Check could not complete ({type(exc).__name__})."
-            self.records[model.name] = {
-                "fingerprint": current,
-                "pending": False,
-                "engine": "llama_cpp",
-                "kind": "runtime_change",
-                "status": "warning" if failures else "passed",
-                "outcome": outcome,
-                "build": build,
-                "detail": detail,
-                "checked_at": time.time(),
-            }
-            _save(self.cfg, self.records)
+            self._save_record(
+                model.name,
+                {
+                    "fingerprint": current,
+                    "pending": False,
+                    "engine": "llama_cpp",
+                    "kind": "runtime_change",
+                    "status": "warning" if failures else "passed",
+                    "outcome": outcome,
+                    "build": build,
+                    "detail": detail,
+                    "checked_at": time.time(),
+                },
+            )
             if failures:
                 log.warning(
                     "Correctness check for %s on %s: %s. Model remains running; consider arc-llama runtime rollback.",
@@ -358,7 +420,9 @@ class RuntimeCorrectness:
         self.active.add(model.name)
         try:
             try:
-                build = await asyncio.wait_for(fetch_bline_build(backend_url, auth_token), 10)
+                build = await asyncio.wait_for(
+                    fetch_bline_build(backend_url, auth_token, model_name=model.name), 10
+                )
             except Exception:
                 build = None
             if not build:
@@ -367,15 +431,17 @@ class RuntimeCorrectness:
             self.records.update(read_checks(self.cfg))
             previous = self.records.get(model.name, {})
             if not previous or (not previous.get("fingerprint") and not previous.get("pending")):
-                self.records[model.name] = {
-                    "fingerprint": current,
-                    "pending": False,
-                    "engine": "bline",
-                    "status": "baseline",
-                    "build": build,
-                    "checked_at": time.time(),
-                }
-                _save(self.cfg, self.records)
+                self._save_record(
+                    model.name,
+                    {
+                        "fingerprint": current,
+                        "pending": False,
+                        "engine": "bline",
+                        "status": "baseline",
+                        "build": build,
+                        "checked_at": time.time(),
+                    },
+                )
                 return
             if (
                 not previous.get("pending")
@@ -388,60 +454,36 @@ class RuntimeCorrectness:
                     self._check(model, backend_url, auth_token=auth_token), CHECK_TIMEOUT
                 )
             except httpx.HTTPStatusError as exc:
-                detail = f"Check could not ask B-Line (HTTP {exc.response.status_code})."
-                self.records[model.name] = {
-                    "fingerprint": current,
-                    "pending": False,
-                    "engine": "bline",
-                    "kind": "runtime_change",
-                    "status": "unavailable",
-                    "outcome": "unavailable",
-                    "build": build,
-                    "detail": detail,
-                    "checked_at": time.time(),
-                }
-                _save(self.cfg, self.records)
-                log.warning(
-                    "Correctness check for %s on B-Line %s could not run: %s",
+                self._save_bline_unavailable(
                     model.name,
+                    current,
                     build,
-                    detail,
+                    f"Check could not ask B-Line (HTTP {exc.response.status_code}).",
                 )
                 return
             except Exception as exc:
-                detail = f"Check could not ask B-Line ({type(exc).__name__})."
-                self.records[model.name] = {
+                self._save_bline_unavailable(
+                    model.name,
+                    current,
+                    build,
+                    f"Check could not ask B-Line ({type(exc).__name__}).",
+                )
+                return
+            detail = "; ".join(failures)
+            self._save_record(
+                model.name,
+                {
                     "fingerprint": current,
                     "pending": False,
                     "engine": "bline",
                     "kind": "runtime_change",
-                    "status": "unavailable",
-                    "outcome": "unavailable",
+                    "status": "warning" if failures else "passed",
+                    "outcome": "wrong_answer" if failures else "passed",
                     "build": build,
                     "detail": detail,
                     "checked_at": time.time(),
-                }
-                _save(self.cfg, self.records)
-                log.warning(
-                    "Correctness check for %s on B-Line %s could not run: %s",
-                    model.name,
-                    build,
-                    detail,
-                )
-                return
-            detail = "; ".join(failures)
-            self.records[model.name] = {
-                "fingerprint": current,
-                "pending": False,
-                "engine": "bline",
-                "kind": "runtime_change",
-                "status": "warning" if failures else "passed",
-                "outcome": "wrong_answer" if failures else "passed",
-                "build": build,
-                "detail": detail,
-                "checked_at": time.time(),
-            }
-            _save(self.cfg, self.records)
+                },
+            )
             if failures:
                 log.warning(
                     "Correctness check for %s on B-Line %s: %s. Model remains running; consider updating or reinstalling B-Line.",
@@ -475,14 +517,8 @@ class RuntimeCorrectness:
                 }
                 if model.engine != "bline":
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
-                response = (
-                    await client.post(
-                        backend_url + "/v1/chat/completions",
-                        json=payload,
-                        headers=headers,
-                    )
-                    if headers
-                    else await client.post(backend_url + "/v1/chat/completions", json=payload)
+                response = await client.post(
+                    backend_url + "/v1/chat/completions", json=payload, headers=headers
                 )
                 response.raise_for_status()
                 message = response.json()["choices"][0]["message"]
@@ -514,14 +550,8 @@ class RuntimeCorrectness:
                 }
                 if model.engine != "bline":
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
-                response = (
-                    await client.post(
-                        backend_url + "/v1/chat/completions",
-                        json=payload,
-                        headers=headers,
-                    )
-                    if headers
-                    else await client.post(backend_url + "/v1/chat/completions", json=payload)
+                response = await client.post(
+                    backend_url + "/v1/chat/completions", json=payload, headers=headers
                 )
                 response.raise_for_status()
                 content = response.json()["choices"][0]["message"].get("content") or ""

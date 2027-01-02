@@ -2,7 +2,7 @@ import { testChatQueueAutoSend, testChatQueueStopRestores, testChatQueueSwitchRe
 import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload, testBlineSettingsOnlyWorkingFields } from "./settings-preview-cases.mjs";
 import { testOfficeTextAttachment } from "./office-attachment-cases.mjs";
 import { testKnownBadRuntimeRefusal } from "./onboarding-cases.mjs";
-import { testRuntimeCorrectnessWarning, testRuntimeCorrectnessWarningUpdatesOnPoll, testNewModelGarbageWarningNoRollback } from "./correctness-cases.mjs";
+import { testRuntimeCorrectnessWarning, testRuntimeCorrectnessWarningUpdatesOnPoll, testNewModelGarbageWarningNoRollback, testBlineCorrectnessWarningAndUnavailable } from "./correctness-cases.mjs";
 import { testSpeechLocalOnlyAndToggle, testSpeechNoLocalVoice, testSpeechVoicePickerAndReplacement, testSpeechVoicesChangingNeverFallback, testSpeechBlockedPreferenceStorage } from "./speech-cases.mjs";
 import { testGuidedDynamicCatalogStates, testGuidedFirstAnswer, testGuidedPauseRetryAndErrors, testGuidedHardwareAndSmallScreen, testWelcomePreservesDraftAndDoesNotClaimFailureAsSuccess, testWelcomeNeedsCompleteNonemptyReply, testGuidedHidesEmptyLibraryUntilSetupAnswers, testGuidedLibraryReturnsWhenSetupStatusFails, testChatWithoutModelsPointsToSetup, testWorkNavHiddenWhenWorkIsOff, testWorkNavShownWhenWorkIsOn } from "./onboarding-cases.mjs";
 import { testChatSseFraming, testChatSseErrorsKeepPartial } from "./streaming-cases.mjs";
@@ -172,6 +172,7 @@ const TESTS = [
   ["runtime-correctness-warning", testRuntimeCorrectnessWarning],
   ["runtime-correctness-warning-redraw", testRuntimeCorrectnessWarningUpdatesOnPoll],
   ["new-model-garbage-warning-no-rollback", testNewModelGarbageWarningNoRollback],
+  ["bline-correctness-warning-and-unavailable", testBlineCorrectnessWarningAndUnavailable],
   ["speech-local-only-toggle", testSpeechLocalOnlyAndToggle],
   ["speech-no-local-voice", testSpeechNoLocalVoice],
   ["speech-picker-replacement", testSpeechVoicePickerAndReplacement],

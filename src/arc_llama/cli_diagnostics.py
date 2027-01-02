@@ -547,7 +547,7 @@ def register_diagnostic_commands(
                         hint = "Model remains available. Consider updating or reinstalling B-Line."
                     else:
                         hint = "Model remains available. Consider arc-llama runtime rollback."
-                    console.print(f"    [yellow]runtime self-check: {detail}[/yellow]")
+                    console.print(f"    [yellow]runtime self-check: {escape(detail)}[/yellow]")
                     report.add(f"runtime_correctness_{name}", False, detail, severity="warn", hint=hint)
 
         console.print("\n  config:")

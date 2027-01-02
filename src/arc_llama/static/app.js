@@ -430,18 +430,20 @@ function createModelCard(model) {
     body.append(deviceWarningElement(model.startup_device_warning));
   }
   if (model.correctness_check?.status === "warning") {
+    const isBlineWarning = model.engine === "bline" || model.correctness_check.engine === "bline";
     const warning = document.createElement("p");
     warning.className = "model-card-file-warning";
     if (model.correctness_check.kind === "new_model") {
       warning.textContent = `${model.correctness_check.detail}${model.loaded ? " The model remains running." : ""} `;
     } else {
-      const advice =
-        model.engine === "bline" || model.correctness_check.engine === "bline"
-          ? "Consider updating or reinstalling B-Line."
-          : "Consider arc-llama runtime rollback.";
+      const advice = isBlineWarning
+        ? "Consider updating or reinstalling B-Line."
+        : "Consider arc-llama runtime rollback.";
       warning.textContent = `Runtime self-check warning (${model.correctness_check.build}): ${model.correctness_check.detail} ${model.loaded ? "The model remains running." : "This warning is from the last self-check."} ${advice} `;
     }
-    const link = document.createElement("a"); link.href = "/#system"; link.textContent = "System details";
+    const link = document.createElement("a");
+    link.href = isBlineWarning ? "/#bline" : "/#system";
+    link.textContent = isBlineWarning ? "B-Line settings" : "System details";
     warning.append(link); body.append(warning);
   }
   const fileState = readiness(model);
