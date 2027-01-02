@@ -4950,6 +4950,8 @@ async def _proxy_post(request: Request, target_path: str, streaming_ok: bool = T
         raise HTTPException(status_code=400, detail="model must be a string")
     if "stream" in body and not isinstance(body["stream"], bool):
         raise HTTPException(status_code=400, detail="stream must be a boolean")
+    if "return_progress" in body and not isinstance(body["return_progress"], bool):
+        raise HTTPException(status_code=400, detail="return_progress must be a boolean")
     work = asyncio.create_task(
         _errors_in_one_piece(_forward(request, body, body_bytes, target_path, streaming_ok))
     )
@@ -4997,8 +4999,46 @@ def _add_reasoning_content(obj: dict[str, Any]) -> bool:
     return changed
 
 
+def _is_progress_only_chunk(obj: dict[str, Any]) -> bool:
+    """True when an SSE chunk (with prompt_progress removed) carries no client payload."""
+    if "error" in obj or obj.get("usage") or obj.get("timings"):
+        return False
+    choices = obj.get("choices")
+    if choices is None or choices == []:
+        return True
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            return False
+        if choice.get("finish_reason") is not None:
+            return False
+        if choice.get("text") or choice.get("logprobs"):
+            return False
+        delta = choice.get("delta")
+        if delta is not None:
+            if not isinstance(delta, dict):
+                return False
+            if any(k != "role" and v not in (None, "") for k, v in delta.items()):
+                return False
+    return True
+
+
+def _strip_prompt_progress_bytes(raw: bytes) -> bytes:
+    if b'"prompt_progress"' not in raw and b"\\u" not in raw:
+        return raw
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(obj, dict) or "prompt_progress" not in obj:
+        return raw
+    obj.pop("prompt_progress", None)
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
 def _normalize_reasoning_bytes(raw: bytes) -> bytes:
-    if b'"reasoning"' not in raw:
+    if b'"reasoning"' not in raw and b"\\u" not in raw:
         return raw
     try:
         obj = json.loads(raw)
@@ -5010,39 +5050,164 @@ def _normalize_reasoning_bytes(raw: bytes) -> bytes:
 
 
 class _ReasoningSSELineNormalizer:
-    """Line-buffered SSE byte filter that mirrors reasoning -> reasoning_content."""
+    """Event-buffered SSE byte filter for reasoning mirroring and prompt_progress stripping."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        normalize_reasoning: bool = True,
+        strip_prompt_progress: bool = False,
+        max_event_bytes: int = 1024 * 1024,
+    ) -> None:
         self._buf = b""
+        self._event_lines: list[tuple[bytes, bytes]] = []
+        self._event_bytes = 0
+        self._event_overflow = False
+        self._normalize_reasoning = normalize_reasoning
+        self._strip_prompt_progress = strip_prompt_progress
+        self._max_event_bytes = max_event_bytes
 
-    def _normalize_line(self, body: bytes) -> bytes:
-        if b'"reasoning"' not in body or not body.startswith(b"data:"):
-            return body
-        payload = body[5:].lstrip()
+    def _raw_event(self, blank_ending: bytes) -> bytes:
+        out = b"".join(body + ending for body, ending in self._event_lines) + blank_ending
+        self._event_lines.clear()
+        self._event_bytes = 0
+        return out
+
+    def _flush_event(self, blank_ending: bytes) -> bytes:
+        if not self._event_lines:
+            return blank_ending
+        lines = self._event_lines
+        data_indices = [i for i, (body, _) in enumerate(lines) if body.startswith(b"data:")]
+        if not data_indices:
+            if (
+                (self._strip_prompt_progress or self._normalize_reasoning)
+                and not any(
+                    body.startswith((b":", b"event:", b"id:", b"retry:"))
+                    for body, _ in lines
+                )
+            ):
+                raw = b"".join(body + ending for body, ending in lines)
+                stripped = raw.strip()
+                if stripped.startswith(b"{") and stripped.endswith(b"}"):
+                    updated = raw
+                    if self._strip_prompt_progress:
+                        updated = _strip_prompt_progress_bytes(updated)
+                    if self._normalize_reasoning:
+                        updated = _normalize_reasoning_bytes(updated)
+                    if updated is not raw:
+                        self._event_lines.clear()
+                        self._event_bytes = 0
+                        return updated + blank_ending
+            return self._raw_event(blank_ending)
+        payload = b"\n".join(lines[i][0][5:].lstrip() for i in data_indices)
         if payload.strip() == b"[DONE]":
-            return body
-        normalized = _normalize_reasoning_bytes(payload)
-        if normalized is payload:
-            return body
-        return b"data: " + normalized
+            return self._raw_event(blank_ending)
+        check_progress = self._strip_prompt_progress and (
+            b'"prompt_progress"' in payload or b"\\u" in payload
+        )
+        check_reasoning = self._normalize_reasoning and (
+            b'"reasoning"' in payload or b"\\u" in payload
+        )
+        if not check_progress and not check_reasoning:
+            return self._raw_event(blank_ending)
+        try:
+            obj = json.loads(payload)
+        except (ValueError, UnicodeDecodeError):
+            return self._raw_event(blank_ending)
+        if not isinstance(obj, dict):
+            return self._raw_event(blank_ending)
+        changed = False
+        if check_progress and "prompt_progress" in obj:
+            obj.pop("prompt_progress", None)
+            changed = True
+            if _is_progress_only_chunk(obj):
+                self._event_lines.clear()
+                self._event_bytes = 0
+                return b""
+        if check_reasoning and _add_reasoning_content(obj):
+            changed = True
+        if not changed:
+            return self._raw_event(blank_ending)
+        first_data = data_indices[0]
+        data_set = set(data_indices)
+        data_ending = lines[data_indices[-1]][1]
+        rebuilt: list[bytes] = []
+        encoded = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + data_ending
+        for i, (body, ending) in enumerate(lines):
+            if i == first_data:
+                rebuilt.append(encoded)
+            elif i not in data_set:
+                rebuilt.append(body + ending)
+        rebuilt.append(blank_ending)
+        self._event_lines.clear()
+        self._event_bytes = 0
+        return b"".join(rebuilt)
+
+    def _process_line(self, body: bytes, ending: bytes) -> bytes:
+        if body == b"":
+            if self._event_overflow:
+                self._event_overflow = False
+                return ending
+            return self._flush_event(ending)
+        if self._event_overflow:
+            return body + ending
+        size = len(body) + len(ending)
+        if self._event_bytes + size > self._max_event_bytes:
+            prefix = self._raw_event(b"")
+            self._event_overflow = True
+            return prefix + body + ending
+        self._event_lines.append((body, ending))
+        self._event_bytes += size
+        return b""
 
     def feed(self, chunk: bytes) -> bytes:
         self._buf += chunk
         out: list[bytes] = []
-        while b"\n" in self._buf:
-            line, self._buf = self._buf.split(b"\n", 1)
-            if line.endswith(b"\r"):
-                out.append(self._normalize_line(line[:-1]) + b"\r\n")
+        pos = 0
+        length = len(self._buf)
+        while pos < length:
+            n_pos = self._buf.find(b"\n", pos)
+            r_pos = self._buf.find(b"\r", pos)
+            if n_pos < 0 and r_pos < 0:
+                break
+            if r_pos >= 0 and (n_pos < 0 or r_pos < n_pos):
+                if r_pos == length - 1:
+                    break
+                if self._buf[r_pos + 1 : r_pos + 2] == b"\n":
+                    body = self._buf[pos:r_pos]
+                    ending = b"\r\n"
+                    pos = r_pos + 2
+                else:
+                    body = self._buf[pos:r_pos]
+                    ending = b"\r"
+                    pos = r_pos + 1
             else:
-                out.append(self._normalize_line(line) + b"\n")
+                body = self._buf[pos:n_pos]
+                ending = b"\n"
+                pos = n_pos + 1
+            emitted = self._process_line(body, ending)
+            if emitted:
+                out.append(emitted)
+        self._buf = self._buf[pos:]
         return b"".join(out)
 
     def flush(self) -> bytes:
-        if not self._buf:
-            return b""
-        rem = self._buf
-        self._buf = b""
-        return self._normalize_line(rem)
+        out: list[bytes] = []
+        if self._buf:
+            rem = self._buf
+            self._buf = b""
+            if rem.endswith(b"\r"):
+                emitted = self._process_line(rem[:-1], b"\r")
+            else:
+                emitted = self._process_line(rem, b"")
+            if emitted:
+                out.append(emitted)
+        if self._event_lines:
+            tail = self._flush_event(b"")
+            if tail:
+                out.append(tail)
+        self._event_overflow = False
+        return b"".join(out)
 
 
 async def _forward(
@@ -5051,6 +5216,10 @@ async def _forward(
     rt: Router = request.app.state.router
     mgr: UpstreamManager = request.app.state.upstream_mgr
     model_query = body.get("model", "")
+    want_progress = target_path == "/v1/chat/completions" and bool(body.get("return_progress"))
+    if target_path != "/v1/chat/completions" and "return_progress" in body:
+        body = {k: v for k, v in body.items() if k != "return_progress"}
+        body_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     # Prefer exact local model names/aliases over linked upstreams; avoid letting
     # Config.find_model's substring matching hijack an exact upstream model id.
@@ -5129,7 +5298,13 @@ async def _forward(
                 except Exception:
                     log.debug("upstream proxy: client close failed", exc_info=True)
 
-            normalizer = _ReasoningSSELineNormalizer() if upstream_resp.status_code < 400 else None
+            normalizer = (
+                _ReasoningSSELineNormalizer(
+                    normalize_reasoning=True, strip_prompt_progress=not want_progress
+                )
+                if upstream_resp.status_code < 400
+                else None
+            )
 
             async def upstream_body_iter():
                 try:
@@ -5196,6 +5371,8 @@ async def _forward(
             finally:
                 await upstream_client.aclose()
         if upstream_resp.status_code < 400:
+            if not want_progress:
+                content = _strip_prompt_progress_bytes(content)
             content = _normalize_reasoning_bytes(content)
         return Response(
             content=content,
@@ -5475,8 +5652,12 @@ async def _forward(
             observer = StreamMetricsObserver()
             ttft_recorded = False
             local_normalizer = (
-                _ReasoningSSELineNormalizer()
-                if model.engine != "llama_cpp" and upstream.status_code < 400
+                _ReasoningSSELineNormalizer(
+                    normalize_reasoning=(model.engine != "llama_cpp"),
+                    strip_prompt_progress=not want_progress,
+                )
+                if upstream.status_code < 400
+                and (model.engine != "llama_cpp" or not want_progress)
                 else None
             )
 
@@ -5514,8 +5695,9 @@ async def _forward(
                                     ttft_recorded = True
                             except Exception:
                                 log.debug("stream metrics observation failed", exc_info=True)
-                        # Forward llama.cpp bytes untouched; mirror reasoning ->
-                        # reasoning_content on non-llama_cpp engines (e.g. B-Line).
+                        # Forward llama.cpp bytes untouched when prompt progress is allowed;
+                        # normalize reasoning on non-llama_cpp engines and strip unrequested
+                        # prompt_progress.
                         if local_normalizer is not None:
                             out = local_normalizer.feed(chunk)
                             if out:
@@ -5602,11 +5784,12 @@ async def _forward(
             _mark_suspect(f"backend returned HTTP {r.status_code}")
         elif r.status_code < 400:
             _clear_after_success()
-        resp_content = (
-            _normalize_reasoning_bytes(r.content)
-            if model.engine != "llama_cpp" and r.status_code < 400
-            else r.content
-        )
+        resp_content = r.content
+        if r.status_code < 400:
+            if not want_progress:
+                resp_content = _strip_prompt_progress_bytes(resp_content)
+            if model.engine != "llama_cpp":
+                resp_content = _normalize_reasoning_bytes(resp_content)
         return Response(
             content=resp_content,
             status_code=r.status_code,

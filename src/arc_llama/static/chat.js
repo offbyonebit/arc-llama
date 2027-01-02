@@ -2055,6 +2055,8 @@ async function runSend() {
   }
 
   try {
+    const selectedMeta = models.find(m => m.id === selectedModel);
+    const isUpstreamModel = Boolean(selectedMeta?.owned_by && selectedMeta.owned_by.startsWith("upstream:"));
     const r = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2065,6 +2067,7 @@ async function runSend() {
         stream: true,
         max_tokens: preset.max_tokens,
         stream_options: { include_usage: true },
+        ...(!isUpstreamModel ? { return_progress: true } : {}),
         ...thinkingOptions(),
         ...(preset.temperature != null ? { temperature: preset.temperature } : {}),
       }),
@@ -2083,12 +2086,25 @@ async function runSend() {
       err.responseText = t;
       throw err;
     }
+    let lastPromptPct = null;
     const stream = window.ArcChat.createCompletionStream(event => {
       if (event.choices?.[0]?.finish_reason != null) replyFinished = event.choices[0].finish_reason === "stop";
       if (event.usage) lastUsage = event.usage;
       const predicted = event.timings?.predicted_per_second;
       if (typeof predicted === "number" && Number.isFinite(predicted) && predicted > 0) {
         lastExactTps = predicted;
+      }
+      if (streamFirstTokenAt === null && event.prompt_progress) {
+        const total = event.prompt_progress.total;
+        const processed = event.prompt_progress.processed;
+        if (typeof total === "number" && total > 0 && typeof processed === "number" && processed >= 0) {
+          const pct = Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
+          if (pct !== lastPromptPct) {
+            lastPromptPct = pct;
+            live.dataset.phase = "reading";
+            liveLabel.textContent = `Reading your prompt, ${pct}%`;
+          }
+        }
       }
       const delta = event.choices?.[0]?.delta;
       if (!delta) return;
