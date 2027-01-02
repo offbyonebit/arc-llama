@@ -329,6 +329,11 @@ def register_model_commands(
         selected = cfg.find_model(model)
         if selected is None:
             raise click.ClickException(f"Unknown model: {model}")
+        from arc_llama.engines import engine_capabilities
+
+        engine_caps = engine_capabilities(selected)
+        if not engine_caps.supports_context_estimate:
+            raise click.ClickException(engine_caps.settings_reason)
         missing = missing_shards(Path(selected.path).expanduser())
         if missing:
             raise click.ClickException(
@@ -787,12 +792,18 @@ def register_model_commands(
     def model_runtime(ctx, name, llama_server, variables, unset_env, oneapi_setvars, reset):
         """Show or configure one model's runtime without changing global defaults."""
         from arc_llama.config import validate_model_runtime
+        from arc_llama.engines import engine_capabilities
         from arc_llama.launcher import model_backend
 
         cfg = load_config(ctx.obj["config_path"])
         model = cfg.find_model(name)
         if model is None:
             raise click.ClickException(unknown_model_message(cfg, name))
+        engine_caps = engine_capabilities(model)
+        if not engine_caps.supports_llama_settings and (
+            llama_server is not None or oneapi_setvars is not None
+        ):
+            raise click.ClickException(engine_caps.settings_reason)
         binary = "" if reset else model.llama_server
         env = {} if reset else dict(model.env)
         setvars = "" if reset else model.oneapi_setvars
@@ -815,14 +826,22 @@ def register_model_commands(
             model.llama_server, model.env, model.oneapi_setvars = binary, env, setvars
             gpu = cfg.find_gpu(model.gpu_pci_slot)
             recipe = model.recipe or {}
-            if gpu is not None and recipe.get("flash_attn") == "off" and model_backend(cfg, model, gpu) == Backend.SYCL:
+            if (
+                engine_caps.supports_llama_settings
+                and gpu is not None
+                and recipe.get("flash_attn") == "off"
+                and model_backend(cfg, model, gpu) == Backend.SYCL
+            ):
                 # A recipe sized for Vulkan's scalar FA; SYCL needs FA for its compute buffer to fit.
                 model.recipe = {**recipe, "flash_attn": "on"}
                 console.print("Flash attention set to on for this model's SYCL runtime.", markup=False)
             save_or_die(cfg, ctx.obj["config_path"])
             console.print("[green]Saved. Reload the service config to activate; only this model's override changes.[/green]")
-        console.print(f"Runtime: {cfg.model_llama_server(model)}", markup=False)
-        console.print(f"oneAPI: {model.oneapi_setvars or 'global default'}", markup=False)
+        if engine_caps.supports_llama_settings:
+            console.print(f"Runtime: {cfg.model_llama_server(model)}", markup=False)
+            console.print(f"oneAPI: {model.oneapi_setvars or 'global default'}", markup=False)
+        else:
+            console.print(f"Engine: {engine_caps.label}", markup=False)
         console.print("Environment overrides: " + (", ".join(sorted(env)) or "none"), markup=False)
 
     # ===========================================================================

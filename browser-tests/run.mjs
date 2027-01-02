@@ -1,5 +1,5 @@
 import { testChatQueueAutoSend, testChatQueueStopRestores, testChatQueueSwitchRestores, testChatQueueRemove, testChatQueueErrorRestores, testChatQueueStopRestoresAll } from "./queue-cases.mjs";
-import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload } from "./settings-preview-cases.mjs";
+import { testSettingsLivePreview, testSettingsPendingReload, testSettingsUnloadedNoReload, testSettingsAutomaticReload, testBlineSettingsOnlyWorkingFields } from "./settings-preview-cases.mjs";
 import { testOfficeTextAttachment } from "./office-attachment-cases.mjs";
 import { testKnownBadRuntimeRefusal } from "./onboarding-cases.mjs";
 import { testRuntimeCorrectnessWarning, testRuntimeCorrectnessWarningUpdatesOnPoll, testNewModelGarbageWarningNoRollback } from "./correctness-cases.mjs";
@@ -166,6 +166,7 @@ const TESTS = [
   ["settings-pending-reload", testSettingsPendingReload],
   ["settings-unloaded-no-reload", testSettingsUnloadedNoReload],
   ["settings-automatic-reload", testSettingsAutomaticReload],
+  ["bl03-bline-settings-only-working-fields", testBlineSettingsOnlyWorkingFields],
   ["office-text-attachment", testOfficeTextAttachment],
   ["known-bad-runtime-refusal", testKnownBadRuntimeRefusal],
   ["runtime-correctness-warning", testRuntimeCorrectnessWarning],

@@ -344,17 +344,29 @@ function createDetails(model, gpu) {
   const summary = document.createElement("summary");
   summary.textContent = "Advanced details";
   details.appendChild(summary);
-  const rows = [
-    ["GPU", gpu?.name || "Not assigned"],
-    ["PCI slot", model.gpu_pci_slot || "Not set"],
-    ...(!model.llama_server ? [gpu?.backend === "sycl" ? ["SYCL device", `level_zero:${gpu.sycl_index}`] : ["Backend", gpu ? "Vulkan" : "Not set"]] : []),
-    ["GPU memory", fmtGiB(gpu?.vram_mb)],
-    ["Context", fmtCtx(model.ctx)],
-    ["KV cache", `${model.cache_type_k || "default"} / ${model.cache_type_v || "default"}`],
-    ["Port", model.port || "Not set"],
-    ["Model path", model.path || "Not set"],
-    ["Runtime", model.effective_llama_server || "Global default"],
-  ];
+  const supportsLlama = model.engine_capabilities
+    ? model.engine_capabilities.supports_llama_settings !== false
+    : (!model.engine || model.engine === "llama_cpp");
+  const rows = supportsLlama
+    ? [
+        ["GPU", gpu?.name || "Not assigned"],
+        ["PCI slot", model.gpu_pci_slot || "Not set"],
+        ...(!model.llama_server ? [gpu?.backend === "sycl" ? ["SYCL device", `level_zero:${gpu.sycl_index}`] : ["Backend", gpu ? "Vulkan" : "Not set"]] : []),
+        ["GPU memory", fmtGiB(gpu?.vram_mb)],
+        ["Context", fmtCtx(model.ctx)],
+        ["KV cache", `${model.cache_type_k || "default"} / ${model.cache_type_v || "default"}`],
+        ["Port", model.port || "Not set"],
+        ["Model path", model.path || "Not set"],
+        ["Runtime", model.effective_llama_server || "Global default"],
+      ]
+    : [
+        ["Engine", model.engine_capabilities?.label || model.engine],
+        ["GPU", gpu?.name || "Not assigned"],
+        ["PCI slot", model.gpu_pci_slot || "Not set"],
+        ["GPU memory", fmtGiB(gpu?.vram_mb)],
+        ["Port", model.port || "Not set"],
+        ["Model folder", model.path || "Not set"],
+      ];
   const list = document.createElement("dl");
   for (const [term, value] of rows) {
     const dt = document.createElement("dt");
@@ -364,6 +376,12 @@ function createDetails(model, gpu) {
     list.append(dt, dd);
   }
   details.appendChild(list);
+  if (!supportsLlama) {
+    const hint = document.createElement("p");
+    hint.className = "library-note";
+    hint.textContent = model.engine_capabilities?.settings_hint || "Managed by this engine's own settings.";
+    details.appendChild(hint);
+  }
   const configure = document.createElement("a");
   configure.className = "advanced-edit";
   configure.href = `/chat?model=${encodeURIComponent(model.name)}&settings=1`;
@@ -469,7 +487,7 @@ function createModelCard(model) {
 function renderModels() {
   const list = $("#model-list");
   const models = snapshot?.models || [];
-  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "startup_device_warning", "llama_server"];
+  const fields = ["name", "display_name", "path", "model_file_mb", "gpu_pci_slot", "port", "loaded", "state", "ctx", "cache_type_k", "cache_type_v", "kv_class", "file_readiness", "vram_estimate", "correctness_check", "startup_device_warning", "llama_server", "engine", "engine_capabilities"];
   const signature = JSON.stringify([selectedModel, models.map(model => fields.map(key => model[key])), (snapshot?.gpus || []).map(gpu => [gpu.pci_slot, gpu.name, gpu.sycl_index, gpu.vram_mb, gpu.backend])]);
   if (signature === renderedModelsSignature) return;
   list.replaceChildren();
@@ -541,12 +559,18 @@ function renderReadiness() {
     }
   }
   const fileState = readiness(model);
+  const supportsLlama = model.engine_capabilities
+    ? model.engine_capabilities.supports_llama_settings !== false
+    : (!model.engine || model.engine === "llama_cpp");
+  const contextValue = !supportsLlama && model.ctx == null
+    ? `Managed by ${model.engine_capabilities?.label || model.engine}`
+    : fmtCtx(model.ctx);
   const values = [
     ["Model size", model.model_file_mb != null ? `${fmtGiB(model.model_file_mb)} on disk` : "Unavailable"],
     ["GPU capacity", gpu ? `${gpu.name} · ${fmtGiB(gpu.vram_mb)}` : "GPU assignment unavailable"],
     ["Memory fit", fitValue],
   ["Estimate basis", fit?.confidence === "estimated_from_file_size" ? "File size + KV and overhead (approximate)" : fit ? "Model metadata and heuristic overhead (approximate)" : "Unavailable"],
-    ["Context", fmtCtx(model.ctx)],
+    ["Context", contextValue],
     ["Status", modelStatus(model).label],
   ];
   for (const [label, value] of values) {
