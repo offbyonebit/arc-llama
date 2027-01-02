@@ -3294,7 +3294,9 @@ def create_app(
         If the model is currently loaded, the server is stopped first. With
         `"reload": true` (the settings panel's Apply) a model that was loaded
         is started again in the background with the new recipe; otherwise it
-        comes back on the next request or /admin/load.
+        comes back on the next request or /admin/load. With
+        `"force_reload": true`, a rebuild runs even when the launch signature
+        is unchanged (used for noise-confirming re-measurements).
         """
         from arc_llama.config import validate_model_runtime
         from arc_llama.gguf_meta import validate_override_patterns, weight_tensor_table
