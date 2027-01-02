@@ -167,8 +167,9 @@
         if (vp) {
           const vNote = ctx.$("#s-bline-vision-note");
           if (vNote) {
-            const presetLabel = vp.enabled ? vp.vision_preset : vp.default_preset;
-            vNote.textContent = `Preset: ${presetLabel}. Switching to ${vp.vision_preset} turns on pictures. ${vp.note || ""}`.trim();
+            vNote.textContent = vp.enabled
+              ? `Preset: ${vp.vision_preset}. Uncheck to switch back to ${vp.default_preset} (text only). ${vp.note || ""}`.trim()
+              : `Preset: ${vp.default_preset}. Switching to ${vp.vision_preset} turns on pictures. ${vp.note || ""}`.trim();
           }
         }
         ctx.$("#s-runtime-env").value = Object.entries(m.env || {}).map(([key, value]) => `${key}=${value}`).join("\n");
@@ -346,6 +347,7 @@
             if (Array.isArray(m.capabilities)) {
               m.capabilities = m.capabilities.filter(c => c !== "vision");
             }
+            ctx.syncAttachButton?.();
           }
         }
         if (ctx.selectedModel !== modelId) return;

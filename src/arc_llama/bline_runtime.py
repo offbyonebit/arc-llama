@@ -74,7 +74,9 @@ _BLINE_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
 _BLINE_UNSUPPORTED_MEDIA_TYPES = frozenset(
     {"video_url", "video", "input_video", "audio_url", "input_audio", "audio"}
 )
-_BLINE_UNSUPPORTED_MEDIA_KEYS = frozenset({"video_url", "video", "audio_url", "input_audio"})
+_BLINE_UNSUPPORTED_MEDIA_KEYS = frozenset(
+    {"video_url", "video", "input_video", "audio_url", "input_audio"}
+)
 _BLINE_IMAGE_DATA_URI_RE = re.compile(r"^data:image/[a-z0-9.+-]+;base64,", re.IGNORECASE)
 _BLINE_MEDIA_LINK_PREFIXES = ("http://", "https://", "ftp://", "file://", "//")
 _BLINE_SAFE_IMAGE_DETAILS = frozenset({"low", "high", "auto"})
@@ -398,7 +400,7 @@ class BLineCapabilitiesCache:
             }
         return out
 
-    def _write_disk(self, data: dict[str, dict[str, Any]]) -> None:
+    def _write_disk(self, data: dict[str, dict[str, Any]]) -> bool:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Path | None = None
         try:
@@ -414,8 +416,10 @@ class BLineCapabilitiesCache:
                 json.dump(data, tmp, indent=2, sort_keys=True)
             os.replace(tmp_path, self._path)
             tmp_path = None
+            return True
         except OSError as exc:
             log.warning("Couldn't save probed B-Line capabilities: %s", exc)
+            return False
         finally:
             if tmp_path is not None:
                 with suppress(OSError):
@@ -434,7 +438,7 @@ class BLineCapabilitiesCache:
             if entry["image"] != (cfg.bline.image or ""):
                 return None
             cur_build = engine_build.strip() if isinstance(engine_build, str) else ""
-            if cur_build and entry["build"] and entry["build"] != cur_build:
+            if cur_build and entry["build"] != cur_build:
                 return None
             return list(entry["input_modalities"])
 
@@ -457,24 +461,26 @@ class BLineCapabilitiesCache:
             "input_modalities": normalized,
         }
         with self._lock:
-            self._ensure_loaded_locked()
-            if self._entries.get(model.name) == item:
+            disk = self._read_disk()
+            self._loaded = True
+            if disk.get(model.name) == item:
+                self._entries = disk
                 return
-            merged = self._read_disk()
-            merged.update(self._entries)
-            merged[model.name] = item
-            self._entries[model.name] = item
-            self._write_disk(merged)
+            disk[model.name] = item
+            if self._write_disk(disk):
+                self._entries = disk
 
     def invalidate(self, model_name: str) -> None:
         with self._lock:
-            self._ensure_loaded_locked()
-            existed = self._entries.pop(model_name, None) is not None
             disk = self._read_disk()
+            self._loaded = True
             disk_had = disk.pop(model_name, None) is not None
-            if existed or disk_had:
-                if disk or self._path.exists():
-                    self._write_disk(disk)
+            mem_had = self._entries.pop(model_name, None) is not None
+            if disk_had or (mem_had and self._path.exists()):
+                if self._write_disk(disk):
+                    self._entries = disk
+            elif disk_had or mem_had:
+                self._entries = disk
 
 
 class BLineMediaError(ValueError):
@@ -491,6 +497,7 @@ def _extract_image_part_url(part: dict[str, Any]) -> tuple[str | None, str | Non
     raw_url: str | None = None
     detail: str | None = None
     image_url = part.get("image_url")
+    input_image = part.get("input_image")
     if isinstance(image_url, dict):
         if isinstance(image_url.get("url"), str):
             raw_url = image_url["url"]
@@ -499,6 +506,10 @@ def _extract_image_part_url(part: dict[str, Any]) -> tuple[str | None, str | Non
             detail = raw_detail
     elif isinstance(image_url, str):
         raw_url = image_url
+    elif isinstance(input_image, dict) and isinstance(input_image.get("url"), str):
+        raw_url = input_image["url"]
+    elif isinstance(input_image, str):
+        raw_url = input_image
     elif isinstance(part.get("url"), str):
         raw_url = part["url"]
     elif isinstance(part.get("source"), dict):
@@ -538,24 +549,40 @@ def check_bline_media_policy(body: dict[str, Any]) -> bool:
     for message in messages:
         if not isinstance(message, dict):
             continue
-        raw_images = message.get("images")
-        if isinstance(raw_images, list) and raw_images:
-            has_images = True
-            for item in raw_images:
-                url = item if isinstance(item, str) else item.get("url") if isinstance(item, dict) else None
-                _validate_image_url(url)
+        if "images" in message and message["images"] is not None:
+            raw_images = message["images"]
+            if not isinstance(raw_images, list):
+                raise BLineMediaError(
+                    "Images sent to B-Line must be a list of base64-encoded image data URIs."
+                )
+            if raw_images:
+                has_images = True
+                for item in raw_images:
+                    url = item if isinstance(item, str) else item.get("url") if isinstance(item, dict) else None
+                    _validate_image_url(url)
         content = message.get("content")
+        if isinstance(content, dict):
+            ptype = str(content.get("type") or "").strip().lower()
+            if (
+                ptype in _BLINE_UNSUPPORTED_MEDIA_TYPES
+                or any(k in content for k in _BLINE_UNSUPPORTED_MEDIA_KEYS)
+                or ptype in _BLINE_IMAGE_PART_TYPES
+                or "image_url" in content
+                or "input_image" in content
+            ):
+                raise BLineMediaError("Invalid media content format for B-Line.")
+            continue
         if not isinstance(content, list):
             continue
         for part in content:
             if not isinstance(part, dict):
                 continue
-            ptype = str(part.get("type") or "").lower()
+            ptype = str(part.get("type") or "").strip().lower()
             if ptype in _BLINE_UNSUPPORTED_MEDIA_TYPES or any(
                 k in part for k in _BLINE_UNSUPPORTED_MEDIA_KEYS
             ):
                 raise BLineMediaError("Video and audio inputs are not supported on B-Line.")
-            if ptype in _BLINE_IMAGE_PART_TYPES or "image_url" in part:
+            if ptype in _BLINE_IMAGE_PART_TYPES or "image_url" in part or "input_image" in part:
                 has_images = True
                 raw_url, _ = _extract_image_part_url(part)
                 _validate_image_url(raw_url)
@@ -637,9 +664,7 @@ def _normalize_single_image_uri(
                     (BLINE_MAX_OUTPUT_SIDE, BLINE_MAX_OUTPUT_SIDE),
                     image_mod.Resampling.LANCZOS,
                 )
-            has_alpha = transposed.mode in ("RGBA", "LA", "PA") or (
-                transposed.mode == "P" and "transparency" in transposed.info
-            )
+            has_alpha = transposed.mode in ("RGBA", "LA", "PA") or "transparency" in transposed.info
             is_transparent = False
             rgba = None
             if has_alpha:
@@ -681,6 +706,13 @@ def sanitize_bline_images(body: dict[str, Any], *, timeout_seconds: float = 5.0)
     """Validate and re-encode every image in ``body`` without metadata, returning a copy."""
     if not check_bline_media_policy(body):
         return body
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise BLineMediaError("Image validation timed out on B-Line.")
     try:
         from PIL import Image, ImageOps
     except ImportError as exc:
@@ -688,7 +720,7 @@ def sanitize_bline_images(body: dict[str, Any], *, timeout_seconds: float = 5.0)
             "Image input on B-Line requires Pillow to validate and re-encode images."
         ) from exc
 
-    deadline = time.monotonic() + max(0.01, timeout_seconds)
+    deadline = time.monotonic() + float(timeout_seconds)
     messages = body.get("messages")
     if not isinstance(messages, list):
         return body
@@ -732,8 +764,8 @@ def sanitize_bline_images(body: dict[str, Any], *, timeout_seconds: float = 5.0)
                 if not isinstance(part, dict):
                     new_content.append(part)
                     continue
-                ptype = str(part.get("type") or "").lower()
-                if ptype in _BLINE_IMAGE_PART_TYPES or "image_url" in part:
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype in _BLINE_IMAGE_PART_TYPES or "image_url" in part or "input_image" in part:
                     image_count += 1
                     if image_count > BLINE_MAX_IMAGES_PER_REQUEST:
                         raise BLineMediaError(

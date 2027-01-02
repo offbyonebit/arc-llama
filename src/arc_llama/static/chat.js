@@ -547,6 +547,7 @@ const settingsComponent = window.ArcChat.createSettings({
   request: (...args) => fetch(...args),
   storage: { getItem: (...args) => localStorage.getItem(...args), setItem: (...args) => localStorage.setItem(...args) },
   refreshBudget,
+  syncAttachButton,
   sFeedback,
   sFields,
   sModelName,

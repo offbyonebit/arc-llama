@@ -3418,7 +3418,7 @@ def create_app(
                     "llama_server": model.llama_server,
                     "env": model.env,
                 }
-                if model.engine == "bline":
+                if model.engine == "bline" and previous_bline_preset:
                     saved_entry["bline_preset"] = previous_bline_preset
                 c.model_saved_settings[name] = copy.deepcopy(saved_entry)
             model.recipe, model.kv_class = recipe, kv_class

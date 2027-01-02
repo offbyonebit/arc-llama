@@ -446,7 +446,7 @@ def register_runtime_commands(
             console.print(f"[green]Installed[/green] {bline_runtime.BLINE_ATTRIBUTION}")
             wrong = []
             for model in (m for m in cfg.models if m.engine == "bline"):
-                entry = next((e for e in bline_runtime.BLINE_MODELS if e.preset == model.bline_preset), None)
+                entry = bline_runtime.find_bline_model_for_preset(model.bline_preset)
                 if entry is not None:
                     console.print(f"Checking the files of {model.name}", markup=False)
                     own = {"model": Path(model.path).expanduser(), "drafter": Path(model.drafter_path).expanduser()}

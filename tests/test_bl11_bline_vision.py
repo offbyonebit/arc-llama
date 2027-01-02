@@ -13,10 +13,12 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from click.testing import CliRunner
 from fastapi.testclient import TestClient
 from PIL import Image, PngImagePlugin
 
 from arc_llama import bline_runtime as bline
+from arc_llama.cli import cli
 from arc_llama.config import Config, GPUConfig, ModelConfig, load_config
 from arc_llama.launcher import LaunchPlan, LlamaServer, build_plan
 from arc_llama.runtime_correctness import fetch_bline_model_info, parse_bline_model_info
@@ -533,3 +535,196 @@ def test_bline_media_hardening_applies_across_chat_messages_and_ollama(
         assert r_ollama.status_code == 400
         assert "qwen4-35b-a3b-24gb-vision" in r_ollama.text
         assert "mmproj" not in r_ollama.text.lower()
+
+        # /api/generate with image also routes through B-Line policy & vision checks.
+        r_gen = client.post(
+            "/api/generate",
+            json={
+                "model": "qwen4",
+                "prompt": "describe",
+                "stream": False,
+                "images": [base64.b64encode(_png_bytes()).decode()],
+            },
+        )
+        assert r_gen.status_code == 400
+        assert "qwen4-35b-a3b-24gb-vision" in r_gen.text
+        assert "mmproj" not in r_gen.text.lower()
+
+
+def test_bl11_r1_cli_runtime_updates_vision_preset_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_env: None
+) -> None:
+    cfg = _make_cfg(tmp_path, preset="qwen4-35b-a3b-24gb-vision")
+    cfg_path = tmp_path / "config.toml"
+    cfg.save(cfg_path)
+    checked_entries: list[str] = []
+
+    def fake_install(_cfg: Config, entry: bline.BLineModel | None = None, **_kw: object) -> None:
+        if entry is not None:
+            checked_entries.append(entry.id)
+
+    monkeypatch.setattr(bline, "bline_available", lambda: True)
+    monkeypatch.setattr(bline, "refresh_releases", lambda _cfg, **_kw: None)
+    monkeypatch.setattr(bline, "install_bline", fake_install)
+    monkeypatch.setattr("arc_llama.cli_models.tell_running_server", lambda _cfg: None)
+
+    result = CliRunner().invoke(
+        cli, ["--config", str(cfg_path), "install-runtime", "--engine", "bline"]
+    )
+    assert result.exit_code == 0, result.output
+    assert checked_entries == ["qwen4-35b-a3b-24gb"]
+
+
+def test_bl11_r1_cache_respects_external_disk_changes_and_write_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    m1 = cfg.models[0]
+    m2 = ModelConfig(
+        name="qwen4-second",
+        path=m1.path,
+        drafter_path=m1.drafter_path,
+        port=18991,
+        gpu_pci_slot=SLOT,
+        engine="bline",
+        bline_preset=m1.bline_preset,
+    )
+    state = Path(cfg.paths.state_dir)
+    c1 = bline.BLineCapabilitiesCache(state)
+    c2 = bline.BLineCapabilitiesCache(state)
+
+    c1.record(cfg, m1, ["text"], engine_build="v1.5.12")
+    assert c1.get(cfg, m1, engine_build="v1.5.12") == ["text"]
+
+    # Another process/cache instance invalidates m1 on disk.
+    c2.invalidate(m1.name)
+    # Recording m2 from stale c1 must not resurrect m1 on disk.
+    c1.record(cfg, m2, ["text", "image"], engine_build="v1.5.12")
+    reloaded = bline.BLineCapabilitiesCache(state)
+    assert reloaded.get(cfg, m1, engine_build="v1.5.12") is None
+    assert reloaded.get(cfg, m2, engine_build="v1.5.12") == ["text", "image"]
+
+    # Empty cached build must not satisfy a known live cur_build.
+    m3 = ModelConfig(
+        name="qwen4-unversioned",
+        path=m1.path,
+        drafter_path=m1.drafter_path,
+        port=18992,
+        gpu_pci_slot=SLOT,
+        engine="bline",
+        bline_preset=m1.bline_preset,
+    )
+    reloaded.record(cfg, m3, ["text", "image"], engine_build="")
+    assert reloaded.get(cfg, m3, engine_build="v1.5.12") is None
+    assert reloaded.get(cfg, m3, engine_build=None) == ["text", "image"]
+
+    # Failed disk write must not update in-memory state.
+    monkeypatch.setattr(reloaded, "_write_disk", lambda _data: False)
+    m4 = ModelConfig(
+        name="qwen4-unsaved",
+        path=m1.path,
+        drafter_path=m1.drafter_path,
+        port=18993,
+        gpu_pci_slot=SLOT,
+        engine="bline",
+        bline_preset=m1.bline_preset,
+    )
+    reloaded.record(cfg, m4, ["text"], engine_build="v1.5.12")
+    assert reloaded.get(cfg, m4, engine_build="v1.5.12") is None
+
+
+def test_bl11_r1_trns_png_and_media_policy_edge_cases() -> None:
+    # RGB and L PNGs with tRNS color-key transparency stay PNG with transparent pixels preserved.
+    for mode, bg, trns in (("RGB", (10, 20, 30), (10, 20, 30)), ("L", 42, 42)):
+        img = Image.new(mode, (4, 4), bg)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", transparency=trns)
+        uri = _data_uri("image/png", buf.getvalue())
+        cleaned = bline.sanitize_bline_images(
+            {"messages": [{"role": "user", "content": [{"type": " image_url ", "image_url": {"url": uri}}]}]}
+        )
+        out_uri = cleaned["messages"][0]["content"][0]["image_url"]["url"]
+        assert out_uri.startswith("data:image/png;base64,"), mode
+        with Image.open(io.BytesIO(base64.b64decode(out_uri.split(",", 1)[1]))) as out_img:
+            assert out_img.format == "PNG"
+            assert out_img.convert("RGBA").getpixel((0, 0))[3] == 0
+
+    # Padded types, input_video/input_image keys, non-list images, dict content, and non-positive timeouts.
+    tiny = _data_uri("image/png", _png_bytes(size=(2, 2)))
+    for bad_body, match in (
+        ({"messages": [{"role": "user", "content": [{"type": " video_url ", "url": "https://example.com/v.mp4"}]}]}, "Video and audio"),
+        ({"messages": [{"role": "user", "content": [{"type": "custom", "input_video": {"url": "x"}}]}]}, "Video and audio"),
+        ({"messages": [{"role": "user", "content": [{"type": " image_url ", "url": "https://example.com/a.png"}]}]}, "web links"),
+        ({"messages": [{"role": "user", "content": [{"type": "custom", "input_image": "https://example.com/a.png"}]}]}, "web links"),
+        ({"messages": [{"role": "user", "content": "hi", "images": "https://example.com/a.png"}]}, "list"),
+        ({"messages": [{"role": "user", "content": {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}}]}, "Invalid media"),
+    ):
+        with pytest.raises(bline.BLineMediaError, match=match):
+            bline.sanitize_bline_images(bad_body)
+
+    for bad_timeout in (0, -1, float("nan"), float("inf"), False):
+        with pytest.raises(bline.BLineMediaError, match="timed out"):
+            bline.sanitize_bline_images(
+                {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": tiny}}]}]},
+                timeout_seconds=bad_timeout,  # type: ignore[arg-type]
+            )
+
+
+def test_bl11_r1_persist_false_and_work_documents_checks(
+    tmp_path: Path, patched_env: None
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    cfg.save(tmp_path / "config.toml")
+    app = create_app(cfg, config_path=tmp_path / "config.toml")
+    with TestClient(app, client=("127.0.0.1", 5), base_url="http://127.0.0.1") as client:
+        # persist=false saves previous non-empty bline_preset in model_saved_settings.
+        r_edit = client.post(
+            "/admin/models/qwen4/edit",
+            headers=HEADERS,
+            json={"persist": False, "bline_preset": "qwen4-35b-a3b-24gb-vision"},
+        )
+        assert r_edit.status_code == 200
+        assert cfg.models[0].bline_preset == "qwen4-35b-a3b-24gb-vision"
+        assert cfg.model_saved_settings["qwen4"]["bline_preset"] == "qwen4-35b-a3b-24gb"
+
+        # Empty previous_bline_preset is not saved into model_saved_settings.
+        cfg.model_saved_settings.pop("qwen4", None)
+        cfg.models[0].bline_preset = ""
+        r_empty = client.post(
+            "/admin/models/qwen4/edit",
+            headers=HEADERS,
+            json={"persist": False, "idle_unload_minutes": 10},
+        )
+        assert r_empty.status_code == 200
+        assert "bline_preset" not in cfg.model_saved_settings["qwen4"]
+
+        # Work Documents rejects cached text-only B-Line with preset guidance (no mmproj).
+        cfg.models[0].bline_preset = "qwen4-35b-a3b-24gb"
+        app.state.router.bline_caps.record(cfg, cfg.models[0], ["text"], engine_build="v1.5.12")
+        r_doc = client.post(
+            "/v1/agent",
+            headers=HEADERS,
+            json={
+                "model": "qwen4",
+                "task": "read page",
+                "work_type": "documents",
+                "harness": "builtin",
+            },
+        )
+        assert r_doc.status_code == 400
+        assert "qwen4-35b-a3b-24gb-vision" in r_doc.json()["detail"]
+        assert "mmproj" not in r_doc.json()["detail"].lower()
+
+        # Clearing cache allows unprobed B-Line past Work Documents validation (may fail later only if root/etc missing).
+        app.state.router.bline_caps.invalidate("qwen4")
+        r_doc_unprobed = client.post(
+            "/v1/agent",
+            headers=HEADERS,
+            json={
+                "model": "qwen4",
+                "task": "read page",
+                "work_type": "documents",
+                "harness": "builtin",
+            },
+        )
+        assert "qwen4-35b-a3b-24gb-vision" not in r_doc_unprobed.text

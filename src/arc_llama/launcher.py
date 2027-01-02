@@ -1625,8 +1625,7 @@ class LlamaServer:
             modalities = info.get("input_modalities")
             if isinstance(build, str) and build:
                 self.engine_build = build
-            if isinstance(modalities, list):
-                self.bline_modalities = modalities
+            self.bline_modalities = modalities if isinstance(modalities, list) else None
             return self.engine_build
         return None
 

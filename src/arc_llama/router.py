@@ -1013,17 +1013,22 @@ class Router:
                             "reason": str(exc),
                         },
                     ) from exc
+                loaded_preset = target_model.bline_preset
                 ready = await target_srv.wait_ready(self.cfg.server.model_load_seconds)
                 if ready and hasattr(target_srv, "probe_runtime_caps"):
                     await target_srv.probe_runtime_caps()
                 if ready and target_model.engine == "bline" and hasattr(target_srv, "probe_engine_build"):
                     await target_srv.probe_engine_build()
                     probed_mods = getattr(target_srv, "bline_modalities", None)
-                    if probed_mods is not None and hasattr(self, "bline_caps"):
+                    if (
+                        probed_mods is not None
+                        and hasattr(self, "bline_caps")
+                        and target_model.bline_preset == loaded_preset
+                    ):
                         await asyncio.to_thread(
                             self.bline_caps.record,
                             self.cfg,
-                            target_model,
+                            replace(target_model, bline_preset=loaded_preset),
                             probed_mods,
                             engine_build=getattr(target_srv, "engine_build", None),
                         )
