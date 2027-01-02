@@ -112,7 +112,7 @@
     if(!models.length) options.append(node('p','paper-notice','No models available. Add a model in Models.'));
     for(const model of models) {
       const item=node('button','paper-model-option'); item.type='button'; item.dataset.model=idOf(model); item.setAttribute('role','menuitemradio'); item.setAttribute('aria-checked',String(idOf(model)===selected));
-      item.append(node('span','',nameOf(model)),node('small','',model.state==='loading'?'Loading':model.state==='draining'?'Stopping':(model.loaded ?? model.metadata?.loaded) ? 'Running' : 'Not loaded'));
+      item.append(node('span','',nameOf(model)),node('small','',offline ? 'Offline' : model.state==='loading'?'Loading':model.state==='draining'?'Stopping':(model.loaded ?? model.metadata?.loaded) ? 'Running' : 'Not loaded'));
       item.disabled=busy;
       item.addEventListener('click',()=>{ chooseModel(idOf(model)); setMenu(false); pill.focus(); });
       options.append(item);

@@ -1863,11 +1863,11 @@ body.work-mode .queued-message { display: none; }
 }
 .chat-status-banner[hidden] { display: none !important; }
 .connection-banner {
-  background: color-mix(in srgb, var(--danger, #c0392b) 14%, var(--bg-surface, var(--bg-base)));
+  background: color-mix(in srgb, var(--error, #c0392b) 14%, var(--bg-surface, var(--bg-base)));
   color: var(--fg);
   font-weight: 600;
 }
 .model-change-notice {
-  background: color-mix(in srgb, var(--accent, #2b71ff) 10%, var(--bg-surface, var(--bg-base)));
+  background: color-mix(in srgb, var(--accent, #245fbe) 10%, var(--bg-surface, var(--bg-base)));
   color: var(--fg);
 }

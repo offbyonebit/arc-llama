@@ -2238,18 +2238,57 @@ export async function testPg17ChatLiveModelsAndConnection({ page, origin }) {
   await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
   const banner = await page.textContent("#connection-banner");
   const pillState = await page.textContent(".paper-model-state");
-  if (!banner?.includes("Can't reach Arc Llama") || pillState === "Running") {
-    throw new Error(`bad offline UI: banner=${banner} pill=${pillState}`);
+  const statusLbl = await page.textContent("#status-text");
+  if (!banner?.includes("Can't reach Arc Llama") || pillState !== "Offline" || statusLbl !== "Can't reach Arc Llama") {
+    throw new Error(`bad offline UI: banner=${banner} pill=${pillState} status=${statusLbl}`);
   }
   if ((await page.locator(".message.error").count()) !== 0) {
     throw new Error("poll failures added error cards to chat log");
   }
+  // A 401/403 reply after an outage proves the server answered and must clear the banner.
+  statusMode = "403";
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
+  // Go offline again, then recover to 200 and verify Running / ready.
+  statusMode = "503";
+  await page.evaluate(() => fetchStatus());
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
   statusMode = "ok";
   await page.evaluate(() => fetchStatus());
   await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
-  if ((await page.textContent(".paper-model-state")) !== "Running") {
-    throw new Error("paper pill did not recover to Running");
+  if ((await page.textContent(".paper-model-state")) !== "Running" || (await page.textContent("#status-text")) !== "ready") {
+    throw new Error("paper pill or status-text did not recover to Running / ready");
   }
+
+  // file_readiness true -> false on picked model removes it and shows notice; null/reordered/duplicate status handled.
+  modelsPayload = modelsPayload.map(m => m.id === "qwen" ? { ...m, metadata: { ...m.metadata, missing: true } } : m);
+  statusModels = statusModels.map(m => m.name === "qwen" ? { ...m, file_readiness: { available: false } } : m);
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("model-change-notice").hidden);
+  if (!(await page.textContent("#model-change-notice"))?.includes("qwen")) {
+    throw new Error("missing-file transition on picked model did not announce switch");
+  }
+  const beforeNoisy = modelsCalls;
+  statusModels = [
+    ...statusModels.slice().reverse(),
+    statusModels[0],
+  ];
+  await page.evaluate(() => fetchStatus());
+  await page.evaluate(() => fetchStatus());
+  if (modelsCalls !== beforeNoisy) {
+    // Reorder + duplicate of identical signature must stabilize after at most 1 sync, not loop.
+    const afterFirst = modelsCalls;
+    await page.evaluate(() => fetchStatus());
+    await page.evaluate(() => fetchStatus());
+    if (modelsCalls !== afterFirst) throw new Error("reordered/duplicate status models polled /v1/models repeatedly");
+  }
+  // Restore qwen and clean statusModels before hang/phone/restart checks.
+  modelsPayload = modelsPayload.map(m => m.id === "qwen" ? { ...m, metadata: { ...m.metadata, missing: false } } : m);
+  statusModels = statusModels.filter((m, idx, arr) => arr.findIndex(x => x.name === m.name) === idx)
+    .map(m => m.name === "qwen" ? { ...m, file_readiness: { available: true } } : m);
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "qwen"));
 
   // 10s hang timeout counts as a failed check (paired with 1 503 -> banner shown).
   statusMode = "hang";
@@ -2267,18 +2306,24 @@ export async function testPg17ChatLiveModelsAndConnection({ page, origin }) {
   await page.evaluate(() => fetchStatus());
   await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
 
-  // 6. Phone path (no admin token): /admin/status 401 -> refreshLoadedFromModels handles add/remove/offline/401.
+  // 6. Phone path (no admin token): /admin/status 401 -> refreshLoadedFromModels handles add/remove/reorder/ensureModelLoaded/offline/401.
   await page.route("**/admin/session-token", route => route.fulfill(json(403, {})));
+  await page.evaluate(() => sessionStorage.setItem("arc-llama-selected-model", "qwen"));
   statusMode = "401";
   modelsMode = "ok";
   await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => document.getElementById("model-select")?.value === "qwen");
   await page.fill("#message-input", "Phone draft");
+  // Reorder only: must not rebuild select or clear notice; ensureModelLoaded re-reads refreshed loaded state.
   modelsPayload = [
-    ...modelsPayload,
+    ...modelsPayload.slice().reverse().map(m => m.id === "qwen" ? { ...m, metadata: { ...m.metadata, loaded: true } } : m),
     { id: "phone-added", object: "model", owned_by: "arc-llama", created: 6, metadata: { display_name: "Phone Added", loaded: false, ctx: 4096 } },
   ];
-  await page.evaluate(() => fetchStatus());
+  await page.evaluate(() => {
+    const cur = models.find(m => m.id === "qwen");
+    if (cur) cur.loaded = false;
+    return ensureModelLoaded();
+  });
   await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "phone-added"));
   modelsPayload = modelsPayload.filter(m => m.id !== "qwen");
   await page.evaluate(() => fetchStatus());
@@ -2300,12 +2345,27 @@ export async function testPg17ChatLiveModelsAndConnection({ page, origin }) {
   await page.evaluate(() => fetchStatus());
   await page.evaluate(() => fetchStatus());
   await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
+  if ((await page.textContent(".paper-model-state")) !== "Offline" || (await page.locator(".message.error").count()) !== 0) {
+    throw new Error("phone offline banner/pill check failed");
+  }
   modelsMode = "ok";
   await page.evaluate(() => fetchStatus());
   await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
+  if ((await page.textContent(".paper-model-state")) === "Offline") {
+    throw new Error("phone paper pill stayed Offline after recovery");
+  }
 
-  // 7. Startup during restart: 503 on both /v1/models and /admin/status shows banner without error cards and recovers.
-  await page.route("**/admin/session-token", route => route.fulfill(json(200, { token: "test-admin-token" })));
+  // 7. Desktop startup during restart: real { admin_token } key, clean sessionStorage, synced statusModels.
+  await page.route("**/admin/session-token", route => route.fulfill(json(200, { admin_token: "test-admin-token" })));
+  await page.evaluate(() => sessionStorage.removeItem("arc-llama-selected-model"));
+  statusModels = [
+    { name: "llama-new", display_name: "Llama New", loaded: true, state: "ready", ctx: 8192, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: true } },
+    { name: "phone-added", display_name: "Phone Added", loaded: false, state: "idle", ctx: 4096, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: true } },
+  ];
+  modelsPayload = [
+    { id: "llama-new", object: "model", owned_by: "arc-llama", created: 1, metadata: { display_name: "Llama New", loaded: true, ctx: 8192 } },
+    { id: "phone-added", object: "model", owned_by: "arc-llama", created: 2, metadata: { display_name: "Phone Added", loaded: false, ctx: 4096 } },
+  ];
   statusMode = "503";
   modelsMode = "503";
   await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
@@ -2320,4 +2380,15 @@ export async function testPg17ChatLiveModelsAndConnection({ page, origin }) {
   modelsMode = "ok";
   await page.evaluate(() => fetchStatus());
   await page.waitForFunction(() => document.getElementById("connection-banner").hidden && document.getElementById("model-select")?.value === "llama-new");
+
+  // 8. Dropping to 0 models shows explicit empty notice; initial empty load does not loop /v1/models.
+  modelsPayload = [];
+  statusModels = [];
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => (document.getElementById("model-change-notice")?.textContent || "").includes("No models are available."));
+  const quietEmpty = modelsCalls;
+  await page.evaluate(async () => { await fetchStatus(); await fetchStatus(); });
+  if (modelsCalls !== quietEmpty) {
+    throw new Error(`empty model list polled /v1/models ${modelsCalls - quietEmpty} extra times`);
+  }
 }

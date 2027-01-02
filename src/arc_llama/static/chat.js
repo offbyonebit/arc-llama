@@ -913,9 +913,17 @@ let modelsRefreshPending = false;
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = POLL_TIMEOUT_MS) {
   const controller = new AbortController();
-  const timer = setTimeout(() => {
-    if (!document.querySelector(".api-key-dialog")) controller.abort();
-  }, timeoutMs);
+  let timer = null;
+  const schedule = () => {
+    timer = setTimeout(() => {
+      if (document.querySelector(".api-key-dialog")) {
+        schedule();
+        return;
+      }
+      controller.abort();
+    }, timeoutMs);
+  };
+  schedule();
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } finally {
@@ -946,6 +954,10 @@ function parseChatModels(data) {
   return local;
 }
 
+function sortedModelIdsKey(list) {
+  return JSON.stringify((Array.isArray(list) ? list : []).map(m => String(m?.id || "")).sort());
+}
+
 function statusModelMissing(m) {
   if (typeof m?.file_readiness?.available === "boolean") return !m.file_readiness.available;
   if (Object.hasOwn(m || {}, "missing")) return !!m.missing;
@@ -957,7 +969,7 @@ function statusModelsSignature(list) {
   return JSON.stringify(
     (Array.isArray(list) ? list : [])
       .map(m => [String(m?.name || ""), statusModelMissing(m)])
-      .sort((a, b) => a[0].localeCompare(b[0])),
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : Number(a[1]) - Number(b[1]))),
   );
 }
 
@@ -971,12 +983,12 @@ function showModelChangeNotice(text) {
   modelChangeNotice.hidden = !text;
 }
 
-function notePollSuccess() {
+function notePollSuccess({ deferUi = false } = {}) {
   consecutivePollFailures = 0;
   if (serverUnreachable) {
     serverUnreachable = false;
     syncConnectionBanner();
-    updatePickerStatus();
+    if (!deferUi) updatePickerStatus();
   }
 }
 
@@ -993,14 +1005,18 @@ async function fetchModels() {
   try {
     const r = await fetchWithTimeout("/v1/models");
     if (!r.ok) {
-      if (r.status === 401 || r.status === 403) return r.status !== 401;
+      if (r.status === 401 || r.status === 403) {
+        modelsRefreshPending = false;
+        notePollSuccess();
+        return r.status !== 401;
+      }
       notePollFailure();
       return true;
     }
     models = parseChatModels(await r.json());
     modelsLoadedOnce = true;
     modelsRefreshPending = false;
-    notePollSuccess();
+    notePollSuccess({ deferUi: true });
     renderModelPicker();
     window.dispatchEvent(new Event("arc-paper-models"));
     return true;
@@ -1043,6 +1059,8 @@ function findModelForLink(requested) {
 function renderModelPicker() {
   const previousSelected = selectedModel;
   const requested = !appliedModelFromLink ? new URLSearchParams(window.location.search).get("model") : null;
+  appliedModelFromLink = true;
+  appliedSettingsFromLink = appliedSettingsFromLink || (models.length === 0);
   const current = requested || selectedModel || sessionStorage.getItem("arc-llama-selected-model") || modelSelect.value;
   modelSelect.innerHTML = "";
   renderNoModelsHint(models.length === 0);
@@ -1055,15 +1073,16 @@ function renderModelPicker() {
     selectedModel = null;
     if (previousSelected) {
       budgetBase = null;
-      loadingModel = null;
+      if (loadingModel === previousSelected) loadingModel = null;
       showModelChangeNotice(`${previousSelected} is no longer available. No models are available.`);
       if (settingsPanel.classList.contains("open")) renderSettingsPanel();
     }
     updateStatus("unavailable");
     syncThinkControl();
+    syncAttachButton();
+    refreshCompactionControls();
     return;
   }
-  appliedModelFromLink = true;
   for (const m of models) {
     const opt = document.createElement("option");
     opt.value = m.id;
@@ -1081,9 +1100,11 @@ function renderModelPicker() {
   if (selectedModel) sessionStorage.setItem("arc-llama-selected-model", selectedModel);
   if (previousSelected && !models.some(m => m.id === previousSelected)) {
     budgetBase = null;
-    loadingModel = null;
+    if (loadingModel === previousSelected) loadingModel = null;
     showModelChangeNotice(`${previousSelected} is no longer available. Switched to ${selectedModel}.`);
     if (settingsPanel.classList.contains("open")) renderSettingsPanel();
+  } else if (!previousSelected && modelChangeNotice?.textContent?.includes("No models are available.")) {
+    showModelChangeNotice("");
   }
   if (requested) {
     const params = new URLSearchParams(window.location.search);
@@ -1094,7 +1115,6 @@ function renderModelPicker() {
     } catch (_) {}
   }
   updatePickerStatus();
-  syncThinkControl();
   openSettingsFromLink();
 }
 
@@ -1114,15 +1134,16 @@ async function refreshLoadedFromModels() {
   try {
     const r = await fetchWithTimeout("/v1/models");
     if (!r.ok) {
-      if (r.status === 401 || r.status === 403) return;
+      if (r.status === 401 || r.status === 403) {
+        notePollSuccess();
+        return;
+      }
       notePollFailure();
       return;
     }
     const freshModels = parseChatModels(await r.json());
-    notePollSuccess();
-    const prevIds = models.map(m => m.id).join("\0");
-    const nextIds = freshModels.map(m => m.id).join("\0");
-    if (!modelsLoadedOnce || prevIds !== nextIds) {
+    notePollSuccess({ deferUi: true });
+    if (!modelsLoadedOnce || sortedModelIdsKey(models) !== sortedModelIdsKey(freshModels)) {
       modelsLoadedOnce = true;
       modelsRefreshPending = false;
       models = freshModels;
@@ -1182,19 +1203,20 @@ async function fetchStatus() {
     if (!r.ok) {
       if (r.status === 401 || r.status === 403) {
         if (!adminToken) await refreshLoadedFromModels();
+        else notePollSuccess();
         return;
       }
       notePollFailure();
       return;
     }
     const data = await r.json();
-    notePollSuccess();
+    notePollSuccess({ deferUi: true });
     const sig = statusModelsSignature(data.models);
     const listChanged = lastStatusModelsKey !== null && sig !== lastStatusModelsKey;
     lastStatusModelsKey = sig;
     if (listChanged) modelsRefreshPending = true;
     if (listChanged || modelsRefreshPending || (!modelsLoadedOnce && models.length === 0)) {
-      await fetchModels({ background: true });
+      await fetchModels();
     }
     const modelMap = new Map((data.models || []).map(m => [m.name, m]));
     const waiting = document.querySelector(".load-wait-card .content");
@@ -1407,8 +1429,10 @@ async function ensureModelLoaded(signal) {
   // Loading is an admin action, so a phone chats only with a model already loaded.
   if (!adminToken) {
     await refreshLoadedFromModels();
-    if (m.loaded) return;
-    throw new Error(`${m.id} is not loaded. Load it on the computer running Arc Llama, then send again.`);
+    const refreshed = models.find(item => item.id === m.id);
+    if (!refreshed) throw new Error(`${m.id} is no longer available.`);
+    if (refreshed.loaded) return;
+    throw new Error(`${refreshed.id} is not loaded. Load it on the computer running Arc Llama, then send again.`);
   }
   loadingModel = selectedModel;
   updateStatus("loading");
@@ -2625,6 +2649,7 @@ function switchModel(modelId) {
     showError(`Model not found: ${modelId}`);
     return;
   }
+  showModelChangeNotice("");
   selectedModel = m.id;
   modelSelect.value = m.id;
   updatePickerStatus();
