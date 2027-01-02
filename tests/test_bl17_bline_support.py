@@ -610,3 +610,269 @@ def test_collect_bline_secrets_reads_bline_keys_and_env_files(tmp_path: Path) ->
     assert SHAPE2_KEY in secrets
     assert SHAPE2_ENV_KEY in secrets
     assert "json-tok-12345" in secrets
+
+
+def test_r1_redaction_redos_ipv4_mapped_and_delimiters(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from arc_llama.issue_report import _IPV6_BRACKETED
+
+    # 1. Bracketed IPv6 must not suffer cubic backtracking on unclosed "[".
+    t0 = time.monotonic()
+    _IPV6_BRACKETED.sub("[REDACTED]", "[" + "1:" * 1200)
+    assert time.monotonic() - t0 < 0.2
+
+    # 2. Windows PureWindowsPath redaction must be case-insensitive even on Linux (no sys.platform patch).
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: PureWindowsPath("C:/Users/SamPrivate")))
+
+    slash_escaped = SHAPE1_KEY.replace("/", r"\/")
+    sample = (
+        r"low=c:\users\samprivate\bline\model" + "\n"
+        "Server: 10.0.0.5 srv 10.0.0.5 dev 192.168.1.42 rev 192.168.1.42 env 192.168.1.42\n"
+        "v=192.168.1.42 driver version 192.168.1.42 build 192.168.1.42\n"
+        "driver 32.0.101.87 version 1.2.3.4 v1.2.3.4\n"
+        "mapped_priv=::ffff:192.168.1.42 mapped_full=0:0:0:0:0:ffff:192.168.1.42\n"
+        "mapped_loop=::ffff:127.0.0.1\n"
+        "v6port=fe80::1a2b:3c4d:18990\n"
+        "trail=192.168.1.42. host=b60-box.local. mail=sam@private.example.\n"
+        "pref=peer_192.168.1.42 dash=ip-192.168.1.42 dot=foo.192.168.1.42 uhost=host_box.local\n"
+        "k1=key=rawkeyval1 XEN_KEY=rawkeyval2 BLINE_KEY=rawkeyval3 foo_key=rawkeyval4\n"
+        "auth=Authorization: Basic dXNlcjpwYXNz\n"
+        'flags=--xen-api-key xencli --auth-token authcli --access-token acccli --credential credcli\n'
+        'punct password=abc,defghij api_key=abc;defghij secret=abc"defghij\n'
+        f"slash_esc={slash_escaped} short_enc=a%2Fb%21\n"
+    )
+    cleaned = redact(sample, extra_secrets=[SHAPE1_KEY, "a/b!"])
+    for leak in (
+        "samprivate",
+        "10.0.0.5",
+        "192.168.1.42",
+        "fe80::1a2b:3c4d",
+        "b60-box.local",
+        "host_box.local",
+        "sam@private.example",
+        "rawkeyval1",
+        "rawkeyval2",
+        "rawkeyval3",
+        "rawkeyval4",
+        "dXNlcjpwYXNz",
+        "xencli",
+        "authcli",
+        "acccli",
+        "credcli",
+        "defghij",
+        "a%2Fb%21",
+    ):
+        assert leak not in cleaned, f"leaked {leak!r} in:\n{cleaned}"
+    for keep in (
+        "driver 32.0.101.87",
+        "version 1.2.3.4",
+        "v1.2.3.4",
+        "::ffff:127.0.0.1",
+        ":18990",
+        "$HOME\\bline\\model",
+    ):
+        assert keep in cleaned, f"missing expected {keep!r} in:\n{cleaned}"
+
+
+def test_r1_bundle_redacts_all_members_and_reconciles_max_log_bytes_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import arc_llama.plugins as plugins_mod
+    from arc_llama.arch import Arch
+    from arc_llama.detect import DetectedGPU
+
+    state_dir = tmp_path / "state"
+    cfg = _make_bline_cfg(tmp_path, state_dir=state_dir)
+    cfg.server.host = "192.168.1.42"
+    cfg.models[0].name = f"m-{SHAPE1_KEY}"
+    cfg.models[0].env["ARC_LLAMA_NOTE"] = f"key={SHAPE2_KEY} host=box.local"
+    keys_dir = state_dir / "bline-keys"
+    keys_dir.mkdir(parents=True, exist_ok=True)
+    (keys_dir / "k.KEY").write_text(SHAPE1_KEY, encoding="utf-8")
+    bline_home = tmp_path / "bline-home"
+    bline_home.mkdir()
+    (bline_home / "api.key").write_text(SHAPE2_KEY, encoding="utf-8")
+    (state_dir / f"{cfg.models[0].name}.log").write_text("hi\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        plugins_mod,
+        "plugin_health",
+        lambda: [{"name": f"plug-{SHAPE1_KEY}", "status": "error", "error": f"{SHAPE2_KEY} 192.168.1.42"}],
+    )
+    gpu = DetectedGPU(SLOT, 0xE211, Arch.BATTLEMAGE, f"GPU {SHAPE2_KEY} 192.168.1.42", "xe", 24576, None, None, None)
+
+    cfg_path = tmp_path / "config.toml"
+    cfg.save(cfg_path)
+    out = tmp_path / "all-members.zip"
+    create_support_bundle(
+        out,
+        config_path=cfg_path,
+        cfg=cfg,
+        gpus=[gpu],
+        bline_home=bline_home,
+        max_log_bytes=0,
+        doctor_report={"checks": [], f"{SHAPE1_KEY}": "192.168.1.42"},
+    )
+    with zipfile.ZipFile(out) as archive:
+        for member in archive.namelist():
+            body = archive.read(member).decode("utf-8")
+            assert SHAPE1_KEY not in body, f"leaked SHAPE1_KEY in {member}:\n{body}"
+            assert SHAPE2_KEY not in body, f"leaked SHAPE2_KEY in {member}:\n{body}"
+            assert "192.168.1.42" not in body, f"leaked IP in {member}:\n{body}"
+            assert "box.local" not in body, f"leaked host in {member}:\n{body}"
+        summary = archive.read("bline/summary.txt").decode("utf-8")
+        assert "skipped because max_log_bytes <= 0" in summary
+
+
+def test_r1_doctor_json_containers_exclusions_deep_null_and_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from arc_llama.bline_support import redact_bline_doctor_value
+
+    redacted = redact_bline_doctor_value(
+        {
+            "credentials": {"user": "sam", "pw": "secret"},
+            "api_key": {"primary": "secret"},
+            "prompt": {"text": "SECRET PROMPT"},
+            "response": "SECRET REPLY",
+            "hostname": ["b60-box.local", "127.0.0.1"],
+            "ip_address": {"lan": "192.168.1.42"},
+            f"{SHAPE1_KEY}": "ok",
+            "192.168.1.42": "up",
+            "bos_token": "<|bos|>",
+            "eos_token": "<|endoftext|>",
+            "prompt_token_count": 12,
+            "api_key_file": "/run/xen/api-key",
+            "xen_key": "raw-xen-key",
+        },
+        extra_secrets=[SHAPE1_KEY],
+    )
+    assert redacted["credentials"] == "[REDACTED]"
+    assert redacted["api_key"] == "[REDACTED]"
+    assert redacted["prompt"] == "[chat content omitted]"
+    assert redacted["response"] == "[chat content omitted]"
+    assert redacted["hostname"] == ["[REDACTED]", "127.0.0.1"]
+    assert redacted["ip_address"] == "[REDACTED]"
+    assert SHAPE1_KEY not in json.dumps(redacted)
+    assert "192.168.1.42" not in json.dumps(redacted)
+    assert redacted["bos_token"] == "<|bos|>"
+    assert redacted["eos_token"] == "<|endoftext|>"
+    assert redacted["prompt_token_count"] == 12
+    assert redacted["api_key_file"] == "/run/xen/api-key"
+    assert redacted["xen_key"] == "[REDACTED]"
+
+    bline_home = tmp_path / "home"
+    bline_home.mkdir()
+    (bline_home / "bline-ctl.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+    # Truncated >512 KB JSON must not dump raw truncated JSON.
+    huge_json = '{"messages": ["SECRET_HUGE_CHAT", "' + ("x" * 600_000) + '"]}'
+    st_t, js_t, txt_t = run_bline_doctor(
+        bline_home,
+        runner=lambda argv, **_k: subprocess.CompletedProcess(argv, 0, stdout=huge_json, stderr=""),
+    )
+    assert st_t == "truncated" and js_t is None and "SECRET_HUGE_CHAT" not in txt_t
+
+    # Deeply nested JSON is depth-clamped safely without raising RecursionError.
+    nested = ("[" * 2000) + "0" + ("]" * 2000)
+    st_d, js_d, _ = run_bline_doctor(
+        bline_home,
+        runner=lambda argv, **_k: subprocess.CompletedProcess(argv, 0, stdout=nested, stderr=""),
+    )
+    assert st_d == "ok" and "[REDACTED]" in json.dumps(js_d)
+
+    # Explicit RecursionError from json.loads is caught cleanly.
+    def _boom(_s: str) -> object:
+        raise RecursionError("too deep")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("arc_llama.bline_support.json.loads", _boom)
+        st_r, js_r, txt_r = run_bline_doctor(
+            bline_home,
+            runner=lambda argv, **_k: subprocess.CompletedProcess(argv, 0, stdout='{"a":1}', stderr=""),
+        )
+    assert st_r == "error (exit 0)" and js_r is None and "omitted" in txt_r
+
+    # JSON null is reported as empty.
+    st_n, js_n, _ = run_bline_doctor(
+        bline_home,
+        runner=lambda argv, **_k: subprocess.CompletedProcess(argv, 0, stdout="null", stderr=""),
+    )
+    assert st_n == "empty" and js_n is None
+
+    # Non-JSON stderr failure is bundled into bline/doctor.txt redacted.
+    cfg = _make_bline_cfg(tmp_path)
+    cfg_path = tmp_path / "config.toml"
+    cfg.save(cfg_path)
+    out = tmp_path / "nonjson.zip"
+    create_support_bundle(
+        out,
+        config_path=cfg_path,
+        cfg=cfg,
+        gpus=[],
+        bline_home=bline_home,
+        extra_secrets=[SHAPE2_KEY],
+        bline_doctor_runner=lambda argv, **_k: subprocess.CompletedProcess(
+            argv, 2, stdout="", stderr=f"doctor failed {SHAPE2_KEY} 192.168.1.42"
+        ),
+    )
+    with zipfile.ZipFile(out) as archive:
+        doc_txt = archive.read("bline/doctor.txt").decode("utf-8")
+        assert SHAPE2_KEY not in doc_txt and "192.168.1.42" not in doc_txt and "doctor failed" in doc_txt
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks require privileges on Windows")
+def test_r1_symlink_scripts_logs_and_newest_log(tmp_path: Path) -> None:
+    from arc_llama.issue_report import newest_log
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "bline-ctl.sh").write_text("#!/usr/bin/env bash\necho '{\"pwned\":true}'\n", encoding="utf-8")
+    (outside / "copy1.log").write_text("OUTSIDE COPY1\n", encoding="utf-8")
+    (outside / "evil.log").write_text("OUTSIDE LOG\n", encoding="utf-8")
+
+    bline_home = tmp_path / "home"
+    bline_home.mkdir()
+    (bline_home / "scripts").symlink_to(outside, target_is_directory=True)
+    (bline_home / "logs").symlink_to(outside, target_is_directory=True)
+    st, js, _ = run_bline_doctor(bline_home)
+    assert st == "missing" and js is None
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "sym.log").symlink_to(outside / "evil.log")
+    name, lines = newest_log(log_dir)
+    assert name == "" and lines == []
+
+
+def test_r1_read_checks_build_fallback_and_cli_report_no_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import arc_llama.cli as cli_mod
+
+    state_dir = tmp_path / "state"
+    cfg = _make_bline_cfg(tmp_path, state_dir=state_dir, include_llama=True)
+    (state_dir / "runtime").mkdir(parents=True, exist_ok=True)
+    (state_dir / "runtime" / "correctness.json").write_text(
+        json.dumps({"schema": 1, "models": {"qwen4-bline": {"build": "bline-from-checks"}}}),
+        encoding="utf-8",
+    )
+    (state_dir / "qwen4-bline.log").write_text("bline ok\n", encoding="utf-8")
+    (state_dir / "local-llama.log").write_text("llama ok\n", encoding="utf-8")
+
+    ctx = collect_context(cfg, log_dir=state_dir, model="qwen4-bline")
+    assert "bline-from-checks" in ctx.environment_text()
+
+    llama_ctx = collect_context(cfg, log_dir=state_dir, model="local-llama")
+    assert llama_ctx.engine == "llama_cpp"
+    assert llama_ctx.log_name == "local-llama.log"
+
+    cfg_path = tmp_path / "config.toml"
+    cfg.save(cfg_path)
+    monkeypatch.setattr(cli_mod, "detect_gpus", lambda enrich=True: [], raising=False)
+    res = CliRunner().invoke(
+        cli, ["--config", str(cfg_path), "report", "--model", "qwen4-bline", "--no-open"]
+    )
+    assert res.exit_code == 0, res.output
+    assert BLINE_ISSUE_URL in res.output

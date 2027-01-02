@@ -76,9 +76,11 @@ the speed comes from.
 
 ## Reporting problems
 
-`arc-llama report` (or `arc-llama report --model NAME`) and `arc-llama support-bundle` include B-Line's version and
-image, the redacted tails of its logs (and `bline-ctl.sh doctor --json` output when a host B-Line home exists), and
-list anything that is missing. B-Line keys, home paths, prompt text, and private addresses are redacted first.
+`arc-llama support-bundle` includes B-Line's version and image, the redacted tails of its model and home logs,
+redacted `bline-ctl.sh doctor --json` output when a host B-Line home exists, and a list of anything that is missing.
+`arc-llama report` (or `arc-llama report --model NAME`) includes B-Line's version and image, the doctor status
+summary, missing items, and the redacted log tail (`--text` prints the environment and GPU summary without logs).
+B-Line keys, home paths, prompt text, and private addresses are redacted first.
 
 - Report B-Line engine crashes, model loading/inference/output bugs inside B-Line, or `bline-ctl.sh doctor` failures
   to [B-Line's issue tracker](https://github.com/nxtlvlyt/b-line/issues).

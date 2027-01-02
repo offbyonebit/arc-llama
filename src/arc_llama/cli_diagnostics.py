@@ -90,7 +90,7 @@ def _doctor_json(report: DoctorReport, gpus: list[Any], cfg: Config | None) -> d
         if isinstance(value, list):
             return [clean(item) for item in value]
         if isinstance(value, dict):
-            return {key: clean(item) for key, item in value.items()}
+            return {clean(str(key)): clean(item) for key, item in value.items()}
         return value
 
     data = clean({

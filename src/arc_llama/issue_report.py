@@ -17,6 +17,7 @@ Two destinations are supported:
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import platform
 import re
@@ -28,7 +29,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from arc_llama import __version__
-from arc_llama.support_bundle import _safe_text
+from arc_llama.support_bundle import _safe_text, read_log_tail
 
 REPO_URL = "https://github.com/offbyonebit/arc-llama"
 ISSUE_TEMPLATE = "bug-report.yml"
@@ -39,16 +40,21 @@ DISCUSSION_CATEGORY = "q-a"
 MAX_URL_LENGTH = 7_500
 DEFAULT_LOG_LINES = 40
 MIN_LOG_LINES = 5
+_MAX_REPORT_LOG_BYTES = 256 * 1024
 
 _BEARER = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_AUTH_HEADER = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])(["']?authorization["']?\s*[:=]\s*["']?(?:(?:basic|bearer|digest|token)\s+)?)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s"',;}\]]+)"""
+)
 _HF_TOKEN = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
 _ARC_KEY = re.compile(r"\b(?:sk[-_]|arc[-_](?!llama(?:$|[-_])))[A-Za-z0-9_-]{20,}\b")
 _SECRET_KEY_NAME = (
     r"(?:(?:[A-Za-z0-9]+[_-]){0,8}"
-    r"(?:api|access|private|auth)[_-]?key"
+    r"(?:api|access|private|auth|xen|bline)[_-]?key"
     r"|(?:[A-Za-z0-9]+[_-]){0,8}"
     r"(?:admin[_-]?token|hf[_-]?token|auth[_-]?token|api[_-]?token|access[_-]?token|refresh[_-]?token"
     r"|passphrase|password|credential|secret)"
+    r"|(?<!cache_)(?<!sort_)(?<!primary_)(?<!foreign_)(?<!public_)(?:[A-Za-z0-9]+[_-])?key"
     r"|x-api-key|token)"
 )
 _QUOTED_DQ_ASSIGNMENT = re.compile(
@@ -58,33 +64,34 @@ _QUOTED_SQ_ASSIGNMENT = re.compile(
     rf"(?i)(?<![A-Za-z0-9_-])(?P<q>[\"']?)(?P<k>{_SECRET_KEY_NAME})(?P=q)(?![_-]?file\b)(?P<sep>\s*[=:]\s*)'(?:\\.|[^'\\])*'"
 )
 _UNQUOTED_ASSIGNMENT = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_-])(?P<q>[\"']?)(?P<k>{_SECRET_KEY_NAME})(?P=q)(?![_-]?file\b)(?P<sep>\s*[=:]\s*)(?:\[REDACTED\]|[^\s\"',;}}\]]+)"
+    rf"(?i)(?<![A-Za-z0-9_-])(?P<q>[\"']?)(?P<k>{_SECRET_KEY_NAME})(?P=q)(?![_-]?file\b)(?P<sep>\s*[=:]\s*)(?:\[REDACTED\]|[^\s\"'}}\]][^\s}}\]]*)"
 )
 _CLI_SECRET_FLAG = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_-])(--(?:api|access|private|auth)[_-]?key|--(?:admin[_-]?token|hf[_-]?token|token|password|passphrase|secret))(?![_-]?file\b)(\s+|=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s"',;}\]]+)"""
+    r"""(?i)(?<![A-Za-z0-9_-])(--(?:[a-z0-9-]+-)?(?:api|access|private|auth|xen|bline)[_-]?key|--(?:[a-z0-9-]+-)?(?:admin|hf|auth|api|access|refresh)[_-]?token|--(?:token|password|passphrase|credential|secret|key))(?![_-]?file\b)(\s+|=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s}]+)"""
 )
 _IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_IPV4 = re.compile(
-    rf"(?<![\w.-])({_IPV4_OCTET}\.{_IPV4_OCTET}\.{_IPV4_OCTET}\.{_IPV4_OCTET})(?![\w.-])"
-)
+_IPV4_STR = rf"{_IPV4_OCTET}\.{_IPV4_OCTET}\.{_IPV4_OCTET}\.{_IPV4_OCTET}"
+_IPV4 = re.compile(rf"(?<!\d)(?<!\d\.)({_IPV4_STR})(?!\d|\.\w)")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 _VERSION_PREFIX = re.compile(
-    r"(?i)(?:version|driver|kernel|mesa|release|build|ver|v)[\s:=_-]*$"
+    r"(?i)(?:\b(?:version|driver|kernel|mesa|release|build|ver)[\s:=_-]+|\bv)$"
 )
+# Flat bounded quantifier inside brackets prevents backtracking stalls on unclosed "[".
 _IPV6_BRACKETED = re.compile(
-    r"\[([0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.-]+)?)\]"
+    r"\[(?=[^\[\]]*:[^\[\]]*:)([0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_.-]{1,64})?)\]"
 )
 _IPV6_BARE = re.compile(
     r"(?<![\w:])("
-    r"(?:[0-9A-Fa-f]{1,4}:){5,7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9_.-]+)?"
-    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?(?:%[A-Za-z0-9_.-]+)?"
-    r"|::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})(?:%[A-Za-z0-9_.-]+)?"
-    r")(?![\w:])"
+    r"(?:[0-9A-Fa-f]{1,4}:){5,7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?"
+    r"|::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})"
+    r")(?::(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}))?(?:(%[A-Za-z0-9_.-]{1,64}))?(?::(\d{1,5}))?(?![\w:]|\.\d)"
 )
 _PRIVATE_HOST = re.compile(
-    r"(?i)(?<![\w.-])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:local|lan|home\.arpa|internal|ts\.net)(?![\w.-])"
+    r"(?i)(?<![a-z0-9.-])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:local|lan|home\.arpa|internal|ts\.net)(?![a-z0-9-]|\.[a-z0-9])"
 )
 _EMAIL = re.compile(
-    r"(?i)(?<![/\w.-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])"
+    r"(?i)(?<![/\w.-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w-]|\.\w)"
 )
 _CHAT_LOG_LINE = re.compile(
     r'(?i)"(?:messages|prompt|content|reasoning_content|role|text|input)"\s*:'
@@ -119,19 +126,37 @@ def _blank_secrets(text: str, extra_secrets: Iterable[str]) -> str:
     }
     if not unique:
         return text
-    for secret in sorted(unique, key=len, reverse=True):
-        text = text.replace(secret, "[REDACTED]")
-        if len(secret) >= 6:
-            encoded = quote(secret, safe="")
-            if encoded != secret:
-                text = text.replace(encoded, "[REDACTED]")
+    variants: set[str] = set()
+    for secret in unique:
+        variants.add(secret)
+        encoded = quote(secret, safe="")
+        if encoded != secret:
+            variants.add(encoded)
+        slash_escaped = secret.replace("/", r"\/")
+        if slash_escaped != secret:
+            variants.add(slash_escaped)
+        json_escaped = json.dumps(secret)[1:-1]
+        if json_escaped != secret:
+            variants.add(json_escaped)
+    for variant in sorted(variants, key=len, reverse=True):
+        text = text.replace(variant, "[REDACTED]")
     return text
+
+
+def _is_always_private_ipv4(addr: ipaddress.IPv4Address) -> bool:
+    return addr.is_private or addr.is_link_local or addr in _CGNAT_NET
 
 
 def _replace_ipv4(match: re.Match[str]) -> str:
     ip = match.group(1)
-    if ip.startswith("127.") or ip == "0.0.0.0":
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
         return ip
+    if addr.is_loopback or addr.is_unspecified:
+        return ip
+    if _is_always_private_ipv4(addr):
+        return "[REDACTED]"
     prefix = match.string[max(0, match.start() - 24) : match.start()]
     if _VERSION_PREFIX.search(prefix):
         return ip
@@ -144,6 +169,9 @@ def _is_non_loopback_ipv6(candidate: str) -> bool:
         addr = ipaddress.IPv6Address(addr_text)
     except ValueError:
         return False
+    mapped = addr.ipv4_mapped
+    if mapped is not None:
+        return not (mapped.is_loopback or mapped.is_unspecified)
     return not (addr.is_loopback or addr.is_unspecified)
 
 
@@ -154,20 +182,33 @@ def _replace_ipv6_bracketed(match: re.Match[str]) -> str:
 
 
 def _replace_ipv6_bare(match: re.Match[str]) -> str:
-    if _is_non_loopback_ipv6(match.group(1)):
-        return "[REDACTED]"
+    base, v4_tail, _zone, port = match.groups()
+    candidate = f"{base}:{v4_tail}" if v4_tail else base
+    if v4_tail and not _is_non_loopback_ipv6(candidate):
+        # Preserve IPv4-mapped loopback/unspecified forms such as ::ffff:127.0.0.1.
+        return match.group(0)
+    if _is_non_loopback_ipv6(candidate):
+        return f"[REDACTED]:{port}" if port else "[REDACTED]"
     return match.group(0)
+
+
+def _redact_home_paths(text: str) -> str:
+    home = str(Path.home())
+    if "\\" in home or (len(home) >= 2 and home[1] == ":"):
+        # Windows errors and JSON logs often show paths with doubled backslashes or mixed case.
+        doubled = home.replace("/", "\\").replace("\\", "\\\\")
+        text = re.sub(re.escape(doubled), "$HOME", text, flags=re.IGNORECASE)
+        for variant in sorted({home, home.replace("\\", "/"), home.replace("/", "\\")}, key=len, reverse=True):
+            text = re.sub(re.escape(variant), "$HOME", text, flags=re.IGNORECASE)
+    return _safe_text(text)
 
 
 def redact(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
     """Remove exact secrets, home paths, tokens, credentials, and private addresses from text."""
     text = _blank_secrets(text, extra_secrets)
-    home = str(Path.home())
-    if "\\" in home:
-        # Windows errors and JSON logs often show paths with doubled backslashes.
-        text = re.sub(re.escape(home.replace("\\", "\\\\")), "$HOME", text, flags=re.IGNORECASE)
-    text = _safe_text(text)
+    text = _redact_home_paths(text)
     text = _BEARER.sub(r"\1[REDACTED]", text)
+    text = _AUTH_HEADER.sub(r"\1[REDACTED]", text)
     text = _HF_TOKEN.sub("[REDACTED]", text)
     text = _ARC_KEY.sub("[REDACTED]", text)
     text = _CLI_SECRET_FLAG.sub(r"\1\2[REDACTED]", text)
@@ -237,7 +278,21 @@ class ReportContext:
         lines = self.log_lines if max_lines is None else self.log_lines[-max_lines:]
         if not lines:
             return "No B-Line log found." if self.engine == "bline" else "No llama-server log found."
-        header = f"Last {len(lines)} lines of {self.log_name or 'the newest log'}:"
+        shown_sources = [
+            line[4:-4].strip()
+            for line in lines
+            if line.startswith("--- ") and line.endswith(" ---")
+        ]
+        label = (
+            ", ".join(shown_sources)
+            if shown_sources
+            else (
+                "B-Line logs"
+                if (max_lines is not None and len(lines) < len(self.log_lines) and "," in self.log_name)
+                else (self.log_name or "the newest log")
+            )
+        )
+        header = f"Last {len(lines)} lines of {label}:"
         return redact(
             header + "\n" + clean_log_text("\n".join(lines), extra_secrets=self.extra_secrets),
             extra_secrets=self.extra_secrets,
@@ -351,28 +406,28 @@ def _device_lines(cfg: Any | None) -> list[str]:
 
 
 def newest_log(log_dir: Path | None, lines: int = DEFAULT_LOG_LINES) -> tuple[str, list[str]]:
-    """Return the newest ``*.log`` name in *log_dir* and its last *lines* lines."""
+    """Return the newest non-symlink ``*.log`` name in *log_dir* and its last *lines* lines."""
     if log_dir is None:
         return "", []
     try:
-        logs = [p for p in Path(log_dir).expanduser().glob("*.log") if p.is_file()]
+        logs = [
+            p for p in Path(log_dir).expanduser().glob("*.log") if p.is_file() and not p.is_symlink()
+        ]
     except OSError:
         return "", []
     if not logs:
         return "", []
-    newest = max(logs, key=lambda p: p.stat().st_mtime)
-    try:
-        text = newest.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return newest.name, []
-    return newest.name, text.splitlines()[-lines:]
+    newest = max(logs, key=_mtime_of)
+    return newest.name, _read_last_lines(newest, lines)
 
 
 def _read_last_lines(path: Path, max_lines: int) -> list[str]:
+    if max_lines <= 0:
+        return []
     try:
         if path.is_symlink() or not path.is_file():
             return []
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = read_log_tail(path, _MAX_REPORT_LOG_BYTES)
     except OSError:
         return []
     return text.splitlines()[-max_lines:]
@@ -392,14 +447,15 @@ def _combine_log_sources(sources: list[tuple[str, list[str]]], max_lines: int) -
     if len(non_empty) == 1:
         name, lines = non_empty[0]
         return name, lines[-max_lines:]
-    per_source = max(MIN_LOG_LINES, max_lines // len(non_empty))
+    budget = max(0, max_lines - len(non_empty))
+    per_source = max(1, budget // len(non_empty)) if budget else 1
     combined: list[str] = []
     names: list[str] = []
     for name, lines in non_empty:
         names.append(name)
         combined.append(f"--- {name} ---")
         combined.extend(lines[-per_source:])
-    return ", ".join(names), combined
+    return ", ".join(names), combined[-max_lines:] if len(combined) > max_lines else combined
 
 
 def collect_context(
@@ -418,6 +474,7 @@ def collect_context(
     from arc_llama.bline_support import (
         BLINE_ROUTING_LINES,
         _find_model,
+        _is_safe_log_filename,
         collect_bline_diagnostics,
         collect_bline_secrets,
         find_bline_home_log_paths,
@@ -467,10 +524,11 @@ def collect_context(
             log_dir=log_dir,
             bline_home=bline_home,
             live_builds=live_bline_builds,
-            extra_secrets=secrets,
+            extra_secrets=extra_secrets,
             model_name=model,
             run_doctor=run_bline_doctor,
             doctor_runner=bline_doctor_runner,
+            _precollected_secrets=secrets,
         )
         ctx.bline_lines = list(diag.version_lines)
         if run_bline_doctor:
@@ -480,7 +538,12 @@ def collect_context(
         ctx.routing_lines = list(BLINE_ROUTING_LINES)
 
     if target_model is not None:
-        model_log_path = Path(log_dir).expanduser() / f"{target_model.name}.log" if log_dir is not None else None
+        filename = f"{target_model.name}.log"
+        model_log_path = (
+            Path(log_dir).expanduser() / filename
+            if (log_dir is not None and _is_safe_log_filename(filename))
+            else None
+        )
         if target_model.engine == "bline":
             sources: list[tuple[str, list[str]]] = []
             if model_log_path is not None:
