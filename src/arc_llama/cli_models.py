@@ -578,6 +578,8 @@ def register_model_commands(
             console.print(f"  Download {plan['download_bytes'] / 1e9:.1f} GB, {plan['free_bytes'] / 1e9:.0f} GB free")
             if plan["updates"]:
                 console.print("  This updates B-Line for your other B-Line models too")
+            if plan.get("kernel_warning"):
+                console.print(f"  Warning: {plan['kernel_warning']}", style="yellow", markup=False)
             if plan["problem"]:
                 raise bline.BLineError(plan["problem"])
             if dry_run:

@@ -43,7 +43,13 @@ from arc_llama.binary import (
     pick_intel_by_memory,
     resolve_vulkan_index,
 )
-from arc_llama.bline_runtime import build_bline_launch_plan, stop_container, write_key_file
+from arc_llama.bline_runtime import (
+    bline_device_lost_line,
+    build_bline_launch_plan,
+    describe_bline_device_lost_failure,
+    stop_container,
+    write_key_file,
+)
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import has_mtp_heads, trained_context_length
@@ -1514,6 +1520,14 @@ class LlamaServer:
             log_line=busy_line,
         )
 
+    def _device_lost_failure(self, log_text: str | None = None) -> StartupFailureError | None:
+        if not (self.plan.container or self.plan.accept_empty_health):
+            return None
+        lost_line = bline_device_lost_line(self.run_log() if log_text is None else log_text)
+        if lost_line is None:
+            return None
+        return describe_bline_device_lost_failure(self.name, log_line=lost_line)
+
     async def _wait_ready_health(self, timeout: float) -> bool:
         deadline = time.time() + timeout
         last_progress = time.time()
@@ -1535,6 +1549,11 @@ class LlamaServer:
                         with contextlib.suppress(Exception):
                             await self.astop(drain_seconds=1.0)
                         raise busy_exc
+                    device_lost_exc = await asyncio.to_thread(self._device_lost_failure)
+                    if device_lost_exc is not None:
+                        with contextlib.suppress(Exception):
+                            await self.astop(drain_seconds=1.0)
+                        raise device_lost_exc
                     log.warning("[%s] process exited before becoming healthy", self.name)
                     return False
                 try:
