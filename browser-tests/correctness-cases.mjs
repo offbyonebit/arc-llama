@@ -77,6 +77,11 @@ export async function testBlineCorrectnessWarningAndUnavailable({page,origin}) {
   assert.match(qwenText,/self-check warning.*v1\.5\.14/s);
   assert.match(qwenText,/updating or reinstalling B-Line/);
   assert.doesNotMatch(qwenText,/runtime rollback/i);
-  assert.equal(await qwenCard.getByRole('link',{name:'B-Line settings'}).getAttribute('href'),'/#bline');
+  const settingsLink=qwenCard.getByRole('link',{name:'B-Line settings'});
+  assert.equal(await settingsLink.getAttribute('href'),'/#bline');
   assert.equal(await page.locator('.model-card[data-model-name="gemma"]').getByText(/self-check warning/).count(),0);
+  await settingsLink.click();
+  await page.waitForFunction(()=>location.hash==='#bline');
+  await page.locator('.dashboard[data-dashboard-view="discover"]').waitFor();
+  assert.equal(await page.locator('#paper-discover').isVisible(),true);
 }

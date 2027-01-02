@@ -214,6 +214,21 @@ async def test_bline_wrong_answer_warns_without_rollback_and_doctor_matches(
     assert res2.exit_code == 0, res2.output
     assert "b999" not in res2.output
 
+    checks._save(
+        cfg,
+        {
+            "qwen4": {
+                "status": "warning",
+                "engine": "bline",
+                "build": "v1.5.15",
+                "detail": "literal [red]tag[/red]",
+            }
+        },
+    )
+    res3 = CliRunner().invoke(cli_mod.cli, ["--config", str(cfg_path), "doctor"])
+    assert res3.exit_code == 0, res3.output
+    assert "literal [red]tag[/red]" in " ".join(res3.output.split())
+
 
 @pytest.mark.parametrize(
     ("chat_status", "chat_exc", "expected_fragment"),

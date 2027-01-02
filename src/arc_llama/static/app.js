@@ -873,7 +873,7 @@ function updateDashboardView() {
   const dashboard = $(".dashboard");
   if (!dashboard) return;
   const system = location.hash === "#system";
-  const discover = location.hash === "#discover" || location.hash.startsWith("#library");
+  const discover = location.hash === "#discover" || location.hash === "#bline" || location.hash.startsWith("#library");
   const view = system ? "system" : discover ? "discover" : "models";
   const label = system ? "System" : discover ? "Discover" : "Models";
   window.ArcPaper?.view(view);
