@@ -10,6 +10,7 @@
     let previewTimer = null, previewAbort = null, previewSequence = 0;
     let pendingReloadModel = null;
     const reloadWatch = new Map();
+    let feedbackOwner = null;
     function cancelPreview() {
       clearTimeout(previewTimer); previewAbort?.abort(); previewSequence++;
     }
@@ -23,7 +24,12 @@
       if (note) { note.textContent = text; note.hidden = !text; }
       if (button) button.hidden = !offer;
     }
-    function syncReloadOutcome(m) {
+    function setFeedback(text, color = "", owner = null) {
+      ctx.sFeedback.style.color = color;
+      ctx.sFeedback.textContent = text;
+      feedbackOwner = owner;
+    }
+    function syncReloadOutcome(m, { fromPoll = false } = {}) {
       const revertBtn = ctx.$("#s-revert");
       if (revertBtn) revertBtn.hidden = !(m && m.reload_error && m.can_revert_settings);
       if (!m) return;
@@ -31,20 +37,32 @@
         reloadWatch.delete(m.id);
         if (pendingReloadModel === m.id) pendingReloadModel = null;
         reloadNotice();
-        ctx.sFeedback.style.color = "var(--error, #e8b0b0)";
-        ctx.sFeedback.textContent = "Reload failed: " + m.reload_error;
+        if (!fromPoll || feedbackOwner !== "local") {
+          setFeedback("Reload failed: " + m.reload_error, "var(--error, #e8b0b0)", "reload-error");
+        }
         return;
       }
       const watch = reloadWatch.get(m.id);
-      if (!watch) return;
+      if (!watch) {
+        if (feedbackOwner === "reload-error") setFeedback("", "", null);
+        return;
+      }
       if (!m.loaded || m.reloading === true || m.state === "loading") {
         watch.sawInactive = true;
+        if (!fromPoll && feedbackOwner !== "local") {
+          setFeedback(
+            watch.kind === "revert" ? "Reverted. Reloading the model..." : "Saved. Reloading the model...",
+            "var(--accent-bright)",
+            "reloading",
+          );
+        }
       } else if (m.loaded && (m.reloading === false || watch.sawInactive)) {
         reloadWatch.delete(m.id);
-        ctx.sFeedback.style.color = "var(--success, var(--accent-bright))";
-        ctx.sFeedback.textContent = watch.kind === "revert"
-          ? "Loaded with the old settings."
-          : "Loaded with the new settings.";
+        setFeedback(
+          watch.kind === "revert" ? "Loaded with the old settings." : "Loaded with the new settings.",
+          "var(--success, var(--accent-bright))",
+          "loaded",
+        );
       }
     }
     function previewFit() {
@@ -79,10 +97,10 @@
           if (!response.ok) { const data = await response.json(); throw new Error(data.detail || response.status); }
         }
         pendingReloadModel = null;
-        if (modelId === ctx.selectedModel) { reloadNotice(); ctx.sFeedback.textContent = "Reloaded with saved settings."; }
+        if (modelId === ctx.selectedModel) { reloadNotice(); setFeedback("Reloaded with saved settings.", "var(--success, var(--accent-bright))", "loaded"); }
         ctx.fetchStatus().catch(() => {});
       } catch (error) {
-        if (modelId === ctx.selectedModel) ctx.sFeedback.textContent = `Reload failed: ${error.message}`;
+        if (modelId === ctx.selectedModel) setFeedback(`Reload failed: ${error.message}`, "var(--error, #e8b0b0)", "local");
       } finally { button.disabled = false; }
     }
     async function revertSettings() {
@@ -91,6 +109,7 @@
       const revertBtn = ctx.$("#s-revert");
       const applyBtn = ctx.$("#s-apply");
       if (!modelId || !m) return;
+      cancelPreview();
       if (revertBtn) revertBtn.disabled = true;
       if (applyBtn) applyBtn.disabled = true;
       try {
@@ -99,6 +118,8 @@
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || response.status);
+        ctx.invalidateStatusPoll?.();
+        const prevBlinePreset = m.bline_preset;
         m.ctx = data.recipe?.ctx ?? null;
         m.cache_type_k = data.recipe?.cache_type_k ?? null;
         m.cache_type_v = data.recipe?.cache_type_v ?? null;
@@ -116,22 +137,36 @@
             enabled: m.bline_preset === m.bline_vision_preset.vision_preset,
           };
         }
+        if (m.bline_preset !== prevBlinePreset) {
+          m.vision_supported = null;
+          if (Array.isArray(m.capabilities)) {
+            m.capabilities = m.capabilities.filter(c => c !== "vision");
+          }
+          ctx.syncAttachButton?.();
+        }
         m.reload_error = null;
         m.can_revert_settings = false;
+        m.reloading = !!data.reloading;
+        if (data.reloading) {
+          reloadWatch.set(modelId, { kind: "revert", sawInactive: false });
+        } else {
+          reloadWatch.delete(modelId);
+        }
         if (ctx.selectedModel !== modelId) return;
         pendingReloadModel = null;
         settingsDirty = false;
         dirtyFields.clear();
         renderedSettingsSignature = null;
-        reloadWatch.set(modelId, { kind: "revert", sawInactive: false });
-        renderSettingsPanel();
-        ctx.sFeedback.style.color = "var(--accent-bright)";
-        ctx.sFeedback.textContent = data.reloading ? "Reverted. Reloading the model..." : "Reverted to the old settings.";
+        setFeedback(
+          data.reloading ? "Reverted. Reloading the model..." : "Reverted to the old settings.",
+          "var(--accent-bright)",
+          data.reloading ? "reloading" : "loaded",
+        );
+        renderSettingsPanel({ force: true });
         ctx.fetchStatus().catch(() => {});
       } catch (error) {
         if (ctx.selectedModel === modelId) {
-          ctx.sFeedback.style.color = "var(--error, #e8b0b0)";
-          ctx.sFeedback.textContent = "Error: " + error.message;
+          setFeedback("Error: " + error.message, "var(--error, #e8b0b0)", "local");
         }
       } finally {
         if (revertBtn) revertBtn.disabled = false;
@@ -186,31 +221,30 @@
     // every 3 seconds, closing "Runtime for this model" and discarding preset
     // text typed but not yet saved once focus moved away.
     let renderedSettingsSignature = null;
-    function renderSettingsPanel({ poll = false } = {}) {
+    function renderSettingsPanel({ poll = false, force = false } = {}) {
       const m = ctx.models.find(m => m.id === ctx.selectedModel);
       if (settingsDraftModel === ctx.selectedModel) {
         if (!m?.loaded) reloadNotice();
         else if (pendingReloadModel === ctx.selectedModel) reloadNotice("Saved launch settings take effect on the next load.", true);
       }
-      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes", "engine", "engine_capabilities", "bline_preset", "bline_vision_preset", "reloading", "reload_error", "can_revert_settings", "state"].map(k => m[k])]);
-      if (poll && signature === renderedSettingsSignature) {
+      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes", "engine", "engine_capabilities", "bline_preset", "bline_vision_preset"].map(k => m[k])]);
+      if (!force && poll && signature === renderedSettingsSignature) {
         const fitLine = ctx.$("#s-fit");
         if (fitLine && !settingsDirty) fitLine.textContent = vramFitText(m || {});
-        syncReloadOutcome(m);
+        syncReloadOutcome(m, { fromPoll: true });
         return;
       }
       renderPresetPanel();
-      if (settingsDraftModel === ctx.selectedModel && (settingsDirty || ctx.sFields.contains(document.activeElement))) {
+      if (!force && settingsDraftModel === ctx.selectedModel && (settingsDirty || ctx.sFields.contains(document.activeElement))) {
         const fitLine = ctx.$("#s-fit");
         if (fitLine) fitLine.textContent = settingsDirty
           ? "Unsaved settings. Checking memory fit before Apply."
           : vramFitText(m || {});
-        syncReloadOutcome(m);
+        syncReloadOutcome(m, { fromPoll: poll });
         return;
       }
       if (settingsDraftModel !== ctx.selectedModel) {
-        ctx.sFeedback.textContent = "";
-        ctx.sFeedback.style.color = "";
+        setFeedback("", "", null);
       }
       cancelPreview();
       settingsDraftModel = ctx.selectedModel;
@@ -271,7 +305,7 @@
           field.addEventListener("input", markDirty);
           field.addEventListener("change", markDirty);
         });
-        syncReloadOutcome(m);
+        syncReloadOutcome(m, { fromPoll: poll });
         return;
       }
       const contextTokens = m.ctx        ?? 32768;
@@ -333,7 +367,7 @@
         field.addEventListener("input", markDirty);
         field.addEventListener("change", markDirty);
       });
-      syncReloadOutcome(m);
+      syncReloadOutcome(m, { fromPoll: poll });
     }
 
     // Honest VRAM fit line for the settings panel, from /admin/status's
@@ -359,8 +393,7 @@
       const m = ctx.models.find(m => m.id === ctx.selectedModel);
       if (!m) return;
       if (dirtyFields.size === 0) {
-        ctx.sFeedback.style.color = "";
-        ctx.sFeedback.textContent = "Nothing to change.";
+        setFeedback("Nothing to change.", "", "local");
         return;
       }
       const env = Object.create(null);
@@ -370,7 +403,7 @@
           const separator = line.indexOf("=");
           const key = line.slice(0, separator).trim();
           if (separator < 1 || !key || /[=\0]/.test(key) || Object.hasOwn(env, key)) {
-            ctx.sFeedback.textContent = "Use one unique KEY=value per line.";
+            setFeedback("Use one unique KEY=value per line.", "var(--error, #e8b0b0)", "local");
             return;
           }
           env[key] = line.slice(separator + 1);
@@ -389,7 +422,7 @@
         const rawBudget = ctx.$("#s-rbudget").value.trim();
         const reasoningBudget = rawBudget === "" ? null : Number(rawBudget);
         if (reasoningBudget !== null && (!Number.isInteger(reasoningBudget) || reasoningBudget < -1 || reasoningBudget > 131072)) {
-          ctx.sFeedback.textContent = "Thinking budget must be a whole number from -1 to 131072.";
+          setFeedback("Thinking budget must be a whole number from -1 to 131072.", "var(--error, #e8b0b0)", "local");
           return;
         }
         body.reasoning_budget = reasoningBudget;
@@ -402,8 +435,10 @@
         body.bline_preset = ctx.$("#s-bline-vision")?.checked ? vp.vision_preset : vp.default_preset;
       }
       const btn = ctx.$("#s-apply");
+      const revertBtn = ctx.$("#s-revert");
       btn.disabled = true;
-      ctx.sFeedback.textContent = "";
+      if (revertBtn) revertBtn.disabled = true;
+      setFeedback("", "", null);
       const defaults = { ctx: 32768, cache_type_k: "q8_0", cache_type_v: "q8_0", parallel: 1, kv_class: "default", reasoning_budget: null };
       const launchChanged = ["ctx", "cache_type_k", "cache_type_v", "parallel", "kv_class", "reasoning_budget"]
         .some(key => Object.hasOwn(body, key) && body[key] !== (m[key] ?? defaults[key]))
@@ -417,6 +452,7 @@
         });
         const data = await r.json();
         if (!r.ok) throw new Error(data.detail || r.status);
+        ctx.invalidateStatusPoll?.();
         for (const key of ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "idle_unload_minutes", "kv_class", "llama_server", "env"]) {
           if (Object.hasOwn(body, key)) m[key] = body[key];
         }
@@ -440,17 +476,20 @@
         }
         m.reload_error = null;
         m.can_revert_settings = false;
-        if (ctx.selectedModel !== modelId) return;
-        const revertBtn = ctx.$("#s-revert");
-        if (revertBtn) revertBtn.hidden = true;
         if (data.reloading) {
+          m.reloading = true;
           reloadWatch.set(modelId, { kind: "apply", sawInactive: false });
         } else {
           reloadWatch.delete(modelId);
           m.reloading = false;
         }
-        ctx.sFeedback.style.color = "var(--accent-bright)";
-        ctx.sFeedback.textContent = data.reloading ? "Saved. Reloading the model..." : "Saved.";
+        if (ctx.selectedModel !== modelId) return;
+        if (revertBtn) revertBtn.hidden = true;
+        setFeedback(
+          data.reloading ? "Saved. Reloading the model..." : "Saved.",
+          "var(--accent-bright)",
+          data.reloading ? "reloading" : "loaded",
+        );
         pendingReloadModel = wasLoaded && launchChanged && !data.reloading ? modelId : null;
         reloadNotice(pendingReloadModel ? "Saved launch settings take effect on the next load." : "", !!pendingReloadModel);
         settingsDirty = false;
@@ -460,10 +499,10 @@
         ctx.fetchStatus().catch(() => {});
       } catch (e) {
         if (ctx.selectedModel !== modelId) return;
-        ctx.sFeedback.style.color = "#e8b0b0";
-        ctx.sFeedback.textContent = "Error: " + e.message;
+        setFeedback("Error: " + e.message, "var(--error, #e8b0b0)", "local");
       } finally {
         btn.disabled = false;
+        if (revertBtn) revertBtn.disabled = false;
       }
     }
 

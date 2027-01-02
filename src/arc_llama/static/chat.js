@@ -558,6 +558,7 @@ const settingsComponent = window.ArcChat.createSettings({
   request: (...args) => fetch(...args),
   storage: { getItem: (...args) => localStorage.getItem(...args), setItem: (...args) => localStorage.setItem(...args) },
   refreshBudget,
+  invalidateStatusPoll: () => { statusPollEpoch++; },
   syncAttachButton,
   sFeedback,
   sFields,
@@ -1196,11 +1197,14 @@ function syncDeviceWarningNotice() {
   if (shouldAutoScroll(chatLog)) autoScroll(chatLog);
 }
 
+let statusPollEpoch = 0;
 async function fetchStatus() {
   statusPollInFlight = true;
+  const pollEpoch = statusPollEpoch;
   try {
     refreshPaperJobs();
     const r = await fetchWithTimeout("/admin/status", { headers: authHeaders() });
+    if (pollEpoch !== statusPollEpoch) return;
     if (!r.ok) {
       if (r.status === 401 || r.status === 403) {
         if (!adminToken) await refreshLoadedFromModels();
@@ -1211,6 +1215,7 @@ async function fetchStatus() {
       return;
     }
     const data = await r.json();
+    if (pollEpoch !== statusPollEpoch) return;
     notePollSuccess({ deferUi: true });
     const sig = statusModelsSignature(data.models);
     const listChanged = lastStatusModelsKey !== null && sig !== lastStatusModelsKey;
@@ -1218,6 +1223,7 @@ async function fetchStatus() {
     if (listChanged) modelsRefreshPending = true;
     if (listChanged || modelsRefreshPending || (!modelsLoadedOnce && models.length === 0)) {
       await fetchModels();
+      if (pollEpoch !== statusPollEpoch) return;
     }
     const modelMap = new Map((data.models || []).map(m => [m.name, m]));
     const waiting = document.querySelector(".load-wait-card .content");
@@ -1238,8 +1244,8 @@ async function fetchStatus() {
         m.reloading     = Object.hasOwn(s, "reloading") ? !!s.reloading : undefined;
         m.reload_error  = s.reload_error || null;
         m.can_revert_settings = !!s.can_revert_settings;
-        m.ctx           = s.ctx           ?? m.ctx;
-        m.cache_type_k  = s.cache_type_k  ?? m.cache_type_k;
+        if (Object.hasOwn(s, "ctx")) m.ctx = s.ctx;
+        if (Object.hasOwn(s, "cache_type_k")) m.cache_type_k = s.cache_type_k;
         if (Object.hasOwn(s, "parallel")) m.parallel = s.parallel;
         if (Object.hasOwn(s, "idle_unload_minutes")) m.idle_unload_minutes = s.idle_unload_minutes;
         if (Object.hasOwn(s, "reasoning_budget")) m.reasoning_budget = s.reasoning_budget;
@@ -1248,7 +1254,7 @@ async function fetchStatus() {
         if (Object.hasOwn(s, "vision_supported")) m.vision_supported = s.vision_supported;
         if (Object.hasOwn(s, "bline_preset")) m.bline_preset = s.bline_preset || null;
         if (Object.hasOwn(s, "bline_vision_preset")) m.bline_vision_preset = s.bline_vision_preset || null;
-        m.cache_type_v  = s.cache_type_v  ?? m.cache_type_v;
+        if (Object.hasOwn(s, "cache_type_v")) m.cache_type_v = s.cache_type_v;
         m.kv_class      = s.kv_class      ?? m.kv_class;
         m.vram_estimate = s.vram_estimate || null;
         m.llama_server = s.llama_server || "";

@@ -511,6 +511,7 @@ def create_app(
         app.state.model_last_good_settings = {}
         app.state.model_reloading = set()
         app.state.model_reload_gen = {}
+        app.state.reload_tasks = set()
         app.state.harness_installs = HarnessInstallManager(cfg, config_path or default_config_path())
         app.state.bline_installer = bline_runtime.BLineInstaller(cfg, _add_bline_model)
         app.state.work_profiles = ProfileStore((state_dir / "work-profiles.json") if state_dir else Path(".arc_llama_work_profiles.json"))
@@ -609,6 +610,11 @@ def create_app(
             await app.state.mcp_manager.stop()
             if cfg.upstreams:
                 await app.state.upstream_mgr.close()
+            tasks = list(getattr(app.state, "reload_tasks", ()))
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             await app.state.router.shutdown()
 
     @asynccontextmanager
@@ -2833,6 +2839,7 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail=f"Upstream model cannot be loaded locally: {name!r}"
             )
+        gens_before = dict(_reload_state(request.app)[3])
         try:
             model, srv = await rt.ensure_active(name)
         except KeyError:
@@ -2849,10 +2856,11 @@ def create_app(
         # crashed between readiness and this line.
         loaded_ok = bool(srv.is_running and srv.ready)
         if loaded_ok:
-            reload_errors, last_good_settings, reloading_models, _gens = _reload_state(request.app)
-            reload_errors.pop(model.name, None)
-            last_good_settings.pop(model.name, None)
-            reloading_models.discard(model.name)
+            reload_errors, last_good_settings, reloading_models, gens = _reload_state(request.app)
+            if gens.get(model.name, 0) == gens_before.get(model.name, 0):
+                reload_errors.pop(model.name, None)
+                last_good_settings.pop(model.name, None)
+                reloading_models.discard(model.name)
         return {"name": model.name, "loaded": loaded_ok}
 
     @app.post("/admin/idle-hold/{name}")
@@ -3009,7 +3017,13 @@ def create_app(
                 )
             return {"filename": file.filename, "text": text}
 
-    reload_tasks: set[asyncio.Task[None]] = set()
+    def _schedule_reload_task(app: FastAPI, rt: Router, name: str, gen: int) -> None:
+        tasks = getattr(app.state, "reload_tasks", None)
+        if tasks is None:
+            tasks = app.state.reload_tasks = set()
+        task = asyncio.create_task(_reload_after_edit(app, rt, name, gen))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def _reload_after_edit(app: FastAPI, rt: Router, name: str, gen: int) -> None:
         errors, last_good, reloading, gens = _reload_state(app)
@@ -3032,10 +3046,11 @@ def create_app(
     async def _replace_model_settings(
         app: FastAPI,
         name: str,
-        settings: dict[str, Any],
+        settings: dict[str, Any] | None,
         *,
         reload_model: bool = True,
         clear_tune: bool = False,
+        from_last_good: bool = False,
         clear_last_good: bool = False,
     ) -> dict[str, Any]:
         """Replace a model's full launch settings atomically and optionally reload it."""
@@ -3046,6 +3061,16 @@ def create_app(
             model = c.find_model(name)
             if model is None:
                 raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
+            if from_last_good:
+                saved_good = last_good.get(name)
+                if saved_good is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"No previous running settings are saved for model {name!r}",
+                    )
+                settings = copy.deepcopy(saved_good)
+            if settings is None:
+                raise HTTPException(status_code=400, detail="Missing replacement settings")
             previous = _snapshot_model_settings(model)
             previous_tune = (
                 model.tune_state,
@@ -3054,6 +3079,8 @@ def create_app(
                 model.tune_error,
             )
             saved_settings = c.model_saved_settings.get(name)
+            prev_error = errors.get(name)
+            prev_last_good = last_good.get(name)
             model.recipe = copy.deepcopy(settings["recipe"])
             model.kv_class = settings["kv_class"]
             model.llama_server = settings["llama_server"]
@@ -3094,6 +3121,10 @@ def create_app(
                 last_good.pop(name, None)
             gen = gens.get(name, 0) + 1
             gens[name] = gen
+            if reload_model:
+                reloading_models.add(name)
+            else:
+                reloading_models.discard(name)
             bline_preset_changed = model.bline_preset != previous["bline_preset"]
             resp = {
                 "name": name,
@@ -3105,23 +3136,29 @@ def create_app(
                 "bline_preset": model.bline_preset or None,
             }
         if bline_preset_changed:
-            bline_caps = getattr(rt, "bline_caps", None)
-            if bline_caps is not None:
-                await asyncio.to_thread(bline_caps.invalidate, name)
-            existing_srv = rt._servers.get(name)
-            if existing_srv is not None and hasattr(existing_srv, "bline_modalities"):
-                existing_srv.bline_modalities = None
-        rebuilt, was_running = await rt.rebuild_model(name)
-        if reload_model:
+            await _invalidate_bline_caps(rt, name)
+        try:
+            rebuilt, was_running = await rt.rebuild_model(name)
+        except Exception:
+            if gens.get(name) == gen:
+                reloading_models.discard(name)
+                if prev_error is not None:
+                    errors[name] = prev_error
+                if clear_last_good and prev_last_good is not None:
+                    last_good[name] = prev_last_good
+            raise
+        is_current_gen = gens.get(name) == gen
+        will_reload = bool(reload_model and rebuilt and is_current_gen)
+        if will_reload:
             reloading_models.add(name)
-            task = asyncio.create_task(_reload_after_edit(app, rt, name, gen))
-            reload_tasks.add(task)
-            task.add_done_callback(reload_tasks.discard)
+            _schedule_reload_task(app, rt, name, gen)
+        elif is_current_gen:
+            reloading_models.discard(name)
         return {
             **resp,
             "rebuilt": rebuilt,
             "stopped_running_instance": was_running,
-            "reloading": bool(reload_model),
+            "reloading": will_reload,
         }
 
     @app.post("/admin/models/{name}/edit")
@@ -3558,14 +3595,19 @@ def create_app(
             reload_errors, last_good_settings, reloading_models, reload_gens = _reload_state(
                 request.app
             )
-            had_failed_reload = name in reload_errors
+            prev_reload_error = reload_errors.get(name)
+            prev_last_good = last_good_settings.get(name)
+            had_failed_reload = prev_reload_error is not None
             was_reloading_before = name in reloading_models
+            srv_before = rt._servers.get(name)
+            was_running_before = bool(srv_before and srv_before.is_running)
             previous_recipe, previous_kv_class = model.recipe, model.kv_class
             previous_runtime = model.llama_server, model.env
             previous_idle = model.idle_unload_minutes
             previous_bline_preset = model.bline_preset
             saved_settings = c.model_saved_settings.get(name)
             persist = body.get("persist", True) is not False
+            want_reload = body.get("reload") is True
             if not persist and saved_settings is None:
                 saved_entry = {
                     "recipe": previous_recipe,
@@ -3604,9 +3646,25 @@ def create_app(
                     status_code=500,
                     detail=f"Could not persist config; edit rolled back: {e}",
                 ) from e
+            after_sig = launch_sig(name) if callable(launch_sig) else None
+            sig_unchanged = (
+                before_sig is not None and after_sig is not None and before_sig == after_sig
+            )
+            will_rebuild = not sig_unchanged or (persist and had_failed_reload and want_reload)
+            gen: int | None = None
             if persist:
                 reload_errors.pop(name, None)
-            after_sig = launch_sig(name) if callable(launch_sig) else None
+                if not want_reload:
+                    last_good_settings.pop(name, None)
+            if will_rebuild:
+                gen = reload_gens.get(name, 0) + 1
+                reload_gens[name] = gen
+                if persist and want_reload and (was_running_before or had_failed_reload or was_reloading_before):
+                    reloading_models.add(name)
+                else:
+                    reloading_models.discard(name)
+            elif persist and not want_reload:
+                reloading_models.discard(name)
             bline_preset_changed = next_bline_preset != previous_bline_preset
             resp_recipe = copy.deepcopy(recipe)
             resp_runtime = model.llama_server
@@ -3614,34 +3672,47 @@ def create_app(
             resp_kv_class = model.kv_class
             resp_bline_preset = model.bline_preset
         if bline_preset_changed:
-            bline_caps = getattr(rt, "bline_caps", None)
-            if bline_caps is not None:
-                await asyncio.to_thread(bline_caps.invalidate, name)
-            existing_srv = rt._servers.get(name)
-            if existing_srv is not None and hasattr(existing_srv, "bline_modalities"):
-                existing_srv.bline_modalities = None
-        sig_unchanged = (
-            before_sig is not None and after_sig is not None and before_sig == after_sig
-        )
-        want_reload = body.get("reload") is True
-        if sig_unchanged and not (had_failed_reload and want_reload):
+            await _invalidate_bline_caps(rt, name)
+        if not will_rebuild:
             rebuilt, was_running, reloading = False, False, False
         else:
             if not sig_unchanged:
-                rebuilt, was_running = await rt.rebuild_model(name)
+                try:
+                    rebuilt, was_running = await rt.rebuild_model(name)
+                except Exception:
+                    if gen is not None and reload_gens.get(name) == gen:
+                        reloading_models.discard(name)
+                        if persist and prev_reload_error is not None:
+                            reload_errors[name] = prev_reload_error
+                        if persist and not want_reload and prev_last_good is not None:
+                            last_good_settings[name] = prev_last_good
+                    raise
             else:
                 rebuilt, was_running = True, False
-            if persist and was_running and not was_reloading_before and not had_failed_reload:
+            is_current_gen = gen is not None and reload_gens.get(name) == gen
+            if (
+                is_current_gen
+                and persist
+                and want_reload
+                and was_running
+                and was_running_before
+                and not was_reloading_before
+                and not had_failed_reload
+            ):
                 last_good_settings[name] = before_snapshot
             # Tuners leave reload unset: they load each trial themselves.
-            reloading = want_reload and rebuilt and (was_running or had_failed_reload)
-            if reloading:
-                gen = reload_gens.get(name, 0) + 1
-                reload_gens[name] = gen
+            reloading = (
+                is_current_gen
+                and want_reload
+                and rebuilt
+                and (was_running or (persist and (had_failed_reload or was_reloading_before)))
+            )
+            if reloading and gen is not None:
+                reload_errors.pop(name, None)
                 reloading_models.add(name)
-                task = asyncio.create_task(_reload_after_edit(request.app, rt, name, gen))
-                reload_tasks.add(task)
-                task.add_done_callback(reload_tasks.discard)
+                _schedule_reload_task(request.app, rt, name, gen)
+            elif is_current_gen:
+                reloading_models.discard(name)
         return {
             "name": name,
             "changed": changed,
@@ -3660,21 +3731,12 @@ def create_app(
         name: str, request: Request, _auth: None = Depends(_require_admin)
     ) -> dict:
         """Restore the last settings a model ran with before a failed reload and reload it."""
-        c: Config = request.app.state.cfg
-        if c.find_model(name) is None:
-            raise HTTPException(status_code=404, detail=f"Unknown model: {name!r}")
-        _errors, last_good_settings, _reloading, _gens = _reload_state(request.app)
-        saved = last_good_settings.get(name)
-        if saved is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"No previous running settings are saved for model {name!r}",
-            )
         res = await _replace_model_settings(
             request.app,
             name,
-            copy.deepcopy(saved),
+            None,
             reload_model=True,
+            from_last_good=True,
             clear_last_good=True,
         )
         return {**res, "reverted": True}
@@ -4834,19 +4896,31 @@ def _snapshot_model_settings(model: Any) -> dict[str, Any]:
 
 
 def _extract_reload_error(exc: Exception) -> str:
+    text = ""
     if isinstance(exc, HTTPException):
         detail = exc.detail
         if isinstance(detail, dict):
             msg = detail.get("message") or detail.get("detail")
             if isinstance(msg, str) and msg.strip():
-                return msg.strip()
-        if isinstance(detail, str) and detail.strip():
-            return detail.strip()
-    msg_attr = getattr(exc, "message", None)
-    if isinstance(msg_attr, str) and msg_attr.strip():
-        return msg_attr.strip()
-    text = str(exc).strip()
-    return text or type(exc).__name__
+                text = msg.strip()
+        elif isinstance(detail, str) and detail.strip():
+            text = detail.strip()
+    if not text:
+        msg_attr = getattr(exc, "message", None)
+        if isinstance(msg_attr, str) and msg_attr.strip():
+            text = msg_attr.strip()
+    if not text:
+        text = str(exc).strip() or type(exc).__name__
+    return text if len(text) <= 500 else text[:497] + "..."
+
+
+async def _invalidate_bline_caps(rt: Any, name: str) -> None:
+    bline_caps = getattr(rt, "bline_caps", None)
+    if bline_caps is not None:
+        await asyncio.to_thread(bline_caps.invalidate, name)
+    existing_srv = rt._servers.get(name)
+    if existing_srv is not None and hasattr(existing_srv, "bline_modalities"):
+        existing_srv.bline_modalities = None
 
 
 def _call_template_cache_get(fn: Any, path: str, pre_stat: tuple[str, int, int] | None) -> Any:
