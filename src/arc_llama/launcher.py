@@ -467,20 +467,22 @@ def _attach_kill_on_close_job(proc: Any, *, kernel32: Any | None = None) -> int 
     try:
         job = _create_kill_on_close_job(kernel32)
         if job is None:
-            log.debug("Could not create Windows Job Object for pid=%s", getattr(proc, "pid", "?"))
+            log.warning("Could not create Windows Job Object for pid=%s", getattr(proc, "pid", "?"))
             return None
         if not _assign_process_to_job(kernel32, job, proc):
-            log.debug("Could not assign pid=%s to Windows Job Object", getattr(proc, "pid", "?"))
+            log.warning("Could not assign pid=%s to Windows Job Object", getattr(proc, "pid", "?"))
             kernel32.CloseHandle(job)
             return None
         return job
-    except (AttributeError, OSError, TypeError, ValueError):
+    except (AttributeError, ctypes.ArgumentError, OSError, TypeError, ValueError):
         if job is not None:
             try:
                 kernel32.CloseHandle(job)
-            except (AttributeError, OSError):
+            except (AttributeError, ctypes.ArgumentError, OSError):
                 pass
-        log.debug("Windows Job Object setup failed for pid=%s", getattr(proc, "pid", "?"), exc_info=True)
+        log.warning(
+            "Windows Job Object setup failed for pid=%s", getattr(proc, "pid", "?"), exc_info=True
+        )
         return None
 
 
@@ -496,8 +498,12 @@ def _close_job_handle(job: int | None, *, kernel32: Any | None = None) -> None:
     if kernel32 is None:
         return
     try:
+        from ctypes import wintypes
+
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         kernel32.CloseHandle(job)
-    except (AttributeError, OSError):
+    except (AttributeError, ctypes.ArgumentError, OSError):
         pass
 
 

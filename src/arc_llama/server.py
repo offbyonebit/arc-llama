@@ -3001,7 +3001,11 @@ def create_app(
     async def admin_stop_leftover(
         pid: int, request: Request, _auth: None = Depends(_require_admin)
     ) -> Any:
-        from arc_llama.gpu_ownership import is_engine_pid, stop_leftover_engine
+        from arc_llama.gpu_ownership import (
+            container_engine_pids,
+            is_engine_pid,
+            stop_leftover_engine,
+        )
 
         if pid <= 0:
             raise HTTPException(status_code=400, detail="PID must be a positive integer.")
@@ -3013,6 +3017,12 @@ def create_app(
             and getattr(proc, "pid", None) is not None
             and getattr(srv, "is_running", False)
         }
+        running = set(rt.running_models())
+        bline_ports = {
+            m.port for m in rt.cfg.models if m.engine == "bline" and m.name in running
+        }
+        if bline_ports:
+            managed |= await asyncio.to_thread(container_engine_pids, bline_ports)
         if pid in managed:
             raise HTTPException(
                 status_code=400,

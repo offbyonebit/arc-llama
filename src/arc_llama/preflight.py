@@ -180,7 +180,7 @@ def _check_port(host: str, port: int, *, managed_pids: set[int] | None = None) -
                 raise StartupFailureError(
                     "port_in_use",
                     f"Model port {host}:{port} is held by a leftover {name} process (PID {pid}).",
-                    f"Stop the leftover {name} process (PID {pid}) and retry.",
+                    f"Stop the leftover {name} process (PID {pid}) via POST /admin/stop-leftover/{pid} or manually, then retry.",
                     details={
                         "host": host,
                         "port": port,

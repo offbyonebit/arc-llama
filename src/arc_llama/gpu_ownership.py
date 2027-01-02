@@ -126,7 +126,6 @@ def container_engine_pids(ports: set[int]) -> set[int]:
     return pids
 
 
-_WINDOWS_ENGINE_NAMES = ("llama-server.exe", "xenithium-server.exe")
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
@@ -142,7 +141,7 @@ def _cmdline_has_port(args: list[str], port: int) -> bool:
 
 def _match_engine_name(name: str) -> str | None:
     base = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
-    if base in ("llama-server", "llama-server.exe") or base.startswith("llama-server"):
+    if base in ("llama-server", "llama-server.exe"):
         return "llama-server"
     if base in ("xenithium-server", "xenithium-server.exe", "xenithium-serve"):
         return "xenithium-server"
@@ -151,6 +150,7 @@ def _match_engine_name(name: str) -> str | None:
 
 def _windows_process_image_name(pid: int) -> str | None:
     """Return the executable path/name of *pid* on Windows, or None."""
+    import csv
     import ctypes
     from ctypes import wintypes
 
@@ -178,7 +178,7 @@ def _windows_process_image_name(pid: int) -> str | None:
                         return buf.value
                 finally:
                     kernel32.CloseHandle(handle)
-        except (AttributeError, OSError, TypeError, ValueError):
+        except (AttributeError, ctypes.ArgumentError, OSError, TypeError, ValueError):
             pass
     import subprocess
 
@@ -187,43 +187,46 @@ def _windows_process_image_name(pid: int) -> str | None:
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=5.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    for line in done.stdout.splitlines():
-        line = line.strip()
-        if line.startswith('"'):
-            return line.split('"', 2)[1]
+    for row in csv.reader(done.stdout.splitlines()):
+        if len(row) >= 2 and row[1].strip() == str(pid):
+            return row[0].strip()
     return None
 
 
 def _windows_listening_pids_on_port(port: int) -> list[int]:
-    """Return Windows PIDs reported as ``LISTENING`` on *port* via ``netstat``."""
+    """Return Windows PIDs listening on *port* (IPv4 and IPv6, locale-independent)."""
     import subprocess
 
     try:
         done = subprocess.run(
-            ["netstat", "-ano", "-p", "TCP"],
+            ["netstat", "-ano"],
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=5.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return []
     suffix = f":{port}"
     pids: list[int] = []
     for line in done.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
-            if parts[1].endswith(suffix) and parts[4].isdigit():
-                pid = int(parts[4])
-                if pid > 0 and pid not in pids:
-                    pids.append(pid)
+        if len(parts) < 5 or parts[0].upper() not in ("TCP", "TCPV6"):
+            continue
+        is_listener = parts[3].upper() == "LISTENING" or parts[2] in ("0.0.0.0:0", "[::]:0")
+        if is_listener and parts[1].endswith(suffix) and parts[4].isdigit():
+            pid = int(parts[4])
+            if pid > 0 and pid not in pids:
+                pids.append(pid)
     return pids
 
 
@@ -290,7 +293,7 @@ def is_engine_pid(pid: int) -> bool:
 
 
 def stop_leftover_engine(pid: int) -> bool:
-    """Stop *pid* only if it still resolves to an engine process. Return True if gone."""
+    """Stop *pid* only if it still resolves to an engine process. Return True if confirmed gone."""
     import signal
     import time
 
@@ -300,6 +303,11 @@ def stop_leftover_engine(pid: int) -> bool:
         return False
     kill_process_tree(pid)
     if sys.platform == "win32":
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if not is_engine_pid(pid):
+                return True
+            time.sleep(0.05)
         return not is_engine_pid(pid)
     try:
         os.kill(pid, 0)
@@ -329,7 +337,16 @@ def stop_leftover_engine(pid: int) -> bool:
         return True
     except PermissionError:
         return False
-    return True
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+    return False
 
 
 def drm_gpu_clients(
