@@ -2103,3 +2103,292 @@ export async function testChatHistoryShowsAllAndRestoresModel({ page, origin }) 
     throw new Error("Sending a message truncated chat-119 out of the in-memory history list");
   }
 }
+
+export async function testPg17ChatLiveModelsAndConnection({ page, origin }) {
+  const json = (status, body) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  let modelsPayload = [
+    { id: "qwen", object: "model", owned_by: "arc-llama", created: 1, metadata: { display_name: "Qwen 3", loaded: true, ctx: 8192 } },
+    { id: "gemma", object: "model", owned_by: "arc-llama", created: 2, metadata: { display_name: "Gemma", loaded: false, ctx: 4096 } },
+  ];
+  let statusModels = [
+    { name: "qwen", display_name: "Qwen 3", loaded: true, state: "ready", ctx: 8192, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: true } },
+    { name: "gemma", display_name: "Gemma", loaded: false, state: "idle", ctx: 4096, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: true } },
+  ];
+  let statusMode = "ok";
+  let modelsMode = "ok";
+  let modelsCalls = 0;
+  let hangResolve = null;
+
+  await page.route("**/v1/models", async route => {
+    modelsCalls += 1;
+    if (modelsMode === "503") return route.fulfill(json(503, { detail: "down" }));
+    if (modelsMode === "401") return route.fulfill(json(401, { detail: "denied" }));
+    if (modelsMode === "403") return route.fulfill(json(403, { detail: "forbidden" }));
+    return route.fulfill(json(200, { object: "list", data: modelsPayload }));
+  });
+  await page.route("**/admin/status", async route => {
+    if (statusMode === "hang") {
+      await new Promise(resolve => {
+        hangResolve = resolve;
+        setTimeout(resolve, 12000);
+      });
+      return route.abort("aborted").catch(() => {});
+    }
+    if (statusMode === "401") return route.fulfill(json(401, { detail: "denied" }));
+    if (statusMode === "403") return route.fulfill(json(403, { detail: "forbidden" }));
+    if (statusMode === "503") return route.fulfill(json(503, { detail: "down" }));
+    return route.fulfill(json(200, {
+      server: { host: "127.0.0.1", port: 11437, single_resident: true, auto_tune: false },
+      gpus: [{ pci_slot: "0000:03:00.0", sycl_index: 0, arch: "battlemage", vram_mb: 24576, name: "Arc Pro B60", enabled: true }],
+      models: statusModels,
+      upstreams: [],
+    }));
+  });
+
+  // 1. Start from /chat?model=qwen&settings=1; close settings, pick gemma, enter draft.
+  await page.goto(`${origin}/chat?model=qwen&settings=1`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => document.getElementById("model-select")?.value === "qwen");
+  await page.waitForFunction(() => document.getElementById("settings-panel")?.classList.contains("open"));
+  await page.click("#settings-toggle");
+  await page.waitForFunction(() => !document.getElementById("settings-panel")?.classList.contains("open"));
+  await page.click("#paper-model-pill");
+  await page.click('.paper-model-option[data-model="gemma"]');
+  await page.fill("#message-input", "Keep my unsent draft");
+  await page.waitForFunction(() => document.getElementById("model-select")?.value === "gemma");
+  await page.evaluate(() => fetchStatus());
+
+  // 2. Add llama-new: appears in picker without reverting to ?model=qwen, reopening settings, or losing draft.
+  modelsPayload = [
+    ...modelsPayload,
+    { id: "llama-new", object: "model", owned_by: "arc-llama", created: 3, metadata: { display_name: "Llama New", loaded: false, ctx: 8192 } },
+  ];
+  statusModels = [
+    ...statusModels,
+    { name: "llama-new", display_name: "Llama New", loaded: false, state: "idle", ctx: 8192, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: true } },
+  ];
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "llama-new"));
+  const afterAdd = await page.evaluate(() => ({
+    selected: document.getElementById("model-select").value,
+    settingsOpen: document.getElementById("settings-panel").classList.contains("open"),
+    draft: document.getElementById("message-input").value,
+    hasInPaper: [...document.querySelectorAll(".paper-model-option")].some(b => b.dataset.model === "llama-new"),
+  }));
+  if (afterAdd.selected !== "gemma" || afterAdd.settingsOpen || afterAdd.draft !== "Keep my unsent draft" || !afterAdd.hasInPaper) {
+    throw new Error(`unexpected state after model add: ${JSON.stringify(afterAdd)}`);
+  }
+
+  // 3. Remove gemma: notice names gemma and newly picked model, draft preserved.
+  modelsPayload = modelsPayload.filter(m => m.id !== "gemma");
+  statusModels = statusModels.filter(m => m.name !== "gemma");
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("model-change-notice").hidden);
+  const noticeText = await page.textContent("#model-change-notice");
+  const newSel = await page.inputValue("#model-select");
+  if (!noticeText?.includes("gemma") || !noticeText?.includes(newSel)) {
+    throw new Error(`notice missing model names: notice=${noticeText} selected=${newSel}`);
+  }
+  if ((await page.inputValue("#message-input")) !== "Keep my unsent draft") {
+    throw new Error("draft was lost when picked model disappeared");
+  }
+
+  // 4. Missing-file model + upstream model cause zero extra /v1/models polls until file returns.
+  modelsPayload = [
+    ...modelsPayload,
+    { id: "gone-file", object: "model", owned_by: "arc-llama", created: 4, metadata: { display_name: "Gone", loaded: false, ctx: 4096, missing: true } },
+    { id: "remote-1", object: "model", owned_by: "upstream:lan", created: 5, metadata: { display_name: "Remote 1", loaded: true, ctx: 8192 } },
+  ];
+  statusModels = [
+    ...statusModels,
+    { name: "gone-file", display_name: "Gone", loaded: false, state: "idle", ctx: 4096, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: false } },
+  ];
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "remote-1"));
+  const beforeQuiet = modelsCalls;
+  await page.evaluate(async () => {
+    await fetchStatus();
+    await fetchStatus();
+    await fetchStatus();
+  });
+  if (modelsCalls !== beforeQuiet) {
+    throw new Error(`expected zero extra /v1/models polls with missing file + upstream, got ${modelsCalls - beforeQuiet}`);
+  }
+  modelsPayload = modelsPayload.map(m => m.id === "gone-file" ? { ...m, metadata: { ...m.metadata, missing: false } } : m);
+  statusModels = statusModels.map(m => m.name === "gone-file" ? { ...m, file_readiness: { available: true } } : m);
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "gone-file"));
+  if (modelsCalls !== beforeQuiet + 1) {
+    throw new Error(`expected 1 /v1/models fetch when missing file returned, got ${modelsCalls - beforeQuiet}`);
+  }
+
+  // 5. 401/403 do not count as failures; two 503s show banner + Offline pill; recovery clears both.
+  statusMode = "401";
+  await page.evaluate(() => fetchStatus());
+  statusMode = "403";
+  await page.evaluate(() => fetchStatus());
+  if (!(await page.locator("#connection-banner").isHidden())) {
+    throw new Error("401/403 on /admin/status incorrectly marked server unreachable");
+  }
+  statusMode = "503";
+  await page.evaluate(() => fetchStatus());
+  if (!(await page.locator("#connection-banner").isHidden())) {
+    throw new Error("banner appeared after only 1 failed check");
+  }
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
+  const banner = await page.textContent("#connection-banner");
+  const pillState = await page.textContent(".paper-model-state");
+  const statusLbl = await page.textContent("#status-text");
+  if (!banner?.includes("Can't reach Arc Llama") || pillState !== "Offline" || statusLbl !== "Can't reach Arc Llama") {
+    throw new Error(`bad offline UI: banner=${banner} pill=${pillState} status=${statusLbl}`);
+  }
+  if ((await page.locator(".message.error").count()) !== 0) {
+    throw new Error("poll failures added error cards to chat log");
+  }
+  // A 401/403 reply after an outage proves the server answered and must clear the banner.
+  statusMode = "403";
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
+  // Go offline again, then recover to 200 and verify Running / ready.
+  statusMode = "503";
+  await page.evaluate(() => fetchStatus());
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
+  statusMode = "ok";
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
+  if ((await page.textContent(".paper-model-state")) !== "Running" || (await page.textContent("#status-text")) !== "ready") {
+    throw new Error("paper pill or status-text did not recover to Running / ready");
+  }
+
+  // file_readiness true -> false on picked model removes it and shows notice; null/reordered/duplicate status handled.
+  modelsPayload = modelsPayload.map(m => m.id === "qwen" ? { ...m, metadata: { ...m.metadata, missing: true } } : m);
+  statusModels = statusModels.map(m => m.name === "qwen" ? { ...m, file_readiness: { available: false } } : m);
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("model-change-notice").hidden);
+  if (!(await page.textContent("#model-change-notice"))?.includes("qwen")) {
+    throw new Error("missing-file transition on picked model did not announce switch");
+  }
+  const beforeNoisy = modelsCalls;
+  statusModels = [
+    ...statusModels.slice().reverse(),
+    statusModels[0],
+  ];
+  await page.evaluate(() => fetchStatus());
+  await page.evaluate(() => fetchStatus());
+  if (modelsCalls !== beforeNoisy) {
+    // Reorder + duplicate of identical signature must stabilize after at most 1 sync, not loop.
+    const afterFirst = modelsCalls;
+    await page.evaluate(() => fetchStatus());
+    await page.evaluate(() => fetchStatus());
+    if (modelsCalls !== afterFirst) throw new Error("reordered/duplicate status models polled /v1/models repeatedly");
+  }
+  // Restore qwen and clean statusModels before hang/phone/restart checks.
+  modelsPayload = modelsPayload.map(m => m.id === "qwen" ? { ...m, metadata: { ...m.metadata, missing: false } } : m);
+  statusModels = statusModels.filter((m, idx, arr) => arr.findIndex(x => x.name === m.name) === idx)
+    .map(m => m.name === "qwen" ? { ...m, file_readiness: { available: true } } : m);
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "qwen"));
+
+  // 10s hang timeout counts as a failed check (paired with 1 503 -> banner shown).
+  statusMode = "hang";
+  const t0 = Date.now();
+  await page.evaluate(() => fetchStatus());
+  const waited = Date.now() - t0;
+  if (hangResolve) { hangResolve(); hangResolve = null; }
+  if (waited < 9500 || waited > 13000) {
+    throw new Error(`expected ~10s poll timeout abort, took ${waited}ms`);
+  }
+  statusMode = "503";
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
+  statusMode = "ok";
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
+
+  // 6. Phone path (no admin token): /admin/status 401 -> refreshLoadedFromModels handles add/remove/reorder/ensureModelLoaded/offline/401.
+  await page.route("**/admin/session-token", route => route.fulfill(json(403, {})));
+  await page.evaluate(() => sessionStorage.setItem("arc-llama-selected-model", "qwen"));
+  statusMode = "401";
+  modelsMode = "ok";
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => document.getElementById("model-select")?.value === "qwen");
+  await page.fill("#message-input", "Phone draft");
+  // Reorder only: must not rebuild select or clear notice; ensureModelLoaded re-reads refreshed loaded state.
+  modelsPayload = [
+    ...modelsPayload.slice().reverse().map(m => m.id === "qwen" ? { ...m, metadata: { ...m.metadata, loaded: true } } : m),
+    { id: "phone-added", object: "model", owned_by: "arc-llama", created: 6, metadata: { display_name: "Phone Added", loaded: false, ctx: 4096 } },
+  ];
+  await page.evaluate(() => {
+    const cur = models.find(m => m.id === "qwen");
+    if (cur) cur.loaded = false;
+    return ensureModelLoaded();
+  });
+  await page.waitForFunction(() => [...document.querySelectorAll("#model-select option")].some(o => o.value === "phone-added"));
+  modelsPayload = modelsPayload.filter(m => m.id !== "qwen");
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("model-change-notice").hidden);
+  if (!(await page.textContent("#model-change-notice"))?.includes("qwen") || (await page.inputValue("#message-input")) !== "Phone draft") {
+    throw new Error("phone removal notice or draft preservation failed");
+  }
+  modelsMode = "401";
+  const p401 = page.evaluate(() => fetchStatus());
+  await page.locator('.api-key-dialog button[value="cancel"]').waitFor({ state: "visible" });
+  await page.locator('.api-key-dialog button[value="cancel"]').click();
+  await p401;
+  modelsMode = "403";
+  await page.evaluate(() => fetchStatus());
+  if (!(await page.locator("#connection-banner").isHidden())) {
+    throw new Error("phone 401/403 on /v1/models marked server unreachable");
+  }
+  modelsMode = "503";
+  await page.evaluate(() => fetchStatus());
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
+  if ((await page.textContent(".paper-model-state")) !== "Offline" || (await page.locator(".message.error").count()) !== 0) {
+    throw new Error("phone offline banner/pill check failed");
+  }
+  modelsMode = "ok";
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.getElementById("connection-banner").hidden);
+  if ((await page.textContent(".paper-model-state")) === "Offline") {
+    throw new Error("phone paper pill stayed Offline after recovery");
+  }
+
+  // 7. Desktop startup during restart: real { admin_token } key, clean sessionStorage, synced statusModels.
+  await page.route("**/admin/session-token", route => route.fulfill(json(200, { admin_token: "test-admin-token" })));
+  await page.evaluate(() => sessionStorage.removeItem("arc-llama-selected-model"));
+  statusModels = [
+    { name: "llama-new", display_name: "Llama New", loaded: true, state: "ready", ctx: 8192, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: true } },
+    { name: "phone-added", display_name: "Phone Added", loaded: false, state: "idle", ctx: 4096, gpu_pci_slot: "0000:03:00.0", file_readiness: { available: true } },
+  ];
+  modelsPayload = [
+    { id: "llama-new", object: "model", owned_by: "arc-llama", created: 1, metadata: { display_name: "Llama New", loaded: true, ctx: 8192 } },
+    { id: "phone-added", object: "model", owned_by: "arc-llama", created: 2, metadata: { display_name: "Phone Added", loaded: false, ctx: 4096 } },
+  ];
+  statusMode = "503";
+  modelsMode = "503";
+  await page.goto(`${origin}/chat`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => !document.getElementById("connection-banner").hidden);
+  if ((await page.textContent("#status-text")) === "loading models") {
+    throw new Error("chat stayed stuck on 'loading models' during restart");
+  }
+  if ((await page.locator(".message.error").count()) !== 0) {
+    throw new Error("startup 503 added red error cards to chat");
+  }
+  statusMode = "ok";
+  modelsMode = "ok";
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => document.getElementById("connection-banner").hidden && document.getElementById("model-select")?.value === "llama-new");
+
+  // 8. Dropping to 0 models shows explicit empty notice; initial empty load does not loop /v1/models.
+  modelsPayload = [];
+  statusModels = [];
+  await page.evaluate(() => fetchStatus());
+  await page.waitForFunction(() => (document.getElementById("model-change-notice")?.textContent || "").includes("No models are available."));
+  const quietEmpty = modelsCalls;
+  await page.evaluate(async () => { await fetchStatus(); await fetchStatus(); });
+  if (modelsCalls !== quietEmpty) {
+    throw new Error(`empty model list polled /v1/models ${modelsCalls - quietEmpty} extra times`);
+  }
+}

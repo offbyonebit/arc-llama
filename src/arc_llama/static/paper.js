@@ -94,16 +94,16 @@
   let chooseModel=()=>{};
   const idOf=m=>m.id || m.name;
   const nameOf=m=>m.display_name || m.metadata?.display_name || idOf(m);
-  function syncModels(models, selected, choose, busy=false) {
+  function syncModels(models, selected, choose, busy=false, offline=false) {
     chooseModel=choose;
     const m=models.find(x=>idOf(x)===selected);
-    const loading=m?.state==='loading' || m?.state==='draining';
-    const running=!!(m?.loaded ?? m?.metadata?.loaded);
+    const loading=!offline && (m?.state==='loading' || m?.state==='draining');
+    const running=!offline && !!(m?.loaded ?? m?.metadata?.loaded);
     modelName.textContent=m ? nameOf(m) : 'Choose a model';
-    modelState.textContent=m ? loading ? m.state==='draining'?'Stopping':'Loading' : running ? 'Running' : 'Not loaded' : '';
+    modelState.textContent=offline ? 'Offline' : m ? loading ? m.state==='draining'?'Stopping':'Loading' : running ? 'Running' : 'Not loaded' : '';
     ring.className='paper-ring'+(loading?' loading':running?' running':'');
-    pill.title=m ? `${nameOf(m)} · ${modelState.textContent}` : 'Choose a model';
-    const sig=JSON.stringify([models.map(x=>[idOf(x),nameOf(x),x.loaded,x.metadata?.loaded,x.state]),selected,busy]);
+    pill.title=offline ? "Can't reach Arc Llama" : m ? `${nameOf(m)} · ${modelState.textContent}` : 'Choose a model';
+    const sig=JSON.stringify([models.map(x=>[idOf(x),nameOf(x),x.loaded,x.metadata?.loaded,x.state]),selected,busy,offline]);
     if(sig===modelSignature) return;
     modelSignature=sig;
     const focused=document.activeElement?.dataset?.model;
@@ -112,7 +112,7 @@
     if(!models.length) options.append(node('p','paper-notice','No models available. Add a model in Models.'));
     for(const model of models) {
       const item=node('button','paper-model-option'); item.type='button'; item.dataset.model=idOf(model); item.setAttribute('role','menuitemradio'); item.setAttribute('aria-checked',String(idOf(model)===selected));
-      item.append(node('span','',nameOf(model)),node('small','',model.state==='loading'?'Loading':model.state==='draining'?'Stopping':(model.loaded ?? model.metadata?.loaded) ? 'Running' : 'Not loaded'));
+      item.append(node('span','',nameOf(model)),node('small','',offline ? 'Offline' : model.state==='loading'?'Loading':model.state==='draining'?'Stopping':(model.loaded ?? model.metadata?.loaded) ? 'Running' : 'Not loaded'));
       item.disabled=busy;
       item.addEventListener('click',()=>{ chooseModel(idOf(model)); setMenu(false); pill.focus(); });
       options.append(item);

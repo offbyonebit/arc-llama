@@ -53,6 +53,7 @@ import {
   testChatReloadKeepsOpenChatAndPartial,
   testChatTitlesNoEmptiesAndNewFolder,
   testChatHistoryShowsAllAndRestoresModel,
+  testPg17ChatLiveModelsAndConnection,
 } from "./chat-cases.mjs";
 import {
   testWorkGenerationSpeedCounter,
@@ -256,6 +257,7 @@ const TESTS = [
   ["chat-send", testChatSend],
   ["phone-chat-without-admin", testPhoneChatWithoutAdmin],
   ["first-key-loads-models", testFirstKeyLoadsModelsAfterConcurrent401],
+  ["pg17-chat-live-models-and-connection", testPg17ChatLiveModelsAndConnection],
   ["chat-engine-speed-and-ctx-estimates", testChatEngineSpeedAndCtxEstimates],
   ["chat-startup-device-warning-once", testChatShowsStartupDeviceWarningOnce],
   ["think-toggle", testThinkToggle],
