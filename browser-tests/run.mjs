@@ -92,6 +92,7 @@ import {
   testWorkProfilesRecoverFromDiscoveryFailure,
   testWorkWarnsOnModelWithoutToolSupport,
   testWorkProfilesIgnoreClosedDiscovery,
+  testPg28WorkApprovalRetryAndDeleteConfirm,
 } from "./work-cases.mjs";
 import {
   testDashboardMeasurements,
@@ -346,6 +347,7 @@ const TESTS = [
   ["unreadable-attachments-blocked-and-visible", testUnreadableAttachmentsBlockedAndVisible],
   ["chat-hides-embedding-and-reranker-models", testChatHidesEmbeddingAndRerankerModels],
   ["work-warns-on-model-without-tool-support", testWorkWarnsOnModelWithoutToolSupport],
+  ["pg28-work-approval-retry-and-delete-confirm", testPg28WorkApprovalRetryAndDeleteConfirm],
   ["interrupted-download-resume-and-delete", testInterruptedDownloadResumeAndDelete],
   ["c10-reload-mid-answer-recovers", testReloadMidAnswerRecovers],
   ["c10-switch-models-and-chat", testSwitchModelsAndChat],

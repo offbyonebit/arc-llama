@@ -626,6 +626,7 @@ export async function testWorkSessionsAreSavedAndReopened({ page, origin }) {
   await page.waitForSelector(".work-recent-item");
   await page.hover(".work-recent-row");
   await page.click(".work-recent-remove");
+  await page.click(".work-delete-yes");
   await page.waitForSelector("#work-recent", { state: "hidden" });
   if (saved.size !== 0) throw new Error("delete did not reach the server");
 }
@@ -935,6 +936,7 @@ export async function testWorkNativeHarnessHistory({ page, origin }) {
   await page.locator("#paper-sessions-toggle").click();
   await page.waitForSelector(".work-recent-remove");
   await page.locator(".work-recent-remove").click();
+  await page.locator(".work-delete-yes").click();
   await page.waitForFunction(() => !document.querySelector(".work-recent-remove"));
   if (deleted !== 1 || !(await page.locator(".work-recent-item").innerText()).includes("Harness history")) throw new Error("deleting Work copy removed native original");
 }
@@ -1342,3 +1344,108 @@ export async function testWorkWarnsOnModelWithoutToolSupport({ page, origin }) {
   await page.waitForSelector("#work-tools-warn:not([hidden])");
 }
 
+export async function testPg28WorkApprovalRetryAndDeleteConfirm({ page, origin }) {
+  await installAgentStream(page);
+  await page.route("**/v1/agent/info", route => route.fulfill(json(INFO)));
+
+  const confirmCalls = [];
+  let confirmMode = "abort";
+  const statusJson = (status, body) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route("**/v1/agent/*/confirm", route => {
+    confirmCalls.push(route.request().postDataJSON());
+    if (confirmMode === "abort") return route.abort("failed");
+    if (confirmMode === "500") return route.fulfill(statusJson(500, { detail: "boom" }));
+    if (confirmMode === "404") return route.fulfill(statusJson(404, { detail: "gone" }));
+    return route.fulfill(json({ ok: true }));
+  });
+
+  let sessions = [{ id: "sess-1", title: "Keep me safe", folder: "/work/synthetic", tasks: 1, updated: Date.now() / 1000 }];
+  let deleteCalls = 0;
+  let deleteMode = "500";
+  await page.route("**/v1/agent/sessions**", route => {
+    const req = route.request();
+    const id = new URL(req.url()).pathname.split("/sessions/")[1];
+    if (req.method() === "DELETE") {
+      deleteCalls += 1;
+      if (deleteMode === "500") return route.fulfill(statusJson(500, { detail: "disk error" }));
+      if (deleteMode === "false") return route.fulfill(json({ deleted: false }));
+      sessions = sessions.filter(s => s.id !== decodeURIComponent(id || ""));
+      return route.fulfill(json({ deleted: true }));
+    }
+    return route.fulfill(json({ sessions }));
+  });
+
+  await openChat(page, origin);
+  await page.locator('.paper-rail a[aria-label="Work"]').click();
+  await page.waitForSelector(".work-recent-item");
+
+  // 1. Delete cancel (button) and Escape send zero DELETE requests and restore focus.
+  await page.hover(".work-recent-row");
+  await page.click(".work-recent-remove");
+  await page.waitForSelector(".work-delete-confirm");
+  await page.click(".work-delete-cancel");
+  await page.waitForSelector(".work-delete-confirm", { state: "detached" });
+  await page.click(".work-recent-remove");
+  await page.waitForSelector(".work-delete-confirm");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".work-delete-confirm", { state: "detached" });
+  if (deleteCalls !== 0) throw new Error("cancelling delete sent DELETE request");
+
+  // 2. Failed delete kind 1: HTTP 500 shows warning and keeps row.
+  await page.click(".work-recent-remove");
+  await page.click(".work-delete-yes");
+  await page.waitForFunction(() => document.querySelector("#work-sessions-warning")?.textContent.includes("disk error"));
+  if ((await page.locator(".work-recent-row").count()) !== 1) throw new Error("row disappeared on 500 delete");
+
+  // 3. Failed delete kind 2: HTTP 200 { deleted: false } shows warning and keeps row.
+  deleteMode = "false";
+  await page.click(".work-delete-yes");
+  await page.waitForFunction(() => document.querySelector("#work-sessions-warning")?.textContent.includes("Try again"));
+  if ((await page.locator(".work-recent-row").count()) !== 1) throw new Error("row disappeared on deleted:false");
+
+  // 4. Confirmed delete with { deleted: true } removes row.
+  deleteMode = "ok";
+  await page.click(".work-delete-yes");
+  await page.waitForSelector("#work-recent", { state: "hidden" });
+  if (deleteCalls !== 3 || sessions.length !== 0) throw new Error("confirmed delete did not complete");
+
+  // 5. Lost Allow (network abort -> 500 -> ok) recovers sheet and sends approval_id each time.
+  await page.fill("#work-root", "/work/synthetic");
+  await page.fill("#work-task", "Run cleanup");
+  await page.press("#work-task", "Enter");
+  await page.waitForFunction(() => !!window.__push);
+  await page.evaluate(() => {
+    window.__push({ type: "run", run_id: "run-pg28" });
+    window.__push({ type: "tool_call", id: "call-1", name: "bash", arguments: { command: "rm -rf tmp" } });
+    window.__push({ type: "confirm_required", id: "call-1", run_id: "run-pg28", approval_id: "aid-1", tool: "bash", arguments: { command: "rm -rf tmp" } });
+  });
+  await page.waitForSelector('.work-sheet button[data-focus-key="allow"]');
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForFunction(() => document.querySelector(".work-sheet .work-error")?.textContent.includes("connection"));
+  confirmMode = "500";
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForFunction(() => document.querySelector(".work-sheet .work-error")?.textContent.includes("error 500"));
+  confirmMode = "ok";
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForSelector(".work-sheet", { state: "detached" });
+  if (confirmCalls.length !== 3 || confirmCalls.some(c => c.approval_id !== "aid-1" || c.approved !== true)) {
+    throw new Error("unexpected confirm calls: " + JSON.stringify(confirmCalls));
+  }
+
+  // 6. Expired approval (404) shows message + Close and clears waiting badge.
+  confirmMode = "404";
+  await page.evaluate(() => {
+    window.__push({ type: "tool_result", id: "call-1", content: "ok" });
+    window.__push({ type: "tool_call", id: "call-2", name: "bash", arguments: { command: "rm -rf tmp2" } });
+    window.__push({ type: "confirm_required", id: "call-2", run_id: "run-pg28", approval_id: "aid-2", tool: "bash", arguments: { command: "rm -rf tmp2" } });
+  });
+  await page.waitForSelector('.work-sheet button[data-focus-key="allow"]');
+  await page.click('.work-sheet button[data-focus-key="allow"]');
+  await page.waitForFunction(() => document.querySelector(".work-sheet .work-error")?.textContent.includes("stopped waiting"));
+  if ((await page.locator("#work-activity-label").innerText()).includes("Waiting for approval")) {
+    throw new Error("expired approval still showed Waiting for approval");
+  }
+  await page.click('.work-sheet button:has-text("Close")');
+  await page.waitForSelector(".work-sheet", { state: "detached" });
+  await page.evaluate(() => { window.__push({ type: "done" }); window.__end(); });
+}

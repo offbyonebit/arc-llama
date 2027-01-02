@@ -1570,7 +1570,7 @@ def create_app(
         run_id = str(uuid.uuid4())
         pending = request.app.state.pending_confirmations
         confirm_event = asyncio.Event()
-        confirm_result: dict[str, bool] = {"approved": False}
+        confirm_result: dict[str, Any] = {"approved": False, "approval_id": None, "waiting": False}
         pending[run_id] = (confirm_event, confirm_result)
 
         pending_plans = request.app.state.pending_plan_approvals
@@ -1596,8 +1596,12 @@ def create_app(
             log.warning("Could not create agent chat: %s", e)
 
         async def confirm_callback(call_id: str, tool: str, arguments: dict) -> bool:
-            await confirm_event.wait()
-            return confirm_result["approved"]
+            try:
+                await confirm_event.wait()
+                return bool(confirm_result["approved"])
+            finally:
+                confirm_result["waiting"] = False
+                confirm_result["approval_id"] = None
 
         async def plan_callback(plan_text: str) -> bool:
             await plan_event.wait()
@@ -1729,8 +1733,11 @@ def create_app(
                         # Each destructive tool needs its own approval. Reset
                         # before publishing the event so a fast reply is not lost.
                         confirm_event.clear()
+                        approval_id = str(uuid.uuid4())
                         confirm_result["approved"] = False
-                        event = {**event, "run_id": run_id}
+                        confirm_result["approval_id"] = approval_id
+                        confirm_result["waiting"] = True
+                        event = {**event, "run_id": run_id, "approval_id": approval_id}
                     if event.get("type") in ("plan", "question_required"):
                         event = {**event, "run_id": run_id}
                     if event.get("type") == "checkpoint":
@@ -2138,11 +2145,15 @@ def create_app(
     ) -> dict[str, bool]:
         """Approve or deny a pending agent tool confirmation.
 
-        Request body: {"approved": true|false}
+        Request body: {"approved": true|false, "approval_id": "<optional id>"}
         """
         body = await _read_json_body(request)
         if not isinstance(body.get("approved", False), bool):
             raise HTTPException(status_code=400, detail="approved must be a boolean")
+        has_approval_id = "approval_id" in body
+        approval_id = body.get("approval_id")
+        if has_approval_id and (not isinstance(approval_id, str) or not approval_id.strip()):
+            raise HTTPException(status_code=400, detail="approval_id must be a non-empty string")
 
         entry = request.app.state.pending_confirmations.get(run_id)
         if not entry:
@@ -2151,7 +2162,15 @@ def create_app(
             )
 
         event, result = entry
+        if result.get("waiting") is not True:
+            raise HTTPException(
+                status_code=404, detail="Run not found or not awaiting confirmation"
+            )
+        if has_approval_id and result.get("approval_id") != approval_id:
+            raise HTTPException(status_code=404, detail="Approval request is no longer active")
         result["approved"] = bool(body.get("approved", False))
+        result["waiting"] = False
+        result["approval_id"] = None
         event.set()
         return {"ok": True}
 

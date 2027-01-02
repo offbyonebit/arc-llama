@@ -201,6 +201,11 @@ body.work-mode #chat-log, body.work-mode .ctx-meter, body.work-mode .input-area,
 .work-recent-item span { font-size: 13px; color: var(--fg-dim); }
 .work-recent-remove { border: 0; background: transparent; color: var(--fg-dim); font-size: 20px; line-height: 1; padding: 6px 12px; cursor: pointer; opacity: 0; }
 .work-recent-row:hover .work-recent-remove, .work-recent-remove:focus-visible { opacity: 1; }
+.work-recent-row.confirming-delete { background: rgba(127,127,127,.12); }
+.work-delete-confirm { display: flex; align-items: center; gap: 6px; padding: 0 10px 0 4px; flex: none; font-size: 13px; color: var(--fg-dim); }
+.work-delete-confirm button { border: 1px solid var(--border); border-radius: 8px; background: var(--bg-surface); color: var(--fg); font: inherit; font-size: 12px; padding: 4px 8px; cursor: pointer; }
+.work-delete-confirm .work-delete-yes { color: var(--error, #c43c3c); border-color: currentColor; }
+.work-delete-confirm button:disabled { opacity: .6; cursor: default; }
 .work-say .code-block-wrapper .code-lang { position: static; display: block; padding: 10px 16px 0; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; border: 0; background: transparent; }
 .work-say .code-block-wrapper .code-lang + pre { padding-top: 6px; }
 
