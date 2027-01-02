@@ -297,8 +297,9 @@ start a new chat.
 
 The chat meter includes the reply token limit (1024 by default). Change it in
 **Settings → Chat preset → Reply token limit**. For a resident local text model
-(llama.cpp or B-Line), Arc Llama queries the engine's token-counting endpoint
-and reads its actual per-slot context, including parallel inference limits.
+(llama.cpp via `/props`, `/apply-template` and `/tokenize`; B-Line via
+`/v1/models` and `/v1/messages/count_tokens`), Arc Llama reads its actual
+per-slot context, including parallel inference limits.
 An exact over-budget request offers compaction or settings changes before
 generation. The saved transcript stays intact.
 Upstream models, images, unloaded models, and runtimes without counting endpoints
@@ -420,7 +421,7 @@ by automated tests; long-running B60 soak results are not yet recorded.
 
 1. Stop any running `arc-llama` server and disable login startup if you turned it on:
    - **Windows:** `arc-llama autostart disable`
-   - **Linux:** `systemctl --user disable --now arc-llama.service` (then remove `~/.config/systemd/user/arc-llama.service` and run `systemctl --user daemon-reload`)
+   - **Linux:** `arc-llama autostart disable` (or `systemctl --user disable --now arc-llama.service`, then remove `~/.config/systemd/user/arc-llama.service` and run `systemctl --user daemon-reload`)
 2. Remove the package:
    - **pipx:** `pipx uninstall arc-llama`
    - **uv:** `uv tool uninstall arc-llama`

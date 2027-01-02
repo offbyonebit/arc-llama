@@ -49,8 +49,10 @@ launch is in progress.
 ### Model capabilities
 
 Each local entry in `GET /v1/models` carries `metadata.capabilities`:
-`chat`, `completion`, and `embedding` for ordinary models, plus `vision`
-when a projector is attached, or only `rerank` for a reranker.
+`chat` and `completion` for ordinary models (plus `vision` when a projector
+or B-Line vision preset is active, and `tools`/`thinking` when supported by
+llama.cpp template/runtime checks), only `embedding` for embedding models
+(`embedding = true`), or only `rerank` for rerankers (`reranking = true`).
 
 - **Vision-language models.** A model whose recipe has `mmproj` starts with
   `--mmproj` and accepts OpenAI `image_url` content parts in

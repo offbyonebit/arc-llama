@@ -62,7 +62,7 @@ the speed comes from.
 
 ## Limits
 
-- Two models for now, 128K context. The default 24 GB presets are text only; Qwen4 has an optional vision preset (`qwen4-35b-a3b-24gb-vision`) that uses about 0.9 GB more GPU memory (about 550 fewer experts on the card). No embeddings or reranking.
+- Two models for now, 128K context. The default 24 GB presets are text only; Qwen4 has an optional vision preset (`qwen4-35b-a3b-24gb-vision`, enabled in Chat settings with **Enable pictures**) that uses about 0.9 GB more GPU memory (about 550 fewer experts on the card). No embeddings or reranking.
 - Tuning, recipes and `model-runtime` are for llama.cpp models. B-Line sets itself up.
 - A tool or answer format that only refers back to itself is refused, and so is a parent and child that include each
   other without a property in between (`oneOf` one way, `allOf` back).
