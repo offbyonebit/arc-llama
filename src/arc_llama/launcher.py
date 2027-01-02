@@ -1499,7 +1499,6 @@ class LlamaServer:
             if size < _MAX_LOG_BYTES:
                 return False
             if _LOG_BACKUPS > 0:
-                _shift_log_backups(log_path)
                 tmp_path = log_path.parent / f"{log_path.name}.1.tmp"
                 dest_path = log_path.parent / f"{log_path.name}.1"
                 try:
@@ -1511,6 +1510,9 @@ class LlamaServer:
                                 break
                             dst.write(chunk)
                             remaining -= len(chunk)
+                    # Shift old backups only after the new copy succeeds so a full disk
+                    # never deletes historic logs on repeated 15s rotation attempts.
+                    _shift_log_backups(log_path)
                     tmp_path.replace(dest_path)
                 except OSError:
                     try:
@@ -1524,6 +1526,7 @@ class LlamaServer:
             try:
                 log_file.seek(0)
                 log_file.truncate(0)
+                log_file.seek(0)
                 log_file.flush()
             except (OSError, ValueError):
                 log.warning("[%s] failed to truncate active log handle", self.name, exc_info=True)

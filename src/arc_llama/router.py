@@ -1682,8 +1682,12 @@ class Router:
         rotated = 0
         for srv in list(self._servers.values()):
             fn = getattr(srv, "rotate_log_if_needed", None)
-            if callable(fn) and fn():
-                rotated += 1
+            if callable(fn):
+                try:
+                    if fn():
+                        rotated += 1
+                except Exception:
+                    log.exception("log rotation failed for %s", getattr(srv, "name", "model"))
         return rotated
 
     async def shutdown(self) -> None:
