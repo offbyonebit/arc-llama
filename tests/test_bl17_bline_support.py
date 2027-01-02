@@ -774,13 +774,23 @@ def test_r1_doctor_json_containers_exclusions_deep_null_and_truncated(
     )
     assert st_t == "truncated" and js_t is None and "SECRET_HUGE_CHAT" not in txt_t
 
-    # Deeply nested JSON is depth-clamped safely without raising RecursionError.
-    nested = ("[" * 2000) + "0" + ("]" * 2000)
+    # Deeply nested JSON (> _MAX_JSON_DEPTH=32) is depth-clamped safely without raising.
+    nested = ("[" * 80) + "0" + ("]" * 80)
     st_d, js_d, _ = run_bline_doctor(
         bline_home,
         runner=lambda argv, **_k: subprocess.CompletedProcess(argv, 0, stdout=nested, stderr=""),
     )
     assert st_d == "ok" and "[REDACTED]" in json.dumps(js_d)
+
+    # Extreme nesting (2000) hits RecursionError in CPython 3.10 json.loads; both paths are safe.
+    extreme = ("[" * 2000) + "0" + ("]" * 2000)
+    st_x, js_x, txt_x = run_bline_doctor(
+        bline_home,
+        runner=lambda argv, **_k: subprocess.CompletedProcess(argv, 0, stdout=extreme, stderr=""),
+    )
+    assert (st_x == "ok" and "[REDACTED]" in json.dumps(js_x)) or (
+        st_x == "error (exit 0)" and js_x is None and "omitted" in txt_x
+    )
 
     # Explicit RecursionError from json.loads is caught cleanly.
     def _boom(_s: str) -> object:

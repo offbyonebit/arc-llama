@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -429,8 +430,10 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
 
     orig_read = gm_mod.read_chat_template_checked
 
+    release_read = threading.Event()
+
     def slow_read(path):
-        time.sleep(0.35)
+        release_read.wait(timeout=2.0)
         return orig_read(path)
 
     monkeypatch.setattr("arc_llama.template_caps.read_chat_template_checked", slow_read)
@@ -485,12 +488,15 @@ def test_models_is_non_blocking_and_api_show_and_agent_info_expose_caps(
     app = create_app(cfg, plugins=[])
 
     with TestClient(app) as client:
-        # /v1/models must return immediately without blocking on the 0.35s slow reads.
-        t0 = time.monotonic()
-        r_models = client.get("/v1/models")
-        elapsed = time.monotonic() - t0
-        assert r_models.status_code == 200
-        assert elapsed < 0.25, f"/v1/models blocked for {elapsed:.2f}s"
+        # /v1/models must return immediately without blocking on the gated template reads.
+        try:
+            t0 = time.monotonic()
+            r_models = client.get("/v1/models")
+            elapsed = time.monotonic() - t0
+            assert r_models.status_code == 200
+            assert elapsed < 1.5, f"/v1/models blocked for {elapsed:.2f}s"
+        finally:
+            release_read.set()
 
         # Wait briefly for background refresh (before /api/show) to prove schedule_refresh populates caps.
         deadline = time.monotonic() + 2.0
