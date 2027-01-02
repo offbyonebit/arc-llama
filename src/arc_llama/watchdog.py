@@ -262,6 +262,16 @@ class ServerWatchdog:
                             and hasattr(srv, "probe_engine_build")
                         ):
                             await srv.probe_engine_build()
+                            probed_mods = getattr(srv, "bline_modalities", None)
+                            bline_caps = getattr(rt, "bline_caps", None)
+                            if probed_mods is not None and bline_caps is not None:
+                                await asyncio.to_thread(
+                                    bline_caps.record,
+                                    rt.cfg,
+                                    model_cfg,
+                                    probed_mods,
+                                    engine_build=getattr(srv, "engine_build", None),
+                                )
                         rt.metrics["loads"] += 1
                         rt.metrics["last_load_at"] = time.time()
                         rt.metrics["last_error"] = None

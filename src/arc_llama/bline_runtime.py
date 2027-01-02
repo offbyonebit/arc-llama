@@ -8,7 +8,10 @@ hand, and a moved tag or a changed upload can't slip in.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
+import io
 import json
 import logging
 import math
@@ -56,8 +59,27 @@ _LOW_RAM_BELOW_GIB = 56.0  # B-Line says 40; launcher.py also wants 12 GiB kept 
 BLINE_LOW_RAM_SETTINGS: dict[str, str] = {"XEN_PLE_RESIDENT": "0", "XEN_PREFIX_CACHE_GIB": "3"}
 BLINE_EMERGENCY_RAM_RESERVE_MB = 4 * 1024  # 4 GiB emergency floor while B-Line loads
 CHECKED_FILES = "bline-checked.json"
+BLINE_CAPABILITIES_FILE = "bline-capabilities.json"
 _SPARE_DISK_BYTES = 5 * 1024**3
 _SCHEMA_STEPS = 100_000  # a hundred large tools need about a third of this
+
+BLINE_MAX_IMAGES_PER_REQUEST = 16
+BLINE_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+BLINE_MAX_TOTAL_IMAGE_BYTES = 40 * 1024 * 1024
+BLINE_MAX_IMAGE_PIXELS = 25_000_000
+BLINE_MAX_IMAGE_SIDE = 16_384
+BLINE_MAX_OUTPUT_SIDE = 4096
+_BLINE_ALLOWED_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF"})
+_BLINE_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+_BLINE_UNSUPPORTED_MEDIA_TYPES = frozenset(
+    {"video_url", "video", "input_video", "audio_url", "input_audio", "audio"}
+)
+_BLINE_UNSUPPORTED_MEDIA_KEYS = frozenset(
+    {"video_url", "video", "input_video", "audio_url", "input_audio"}
+)
+_BLINE_IMAGE_DATA_URI_RE = re.compile(r"^data:image/[a-z0-9.+-]+;base64,", re.IGNORECASE)
+_BLINE_MEDIA_LINK_PREFIXES = ("http://", "https://", "ftp://", "file://", "//")
+_BLINE_SAFE_IMAGE_DETAILS = frozenset({"low", "high", "auto"})
 
 
 class BLineError(RuntimeError):
@@ -200,6 +222,10 @@ class BLineModel:
     settings: Mapping[str, str] = field(default_factory=dict)
     settings_32gb: Mapping[str, str] = field(default_factory=dict)
     """What a card with 32 GB does differently."""
+    vision_preset: str = ""
+    """Optional B-Line preset that enables image inputs for this model."""
+    vision_note: str = ""
+    """Short memory/speed tradeoff note for ``vision_preset``."""
 
     @property
     def parts(self) -> dict[str, BLineFiles]:
@@ -216,6 +242,8 @@ BLINE_MODELS: tuple[BLineModel, ...] = (
         folder="qwen4-35b-a3b-w4",
         notes="128K context, text only.",
         file_list="bline-qwen4-35b-a3b.json",
+        vision_preset="qwen4-35b-a3b-24gb-vision",
+        vision_note="Uses about 0.9 GB more GPU memory (about 550 fewer experts on the card).",
     ),
     BLineModel(
         id="muse-glimmer-1.5-30b-24gb",
@@ -274,6 +302,489 @@ def bline_model(model_id: str) -> BLineModel:
         if entry.id == model_id:
             return entry
     raise BLineError(f"Unknown B-Line model {model_id!r}. Available: {', '.join(m.id for m in BLINE_MODELS)}.")
+
+
+def find_bline_model_for_preset(preset: str) -> BLineModel | None:
+    """Return the catalog entry owning ``preset`` (default or vision variant)."""
+    if not preset:
+        return None
+    for entry in BLINE_MODELS:
+        if entry.preset == preset or (entry.vision_preset and entry.vision_preset == preset):
+            return entry
+    return None
+
+
+def is_vision_preset(preset: str) -> bool:
+    """True when ``preset`` is a catalog-declared vision-enabled B-Line preset."""
+    if not preset:
+        return False
+    return any(entry.vision_preset and entry.vision_preset == preset for entry in BLINE_MODELS)
+
+
+def allowed_bline_presets(model: ModelConfig) -> tuple[str, ...]:
+    """Return the preset names valid for ``model``."""
+    entry = find_bline_model_for_preset(model.bline_preset)
+    if entry is None:
+        return ()
+    return (entry.preset, entry.vision_preset) if entry.vision_preset else (entry.preset,)
+
+
+def bline_vision_preset_info(model: ModelConfig) -> dict[str, Any] | None:
+    """Return UI metadata for switching a B-Line model's vision preset, or ``None``."""
+    if getattr(model, "engine", "") != "bline":
+        return None
+    entry = find_bline_model_for_preset(model.bline_preset)
+    if entry is None or not entry.vision_preset:
+        return None
+    return {
+        "preset": model.bline_preset,
+        "default_preset": entry.preset,
+        "vision_preset": entry.vision_preset,
+        "enabled": model.bline_preset == entry.vision_preset,
+        "note": entry.vision_note,
+    }
+
+
+def bline_vision_disabled_message(model: ModelConfig) -> str:
+    """Explain how to enable images on a B-Line model without referencing mmproj."""
+    vp = bline_vision_preset_info(model)
+    if vp and not vp["enabled"]:
+        return (
+            f"Model {model.name!r} has pictures turned off on B-Line. "
+            f"Switch to the {vp['vision_preset']!r} preset in Chat settings to enable pictures ({vp['note']})"
+        )
+    return f"Model {model.name!r} cannot read images on B-Line."
+
+
+def _normalize_modalities(raw: Any) -> list[str] | None:
+    if not isinstance(raw, list):
+        return None
+    cleaned = [item.strip().lower() for item in raw if isinstance(item, str) and item.strip()]
+    return list(dict.fromkeys(cleaned)) if cleaned else None
+
+
+class BLineCapabilitiesCache:
+    """Thread-safe persisted cache of probed B-Line ``input_modalities`` per model."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self._path = Path(state_dir).expanduser() / BLINE_CAPABILITIES_FILE
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._entries: dict[str, dict[str, Any]] = {}
+
+    def _ensure_loaded_locked(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        self._entries = self._read_disk()
+
+    def _read_disk(self) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            mods = _normalize_modalities(value.get("input_modalities"))
+            if mods is None:
+                continue
+            out[key] = {
+                "preset": value.get("preset") if isinstance(value.get("preset"), str) else "",
+                "image": value.get("image") if isinstance(value.get("image"), str) else "",
+                "build": value.get("build") if isinstance(value.get("build"), str) else "",
+                "input_modalities": mods,
+            }
+        return out
+
+    def _write_disk(self, data: dict[str, dict[str, Any]]) -> bool:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._path.parent,
+                prefix=f".{self._path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                json.dump(data, tmp, indent=2, sort_keys=True)
+            os.replace(tmp_path, self._path)
+            tmp_path = None
+            return True
+        except OSError as exc:
+            log.warning("Couldn't save probed B-Line capabilities: %s", exc)
+            return False
+        finally:
+            if tmp_path is not None:
+                with suppress(OSError):
+                    tmp_path.unlink()
+
+    def get(
+        self, cfg: Config, model: ModelConfig, *, engine_build: str | None = None
+    ) -> list[str] | None:
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(model.name)
+            if entry is None:
+                return None
+            if entry["preset"] != (model.bline_preset or ""):
+                return None
+            if entry["image"] != (cfg.bline.image or ""):
+                return None
+            cur_build = engine_build.strip() if isinstance(engine_build, str) else ""
+            if cur_build and entry["build"] != cur_build:
+                return None
+            return list(entry["input_modalities"])
+
+    def record(
+        self,
+        cfg: Config,
+        model: ModelConfig,
+        modalities: list[str],
+        *,
+        engine_build: str | None = None,
+    ) -> None:
+        normalized = _normalize_modalities(modalities)
+        if normalized is None:
+            return
+        cur_build = engine_build.strip() if isinstance(engine_build, str) else ""
+        item = {
+            "preset": model.bline_preset or "",
+            "image": cfg.bline.image or "",
+            "build": cur_build,
+            "input_modalities": normalized,
+        }
+        with self._lock:
+            disk = self._read_disk()
+            self._loaded = True
+            if disk.get(model.name) == item:
+                self._entries = disk
+                return
+            disk[model.name] = item
+            if self._write_disk(disk):
+                self._entries = disk
+
+    def invalidate(self, model_name: str) -> None:
+        with self._lock:
+            disk = self._read_disk()
+            self._loaded = True
+            disk_had = disk.pop(model_name, None) is not None
+            mem_had = self._entries.pop(model_name, None) is not None
+            if disk_had or (mem_had and self._path.exists()):
+                if self._write_disk(disk):
+                    self._entries = disk
+            elif disk_had or mem_had:
+                self._entries = disk
+
+
+class BLineMediaError(ValueError):
+    """Raised when a media attachment sent to B-Line fails policy or normalization checks."""
+
+
+def _is_unsupported_media_url(url: str) -> bool:
+    low = url.strip().lower()
+    return low.startswith("data:video/") or low.startswith("data:audio/")
+
+
+def _extract_image_part_url(part: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return ``(data_or_link_url, safe_detail)`` from an image content part."""
+    raw_url: str | None = None
+    detail: str | None = None
+    image_url = part.get("image_url")
+    input_image = part.get("input_image")
+    if isinstance(image_url, dict):
+        if isinstance(image_url.get("url"), str):
+            raw_url = image_url["url"]
+        raw_detail = image_url.get("detail")
+        if isinstance(raw_detail, str) and raw_detail in _BLINE_SAFE_IMAGE_DETAILS:
+            detail = raw_detail
+    elif isinstance(image_url, str):
+        raw_url = image_url
+    elif isinstance(input_image, dict) and isinstance(input_image.get("url"), str):
+        raw_url = input_image["url"]
+    elif isinstance(input_image, str):
+        raw_url = input_image
+    elif isinstance(part.get("url"), str):
+        raw_url = part["url"]
+    elif isinstance(part.get("source"), dict):
+        src = part["source"]
+        if src.get("type") == "url" and isinstance(src.get("url"), str):
+            raw_url = src["url"]
+        elif src.get("type") == "base64":
+            media_type = src.get("media_type")
+            data = src.get("data")
+            if isinstance(media_type, str) and isinstance(data, str):
+                raw_url = f"data:{media_type};base64,{data}"
+    return raw_url, detail
+
+
+def _validate_image_url(url: str | None) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise BLineMediaError("Images sent to B-Line must be base64-encoded image data URIs.")
+    stripped = url.strip()
+    low = stripped.lower()
+    if _is_unsupported_media_url(stripped):
+        raise BLineMediaError("Video and audio inputs are not supported on B-Line.")
+    if low.startswith(_BLINE_MEDIA_LINK_PREFIXES):
+        raise BLineMediaError(
+            "Image web links are not allowed on B-Line. Send the image data directly instead."
+        )
+    if not _BLINE_IMAGE_DATA_URI_RE.match(stripped):
+        raise BLineMediaError("Images sent to B-Line must be base64-encoded image data URIs.")
+    return stripped
+
+
+def check_bline_media_policy(body: dict[str, Any]) -> bool:
+    """Validate media parts in a chat request for B-Line. Returns True if any image is present."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    has_images = False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if "images" in message and message["images"] is not None:
+            raw_images = message["images"]
+            if not isinstance(raw_images, list):
+                raise BLineMediaError(
+                    "Images sent to B-Line must be a list of base64-encoded image data URIs."
+                )
+            if raw_images:
+                has_images = True
+                for item in raw_images:
+                    url = item if isinstance(item, str) else item.get("url") if isinstance(item, dict) else None
+                    _validate_image_url(url)
+        content = message.get("content")
+        if isinstance(content, dict):
+            ptype = str(content.get("type") or "").strip().lower()
+            if (
+                ptype in _BLINE_UNSUPPORTED_MEDIA_TYPES
+                or any(k in content for k in _BLINE_UNSUPPORTED_MEDIA_KEYS)
+                or ptype in _BLINE_IMAGE_PART_TYPES
+                or "image_url" in content
+                or "input_image" in content
+            ):
+                raise BLineMediaError("Invalid media content format for B-Line.")
+            continue
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = str(part.get("type") or "").strip().lower()
+            if ptype in _BLINE_UNSUPPORTED_MEDIA_TYPES or any(
+                k in part for k in _BLINE_UNSUPPORTED_MEDIA_KEYS
+            ):
+                raise BLineMediaError("Video and audio inputs are not supported on B-Line.")
+            if ptype in _BLINE_IMAGE_PART_TYPES or "image_url" in part or "input_image" in part:
+                has_images = True
+                raw_url, _ = _extract_image_part_url(part)
+                _validate_image_url(raw_url)
+    return has_images
+
+
+def _normalize_single_image_uri(
+    data_uri: str,
+    *,
+    image_mod: Any,
+    image_ops_mod: Any,
+    deadline: float,
+    total_bytes: int,
+) -> tuple[str, int]:
+    if time.monotonic() > deadline:
+        raise BLineMediaError("Image validation timed out on B-Line.")
+    header, sep, b64_part = data_uri.partition(",")
+    if not sep or not _BLINE_IMAGE_DATA_URI_RE.match(header + ","):
+        raise BLineMediaError("Images sent to B-Line must be base64-encoded image data URIs.")
+    max_b64 = ((BLINE_MAX_IMAGE_BYTES + 2) // 3) * 4
+    if len(b64_part) > max_b64 * 2:
+        raise BLineMediaError(
+            f"Image exceeds the maximum allowed size of {BLINE_MAX_IMAGE_BYTES // (1024 * 1024)} MiB."
+        )
+    compact = re.sub(r"\s+", "", b64_part)
+    if not compact:
+        raise BLineMediaError("Image data is empty or invalid.")
+    if len(compact) > max_b64:
+        raise BLineMediaError(
+            f"Image exceeds the maximum allowed size of {BLINE_MAX_IMAGE_BYTES // (1024 * 1024)} MiB."
+        )
+    padding = 2 if compact.endswith("==") else 1 if compact.endswith("=") else 0
+    estimated_bytes = (len(compact) * 3) // 4 - padding
+    if estimated_bytes > BLINE_MAX_IMAGE_BYTES:
+        raise BLineMediaError(
+            f"Image exceeds the maximum allowed size of {BLINE_MAX_IMAGE_BYTES // (1024 * 1024)} MiB."
+        )
+    try:
+        raw_bytes = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise BLineMediaError("Image base64 data could not be decoded.") from exc
+    if not raw_bytes:
+        raise BLineMediaError("Image data is empty or invalid.")
+    if len(raw_bytes) > BLINE_MAX_IMAGE_BYTES:
+        raise BLineMediaError(
+            f"Image exceeds the maximum allowed size of {BLINE_MAX_IMAGE_BYTES // (1024 * 1024)} MiB."
+        )
+    new_total = total_bytes + len(raw_bytes)
+    if new_total > BLINE_MAX_TOTAL_IMAGE_BYTES:
+        raise BLineMediaError(
+            f"Images in a single request exceed {BLINE_MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB total."
+        )
+    if time.monotonic() > deadline:
+        raise BLineMediaError("Image validation timed out on B-Line.")
+    try:
+        with image_mod.open(io.BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+            if fmt not in _BLINE_ALLOWED_IMAGE_FORMATS:
+                raise BLineMediaError(
+                    f"Unsupported image format {fmt or 'unknown'!r} for B-Line."
+                )
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                raise BLineMediaError("Image has invalid dimensions.")
+            if max(width, height) > BLINE_MAX_IMAGE_SIDE:
+                raise BLineMediaError(
+                    f"Image dimensions exceed the maximum side length of {BLINE_MAX_IMAGE_SIDE} px."
+                )
+            if width * height > BLINE_MAX_IMAGE_PIXELS:
+                raise BLineMediaError(
+                    f"Image exceeds the maximum pixel count of {BLINE_MAX_IMAGE_PIXELS:,} pixels."
+                )
+            img.load()
+            if time.monotonic() > deadline:
+                raise BLineMediaError("Image validation timed out on B-Line.")
+            transposed = image_ops_mod.exif_transpose(img)
+            if max(transposed.size) > BLINE_MAX_OUTPUT_SIDE:
+                transposed.thumbnail(
+                    (BLINE_MAX_OUTPUT_SIDE, BLINE_MAX_OUTPUT_SIDE),
+                    image_mod.Resampling.LANCZOS,
+                )
+            has_alpha = transposed.mode in ("RGBA", "LA", "PA") or "transparency" in transposed.info
+            is_transparent = False
+            rgba = None
+            if has_alpha:
+                rgba = transposed.convert("RGBA")
+                extrema = rgba.getchannel("A").getextrema()
+                is_transparent = bool(
+                    isinstance(extrema, tuple)
+                    and extrema
+                    and isinstance(extrema[0], (int, float))
+                    and extrema[0] < 255
+                )
+            if time.monotonic() > deadline:
+                raise BLineMediaError("Image validation timed out on B-Line.")
+            buf = io.BytesIO()
+            if is_transparent and rgba is not None:
+                clean = image_mod.frombytes("RGBA", rgba.size, rgba.tobytes())
+                clean.save(buf, format="PNG")
+                out_mime = "image/png"
+            else:
+                rgb = transposed.convert("RGB")
+                clean = image_mod.frombytes("RGB", rgb.size, rgb.tobytes())
+                clean.save(buf, format="JPEG", quality=90)
+                out_mime = "image/jpeg"
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:{out_mime};base64,{encoded}", new_total
+    except BLineMediaError:
+        raise
+    except (
+        image_mod.DecompressionBombError,
+        image_mod.DecompressionBombWarning,
+        OSError,
+        ValueError,
+        SyntaxError,
+    ) as exc:
+        raise BLineMediaError(f"Could not decode or normalize image for B-Line: {exc}") from exc
+
+
+def sanitize_bline_images(body: dict[str, Any], *, timeout_seconds: float = 5.0) -> dict[str, Any]:
+    """Validate and re-encode every image in ``body`` without metadata, returning a copy."""
+    if not check_bline_media_policy(body):
+        return body
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise BLineMediaError("Image validation timed out on B-Line.")
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise BLineMediaError(
+            "Image input on B-Line requires Pillow to validate and re-encode images."
+        ) from exc
+
+    deadline = time.monotonic() + float(timeout_seconds)
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return body
+    image_count = 0
+    total_bytes = 0
+    new_messages: list[Any] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            new_messages.append(message)
+            continue
+        new_msg = dict(message)
+        raw_images = message.get("images")
+        if isinstance(raw_images, list) and raw_images:
+            cleaned_images: list[Any] = []
+            for item in raw_images:
+                image_count += 1
+                if image_count > BLINE_MAX_IMAGES_PER_REQUEST:
+                    raise BLineMediaError(
+                        f"Too many images in one request (maximum {BLINE_MAX_IMAGES_PER_REQUEST})."
+                    )
+                if isinstance(item, str):
+                    uri = _validate_image_url(item)
+                    norm, total_bytes = _normalize_single_image_uri(
+                        uri, image_mod=Image, image_ops_mod=ImageOps, deadline=deadline, total_bytes=total_bytes
+                    )
+                    cleaned_images.append(norm)
+                elif isinstance(item, dict):
+                    uri = _validate_image_url(item.get("url") if isinstance(item.get("url"), str) else None)
+                    norm, total_bytes = _normalize_single_image_uri(
+                        uri, image_mod=Image, image_ops_mod=ImageOps, deadline=deadline, total_bytes=total_bytes
+                    )
+                    cleaned_images.append({"url": norm})
+                else:
+                    raise BLineMediaError("Images sent to B-Line must be base64-encoded image data URIs.")
+            new_msg["images"] = cleaned_images
+
+        content = message.get("content")
+        if isinstance(content, list):
+            new_content: list[Any] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    new_content.append(part)
+                    continue
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype in _BLINE_IMAGE_PART_TYPES or "image_url" in part or "input_image" in part:
+                    image_count += 1
+                    if image_count > BLINE_MAX_IMAGES_PER_REQUEST:
+                        raise BLineMediaError(
+                            f"Too many images in one request (maximum {BLINE_MAX_IMAGES_PER_REQUEST})."
+                        )
+                    raw_url, detail = _extract_image_part_url(part)
+                    uri = _validate_image_url(raw_url)
+                    norm, total_bytes = _normalize_single_image_uri(
+                        uri, image_mod=Image, image_ops_mod=ImageOps, deadline=deadline, total_bytes=total_bytes
+                    )
+                    new_part: dict[str, Any] = {"type": "image_url", "image_url": {"url": norm}}
+                    if detail is not None:
+                        new_part["image_url"]["detail"] = detail
+                    new_content.append(new_part)
+                else:
+                    new_content.append(part)
+            new_msg["content"] = new_content
+        new_messages.append(new_msg)
+    return {**body, "messages": new_messages}
 
 
 def model_in(folder: Path) -> BLineModel:
@@ -412,7 +923,7 @@ def _folders(cfg: Config, entry: BLineModel, own: dict[str, Path] | None) -> dic
 
 def model_files(model: ModelConfig) -> list[Path]:
     """The files of an added model, by name, so nothing else in its folders is ever counted or deleted."""
-    entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
+    entry = find_bline_model_for_preset(model.bline_preset)
     if entry is None:
         return []
     where = {"model": model.path, "drafter": model.drafter_path}
@@ -610,7 +1121,7 @@ def _write_checked(record: Path, known: dict[str, Any]) -> None:
 
 def check_files(model: ModelConfig, record: Path) -> None:
     """Refuse to start on anything but the listed files. Only a file that changed since its last check is read."""
-    entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
+    entry = find_bline_model_for_preset(model.bline_preset)
     if entry is None:
         return
     before = _read_checked(record)
@@ -757,7 +1268,11 @@ def _our_files(cfg: Config) -> list[Path]:
     ]
     state = _state_dir(cfg)
     found += [path for name in ("bline-cache", "bline-keys") if not (state / name).is_symlink() for path in (state / name).rglob("*")]
-    return [path for path in [*found, state / CHECKED_FILES] if path.is_file() or path.is_symlink()]
+    return [
+        path
+        for path in [*found, state / CHECKED_FILES, state / BLINE_CAPABILITIES_FILE]
+        if path.is_file() or path.is_symlink()
+    ]
 
 
 def removable_bytes(cfg: Config) -> int:
@@ -977,7 +1492,7 @@ def check_bline_memory_fit(
     plan: LaunchPlan | None = None,
 ) -> None:
     """Validate GPU VRAM and host RAM budgets for a B-Line preset before loading."""
-    entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
+    entry = find_bline_model_for_preset(model.bline_preset)
     if entry is None:
         return
     if gpu.vram_mb and gpu.vram_mb < entry.min_vram_mb:
@@ -1079,7 +1594,7 @@ def build_bline_launch_plan(
             "This B-Line version isn't one Arc Llama has tried, or it was withdrawn. Press Update B-Line on the "
             "Discover page, or run `arc-llama install-runtime --engine bline`."
         )
-    entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
+    entry = find_bline_model_for_preset(model.bline_preset)
     if entry is None:
         raise BLineError(f"B-Line has no settings named {model.bline_preset!r} here. Remove this model and add it again.")
 
@@ -1092,16 +1607,17 @@ def build_bline_launch_plan(
     cache_dir = state_dir / "bline-cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     model_dir = f"/models/models/{entry.folder}"
+    vision_on = bool(entry.vision_preset and model.bline_preset == entry.vision_preset)
     settings = {
         "HOME": "/models",
         "XEN_HOST": "0.0.0.0",  # inside the container; the port is published on this PC only
         "XEN_PORT": str(model.port),
         "XEN_SERVED_NAME": model.name,
-        "XEN_MODEL_ENV": "" if entry.settings else entry.preset,
+        "XEN_MODEL_ENV": "" if entry.settings else model.bline_preset,
         "XEN_MODEL": model_dir,
         "XEN_DRAFTER_MODEL": "/models/drafter",
-        # Pictures, links and video stay off, whatever a later B-Line defaults to.
-        "XEN_VISION": "0",
+        # Enable vision only for the explicit vision preset; links and video always stay off.
+        "XEN_VISION": "1" if vision_on else "0",
         "XEN_MEDIA_URLS": "0",
         "XEN_VISION_FFMPEG": "",
         # B-Line counts the cards itself, before SYCL's own filter applies.

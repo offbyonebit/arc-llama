@@ -96,6 +96,7 @@ function setComposerAction(action) {
     input.setAttribute("aria-label", "Message arc-llama");
     if (visionModeChip) visionModeChip.hidden = true;
     attachButton.disabled = false;
+    if (typeof syncAttachButton === "function") syncAttachButton();
     return;
   }
   const mode = action.composer?.mode || "text";
@@ -510,6 +511,7 @@ const attachmentsComponent = window.ArcChat.createAttachments({
   request: (...args) => fetch(...args),
   escapeHtml,
   modelCanSeeImages,
+  imageUnsupportedMessage,
   refreshBudget,
   get selectedModel() { return selectedModel; },
 });
@@ -545,6 +547,7 @@ const settingsComponent = window.ArcChat.createSettings({
   request: (...args) => fetch(...args),
   storage: { getItem: (...args) => localStorage.getItem(...args), setItem: (...args) => localStorage.setItem(...args) },
   refreshBudget,
+  syncAttachButton,
   sFeedback,
   sFields,
   sModelName,
@@ -915,6 +918,11 @@ async function fetchModels() {
       m.thinkingMode = m.metadata?.thinking_mode ?? null;
       m.engine = m.metadata?.engine || "llama_cpp";
       m.engine_capabilities = m.metadata?.engine_capabilities || null;
+      m.vision_supported = Object.hasOwn(m.metadata || {}, "vision_supported")
+        ? m.metadata.vision_supported
+        : undefined;
+      m.bline_preset = m.metadata?.bline_preset || null;
+      m.bline_vision_preset = m.metadata?.bline_vision_preset || null;
     }
     models = local;
     renderModelPicker();
@@ -1014,8 +1022,17 @@ async function refreshLoadedFromModels() {
   try {
     const r = await fetch("/v1/models");
     if (!r.ok) return;
-    const loaded = new Map(((await r.json()).data || []).map(m => [m.id, !!m.metadata?.loaded]));
-    for (const m of models) if (loaded.has(m.id)) m.loaded = loaded.get(m.id);
+    const byId = new Map(((await r.json()).data || []).map(m => [m.id, m]));
+    for (const m of models) {
+      const fresh = byId.get(m.id);
+      if (!fresh) continue;
+      const meta = fresh.metadata || {};
+      m.loaded = !!meta.loaded;
+      if (Array.isArray(meta.capabilities)) m.capabilities = meta.capabilities;
+      if (Object.hasOwn(meta, "vision_supported")) m.vision_supported = meta.vision_supported;
+      if (Object.hasOwn(meta, "bline_preset")) m.bline_preset = meta.bline_preset || null;
+      if (Object.hasOwn(meta, "bline_vision_preset")) m.bline_vision_preset = meta.bline_vision_preset || null;
+    }
     updatePickerStatus();
   } catch (_) {}
 }
@@ -1075,6 +1092,10 @@ async function fetchStatus() {
         if (Object.hasOwn(s, "idle_unload_minutes")) m.idle_unload_minutes = s.idle_unload_minutes;
         if (Object.hasOwn(s, "reasoning_budget")) m.reasoning_budget = s.reasoning_budget;
         if (Object.hasOwn(s, "thinking_mode")) m.thinkingMode = s.thinking_mode ?? null;
+        if (Array.isArray(s.capabilities)) m.capabilities = s.capabilities;
+        if (Object.hasOwn(s, "vision_supported")) m.vision_supported = s.vision_supported;
+        if (Object.hasOwn(s, "bline_preset")) m.bline_preset = s.bline_preset || null;
+        if (Object.hasOwn(s, "bline_vision_preset")) m.bline_vision_preset = s.bline_vision_preset || null;
         m.cache_type_v  = s.cache_type_v  ?? m.cache_type_v;
         m.kv_class      = s.kv_class      ?? m.kv_class;
         m.vram_estimate = s.vram_estimate || null;
@@ -1106,6 +1127,7 @@ async function fetchStatus() {
 
 function updatePickerStatus() {
   syncThinkControl();
+  syncAttachButton();
   refreshBudget();
   syncDeviceWarningNotice();
   const m = models.find(m => m.id === selectedModel);
@@ -1284,9 +1306,49 @@ async function ensureModelLoaded(signal) {
 // ------------------------------------------------------------------
 
 
-function modelCanSeeImages(modelId) {
+function modelImageState(modelId) {
   const m = models.find(x => x.id === modelId);
-  return !!(m && (m.capabilities || []).includes("vision"));
+  if (!m) return "no";
+  if (m.vision_supported === true || (m.capabilities || []).includes("vision")) return "yes";
+  if (m.vision_supported === false) return "no";
+  if (m.engine === "bline" && (m.vision_supported === null || m.vision_supported === undefined)) return "unknown";
+  return "no";
+}
+
+function modelCanSeeImages(modelId) {
+  return modelImageState(modelId) !== "no";
+}
+
+function imageUnsupportedMessage(modelId) {
+  const m = models.find(x => x.id === modelId);
+  if (m?.engine === "bline") {
+    const vp = m.bline_vision_preset;
+    if (vp && vp.vision_preset && !vp.enabled) {
+      const note = vp.note ? ` (${vp.note})` : "";
+      return `${modelId} has pictures turned off on B-Line. Switch to the ${vp.vision_preset} preset in Settings to enable pictures${note}`;
+    }
+    return `${modelId} cannot read images on B-Line.`;
+  }
+  return `${modelId} cannot read images. Pick a vision model or remove the image.`;
+}
+
+function syncAttachButton() {
+  if (!attachButton) return;
+  const state = modelImageState(selectedModel);
+  if (attachButton.dataset) attachButton.dataset.visionState = state;
+  attachButton.classList?.toggle?.("vision-disabled", state === "no");
+  attachButton.classList?.toggle?.("vision-unknown", state === "unknown");
+  const label = state === "no"
+    ? "Attach file (text only for this model)"
+    : state === "unknown"
+      ? "Attach file (image support will be checked on send)"
+      : "Attach file";
+  attachButton.title = label;
+  attachButton.setAttribute?.("aria-label", label);
+  if (!activeComposerAction) attachButton.disabled = false;
+  if (typeof attachmentsComponent !== "undefined") {
+    attachmentsComponent?.setAcceptImages?.(state !== "no");
+  }
 }
 
 // OpenAI messages for a transcript: images become image_url parts, local
@@ -1764,7 +1826,7 @@ async function sendMessage(queuedText = null) {
 
   const images = fromQueue ? [] : getAttachments().filter(a => a.image && !a.error && !a.processing);
   if (images.length && !modelCanSeeImages(selectedModel)) {
-    showError(`${selectedModel} cannot read images. Pick a vision model or remove the image.`);
+    showError(imageUnsupportedMessage(selectedModel));
     return;
   }
   const attachmentText = fromQueue ? "" : buildAttachmentText();
@@ -2163,6 +2225,10 @@ async function runSend() {
     streamFirstTokenAt = null;
     streamLastTokenAt = null;
     finishGeneration(succeeded);
+    const activeModel = models.find(m => m.id === retryModel);
+    if (activeModel?.engine === "bline") {
+      fetchStatus().catch(() => {});
+    }
   }
 }
 

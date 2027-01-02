@@ -114,7 +114,7 @@
         if (!m?.loaded) reloadNotice();
         else if (pendingReloadModel === ctx.selectedModel) reloadNotice("Saved launch settings take effect on the next load.", true);
       }
-      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes", "engine", "engine_capabilities"].map(k => m[k])]);
+      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes", "engine", "engine_capabilities", "bline_preset", "bline_vision_preset"].map(k => m[k])]);
       if (poll && signature === renderedSettingsSignature) {
         const fitLine = ctx.$("#s-fit");
         if (fitLine && !settingsDirty) fitLine.textContent = vramFitText(m || {});
@@ -142,8 +142,16 @@
         const caps = m.engine_capabilities || {};
         const noteText = [caps.settings_reason, caps.settings_hint].filter(Boolean).join(" ")
           || "This engine manages its own launch settings. Only idle time and environment can be changed here. Change other options in the engine's own settings.";
+        const vp = m.bline_vision_preset && m.bline_vision_preset.vision_preset ? m.bline_vision_preset : null;
+        const visionBlock = vp ? `
+          <div class="s-field s-bline-vision-field">
+            <label for="s-bline-vision"><input id="s-bline-vision" type="checkbox"${vp.enabled ? " checked" : ""}> Enable pictures</label>
+            <div class="s-note" id="s-bline-vision-note"></div>
+          </div>
+        ` : "";
         ctx.sFields.innerHTML = `
           <div class="s-note s-engine-note" id="s-engine-note" role="note"></div>
+          ${visionBlock}
           <div class="s-field"><label for="s-idle">Unload after idle minutes</label>
             <input id="s-idle" type="number" min="0" max="10080" value="${m.idle_unload_minutes ?? 0}">
             <div class="s-note">0 keeps the model loaded; otherwise free its VRAM after this many idle minutes and reload on your next message.</div></div>
@@ -156,6 +164,14 @@
           <div id="s-reload-note" class="s-note" role="status" hidden></div><button id="s-reload-now" type="button" class="s-apply" hidden>Reload now</button>
         `;
         ctx.$("#s-engine-note").textContent = noteText;
+        if (vp) {
+          const vNote = ctx.$("#s-bline-vision-note");
+          if (vNote) {
+            vNote.textContent = vp.enabled
+              ? `Preset: ${vp.vision_preset}. Uncheck to switch back to ${vp.default_preset} (text only). ${vp.note || ""}`.trim()
+              : `Preset: ${vp.default_preset}. Switching to ${vp.vision_preset} turns on pictures. ${vp.note || ""}`.trim();
+          }
+        }
         ctx.$("#s-runtime-env").value = Object.entries(m.env || {}).map(([key, value]) => `${key}=${value}`).join("\n");
         ctx.$("#s-apply").addEventListener("click", applySettings);
         ctx.$("#s-reload-now").addEventListener("click", reloadNow);
@@ -293,13 +309,18 @@
       if (dirtyFields.has("s-idle")) body.idle_unload_minutes = parseInt(ctx.$("#s-idle").value, 10);
       if (dirtyFields.has("s-llama-server")) body.llama_server = ctx.$("#s-llama-server").value.trim();
       if (dirtyFields.has("s-runtime-env")) body.env = env;
+      if (dirtyFields.has("s-bline-vision") && m.bline_vision_preset?.vision_preset) {
+        const vp = m.bline_vision_preset;
+        body.bline_preset = ctx.$("#s-bline-vision")?.checked ? vp.vision_preset : vp.default_preset;
+      }
       const btn = ctx.$("#s-apply");
       btn.disabled = true;
       ctx.sFeedback.textContent = "";
       const defaults = { ctx: 32768, cache_type_k: "q8_0", cache_type_v: "q8_0", parallel: 1, kv_class: "default", reasoning_budget: null };
       const launchChanged = ["ctx", "cache_type_k", "cache_type_v", "parallel", "kv_class", "reasoning_budget"]
         .some(key => Object.hasOwn(body, key) && body[key] !== (m[key] ?? defaults[key]))
-        || Object.hasOwn(body, "llama_server") || Object.hasOwn(body, "env");
+        || Object.hasOwn(body, "llama_server") || Object.hasOwn(body, "env")
+        || (Object.hasOwn(body, "bline_preset") && body.bline_preset !== m.bline_preset);
       try {
         const r = await ctx.request(`/admin/models/${encodeURIComponent(modelId)}/edit`, {
           method: "POST",
@@ -310,6 +331,24 @@
         if (!r.ok) throw new Error(data.detail || r.status);
         for (const key of ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "idle_unload_minutes", "kv_class", "llama_server", "env"]) {
           if (Object.hasOwn(body, key)) m[key] = body[key];
+        }
+        if (Object.hasOwn(body, "bline_preset")) {
+          const presetChanged = body.bline_preset !== m.bline_preset;
+          m.bline_preset = body.bline_preset;
+          if (m.bline_vision_preset) {
+            m.bline_vision_preset = {
+              ...m.bline_vision_preset,
+              preset: body.bline_preset,
+              enabled: body.bline_preset === m.bline_vision_preset.vision_preset,
+            };
+          }
+          if (presetChanged) {
+            m.vision_supported = null;
+            if (Array.isArray(m.capabilities)) {
+              m.capabilities = m.capabilities.filter(c => c !== "vision");
+            }
+            ctx.syncAttachButton?.();
+          }
         }
         if (ctx.selectedModel !== modelId) return;
         ctx.sFeedback.style.color = "var(--accent-bright)";

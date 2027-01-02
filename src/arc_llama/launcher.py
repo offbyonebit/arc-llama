@@ -1102,6 +1102,7 @@ class LlamaServer:
         self.first_load_after_runtime_change: bool = False
         self.runtime_caps: dict[str, bool] | None = None
         self.engine_build: str | None = None
+        self.bline_modalities: list[str] | None = None
         self._log_file: Any = None  # file handle opened in start(), closed in stop()
         self._log_path: Path | None = None
         self._log_offset = 0  # where this run's output starts in the appended log
@@ -1126,6 +1127,7 @@ class LlamaServer:
         self.first_load_after_runtime_change = False
         self.runtime_caps = None
         self.engine_build = None
+        self.bline_modalities = None
         stdout = subprocess.DEVNULL
         stderr = subprocess.DEVNULL
         self._log_path = None
@@ -1555,6 +1557,7 @@ class LlamaServer:
         self.startup_device_warning = None
         self.runtime_caps = None
         self.engine_build = None
+        self.bline_modalities = None
         if self._log_file is not None:
             try:
                 self._log_file.close()
@@ -1601,13 +1604,13 @@ class LlamaServer:
             self.runtime_caps = parsed
 
     async def probe_engine_build(self, timeout: float = 5.0) -> str | None:
-        """Query a B-Line backend's /v1/models for its build string best-effort."""
-        from arc_llama.runtime_correctness import fetch_bline_build
+        """Query a B-Line backend's /v1/models for its build string and input modalities."""
+        from arc_llama.runtime_correctness import fetch_bline_model_info
 
         proc = self.process
         try:
-            build = await asyncio.wait_for(
-                fetch_bline_build(
+            info = await asyncio.wait_for(
+                fetch_bline_model_info(
                     self.plan.backend_url,
                     self.plan.auth_token,
                     model_name=self.name,
@@ -1617,9 +1620,13 @@ class LlamaServer:
         except Exception:
             log.debug("[%s] engine build probe skipped", self.name, exc_info=True)
             return None
-        if build and proc is not None and self.process is proc and self.is_running and self.ready:
-            self.engine_build = build
-            return build
+        if proc is not None and self.process is proc and self.is_running and self.ready:
+            build = info.get("build")
+            modalities = info.get("input_modalities")
+            if isinstance(build, str) and build:
+                self.engine_build = build
+            self.bline_modalities = modalities if isinstance(modalities, list) else None
+            return self.engine_build
         return None
 
     async def astop(self, drain_seconds: float | None = None) -> None:

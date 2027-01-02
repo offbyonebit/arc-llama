@@ -155,13 +155,76 @@ def bline_fingerprint(cfg: Config, model: ModelConfig, build: str) -> str:
     return hashlib.sha256(repr(values).encode()).hexdigest()
 
 
-async def fetch_bline_build(
+def _normalize_input_modalities(raw: Any) -> list[str] | None:
+    if not isinstance(raw, list):
+        return None
+    cleaned = [item.strip().lower() for item in raw if isinstance(item, str) and item.strip()]
+    return list(dict.fromkeys(cleaned)) if cleaned else None
+
+
+def parse_bline_model_info(
+    payload: dict[str, Any], *, model_name: str | None = None
+) -> dict[str, Any]:
+    """Extract ``build`` and ``input_modalities`` from a B-Line ``/v1/models`` JSON object."""
+    build: str | None = None
+    modalities: list[str] | None = None
+    items = payload.get("data")
+    if isinstance(items, list):
+        candidates = [item for item in items if isinstance(item, dict)]
+        build_candidates = (
+            sorted(candidates, key=lambda item: item.get("id") != model_name)
+            if model_name
+            else candidates
+        )
+        for item in build_candidates:
+            raw_build = item.get("build")
+            if isinstance(raw_build, str) and raw_build.strip():
+                build = raw_build.strip()
+                break
+            meta = item.get("meta")
+            if isinstance(meta, dict):
+                meta_build = meta.get("build")
+                if isinstance(meta_build, str) and meta_build.strip():
+                    build = meta_build.strip()
+                    break
+
+        mod_candidates: list[dict[str, Any]]
+        if model_name:
+            exact = [item for item in candidates if item.get("id") == model_name]
+            if exact:
+                mod_candidates = exact
+            elif len(candidates) == 1:
+                mod_candidates = candidates
+            else:
+                mod_candidates = []
+        else:
+            mod_candidates = candidates
+        for item in mod_candidates:
+            mods = _normalize_input_modalities(item.get("input_modalities"))
+            if mods is None:
+                meta = item.get("meta")
+                if isinstance(meta, dict):
+                    mods = _normalize_input_modalities(meta.get("input_modalities"))
+            if mods is not None:
+                modalities = mods
+                break
+    else:
+        modalities = _normalize_input_modalities(payload.get("input_modalities"))
+
+    if build is None:
+        top_build = payload.get("build")
+        if isinstance(top_build, str) and top_build.strip():
+            build = top_build.strip()
+    return {"build": build, "input_modalities": modalities}
+
+
+async def fetch_bline_model_info(
     backend_url: str,
     auth_token: str | None = None,
     *,
     model_name: str | None = None,
-) -> str | None:
-    """Read B-Line's reported ``build`` string from ``GET /v1/models``."""
+) -> dict[str, Any]:
+    """Read B-Line's reported ``build`` and ``input_modalities`` from ``GET /v1/models``."""
     from arc_llama.http_client import async_http_client
 
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else None
@@ -170,31 +233,26 @@ async def fetch_bline_build(
     ) as client:
         response = await client.get(f"{backend_url.rstrip('/')}/v1/models", headers=headers)
     if response.status_code != 200 or not response.content.strip():
-        return None
+        return {"build": None, "input_modalities": None}
     try:
         payload = response.json()
     except ValueError:
-        return None
+        return {"build": None, "input_modalities": None}
     if not isinstance(payload, dict):
-        return None
-    items = payload.get("data")
-    if isinstance(items, list):
-        candidates = [item for item in items if isinstance(item, dict)]
-        if model_name:
-            candidates.sort(key=lambda item: item.get("id") != model_name)
-        for item in candidates:
-            raw_build = item.get("build")
-            if isinstance(raw_build, str) and raw_build.strip():
-                return raw_build.strip()
-            meta = item.get("meta")
-            if isinstance(meta, dict):
-                meta_build = meta.get("build")
-                if isinstance(meta_build, str) and meta_build.strip():
-                    return meta_build.strip()
-    top_build = payload.get("build")
-    if isinstance(top_build, str) and top_build.strip():
-        return top_build.strip()
-    return None
+        return {"build": None, "input_modalities": None}
+    return parse_bline_model_info(payload, model_name=model_name)
+
+
+async def fetch_bline_build(
+    backend_url: str,
+    auth_token: str | None = None,
+    *,
+    model_name: str | None = None,
+) -> str | None:
+    """Read B-Line's reported ``build`` string from ``GET /v1/models``."""
+    info = await fetch_bline_model_info(backend_url, auth_token, model_name=model_name)
+    build = info.get("build")
+    return build if isinstance(build, str) else None
 
 
 def _build(cfg: Config, model: ModelConfig) -> str:
