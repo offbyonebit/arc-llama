@@ -204,10 +204,21 @@ export async function testBlineExactBudgetAnd400CompactCard({ page, origin }) {
   assert.doesNotMatch(meterText, /^~/);
 
   exactBudget = false;
+  await page.route("**/v1/chat/budget", route => route.fulfill({ status: 500, contentType: "text/plain", body: "boom" }));
+  await page.route("**/v1/chat/completions", route => route.fulfill({
+    status: 400,
+    contentType: "text/plain",
+    body: "This model's maximum context length is 32768 tokens",
+  }));
   await page.fill("#message-input", "Too long for the context window");
   await page.press("#message-input", "Enter");
   const warning = page.locator(".budget-warning");
   await warning.waitFor();
   assert.equal(await warning.getByRole("button", { name: "Compact older turns" }).isVisible(), true);
   assert.equal(await page.getByText(/Generation failed: 400/).count(), 0);
+  // Stale exact count (2,224) must NOT be reused when fresh countBudget failed; meter must show over-budget.
+  await page.waitForFunction(() => document.querySelector("#ctx-meter")?.classList.contains("over-budget"));
+  const fallbackMeter = await page.locator("#ctx-label-left").innerText();
+  assert.match(fallbackMeter, /^~/);
+  assert.doesNotMatch(fallbackMeter, /2,224/);
 }

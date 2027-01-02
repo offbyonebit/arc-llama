@@ -140,7 +140,11 @@ def _to_anthropic_count_payload(model_id: str, body: dict[str, Any]) -> dict[str
         for tool in raw_tools:
             if not isinstance(tool, dict):
                 continue
-            if isinstance(tool.get("name"), str) and isinstance(tool.get("input_schema"), dict):
+            if (
+                isinstance(tool.get("name"), str)
+                and tool["name"]
+                and isinstance(tool.get("input_schema"), dict)
+            ):
                 anthropic_tools.append(
                     {
                         "name": tool["name"],
@@ -167,17 +171,28 @@ def _to_anthropic_count_payload(model_id: str, body: dict[str, Any]) -> dict[str
         if anthropic_tools:
             payload["tools"] = anthropic_tools
 
-    raw_choice = body.get("tool_choice")
-    if raw_choice == "auto":
-        payload["tool_choice"] = {"type": "auto"}
-    elif raw_choice == "required":
-        payload["tool_choice"] = {"type": "any"}
-    elif raw_choice == "none":
-        payload["tool_choice"] = {"type": "none"}
-    elif isinstance(raw_choice, dict) and raw_choice.get("type") == "function":
-        raw_choice_fn = raw_choice.get("function")
-        if isinstance(raw_choice_fn, dict) and isinstance(raw_choice_fn.get("name"), str) and raw_choice_fn["name"]:
-            payload["tool_choice"] = {"type": "tool", "name": raw_choice_fn["name"]}
+    if "tools" in payload:
+        raw_choice = body.get("tool_choice")
+        if raw_choice == "auto":
+            payload["tool_choice"] = {"type": "auto"}
+        elif raw_choice == "required":
+            payload["tool_choice"] = {"type": "any"}
+        elif raw_choice == "none":
+            payload["tool_choice"] = {"type": "none"}
+        elif isinstance(raw_choice, dict):
+            choice_type = raw_choice.get("type")
+            if choice_type == "function":
+                raw_choice_fn = raw_choice.get("function")
+                if (
+                    isinstance(raw_choice_fn, dict)
+                    and isinstance(raw_choice_fn.get("name"), str)
+                    and raw_choice_fn["name"]
+                ):
+                    payload["tool_choice"] = {"type": "tool", "name": raw_choice_fn["name"]}
+            elif choice_type in ("auto", "any", "none"):
+                payload["tool_choice"] = {"type": choice_type}
+            elif choice_type == "tool" and isinstance(raw_choice.get("name"), str) and raw_choice["name"]:
+                payload["tool_choice"] = {"type": "tool", "name": raw_choice["name"]}
 
     raw_kwargs = body.get("chat_template_kwargs")
     kwargs = raw_kwargs if isinstance(raw_kwargs, dict) else {}
@@ -185,10 +200,11 @@ def _to_anthropic_count_payload(model_id: str, body: dict[str, Any]) -> dict[str
     effort = raw_effort if isinstance(raw_effort, str) else None
     if kwargs.get("enable_thinking") is False or effort == "none":
         payload["thinking"] = {"type": "disabled"}
-    elif kwargs.get("enable_thinking") is True:
-        payload["thinking"] = {"type": "enabled", "budget_tokens": 1024}
-    if effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
-        payload["output_config"] = {"effort": effort}
+    else:
+        if kwargs.get("enable_thinking") is True:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": 1024}
+        if effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            payload["output_config"] = {"effort": effort}
     return payload
 
 
@@ -205,10 +221,11 @@ async def _bline_budget(
         raise ValueError("B-Line /v1/models returned a non-object payload")
     raw_items = data.get("data")
     candidates = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
-    candidates.sort(key=lambda item: item.get("id") != model.name)
+    matching = [item for item in candidates if item.get("id") == model.name]
+    search_items = matching if matching else (candidates if len(candidates) == 1 else [])
     ctx: int | None = None
     bline_model_id = str(model.name)
-    for item in candidates:
+    for item in search_items:
         raw_meta = item.get("meta")
         meta = raw_meta if isinstance(raw_meta, dict) else {}
         item_ctx = (

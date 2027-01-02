@@ -354,3 +354,137 @@ def test_bline_budget_fallbacks_stay_estimated_and_never_load(
         assert app.state.resources.active_leases == {}
         if mode in ("unloaded", "image"):
             assert state["calls"] == []
+
+
+def test_bl05_r1_multimodel_validation_and_message_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import arc_llama.api.context_budget as budget_mod
+    import arc_llama.server as server_mod
+
+    # 1. Pure payload edge cases: consecutive roles, leading assistant, mid-conversation system/developer,
+    # mixed OpenAI+Anthropic tools, empty Anthropic tool name dropped, tool_choice gated on tools,
+    # Anthropic tool_choice supported, disabled thinking suppresses output_config.effort, non-dict JSON args.
+    payload = budget_mod._to_anthropic_count_payload(
+        "qwen4",
+        {
+            "messages": [
+                {"role": "assistant", "content": "Opening assistant turn"},
+                {"role": "system", "content": "sys1"},
+                {"role": "user", "content": "u1"},
+                {"role": "developer", "content": "dev1"},
+                {"role": "user", "content": "u2"},
+                {
+                    "role": "assistant",
+                    "content": "a1",
+                    "tool_calls": [
+                        {
+                            "id": "x1",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": "[1,2]"},
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": "a2"},
+            ],
+            "tools": [
+                {"name": "", "description": "bad", "input_schema": {"type": "object"}},
+                {"name": "anth", "description": "ok", "input_schema": {"type": "object"}},
+                {
+                    "type": "function",
+                    "function": {"name": "oai", "description": "ok", "parameters": {"type": "object"}},
+                },
+            ],
+            "tool_choice": {"type": "tool", "name": "anth"},
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_effort": "low",
+        },
+    )
+    assert payload["system"] == "sys1\n\ndev1"
+    assert payload["messages"][0] == {"role": "user", "content": ""}
+    assert payload["messages"][1] == {"role": "assistant", "content": "Opening assistant turn"}
+    assert payload["messages"][2]["role"] == "user"
+    assert len(payload["messages"][2]["content"]) == 2
+    assert payload["messages"][3]["role"] == "assistant"
+    assert payload["messages"][3]["content"][1]["input"] == {}
+    assert payload["messages"][-1] == {"role": "user", "content": ""}
+    assert [t["name"] for t in payload["tools"]] == ["anth", "oai"]
+    assert payload["tool_choice"] == {"type": "tool", "name": "anth"}
+    assert payload["thinking"] == {"type": "disabled"}
+    assert "output_config" not in payload
+
+    no_tools_payload = budget_mod._to_anthropic_count_payload(
+        "qwen4",
+        {"messages": [{"role": "user", "content": "hi"}], "tool_choice": "auto"},
+    )
+    assert "tools" not in no_tools_payload
+    assert "tool_choice" not in no_tools_payload
+
+    # 2. Multi-model /v1/models never borrows another model's max_model_len or id;
+    # invalid max_model_len and negative input_tokens fall back; input_tokens=0 succeeds;
+    # model_inflight returns empty.
+    responses: dict[str, Any] = {
+        "models": {
+            "data": [
+                {"id": "qwen4"},
+                {"id": "other-model", "max_model_len": 65536},
+            ]
+        },
+        "input_tokens": 0,
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json=responses["models"])
+        if request.url.path == "/v1/messages/count_tokens":
+            return httpx.Response(200, json={"input_tokens": responses["input_tokens"]})
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        budget_mod,
+        "httpx",
+        SimpleNamespace(
+            AsyncClient=lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+            HTTPError=httpx.HTTPError,
+        ),
+    )
+
+    class _BLineRouter(FakeRouter):
+        def __init__(self, cfg: Config, *_args: Any, **_kwargs: Any) -> None:
+            super().__init__(cfg)
+            self.model.name = "qwen4"
+            self.model.engine = "bline"
+            self.model.recipe = {}
+            self._servers = {
+                "qwen4": SimpleNamespace(
+                    is_running=True,
+                    ready=True,
+                    plan=SimpleNamespace(backend_url="http://127.0.0.1:18990", auth_token=TOKEN),
+                )
+            }
+
+    monkeypatch.setattr(server_mod, "Router", _BLineRouter)
+    monkeypatch.setattr(server_mod, "UpstreamManager", FakeUpstreamManager)
+    cfg = Config()
+    cfg.tune.auto = False
+    app = server_mod.create_app(cfg, plugins=[])
+    with TestClient(app) as client:
+        req = {"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}
+        # Matching entry lacks max_model_len -> must NOT borrow other-model's 65536.
+        assert client.post("/v1/chat/budget", json=req).json()["exact"] is False
+
+        for bad_len in (True, 0, -100, "32768"):
+            responses["models"] = {"data": [{"id": "qwen4", "max_model_len": bad_len}]}
+            assert client.post("/v1/chat/budget", json=req).json()["exact"] is False
+
+        responses["models"] = {"data": [{"id": "qwen4", "max_model_len": 16384}]}
+        responses["input_tokens"] = -1
+        assert client.post("/v1/chat/budget", json=req).json()["exact"] is False
+
+        responses["input_tokens"] = 0
+        ok = client.post("/v1/chat/budget", json=req).json()
+        assert ok["exact"] is True
+        assert ok["prompt_tokens"] == 0
+        assert ok["context_tokens"] == 16384
+        assert app.state.router.model_inflight == {}

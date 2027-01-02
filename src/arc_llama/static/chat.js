@@ -1429,7 +1429,7 @@ function displayBudget(budget) {
   if (ctx) updateCtxMeter(total, ctx);
   ctxMeter.classList.add("visible");
   ctxLabelL.textContent = `${budget.exact ? "" : "~"}${total.toLocaleString()} / ${ctx ? ctx.toLocaleString() : "?"} tokens (${budget.reserved_tokens.toLocaleString()} reply)`;
-  const over = ctx && total > ctx;
+  const over = !!budget.over_budget || !!(ctx && total > ctx);
   ctxMeter.classList.toggle("over-budget", !!over);
   ctxMeter.title = budget.reason + (over ? " Compact older turns, lower the reply limit in settings, or increase context." : "");
 }
@@ -2140,7 +2140,7 @@ async function runSend() {
         const modelInfo = models.find(m => m.id === selectedModel);
         const fallbackReserved = Number.isFinite(preset.max_tokens) ? preset.max_tokens : 0;
         const fallbackTotal = estimateBudget("").tokens + fallbackReserved;
-        const known = countedBudget?.value;
+        const known = budget;
         const overBudget = {
           total_tokens: Number.isFinite(known?.total_tokens) ? known.total_tokens : fallbackTotal,
           reserved_tokens: Number.isFinite(known?.reserved_tokens) ? known.reserved_tokens : fallbackReserved,
