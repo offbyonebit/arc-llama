@@ -203,6 +203,25 @@ curl http://127.0.0.1:11437/v1/messages \
   -d '{"model":"YOUR_REGISTERED_MODEL","max_tokens":128,"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
+`POST /v1/messages/count_tokens` accepts the same Messages body without
+requiring `max_tokens`, accepts `x-api-key` or `Authorization: Bearer <key>`,
+and returns `{"input_tokens": N}`. When a llama.cpp model is loaded, Arc Llama
+asks the engine's `/v1/chat/completions/input_tokens` endpoint (falling back to
+template tokenization for text-only requests on older engines, or to an
+estimate when images are present); loaded B-Line models are asked at
+`/v1/messages/count_tokens` for text-only requests (images fall back to an
+estimate); unloaded models return an estimate without loading the model. To keep Claude Code compacting at your model's real limit instead of
+assuming a larger default, you can set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the
+per-slot context size (`ctx // parallel` when `parallel > 1`, otherwise `ctx`);
+its effect can depend on the model name and has not yet been verified live with
+Claude Code.
+
+`GET /v1/models/{id}` returns a single model entry using the same schema as
+`GET /v1/models`, including IDs containing slashes (`org/repo:tag`).
+
+`POST /v1/responses` proxies directly to the engine's `/v1/responses` endpoint
+and allows streamed responses to end without an OpenAI `data: [DONE]` marker.
+
 Contract sources, accessed 2026-11-16:
 [Messages request/response reference](https://platform.claude.com/docs/en/api/messages/create),
 [stream event reference](https://platform.claude.com/docs/en/build-with-claude/streaming),

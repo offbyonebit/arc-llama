@@ -27,6 +27,8 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - `arc-llama runtime remove TAG`, `arc-llama runtime clean`, runtime sizes, and a System page Remove
   button with confirmation. Keeps the current, rollback, model-pinned, and running-server runtimes,
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
+- Added `POST /v1/messages/count_tokens` (with `x-api-key` support and estimate fallback without loading unloaded models),
+  `GET /v1/models/{id}` (supporting slash-containing model IDs), and `POST /v1/responses` streaming pass-through.
 
 ### Fixed
 - `/v1/messages` now ignores harmless unknown client extras (while still rejecting `thread`, `mcp_servers`, and `container`),

@@ -106,6 +106,46 @@ def _ordinary(block: dict[str, Any]) -> dict[str, Any]:
     raise AssertionError("unreachable")
 
 
+def normalize_documents(body: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of an Anthropic request with document blocks converted to text blocks."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return body
+
+    def _conv(block: Any) -> Any:
+        if not isinstance(block, dict):
+            return block
+        kind = block.get("type")
+        if kind == "document":
+            return {"type": "text", "text": _document_text(block)}
+        if kind == "tool_result" and isinstance(block.get("content"), list):
+            if any(isinstance(sub, dict) and sub.get("type") == "document" for sub in block["content"]):
+                return {**block, "content": [_conv(sub) for sub in block["content"]]}
+        return block
+
+    changed = False
+    new_messages: list[Any] = []
+    for msg in messages:
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") != "system"
+            and isinstance(msg.get("content"), list)
+        ):
+            msg_changed = False
+            new_content: list[Any] = []
+            for b in msg["content"]:
+                converted = _conv(b)
+                if converted is not b:
+                    msg_changed = True
+                new_content.append(converted)
+            if msg_changed:
+                changed = True
+                new_messages.append({**msg, "content": new_content})
+                continue
+        new_messages.append(msg)
+    return {**body, "messages": new_messages} if changed else body
+
+
 def to_openai(body: dict[str, Any]) -> dict[str, Any]:
     model = _string(body.get("model"), "model")
     maximum = body.get("max_tokens")
