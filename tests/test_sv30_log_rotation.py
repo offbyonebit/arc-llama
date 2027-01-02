@@ -129,6 +129,8 @@ def test_live_subprocess_copy_truncate_has_no_zero_hole_and_resets_offset(
         assert backup.stat().st_size >= 1024
         # Wait briefly for more writes after truncation; old line-0000 is gone and no zero hole appears.
         time.sleep(0.02)
+        stop_file.write_text("stop", encoding="utf-8")
+        proc.wait(timeout=5.0)
         raw = log_path.read_bytes()
         assert b"\x00" not in raw
         assert not raw.startswith(b"line-0000-")
@@ -139,7 +141,8 @@ def test_live_subprocess_copy_truncate_has_no_zero_hole_and_resets_offset(
         assert srv.run_log() == raw.decode("utf-8", errors="replace")
     finally:
         stop_file.write_text("stop", encoding="utf-8")
-        proc.wait(timeout=5.0)
+        if proc.poll() is None:
+            proc.wait(timeout=5.0)
         srv._finish_stop()
 
 
@@ -195,9 +198,9 @@ def test_read_tail_lines_edge_cases(tmp_path: Path) -> None:
     assert launcher_mod.read_tail_lines(empty, 0) == []
     assert launcher_mod.read_tail_lines(empty, 5, max_bytes=0) == []
 
-    # Truncates mid-file cleanly (dropping partial head) and preserves UTF-8 split across 64 KiB chunk boundary.
+    # Truncates mid-file cleanly (dropping partial head) and genuinely splits 2-byte UTF-8 'é' across 64 KiB boundary.
     chunked = tmp_path / "chunked.log"
-    tail_pad = b"b" * (launcher_mod._TAIL_CHUNK_BYTES - 1)
+    tail_pad = b"b" * (launcher_mod._TAIL_CHUNK_BYTES - 2)
     chunked.write_bytes(b"partial-head\ncaf" + "é\n".encode() + tail_pad)
     lines = launcher_mod.read_tail_lines(chunked, 2, max_bytes=launcher_mod._TAIL_CHUNK_BYTES + 16)
     assert lines == ["café", tail_pad.decode("ascii")]
