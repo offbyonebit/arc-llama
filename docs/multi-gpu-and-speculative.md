@@ -105,7 +105,7 @@ For Qwen3.6 35B with a vision projector on a 24 GiB B60, the text model,
 `--no-mmproj-offload` to that model's existing `recipe.extra_flags` moves its
 vision projector to CPU while retaining image support and the text settings.
 This configuration passed live generation, streaming, vision, and model swaps
-under hard host-memory limits; see the [incident follow-up](incidents/2026-10-01-host-ram-oom-verified-investigation.md).
+under hard host-memory limits; see the [incident follow-up](history/incidents/2026-10-01-host-ram-oom-verified-investigation.md).
 It also passed a fresh 130429-token prompt in the configured 131072 context,
 followed by cached generation and image recognition. Larger images may encode
 more slowly on CPU. These results do not establish safety for the previous

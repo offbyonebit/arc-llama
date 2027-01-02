@@ -123,8 +123,8 @@ not establish validation for every driver, model, or later release.
 
 | GPU | Platform | Backend | Recorded validation |
 | --- | --- | --- | --- |
-| Arc Pro B60 (24 GiB) | Linux | Vulkan and SYCL | Tested — [Native release validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-linux-2026-10-03.md) |
-| Arc Pro B60 (24 GiB) | Windows 11 | Vulkan | Tested — [Native Windows validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/release-validation-windows-2026-10-22.md) |
+| Arc Pro B60 (24 GiB) | Linux | Vulkan and SYCL | Tested — [Native release validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/history/release-validation-linux-2026-10-03.md) |
+| Arc Pro B60 (24 GiB) | Windows 11 | Vulkan | Tested — [Native Windows validation](https://github.com/offbyonebit/arc-llama/blob/main/docs/history/release-validation-windows-2026-10-22.md) |
 | Other Battlemage discrete (B570, B580, Pro B50, Pro B65, Pro B70) | Linux / Windows | Vulkan / SYCL | Not tested yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
 | Alchemist (A-series) | Linux / Windows | Vulkan / SYCL | Not tested yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
 | Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake) | Linux / Windows | Vulkan / SYCL | Detected, not tuned for yet ([reports requested](https://github.com/offbyonebit/arc-llama/issues/71)) |
@@ -162,8 +162,9 @@ install, are in [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/d
 - [GPU setup](https://github.com/offbyonebit/arc-llama/blob/main/docs/gpu-setup.md), [security](https://github.com/offbyonebit/arc-llama/blob/main/docs/security.md) and [upgrading](https://github.com/offbyonebit/arc-llama/blob/main/docs/upgrading.md)
 - [B-Line](https://github.com/offbyonebit/arc-llama/blob/main/docs/b-line.md): what it needs, what it does on your PC, how to remove it
 - <a name="architecture"></a>[Architecture](https://github.com/offbyonebit/arc-llama/blob/main/docs/architecture.md)
+- [All docs](https://github.com/offbyonebit/arc-llama/blob/main/docs/README.md) and [troubleshooting by symptom](https://github.com/offbyonebit/arc-llama/blob/main/docs/troubleshooting.md)
 - <a name="why-not-just-use-ollama--vllm"></a>[Why not just use Ollama / vLLM?](https://github.com/offbyonebit/arc-llama/blob/main/docs/comparison.md)
-- <a name="path-to-10"></a>[1.0 release plan](https://github.com/offbyonebit/arc-llama/blob/main/docs/1.0-plan.md) and the [changelog](https://github.com/offbyonebit/arc-llama/blob/main/CHANGELOG.md)
+- <a name="path-to-10"></a>[1.0 release plan](https://github.com/offbyonebit/arc-llama/blob/main/docs/history/1.0-plan.md) and the [changelog](https://github.com/offbyonebit/arc-llama/blob/main/CHANGELOG.md)
 
 ## Contributing
 

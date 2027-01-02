@@ -96,11 +96,7 @@ exclude = [
     "AUTOTUNE_*.md",
     "EOF",
     "arc-llama-vision/",
-    "docs/release-prep-*.md",
-    "docs/release-validation-*.md",
-    "docs/release-validation-*/",
-    "docs/release-readiness-*.md",
-    "docs/incidents/",
+    "docs/history/",
     # The README demo video, the screenshot tour, and the scripts that record
     # them are for GitHub only.
     "docs/media/",

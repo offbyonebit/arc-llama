@@ -144,4 +144,4 @@ def test_upgrading_doc_has_windows_commands_and_no_rehearsal_section() -> None:
     assert "Copy-Item" in doc
     assert "$env:APPDATA\\arc-llama" in doc
     assert "$env:LOCALAPPDATA\\arc-llama" in doc
-    assert "docs/release-readiness-1.1.md" in doc
+    assert "docs/history/release-readiness-1.1.md" in doc
