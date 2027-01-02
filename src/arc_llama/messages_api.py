@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from arc_llama.keep_alive import with_keep_alive
-from arc_llama.pdf import extract_pdf_text
+from arc_llama.pdf import MAX_PDF_BYTES, extract_pdf_text
 
 log = logging.getLogger(__name__)
 
@@ -68,8 +68,11 @@ def _document_text(block: dict[str, Any]) -> str:
     if src_type == "base64":
         media = source.get("media_type")
         data = _string(source.get("data"), "document data")
+        compact = "".join(data.split())
+        if len(compact) > (MAX_PDF_BYTES * 4 // 3) + 16:
+            raise HTTPException(status_code=413, detail="Document must be under 50 MB")
         try:
-            raw = base64.b64decode(data, validate=True)
+            raw = base64.b64decode(compact, validate=True)
         except (binascii.Error, ValueError):
             _bad("Document base64 data is invalid")
         if media == "application/pdf":
@@ -297,7 +300,8 @@ def _tool(call: dict[str, Any]) -> dict[str, Any]:
 
 def error_response(message: str, status: int = 502) -> JSONResponse:
     kind = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
-            404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 529: "overloaded_error"}.get(status, "api_error")
+            404: "not_found_error", 413: "request_too_large", 422: "invalid_request_error",
+            429: "rate_limit_error", 529: "overloaded_error"}.get(status, "api_error")
     return JSONResponse({"type": "error", "error": {"type": kind, "message": message}}, status_code=status)
 
 

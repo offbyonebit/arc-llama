@@ -525,8 +525,9 @@ async def test_document_blocks_text_pdf_tool_result_and_errors(upstream_app, mon
         assert r_bad.status_code == 400
         assert "not supported" in r_bad.json()["error"]["message"]
 
-    # Image-only scanned PDF returns 422 with a clear message.
+    # Image-only scanned PDF returns 422 with invalid_request_error and a clear message.
     pages_holder[:] = ["   "]
+    wrapped_pdf_b64 = pdf_b64[:8] + "\n" + pdf_b64[8:]
     r_scan = await call(
         app,
         request(
@@ -536,7 +537,7 @@ async def test_document_blocks_text_pdf_tool_result_and_errors(upstream_app, mon
                     "content": [
                         {
                             "type": "document",
-                            "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64},
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": wrapped_pdf_b64},
                         }
                     ],
                 }
@@ -544,4 +545,49 @@ async def test_document_blocks_text_pdf_tool_result_and_errors(upstream_app, mon
         ),
     )
     assert r_scan.status_code == 422
+    assert r_scan.json()["error"]["type"] == "invalid_request_error"
     assert "pictures only" in r_scan.json()["error"]["message"]
+
+    # Newline-wrapped base64 PDF with text decodes cleanly.
+    pages_holder[:] = ["Wrapped PDF text"]
+    r_wrap = await call(
+        app,
+        request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": wrapped_pdf_b64},
+                        }
+                    ],
+                }
+            ]
+        ),
+    )
+    assert r_wrap.status_code == 200
+    assert state.bodies[-1]["messages"][0]["content"] == [{"type": "text", "text": "Wrapped PDF text"}]
+
+    # Oversized base64 document is rejected with 413 before decoding.
+    from arc_llama import messages_api as mapi
+
+    monkeypatch.setattr(mapi, "MAX_PDF_BYTES", 6)
+    r_big = await call(
+        app,
+        request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": "A" * 40},
+                        }
+                    ],
+                }
+            ]
+        ),
+    )
+    assert r_big.status_code == 413
+    assert r_big.json()["error"]["type"] == "request_too_large"
