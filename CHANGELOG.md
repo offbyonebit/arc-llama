@@ -29,6 +29,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   only deletes managed folders inside the `runtime` directory, and leaves files intact on Windows lock errors.
 
 ### Fixed
+- In Work, each tool approval now has its own ID so a failed Allow/Don't Allow click comes back with the error for retry,
+  an expired approval says the agent stopped waiting with a Close button, a late duplicate click cannot approve a later
+  command, and deleting a saved Work session asks for confirmation and reports failures (including `deleted: false`).
 - Applying model settings that reload the model now finishes with `"Loaded with the new settings."` or shows the
   reload failure reason with a `"Go back to the old settings"` button that restores the last running settings and reloads.
 - Links in answers now open in a new tab (keeping `#` anchors and `mailto:` links in place), and code copy buttons

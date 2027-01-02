@@ -164,7 +164,7 @@
   }
 
   function turnKey(r, current) {
-    const open = (x) => (x && !x.answered ? 1 : 0);
+    const open = (x) => (x && !x.answered ? [1, !!x.closed, x.failed || "", x.approval_id || "", !!x.showCommand] : 0);
     const c = r.changes;
     return JSON.stringify([current, r.status, r.task, r.error, (r.warnings || []).length, r.suggest, !!r.showSteps, !!r.showEarlier, r.endedAt, r.generationTokS,
       r.steps.map((x) => x.state + (x.open ? "+" : "")).join(","), r.answer.length, r.answer.length ? r.answer[r.answer.length - 1].length : 0,
@@ -464,28 +464,46 @@
     }
 
     function approvalSheet(pending, step) {
-      const d = describeApproval(pending.tool, step && step.human, run && run.folder);
-      const answered = pending.answered;
+      const target = pending;
+      const d = describeApproval(target.tool, step && step.human, run && run.folder);
+      const locked = target.answered || target.closed;
       const code = (step && (step.human.command || (["tool", "web"].includes(step.human.kind) ? step.human.detail : "")))
-        || (pending.arguments && pending.arguments.patterns && pending.arguments.patterns.join("\n")) || "";
+        || (target.arguments && target.arguments.patterns && target.arguments.patterns.join("\n")) || "";
       const sheet = el("div", { class: "work-sheet", role: "alertdialog", "aria-label": d.title },
         el("h2", {}, d.title),
         el("p", {}, d.body),
         run && run.auto ? el("p", { class: "work-auto-note" }, "Auto-approve is on, but this can do real damage, so it still asks.") : null);
       if (d.outside && d.detail) sheet.append(el("pre", { class: "work-code" }, d.detail));
       if (d.file && !d.outside) sheet.append(el("div", { class: "work-file" }, el("span", { class: "work-file-icon", "aria-hidden": "true" }, "▤"), el("div", {}, el("b", {}, d.file), el("span", {}, "In your project folder"))));
-      if (code && (d.showCommand || pending.showCommand)) sheet.append(el("pre", { class: "work-code" }, code));
+      if (code && (d.showCommand || target.showCommand)) sheet.append(el("pre", { class: "work-code" }, code));
+      if (target.failed) sheet.append(el("p", { class: "work-error", role: "alert" }, target.failed));
+      if (target.closed) {
+        sheet.append(el("div", { class: "work-actions" },
+          el("button", { class: "work-btn", type: "button", onclick: () => { target.answered = true; render(); } }, "Close")));
+        return sheet;
+      }
       const decide = (approved) => {
-        pending.answered = true;
+        target.answered = true;
+        target.failed = "";
         render();
-        ctx.request(`/v1/agent/${encodeURIComponent(pending.run_id || run.id)}/confirm`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approved }),
-        }).catch(() => {});
+        const fail = (text, closed = false) => {
+          target.answered = false;
+          target.closed = closed;
+          target.failed = text;
+          render();
+        };
+        const payload = target.approval_id ? { approved, approval_id: target.approval_id } : { approved };
+        ctx.request(`/v1/agent/${encodeURIComponent(target.run_id || run.id)}/confirm`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        }).then((r) => {
+          if (r.status === 404) fail("The agent stopped waiting for this approval.", true);
+          else if (!r.ok) fail(`Your decision was not accepted (error ${r.status}). Try again.`);
+        }).catch(() => fail("Your decision could not be sent. Check the connection and try again."));
       };
       sheet.append(el("div", { class: "work-actions" },
-        el("button", { class: "work-btn", type: "button", "data-focus-key": "deny", disabled: answered, onclick: () => decide(false) }, "Don’t Allow"),
-        el("button", { class: "work-btn primary", type: "button", "data-focus-key": "allow", disabled: answered, onclick: () => decide(true) }, "Allow"),
-        code && !d.showCommand ? el("button", { class: "work-link", type: "button", "data-focus-key": "command", onclick: () => { pending.showCommand = !pending.showCommand; render(); } }, pending.showCommand ? "Hide command" : "Show command") : null));
+        el("button", { class: "work-btn", type: "button", "data-focus-key": "deny", disabled: locked, onclick: () => decide(false) }, "Don’t Allow"),
+        el("button", { class: "work-btn primary", type: "button", "data-focus-key": "allow", disabled: locked, onclick: () => decide(true) }, "Allow"),
+        code && !d.showCommand ? el("button", { class: "work-link", type: "button", "data-focus-key": "command", onclick: () => { target.showCommand = !target.showCommand; render(); } }, target.showCommand ? "Hide command" : "Show command") : null));
       return sheet;
     }
 
@@ -691,13 +709,13 @@
       placeChildren(host, runs.map((r) => next.get(r).node));
       for (const r of drawnTurns.keys()) if (!next.has(r)) forgetSteps(r);
       drawnTurns = next;
-      window.ArcPaper?.workState({ pending: (!!run?.pending && !run.pending.answered) || (!!run?.question && !run.question.answered && !run.question.closed), result: host.querySelector(".work-turn:last-child .work-result"), recentTasks: $("#work-recent") });
+      window.ArcPaper?.workState({ pending: (!!run?.pending && !run.pending.answered && !run.pending.closed) || (!!run?.question && !run.question.answered && !run.question.closed), result: host.querySelector(".work-turn:last-child .work-result"), recentTasks: $("#work-recent") });
     }
 
     function updateActivity(busy) {
       const activity = $("#work-activity");
       if (activity) {
-        const waiting = busy && run.pending && !run.pending.answered;
+        const waiting = busy && run.pending && !run.pending.answered && !run.pending.closed;
         const asking = busy && run.question && !run.question.answered && !run.question.closed;
         const phases = { starting: "Starting agent", generating: "Generating", thinking: "Thinking", answering: "Writing answer", tools: "Running tools", waiting: "Waiting for approval", asking: "Waiting for your answer" };
         const phase = waiting ? "waiting" : asking ? "asking" : run?.activity || "starting";
@@ -1192,12 +1210,62 @@
             item.updated ? el("time", { datetime: new Date(item.updated * 1000).toISOString(), title: new Date(item.updated * 1000).toLocaleString() }, sessionDate(item.updated)) : null),
           el("span", {}, `${item.harness === "opencode" ? "OpenCode · " : item.harness === "hermes" ? "Hermes · " : ""}${item.native ? "Harness history · " : item.origin ? "Work copy · " : ""}${baseName(item.folder) || "project"} · ${item.tasks} task${item.tasks === 1 ? "" : "s"} · ${expanded ? new Date(item.updated * 1000).toLocaleString() : ago(item.updated)}`));
         open.addEventListener("click", () => openSession(item.id));
+        const showWarning = (msg) => {
+          warning.textContent = msg;
+          warning.hidden = !msg;
+          box.hidden = !sessions.length && !msg;
+        };
         const remove = el("button", { type: "button", class: "work-recent-remove", "aria-label": `Delete ${item.title}`, title: "Delete" }, "×");
-        remove.addEventListener("click", async () => {
-          try { await ctx.request(`/v1/agent/sessions/${encodeURIComponent(item.id)}`, { method: "DELETE" }); } catch (_) {}
-          loadRecent();
-        });
         const row = el("div", { class: "work-recent-row", "data-session-id": item.id }, open, item.native ? null : remove);
+        remove.addEventListener("click", () => {
+          if (row.querySelector(".work-delete-confirm")) return;
+          const yes = el("button", { type: "button", class: "work-delete-yes" }, "Delete");
+          const cancel = el("button", { type: "button", class: "work-delete-cancel" }, "Cancel");
+          const confirm = el("div", { class: "work-delete-confirm", role: "group", "aria-label": `Delete ${item.title}?` },
+            el("span", {}, "Delete?"), yes, cancel);
+          const close = () => {
+            confirm.remove();
+            row.classList.remove("confirming-delete");
+            remove.disabled = false;
+            remove.focus();
+          };
+          cancel.addEventListener("click", close);
+          confirm.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape" || yes.disabled) return;
+            event.stopPropagation();
+            event.preventDefault();
+            close();
+          });
+          yes.addEventListener("click", async () => {
+            yes.disabled = cancel.disabled = true;
+            try {
+              const r = await ctx.request(`/v1/agent/sessions/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+              const data = await r.json().catch(() => null);
+              if (!r.ok) {
+                const detail = data && typeof data.detail === "string" ? ` ${data.detail}` : ` (error ${r.status})`;
+                showWarning(`Could not delete this session.${detail}`);
+                yes.disabled = cancel.disabled = false;
+                cancel.focus();
+                return;
+              }
+              if (!data || data.deleted !== true) {
+                showWarning("Could not delete this session. Try again.");
+                yes.disabled = cancel.disabled = false;
+                cancel.focus();
+                return;
+              }
+              loadRecent();
+            } catch (_) {
+              showWarning("Could not delete this session. Check the connection and try again.");
+              yes.disabled = cancel.disabled = false;
+              cancel.focus();
+            }
+          });
+          row.append(confirm);
+          row.classList.add("confirming-delete");
+          remove.disabled = true;
+          cancel.focus();
+        });
         const related = includeRelated ? item.harness_history || [] : [];
         if (!related.length) return row;
         return el("div", { class: "work-linked-session" }, row,
@@ -1461,7 +1529,7 @@
         case "confirm_required": {
           const waiting = [...run.steps].reverse().find((s) => s.state === "running");
           if (waiting) waiting.state = "waiting";
-          run.pending = { ...event, stepId: waiting ? waiting.id : null, run_id: event.run_id || run.id, answered: false };
+          run.pending = { ...event, stepId: waiting ? waiting.id : null, run_id: event.run_id || run.id, approval_id: event.approval_id || null, answered: false, failed: "", closed: false };
           if (run.id !== run.pending.run_id) run.id = run.pending.run_id;
           break;
         }
