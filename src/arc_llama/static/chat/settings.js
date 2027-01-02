@@ -9,6 +9,7 @@
     let settingsDraftModel = null;
     let previewTimer = null, previewAbort = null, previewSequence = 0;
     let pendingReloadModel = null;
+    const reloadWatch = new Map();
     function cancelPreview() {
       clearTimeout(previewTimer); previewAbort?.abort(); previewSequence++;
     }
@@ -21,6 +22,30 @@
       const note = ctx.$("#s-reload-note"), button = ctx.$("#s-reload-now");
       if (note) { note.textContent = text; note.hidden = !text; }
       if (button) button.hidden = !offer;
+    }
+    function syncReloadOutcome(m) {
+      const revertBtn = ctx.$("#s-revert");
+      if (revertBtn) revertBtn.hidden = !(m && m.reload_error && m.can_revert_settings);
+      if (!m) return;
+      if (m.reload_error) {
+        reloadWatch.delete(m.id);
+        if (pendingReloadModel === m.id) pendingReloadModel = null;
+        reloadNotice();
+        ctx.sFeedback.style.color = "var(--error, #e8b0b0)";
+        ctx.sFeedback.textContent = "Reload failed: " + m.reload_error;
+        return;
+      }
+      const watch = reloadWatch.get(m.id);
+      if (!watch) return;
+      if (!m.loaded || m.reloading === true || m.state === "loading") {
+        watch.sawInactive = true;
+      } else if (m.loaded && (m.reloading === false || watch.sawInactive)) {
+        reloadWatch.delete(m.id);
+        ctx.sFeedback.style.color = "var(--success, var(--accent-bright))";
+        ctx.sFeedback.textContent = watch.kind === "revert"
+          ? "Loaded with the old settings."
+          : "Loaded with the new settings.";
+      }
     }
     function previewFit() {
       cancelPreview();
@@ -59,6 +84,59 @@
       } catch (error) {
         if (modelId === ctx.selectedModel) ctx.sFeedback.textContent = `Reload failed: ${error.message}`;
       } finally { button.disabled = false; }
+    }
+    async function revertSettings() {
+      const modelId = ctx.selectedModel;
+      const m = ctx.models.find(model => model.id === modelId);
+      const revertBtn = ctx.$("#s-revert");
+      const applyBtn = ctx.$("#s-apply");
+      if (!modelId || !m) return;
+      if (revertBtn) revertBtn.disabled = true;
+      if (applyBtn) applyBtn.disabled = true;
+      try {
+        const response = await ctx.request(`/admin/models/${encodeURIComponent(modelId)}/revert`, {
+          method: "POST", headers: ctx.authHeaders(),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || response.status);
+        m.ctx = data.recipe?.ctx ?? null;
+        m.cache_type_k = data.recipe?.cache_type_k ?? null;
+        m.cache_type_v = data.recipe?.cache_type_v ?? null;
+        m.parallel = data.recipe?.parallel ?? null;
+        m.reasoning_budget = data.recipe?.reasoning_budget ?? null;
+        m.kv_class = data.kv_class ?? "default";
+        m.llama_server = data.llama_server || "";
+        m.env = data.env || {};
+        m.idle_unload_minutes = data.idle_unload_minutes ?? 0;
+        m.bline_preset = data.bline_preset || null;
+        if (m.bline_vision_preset) {
+          m.bline_vision_preset = {
+            ...m.bline_vision_preset,
+            preset: m.bline_preset || m.bline_vision_preset.default_preset,
+            enabled: m.bline_preset === m.bline_vision_preset.vision_preset,
+          };
+        }
+        m.reload_error = null;
+        m.can_revert_settings = false;
+        if (ctx.selectedModel !== modelId) return;
+        pendingReloadModel = null;
+        settingsDirty = false;
+        dirtyFields.clear();
+        renderedSettingsSignature = null;
+        reloadWatch.set(modelId, { kind: "revert", sawInactive: false });
+        renderSettingsPanel();
+        ctx.sFeedback.style.color = "var(--accent-bright)";
+        ctx.sFeedback.textContent = data.reloading ? "Reverted. Reloading the model..." : "Reverted to the old settings.";
+        ctx.fetchStatus().catch(() => {});
+      } catch (error) {
+        if (ctx.selectedModel === modelId) {
+          ctx.sFeedback.style.color = "var(--error, #e8b0b0)";
+          ctx.sFeedback.textContent = "Error: " + error.message;
+        }
+      } finally {
+        if (revertBtn) revertBtn.disabled = false;
+        if (applyBtn) applyBtn.disabled = false;
+      }
     }
     function renderPresetPanel() {
       const host = ctx.$("#s-preset");
@@ -114,10 +192,11 @@
         if (!m?.loaded) reloadNotice();
         else if (pendingReloadModel === ctx.selectedModel) reloadNotice("Saved launch settings take effect on the next load.", true);
       }
-      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes", "engine", "engine_capabilities", "bline_preset", "bline_vision_preset"].map(k => m[k])]);
+      const signature = JSON.stringify([ctx.selectedModel, m && ["ctx", "cache_type_k", "cache_type_v", "parallel", "reasoning_budget", "kv_class", "llama_server", "env", "owned_by", "idle_unload_minutes", "engine", "engine_capabilities", "bline_preset", "bline_vision_preset", "reloading", "reload_error", "can_revert_settings", "state"].map(k => m[k])]);
       if (poll && signature === renderedSettingsSignature) {
         const fitLine = ctx.$("#s-fit");
         if (fitLine && !settingsDirty) fitLine.textContent = vramFitText(m || {});
+        syncReloadOutcome(m);
         return;
       }
       renderPresetPanel();
@@ -126,7 +205,12 @@
         if (fitLine) fitLine.textContent = settingsDirty
           ? "Unsaved settings. Checking memory fit before Apply."
           : vramFitText(m || {});
+        syncReloadOutcome(m);
         return;
+      }
+      if (settingsDraftModel !== ctx.selectedModel) {
+        ctx.sFeedback.textContent = "";
+        ctx.sFeedback.style.color = "";
       }
       cancelPreview();
       settingsDraftModel = ctx.selectedModel;
@@ -161,7 +245,7 @@
             <div class="s-note">Applies only to this model. Values are literal; no shell expansion.</div>
           </details>
           <button class="s-apply" id="s-apply">Apply</button>
-          <div id="s-reload-note" class="s-note" role="status" hidden></div><button id="s-reload-now" type="button" class="s-apply" hidden>Reload now</button>
+          <div id="s-reload-note" class="s-note" role="status" hidden></div><button id="s-reload-now" type="button" class="s-apply" hidden>Reload now</button><button id="s-revert" type="button" class="s-apply" hidden>Go back to the old settings</button>
         `;
         ctx.$("#s-engine-note").textContent = noteText;
         if (vp) {
@@ -175,6 +259,7 @@
         ctx.$("#s-runtime-env").value = Object.entries(m.env || {}).map(([key, value]) => `${key}=${value}`).join("\n");
         ctx.$("#s-apply").addEventListener("click", applySettings);
         ctx.$("#s-reload-now").addEventListener("click", reloadNow);
+        ctx.$("#s-revert").addEventListener("click", revertSettings);
         if (m.loaded && pendingReloadModel === ctx.selectedModel)
           reloadNotice("Saved launch settings take effect on the next load.", true);
         ctx.sFields.querySelectorAll("input, select, textarea").forEach((field) => {
@@ -186,6 +271,7 @@
           field.addEventListener("input", markDirty);
           field.addEventListener("change", markDirty);
         });
+        syncReloadOutcome(m);
         return;
       }
       const contextTokens = m.ctx        ?? 32768;
@@ -224,7 +310,7 @@
           <div class="s-note">Applies only to this model. Empty fields use the defaults. Values are literal; no shell expansion.</div>
         </details>
         <button class="s-apply" id="s-apply">Apply</button>
-        <div id="s-reload-note" class="s-note" role="status" hidden></div><button id="s-reload-now" type="button" class="s-apply" hidden>Reload now</button>
+        <div id="s-reload-note" class="s-note" role="status" hidden></div><button id="s-reload-now" type="button" class="s-apply" hidden>Reload now</button><button id="s-revert" type="button" class="s-apply" hidden>Go back to the old settings</button>
       `;
       ctx.$("#s-llama-server").value = m.llama_server || "";
       ctx.$("#s-rbudget").value = m.reasoning_budget ?? "";
@@ -232,6 +318,7 @@
       ctx.$("#s-runtime-env").value = Object.entries(m.env || {}).map(([key, value]) => `${key}=${value}`).join("\n");
       ctx.$("#s-apply").addEventListener("click", applySettings);
       ctx.$("#s-reload-now").addEventListener("click", reloadNow);
+      ctx.$("#s-revert").addEventListener("click", revertSettings);
       if (m.loaded && pendingReloadModel === ctx.selectedModel)
         reloadNotice("Saved launch settings take effect on the next load.", true);
       ctx.sFields.querySelectorAll("input, select, textarea").forEach((field) => {
@@ -246,6 +333,7 @@
         field.addEventListener("input", markDirty);
         field.addEventListener("change", markDirty);
       });
+      syncReloadOutcome(m);
     }
 
     // Honest VRAM fit line for the settings panel, from /admin/status's
@@ -350,7 +438,17 @@
             ctx.syncAttachButton?.();
           }
         }
+        m.reload_error = null;
+        m.can_revert_settings = false;
         if (ctx.selectedModel !== modelId) return;
+        const revertBtn = ctx.$("#s-revert");
+        if (revertBtn) revertBtn.hidden = true;
+        if (data.reloading) {
+          reloadWatch.set(modelId, { kind: "apply", sawInactive: false });
+        } else {
+          reloadWatch.delete(modelId);
+          m.reloading = false;
+        }
         ctx.sFeedback.style.color = "var(--accent-bright)";
         ctx.sFeedback.textContent = data.reloading ? "Saved. Reloading the model..." : "Saved.";
         pendingReloadModel = wasLoaded && launchChanged && !data.reloading ? modelId : null;

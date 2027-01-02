@@ -1234,7 +1234,10 @@ async function fetchStatus() {
       const s = modelMap.get(m.id);
       if (s) {
         m.loaded        = s.loaded;
-        m.state         = s.state;
+        m.state         = s.state || (s.loaded ? "ready" : "idle");
+        m.reloading     = Object.hasOwn(s, "reloading") ? !!s.reloading : undefined;
+        m.reload_error  = s.reload_error || null;
+        m.can_revert_settings = !!s.can_revert_settings;
         m.ctx           = s.ctx           ?? m.ctx;
         m.cache_type_k  = s.cache_type_k  ?? m.cache_type_k;
         if (Object.hasOwn(s, "parallel")) m.parallel = s.parallel;
