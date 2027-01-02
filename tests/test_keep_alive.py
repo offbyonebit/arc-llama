@@ -50,13 +50,27 @@ def slow_load(router, seconds, error=None):
 
 @both
 async def test_a_slow_load_keeps_the_app_waiting_and_finishes(monkeypatch, path, body):
+    release = asyncio.Event()
     async with running(monkeypatch) as run:
-        slow_load(run.router, QUIET * 6)
+        original = run.router.ensure_active
+
+        async def load(query, *, acquire=False):
+            await asyncio.wait_for(release.wait(), timeout=5.0)
+            return await original(query, acquire=acquire)
+
+        run.router.ensure_active = load
         run.engine.answer = [STREAM, HELLO, END]
+        chunks: list[str] = []
         async with run.client.stream("POST", path, json=body) as response:
             assert response.status_code == 200
             assert not run.engine.asked.is_set(), "the headers came during the load"
-            text = (await response.aread()).decode()
+            async for chunk in response.aiter_text():
+                chunks.append(chunk)
+                if not release.is_set() and "".join(chunks).count(MARK[path]) >= 3:
+                    assert not run.engine.asked.is_set(), "the headers came during the load"
+                    release.set()
+            text = "".join(chunks)
+        assert release.is_set()
         assert 3 <= text.count(MARK[path]) <= 7
         assert text.index(MARK[path]) < text.index("Hello")
         assert ("message_stop" if path == CLAUDE[0] else "[DONE]") in text
