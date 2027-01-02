@@ -364,7 +364,11 @@ def _has_media_parts(messages: list[Any]) -> bool:
 
 
 async def _legacy_llama_count(
-    client: httpx.AsyncClient, url: str, body: dict[str, Any], headers: dict[str, str]
+    client: httpx.AsyncClient,
+    url: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    remaining_timeout: Any,
 ) -> int:
     template_payload: dict[str, Any] = {
         k: body[k]
@@ -373,7 +377,12 @@ async def _legacy_llama_count(
     }
     if isinstance(body.get("reasoning_effort"), str):
         template_payload["reasoning_effort"] = body["reasoning_effort"]
-    formatted = await client.post(url + "/apply-template", json=template_payload, headers=headers)
+    formatted = await client.post(
+        url + "/apply-template",
+        json=template_payload,
+        headers=headers,
+        timeout=remaining_timeout(),
+    )
     formatted.raise_for_status()
     prompt = formatted.json().get("prompt")
     if not isinstance(prompt, str):
@@ -382,6 +391,7 @@ async def _legacy_llama_count(
         url + "/tokenize",
         json={"content": prompt, "add_special": True, "parse_special": True},
         headers=headers,
+        timeout=remaining_timeout(),
     )
     tokenized.raise_for_status()
     tokens = tokenized.json().get("tokens")
@@ -469,7 +479,9 @@ async def count_messages_input_tokens(
                 if resp.status_code in (404, 501):
                     if has_media:
                         return estimate_input_tokens(body)
-                    return await _legacy_llama_count(client, url, body, headers)
+                    return await _legacy_llama_count(
+                        client, url, body, headers, _remaining_timeout
+                    )
                 resp.raise_for_status()
                 data = resp.json()
                 if not isinstance(data, dict):

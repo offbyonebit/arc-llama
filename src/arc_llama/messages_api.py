@@ -126,9 +126,19 @@ def normalize_documents(body: dict[str, Any]) -> dict[str, Any]:
     changed = False
     new_messages: list[Any] = []
     for msg in messages:
-        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
-            new_content = [_conv(b) for b in msg["content"]]
-            if new_content != msg["content"]:
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") != "system"
+            and isinstance(msg.get("content"), list)
+        ):
+            msg_changed = False
+            new_content: list[Any] = []
+            for b in msg["content"]:
+                converted = _conv(b)
+                if converted is not b:
+                    msg_changed = True
+                new_content.append(converted)
+            if msg_changed:
                 changed = True
                 new_messages.append({**msg, "content": new_content})
                 continue

@@ -408,6 +408,70 @@ async def test_count_tokens_edge_cases(tmp_path):
                 assert r_doc_bad.status_code == 400
                 assert r_doc_bad.json()["type"] == "error"
 
+                # Non-dict JSON body returns 400 in Anthropic error shape.
+                r_list = await ac.post(
+                    "/v1/messages/count_tokens",
+                    content=b"[]",
+                    headers={"content-type": "application/json", "x-api-key": key},
+                )
+                assert r_list.status_code == 400
+                assert r_list.json()["type"] == "error"
+
+                # Document inside role=system message stays rejected (matches /v1/messages).
+                r_sys_doc = await ac.post(
+                    "/v1/messages/count_tokens",
+                    json={
+                        "model": "local",
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": [
+                                    {"type": "document", "source": {"type": "text", "data": "secret"}}
+                                ],
+                            },
+                            {"role": "user", "content": "hi"},
+                        ],
+                    },
+                    headers={"x-api-key": key},
+                )
+                assert r_sys_doc.status_code == 400
+                assert r_sys_doc.json()["type"] == "error"
+
+                # Valid text document inside tool_result converts once and forwards auth_token.
+                calls.clear()
+                rt._servers["local"].plan.auth_token = "llama-tok"
+                mode = "native"
+                r_tr_doc = await ac.post(
+                    "/v1/messages/count_tokens",
+                    json={
+                        "model": "local",
+                        "messages": [
+                            {"role": "user", "content": "go"},
+                            {
+                                "role": "assistant",
+                                "content": [{"type": "tool_use", "id": "tu_1", "name": "read", "input": {}}],
+                            },
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": "tu_1",
+                                        "content": [
+                                            {"type": "document", "source": {"type": "text", "data": "doc-body"}}
+                                        ],
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    headers={"x-api-key": key},
+                )
+                assert r_tr_doc.status_code == 200
+                assert r_tr_doc.json() == {"input_tokens": 91}
+                assert calls[0][2] == "Bearer llama-tok"
+                assert "doc-body" in json.dumps(calls[0][1])
+
 
 async def test_bline_count_tokens_preserves_thinking_and_skips_models_call(tmp_path):
     cfg = _make_cfg(tmp_path, model_name="bline-model")
@@ -470,6 +534,30 @@ async def test_bline_count_tokens_preserves_thinking_and_skips_models_call(tmp_p
                 assert "max_tokens" not in sent_body
                 assert sent_body["thinking"] == {"type": "enabled", "budget_tokens": 2048}
                 assert sent_body["messages"][1]["content"][0]["type"] == "thinking"
+
+                # B-Line image requests estimate without calling /v1/messages/count_tokens.
+                calls.clear()
+                r_img = await ac.post(
+                    "/v1/messages/count_tokens",
+                    json={
+                        "model": "bline-model",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "look"},
+                                    {
+                                        "type": "image",
+                                        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                )
+                assert r_img.status_code == 200
+                assert r_img.json()["input_tokens"] > 100
+                assert calls == []
 
 
 async def test_responses_rejects_embedding_and_x_api_key(tmp_path):

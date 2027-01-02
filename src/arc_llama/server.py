@@ -6147,7 +6147,7 @@ async def _forward(
         elif r.status_code < 400:
             _clear_after_success()
         resp_content = r.content
-        if r.status_code < 400:
+        if r.status_code < 400 and target_path != "/v1/responses":
             if not want_progress:
                 resp_content = _strip_prompt_progress_bytes(resp_content)
             if model.engine != "llama_cpp":
