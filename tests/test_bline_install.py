@@ -66,6 +66,8 @@ class Hub:
     def answer(self, request: httpx.Request) -> httpx.Response:
         if self.hold is not None:
             self.hold.wait(20)
+        if request.url.path == "/admin/status":
+            return httpx.Response(200, json={"models": []})
         if request.url.path == "/admin/models/reload":
             self.told += 1  # a running Arc Llama, by a command
             return httpx.Response(200)
@@ -643,7 +645,7 @@ def test_changes_made_during_the_download_are_kept(hub: Hub, cfg: Config, tmp_pa
     path, reply = tmp_path / "config.toml", hub.answer
 
     def meanwhile(request: httpx.Request) -> httpx.Response:
-        if not hub.asked:
+        if not hub.asked and request.url.path.startswith("/maker/"):
             cfg.models.append(ModelConfig(name="new", path="/n.gguf", port=18080, gpu_pci_slot=SLOT))
             cfg.save(path)
         return reply(request)

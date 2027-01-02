@@ -491,8 +491,9 @@ def install_plan(
     folders, release = _folders(cfg, entry, own), newest_release(cfg)
     name = name or entry.id
     existing = next((m for m in cfg.models if m.name == name), None)
+    target_gpu = gpu or pick_gpu(cfg, entry)
     problem = "" if bline_available() else "B-Line only runs on Linux with an Intel card."
-    problem = problem or unfit_reason(entry, gpu or pick_gpu(cfg, entry))
+    problem = problem or unfit_reason(entry, target_gpu)
     if not problem and (_host_ram_gib() or entry.ram_gb) < entry.ram_gb * 0.875:  # a 32 GB PC reports a little less
         problem = f"This model needs a PC with {entry.ram_gb} GB of normal memory."
     if not problem and existing is not None and existing.engine != "bline":
@@ -526,6 +527,7 @@ def install_plan(
         "version": release.version,
         "tried": release.tried,
         "image": release.image,
+        "gpu_pci_slot": target_gpu.pci_slot if target_gpu is not None else None,
         "updates": cfg.bline.image not in ("", release.image),
         "license": BLINE_LICENSE,
         "sources": [BLINE_UPSTREAM_REPO, *(f"https://huggingface.co/{f.repo}" for f in entry.parts.values())],
@@ -819,6 +821,7 @@ class BLineInstaller:
         self._finish = finish
         self._install = install
         self._cancel = threading.Event()
+        self.preparing = False
         self.removing = False
         self._task: asyncio.Task[None] | None = None
         self.state: dict[str, Any] = {"status": "idle"}
