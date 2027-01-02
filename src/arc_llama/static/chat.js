@@ -25,6 +25,8 @@ const emptyState = $("#empty-state");
 const modelSelect = $("#model-select");
 const modelStatus = $("#model-status");
 const statusText = $("#status-text");
+const connectionBanner = $("#connection-banner");
+const modelChangeNotice = $("#model-change-notice");
 const input = $("#message-input");
 const thinkControl = $("#think-control");
 const thinkToggle = $("#think-toggle");
@@ -79,6 +81,14 @@ let generating = false;
 let sendingMessage = false;
 let statusPoller = null;
 let adminToken = null;
+let modelsLoadedOnce = false;
+let lastStatusModelsKey = null;
+let consecutivePollFailures = 0;
+let serverUnreachable = false;
+let statusPollInFlight = false;
+let appliedModelFromLink = false;
+let appliedSettingsFromLink = false;
+const POLL_TIMEOUT_MS = 10000;
 const MIN_VISION_LOADER_MS = 850;
 
 // The user-selected image-generation tool. When set, the main composer is in
@@ -659,6 +669,8 @@ const {
 
 
 function openSettingsFromLink() {
+  if (appliedSettingsFromLink) return;
+  appliedSettingsFromLink = true;
   if (new URLSearchParams(window.location.search).get("settings") !== "1") return;
   settingsPanel.classList.add("open");
   settingsToggle.classList.add("open");
@@ -897,38 +909,103 @@ function updateCtxMeter(tokens, ctx, estimated = false) {
   ctxMeter.classList.add("visible");
 }
 
+let modelsRefreshPending = false;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = POLL_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    if (!document.querySelector(".api-key-dialog")) controller.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseChatModels(data) {
+  const local = (data?.data || []).filter(m => {
+    if (m.object !== "model" || m.owned_by === "arc-llama-alias" || m.metadata?.missing === true) return false;
+    const caps = m.metadata?.capabilities;
+    if (Array.isArray(caps) && caps.length > 0 && !caps.includes("chat") && !caps.includes("completion")) return false;
+    return true;
+  });
+  for (const m of local) {
+    m.ctx = m.ctx ?? m.metadata?.ctx;
+    m.capabilities = m.metadata?.capabilities || [];
+    m.loaded = !!m.metadata?.loaded;
+    m.thinkingMode = m.metadata?.thinking_mode ?? null;
+    m.engine = m.metadata?.engine || "llama_cpp";
+    m.engine_capabilities = m.metadata?.engine_capabilities || null;
+    m.vision_supported = Object.hasOwn(m.metadata || {}, "vision_supported")
+      ? m.metadata.vision_supported
+      : undefined;
+    m.bline_preset = m.metadata?.bline_preset || null;
+    m.bline_vision_preset = m.metadata?.bline_vision_preset || null;
+  }
+  return local;
+}
+
+function statusModelMissing(m) {
+  if (typeof m?.file_readiness?.available === "boolean") return !m.file_readiness.available;
+  if (Object.hasOwn(m || {}, "missing")) return !!m.missing;
+  if (Object.hasOwn(m || {}, "model_file_mb")) return m.model_file_mb === null;
+  return false;
+}
+
+function statusModelsSignature(list) {
+  return JSON.stringify(
+    (Array.isArray(list) ? list : [])
+      .map(m => [String(m?.name || ""), statusModelMissing(m)])
+      .sort((a, b) => a[0].localeCompare(b[0])),
+  );
+}
+
+function syncConnectionBanner() {
+  if (connectionBanner) connectionBanner.hidden = !serverUnreachable;
+}
+
+function showModelChangeNotice(text) {
+  if (!modelChangeNotice) return;
+  modelChangeNotice.textContent = text || "";
+  modelChangeNotice.hidden = !text;
+}
+
+function notePollSuccess() {
+  consecutivePollFailures = 0;
+  if (serverUnreachable) {
+    serverUnreachable = false;
+    syncConnectionBanner();
+    updatePickerStatus();
+  }
+}
+
+function notePollFailure() {
+  consecutivePollFailures += 1;
+  if (consecutivePollFailures >= 2 && !serverUnreachable) {
+    serverUnreachable = true;
+    syncConnectionBanner();
+    updateStatus("unavailable");
+  }
+}
+
 async function fetchModels() {
   try {
-    const r = await fetch("/v1/models");
+    const r = await fetchWithTimeout("/v1/models");
     if (!r.ok) {
-      showError("Could not fetch models: status " + r.status);
-      return r.status !== 401;
-    }
-    const data = await r.json();
-    const local = (data.data || []).filter(m => {
-      if (m.object !== "model" || m.owned_by === "arc-llama-alias" || m.metadata?.missing === true) return false;
-      const caps = m.metadata?.capabilities;
-      if (Array.isArray(caps) && caps.length > 0 && !caps.includes("chat") && !caps.includes("completion")) return false;
+      if (r.status === 401 || r.status === 403) return r.status !== 401;
+      notePollFailure();
       return true;
-    });
-    for (const m of local) {
-      m.ctx = m.ctx ?? m.metadata?.ctx;
-      m.capabilities = m.metadata?.capabilities || [];
-      m.loaded = !!m.metadata?.loaded;
-      m.thinkingMode = m.metadata?.thinking_mode ?? null;
-      m.engine = m.metadata?.engine || "llama_cpp";
-      m.engine_capabilities = m.metadata?.engine_capabilities || null;
-      m.vision_supported = Object.hasOwn(m.metadata || {}, "vision_supported")
-        ? m.metadata.vision_supported
-        : undefined;
-      m.bline_preset = m.metadata?.bline_preset || null;
-      m.bline_vision_preset = m.metadata?.bline_vision_preset || null;
     }
-    models = local;
+    models = parseChatModels(await r.json());
+    modelsLoadedOnce = true;
+    modelsRefreshPending = false;
+    notePollSuccess();
     renderModelPicker();
+    window.dispatchEvent(new Event("arc-paper-models"));
     return true;
-  } catch (e) {
-    showError("Could not fetch models: " + e.message);
+  } catch (_) {
+    notePollFailure();
     return true;
   }
 }
@@ -964,7 +1041,8 @@ function findModelForLink(requested) {
 }
 
 function renderModelPicker() {
-  const requested = new URLSearchParams(window.location.search).get("model");
+  const previousSelected = selectedModel;
+  const requested = !appliedModelFromLink ? new URLSearchParams(window.location.search).get("model") : null;
   const current = requested || selectedModel || sessionStorage.getItem("arc-llama-selected-model") || modelSelect.value;
   modelSelect.innerHTML = "";
   renderNoModelsHint(models.length === 0);
@@ -975,10 +1053,17 @@ function renderModelPicker() {
     opt.selected = true;
     modelSelect.appendChild(opt);
     selectedModel = null;
+    if (previousSelected) {
+      budgetBase = null;
+      loadingModel = null;
+      showModelChangeNotice(`${previousSelected} is no longer available. No models are available.`);
+      if (settingsPanel.classList.contains("open")) renderSettingsPanel();
+    }
     updateStatus("unavailable");
     syncThinkControl();
     return;
   }
+  appliedModelFromLink = true;
   for (const m of models) {
     const opt = document.createElement("option");
     opt.value = m.id;
@@ -994,6 +1079,12 @@ function renderModelPicker() {
     modelSelect.value = selectedModel;
   }
   if (selectedModel) sessionStorage.setItem("arc-llama-selected-model", selectedModel);
+  if (previousSelected && !models.some(m => m.id === previousSelected)) {
+    budgetBase = null;
+    loadingModel = null;
+    showModelChangeNotice(`${previousSelected} is no longer available. Switched to ${selectedModel}.`);
+    if (settingsPanel.classList.contains("open")) renderSettingsPanel();
+  }
   if (requested) {
     const params = new URLSearchParams(window.location.search);
     params.delete("model");
@@ -1002,6 +1093,7 @@ function renderModelPicker() {
       history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
     } catch (_) {}
   }
+  updatePickerStatus();
   syncThinkControl();
   openSettingsFromLink();
 }
@@ -1020,21 +1112,42 @@ function refreshPaperJobs() {
 // A phone on an API key cannot read /admin/status; /v1/models also says what is loaded.
 async function refreshLoadedFromModels() {
   try {
-    const r = await fetch("/v1/models");
-    if (!r.ok) return;
-    const byId = new Map(((await r.json()).data || []).map(m => [m.id, m]));
+    const r = await fetchWithTimeout("/v1/models");
+    if (!r.ok) {
+      if (r.status === 401 || r.status === 403) return;
+      notePollFailure();
+      return;
+    }
+    const freshModels = parseChatModels(await r.json());
+    notePollSuccess();
+    const prevIds = models.map(m => m.id).join("\0");
+    const nextIds = freshModels.map(m => m.id).join("\0");
+    if (!modelsLoadedOnce || prevIds !== nextIds) {
+      modelsLoadedOnce = true;
+      modelsRefreshPending = false;
+      models = freshModels;
+      renderModelPicker();
+      window.dispatchEvent(new Event("arc-paper-models"));
+      return;
+    }
+    const byId = new Map(freshModels.map(m => [m.id, m]));
     for (const m of models) {
       const fresh = byId.get(m.id);
       if (!fresh) continue;
-      const meta = fresh.metadata || {};
-      m.loaded = !!meta.loaded;
-      if (Array.isArray(meta.capabilities)) m.capabilities = meta.capabilities;
-      if (Object.hasOwn(meta, "vision_supported")) m.vision_supported = meta.vision_supported;
-      if (Object.hasOwn(meta, "bline_preset")) m.bline_preset = meta.bline_preset || null;
-      if (Object.hasOwn(meta, "bline_vision_preset")) m.bline_vision_preset = meta.bline_vision_preset || null;
+      m.loaded = fresh.loaded;
+      m.capabilities = fresh.capabilities;
+      m.thinkingMode = fresh.thinkingMode;
+      m.ctx = fresh.ctx ?? m.ctx;
+      m.engine = fresh.engine;
+      m.engine_capabilities = fresh.engine_capabilities;
+      if (fresh.vision_supported !== undefined) m.vision_supported = fresh.vision_supported;
+      m.bline_preset = fresh.bline_preset;
+      m.bline_vision_preset = fresh.bline_vision_preset;
     }
     updatePickerStatus();
-  } catch (_) {}
+  } catch (_) {
+    notePollFailure();
+  }
 }
 
 const shownDeviceWarnings = new Set();
@@ -1062,14 +1175,27 @@ function syncDeviceWarningNotice() {
 }
 
 async function fetchStatus() {
-  refreshPaperJobs();
+  statusPollInFlight = true;
   try {
-    const r = await fetch("/admin/status", { headers: authHeaders() });
+    refreshPaperJobs();
+    const r = await fetchWithTimeout("/admin/status", { headers: authHeaders() });
     if (!r.ok) {
-      if (!adminToken) await refreshLoadedFromModels();
+      if (r.status === 401 || r.status === 403) {
+        if (!adminToken) await refreshLoadedFromModels();
+        return;
+      }
+      notePollFailure();
       return;
     }
     const data = await r.json();
+    notePollSuccess();
+    const sig = statusModelsSignature(data.models);
+    const listChanged = lastStatusModelsKey !== null && sig !== lastStatusModelsKey;
+    lastStatusModelsKey = sig;
+    if (listChanged) modelsRefreshPending = true;
+    if (listChanged || modelsRefreshPending || (!modelsLoadedOnce && models.length === 0)) {
+      await fetchModels({ background: true });
+    }
     const modelMap = new Map((data.models || []).map(m => [m.name, m]));
     const waiting = document.querySelector(".load-wait-card .content");
     if (waiting && loadingModel) {
@@ -1120,8 +1246,10 @@ async function fetchStatus() {
     syncThinkControl();
     window.dispatchEvent(new Event("arc-paper-models"));
     if (settingsPanel.classList.contains("open")) renderSettingsPanel({ poll: true });
-  } catch (e) {
-    // silent: the chat endpoint will surface real errors
+  } catch (_) {
+    notePollFailure();
+  } finally {
+    statusPollInFlight = false;
   }
 }
 
@@ -1152,17 +1280,23 @@ function syncPaperModels() {
     if (work) { $("#work-model").value = id; $("#work-model").dispatchEvent(new Event("change")); }
     else { modelSelect.value = id; modelSelect.dispatchEvent(new Event("change")); }
     syncPaperModels();
-  }, work ? false : chatBusy() || !!loadingModel);
+  }, work ? false : chatBusy() || !!loadingModel, serverUnreachable);
 }
 
 function updateStatus(state) {
   syncPaperModels();
+  if (serverUnreachable) {
+    modelStatus.className = "model-status unavailable";
+    statusText.textContent = "Can't reach Arc Llama";
+    return;
+  }
   modelStatus.className = "model-status " + state;
   statusText.textContent = state;
 }
 
 modelSelect.addEventListener("change", () => {
   if (!allowChatChange()) { modelSelect.value = selectedModel || ""; return; }
+  showModelChangeNotice("");
   budgetBase = null;
   selectedModel = modelSelect.value;
   sessionStorage.setItem("arc-llama-selected-model", selectedModel);
@@ -1823,6 +1957,7 @@ async function sendMessage(queuedText = null) {
     if (!(last?.classList.contains("error-card") && last.textContent.includes(note))) showError(note);
     return;
   }
+  showModelChangeNotice("");
 
   const images = fromQueue ? [] : getAttachments().filter(a => a.image && !a.error && !a.processing);
   if (images.length && !modelCanSeeImages(selectedModel)) {
@@ -2754,6 +2889,6 @@ function restoreDraft() {
   }
   restoreDraft();
   window.ArcFirstAnswer?.begin({ input, selectedModel });
-  statusPoller = setInterval(() => { if (!document.hidden) fetchStatus(); }, 3000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchStatus(); });
+  statusPoller = setInterval(() => { if (!document.hidden && !statusPollInFlight) fetchStatus(); }, 3000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && !statusPollInFlight) fetchStatus(); });
 })();

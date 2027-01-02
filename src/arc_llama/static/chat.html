@@ -10,7 +10,7 @@
 <title>Chat: arc-llama</title>
 <link rel="icon" type="image/png" href="/assets/arc-llama-logo.png?v=ui-0.15" />
 
-<link rel="stylesheet" href="/chat.css?v=pg27-1" />
+<link rel="stylesheet" href="/chat.css?v=pg17-1" />
 <link rel="stylesheet" href="/chat/work.css?v=md08-1" />
 <script src="/vendor/marked-12.0.2.min.js"></script>
 <script src="/vendor/highlight-11.9.0.min.js"></script>
@@ -65,6 +65,8 @@
     <span id="status-text">loading models</span>
   </div>
 </div>
+<div id="connection-banner" class="chat-status-banner connection-banner" role="alert" aria-live="assertive" hidden>Can't reach Arc Llama</div>
+<div id="model-change-notice" class="chat-status-banner model-change-notice" role="status" aria-live="polite" hidden></div>
 
 <section id="first-question" class="first-question" hidden aria-labelledby="first-question-title">
   <h2 id="first-question-title">What would you like to ask?</h2>
@@ -211,12 +213,12 @@
     <script src="/harnesses.js?v=harness-2"></script>
     <script src="/chat/work.js?v=md08-1"></script>
     <script src="/ui-flags.js"></script>
-    <script src="/paper.js?v=paper-7"></script>
+    <script src="/paper.js?v=pg17-1"></script>
     <script src="/turkey.js?v=turkey-1"></script>
     <script src="/ambient.js?v=ambient-1"></script>
     <script src="/chat/streaming.js?v=bl12-1"></script>
     <script src="/chat/onboarding.js?v=first-answer-1"></script>
     <script src="/chat/speech.js?v=local-voice-1"></script>
-    <script src="/chat.js?v=bl12-1"></script>
+    <script src="/chat.js?v=pg17-1"></script>
 </body>
 </html>
