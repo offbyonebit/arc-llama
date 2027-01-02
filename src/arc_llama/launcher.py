@@ -47,7 +47,13 @@ from arc_llama.bline_runtime import build_bline_launch_plan, stop_container, wri
 from arc_llama.config import Config, GPUConfig, ModelConfig, default_state_dir
 from arc_llama.failures import StartupFailureError
 from arc_llama.gguf_meta import has_mtp_heads, trained_context_length
-from arc_llama.gpu_ownership import check_gpu_ownership, host_memory_pressure
+from arc_llama.gpu_ownership import (
+    bline_card_busy_line,
+    check_gpu_ownership,
+    container_engine_pids,
+    describe_busy_gpu_failure,
+    host_memory_pressure,
+)
 from arc_llama.platform_checks import (
     oneapi_runtime_env_needed,
     oneapi_setvars_path,
@@ -1261,6 +1267,22 @@ class LlamaServer:
                 )
             await asyncio.sleep(0.25)
 
+    def _busy_gpu_failure(self, log_text: str) -> StartupFailureError | None:
+        if not (self.plan.container or self.plan.accept_empty_health):
+            return None
+        busy_line = bline_card_busy_line(log_text)
+        if busy_line is None:
+            return None
+        port = urlsplit(self.plan.backend_url).port
+        ignored = container_engine_pids({port}) if port else set()
+        if self.process is not None and self.process.pid is not None:
+            ignored.add(self.process.pid)
+        return describe_busy_gpu_failure(
+            self.plan.gpu_pci_slot or "",
+            ignored_pids=ignored,
+            log_line=busy_line,
+        )
+
     async def _wait_ready_health(self, timeout: float) -> bool:
         deadline = time.time() + timeout
         last_progress = time.time()
@@ -1277,6 +1299,9 @@ class LlamaServer:
         async with async_http_client(timeout=2.0) as client:
             while time.time() < deadline:
                 if not self.is_running:
+                    busy_exc = await asyncio.to_thread(self._busy_gpu_failure, self.run_log())
+                    if busy_exc is not None:
+                        raise busy_exc
                     log.warning("[%s] process exited before becoming healthy", self.name)
                     return False
                 try:
@@ -1295,6 +1320,13 @@ class LlamaServer:
                         return True
                 except Exception:
                     pass
+                if self.plan.container or self.plan.accept_empty_health:
+                    busy_exc = await asyncio.to_thread(self._busy_gpu_failure, self.run_log())
+                    if busy_exc is not None:
+                        log.warning("[%s] %s", self.name, busy_exc.message)
+                        with contextlib.suppress(Exception):
+                            await self.astop(drain_seconds=1.0)
+                        raise busy_exc
                 now = time.time()
                 if now - last_progress >= progress_interval:
                     remaining = max(0, deadline - now)

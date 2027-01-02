@@ -468,6 +468,77 @@ def register_model_commands(
             console.print(f"Imported: {model.name} -> {model.path}", markup=False)
         console.print(f"Added {len(added)} model(s); existing entries reused. Imported files are protected from library deletion.")
 
+    def _unload_gpu_on_running_server(cfg: Config, pci_slot: str) -> None:
+        from urllib.parse import quote
+
+        import httpx
+
+        from arc_llama import bline_runtime as bline
+        from arc_llama.gpu_ownership import _pci_slot
+        from arc_llama.http_client import sync_http_client
+        from arc_llama.launcher import resolve_split_gpus
+        from arc_llama.network_info import own_url
+
+        base_url = own_url(cfg.server).rstrip("/")
+        headers = (
+            {"Authorization": f"Bearer {cfg.server.admin_token}"} if cfg.server.admin_token else {}
+        )
+        try:
+            with sync_http_client(base_url, timeout=5.0, headers=headers) as client:
+                status_resp = client.get(f"{base_url}/admin/status")
+                if status_resp.status_code != 200:
+                    return
+                status_payload = status_resp.json()
+                if not isinstance(status_payload, dict):
+                    return
+                models = status_payload.get("models", [])
+                if not isinstance(models, list):
+                    return
+                target = _pci_slot(pci_slot)
+                to_stop: list[str] = []
+                for m in models:
+                    if not isinstance(m, dict):
+                        continue
+                    if not (m.get("loaded") or m.get("state") == "loading"):
+                        continue
+                    raw_name = m.get("name")
+                    if not raw_name:
+                        continue
+                    model_name = str(raw_name)
+                    slots: set[str] = set()
+                    if m.get("gpu_pci_slot"):
+                        slots.add(_pci_slot(str(m.get("gpu_pci_slot"))))
+                    cfg_model = cfg.find_model(model_name)
+                    if cfg_model is not None:
+                        for g in resolve_split_gpus(cfg, cfg_model) or []:
+                            if g.pci_slot:
+                                slots.add(_pci_slot(g.pci_slot))
+                        if cfg_model.gpu_pci_slot:
+                            slots.add(_pci_slot(cfg_model.gpu_pci_slot))
+                    if target in slots:
+                        to_stop.append(model_name)
+                for model_name in to_stop:
+                    stop_resp = client.post(
+                        f"{base_url}/admin/stop/{quote(model_name, safe='')}",
+                        timeout=65.0,
+                    )
+                    if stop_resp.status_code == 409:
+                        detail = ""
+                        try:
+                            payload = stop_resp.json()
+                            detail = payload.get("detail") or (
+                                payload.get("error", {}).get("message")
+                                if isinstance(payload.get("error"), dict)
+                                else ""
+                            )
+                        except ValueError:
+                            detail = stop_resp.text.strip()
+                        raise bline.BLineError(
+                            detail or f"Model {model_name} is busy and could not be stopped."
+                        )
+        except (httpx.HTTPError, ValueError):
+            return
+
     def _add_bline(
         cfg: Config, cfg_path: Path, source: str, name: str | None, drafter: Path | None,
         gpu: GPUConfig | None, port: int | None, *, dry_run: bool, yes: bool,
@@ -501,6 +572,8 @@ def register_model_commands(
                 return
             if not yes:
                 click.confirm("Download and add it?", abort=True)
+            if plan.get("gpu_pci_slot"):
+                _unload_gpu_on_running_server(cfg, plan["gpu_pci_slot"])
             with console.status("Starting") as status:
 
                 def progress(step: str, done: int | None, total: int | None) -> None:

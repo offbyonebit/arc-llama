@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from arc_llama.bline_runtime import BLineError, build_bline_launch_plan, docker_answers
 from arc_llama.config import Config, GPUConfig, ModelConfig
@@ -43,7 +44,12 @@ from arc_llama.gguf_meta import (
     scan_weight_tensors,
     weight_tensor_table,
 )
-from arc_llama.gpu_ownership import container_engine_pids
+from arc_llama.gpu_ownership import (
+    _pci_slot,
+    bline_card_busy_line,
+    container_engine_pids,
+    describe_busy_gpu_failure,
+)
 from arc_llama.launcher import (
     LlamaServer,
     build_plan,
@@ -1000,13 +1006,35 @@ class Router:
                     await target_srv.probe_runtime_caps()
                 if not ready:
                     tail = target_srv.tail_log(lines=40)
+                    busy_line = (
+                        bline_card_busy_line(target_srv.run_log())
+                        if target_model.engine == "bline"
+                        else None
+                    )
                     log.error(
                         "model %s failed health-check; stopping it",
                         target_model.name,
                     )
                     process = getattr(target_srv, "process", None)
                     exit_code = process.poll() if process is not None else None
+                    port = urlsplit(target_srv.plan.backend_url).port
+                    ignored = (
+                        await asyncio.to_thread(container_engine_pids, {port})
+                        if busy_line and port
+                        else set()
+                    )
+                    if busy_line and process is not None and getattr(process, "pid", None) is not None:
+                        ignored.add(process.pid)
                     await target_srv.astop()
+                    if busy_line:
+                        failure = await asyncio.to_thread(
+                            describe_busy_gpu_failure,
+                            target_gpu.pci_slot,
+                            ignored_pids=ignored,
+                            log_line=busy_line,
+                        )
+                        self.metrics["last_error"] = failure.message
+                        raise failure
                     self.metrics["last_error"] = f"{target_model.name} did not become healthy"
                     category = "process_exited" if exit_code is not None else "startup_timeout"
                     if target_model.name in self._load_stopped:
@@ -1353,6 +1381,69 @@ class Router:
                 "Wait for them to finish, or stop with force=true (the server still gets a graceful SIGTERM first).",
                 details={"inflight": busy},
             )
+
+    async def unload_gpu(self, pci_slot: str, *, force: bool = False) -> list[str]:
+        """Stop every running or loading model using ``pci_slot``.
+
+        Refuses with ``model_busy`` (stopping nothing) if any matching model is
+        serving requests, unless ``force`` is True. Returns the sorted list of
+        stopped model names.
+        """
+        target = _pci_slot(pci_slot)
+        if not target:
+            return []
+
+        def _models_on_gpu() -> list[str]:
+            matched: list[str] = []
+            for name, srv in self._servers.items():
+                if not (srv.is_running or srv.ready or getattr(srv, "process", None) is not None):
+                    continue
+                model = self.cfg.find_model(name)
+                if model is not None:
+                    slots = {
+                        _pci_slot(g.pci_slot)
+                        for g in (resolve_split_gpus(self.cfg, model) or [])
+                    }
+                    if not slots and model.gpu_pci_slot:
+                        slots = {_pci_slot(model.gpu_pci_slot)}
+                else:
+                    plan_slot = getattr(getattr(srv, "plan", None), "gpu_pci_slot", None)
+                    slots = {_pci_slot(plan_slot)} if plan_slot else set()
+                if target in slots:
+                    matched.append(name)
+            return sorted(matched)
+
+        targets = _models_on_gpu()
+        if not force:
+            self._refuse_if_busy([n for n in targets if self._servers[n].is_running])
+        stopped_loading_names = [
+            n
+            for n in targets
+            if n in self._loading_futures
+            and self._servers[n].is_running
+            and not self._servers[n].ready
+        ]
+        if stopped_loading_names:
+            await self._stop_loading(stopped_loading_names)
+        stopped: set[str] = set(stopped_loading_names)
+        async with self._lock:
+            running_targets = _models_on_gpu()
+            self._stopping.update(running_targets)
+            try:
+                if not force:
+                    self._refuse_if_busy([n for n in running_targets if self._servers[n].is_running])
+                for name in running_targets:
+                    srv = self._servers[name]
+                    self.watchdog.forget(name)
+                    was_running = srv.is_running
+                    await srv.astop()
+                    if was_running:
+                        self.metrics["stops"] += 1
+                        self._emit("model_stopped", model=name, reason="gpu_unload")
+                    stopped.add(name)
+            finally:
+                self._stopping.difference_update(running_targets)
+        return sorted(stopped)
 
     async def unload_idle(self, busy: Callable[[], bool]) -> int:
         """Reuse Stop for idle models, rechecking safety under the swap lock."""

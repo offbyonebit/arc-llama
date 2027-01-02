@@ -1335,6 +1335,18 @@ def create_app(
         if plan["problem"]:
             raise HTTPException(status_code=409, detail=plan["problem"])
         installer: bline_runtime.BLineInstaller = request.app.state.bline_installer
+        if installer.running or installer.removing:
+            raise HTTPException(
+                status_code=409,
+                detail="B-Line is being removed."
+                if installer.removing
+                else "B-Line is already being installed.",
+            )
+        if plan.get("gpu_pci_slot"):
+            try:
+                await request.app.state.router.unload_gpu(plan["gpu_pci_slot"])
+            except StartupFailureError as exc:
+                raise HTTPException(status_code=exc.http_status, detail=exc.message) from exc
         try:
             installer.start(entry, plan["image"])
         except BLineError as exc:
