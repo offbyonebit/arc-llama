@@ -328,6 +328,9 @@ def _serve(argv: list[str] | None = None) -> None:
     parser.add_argument("--log-file", required=True, type=Path)
     args = parser.parse_args(argv)
     args.log_file.parent.mkdir(parents=True, exist_ok=True)
+    from arc_llama.launcher import _rotate_log
+
+    _rotate_log(args.log_file)
     with args.log_file.open("a", encoding="utf-8", buffering=1) as log, open(os.devnull, encoding="utf-8") as stdin:
         previous = sys.stdin, sys.stdout, sys.stderr, sys.argv
         sys.stdin, sys.stdout, sys.stderr = stdin, log, log

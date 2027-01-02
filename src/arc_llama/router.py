@@ -1677,6 +1677,19 @@ class Router:
                 return False, was_running
             return True, was_running
 
+    def rotate_logs(self) -> int:
+        """Rotate any running model log that has grown past the size limit."""
+        rotated = 0
+        for srv in list(self._servers.values()):
+            fn = getattr(srv, "rotate_log_if_needed", None)
+            if callable(fn):
+                try:
+                    if fn():
+                        rotated += 1
+                except Exception:
+                    log.exception("log rotation failed for %s", getattr(srv, "name", "model"))
+        return rotated
+
     async def shutdown(self) -> None:
         await self.watchdog.close()
         await self._stop_loading(list(self._loading_futures))
