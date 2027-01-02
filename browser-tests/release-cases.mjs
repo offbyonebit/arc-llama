@@ -1,6 +1,5 @@
-import { choosePaperModel, openContext } from "./harness.mjs";
+import { ADMIN_STATUS, choosePaperModel, openContext, openChat, ASSISTANT_REPLY } from "./harness.mjs";
 import assert from "node:assert/strict";
-import { openChat, ASSISTANT_REPLY } from "./harness.mjs";
 
 const json = body => ({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
 
@@ -162,4 +161,64 @@ export async function testDownloadFolderAndRetry({ page, origin }) {
   await page.locator("#library-search button[type=submit]").click();
   await page.getByRole("button", { name: "Compare versions" }).click();
   assert.equal(await page.locator(".library-folder-input").inputValue(), "D:/");
+}
+
+export async function testBlineExactBudgetAnd400CompactCard({ page, origin }) {
+  let exactBudget = true;
+  await page.route("**/admin/status", route => route.fulfill(json({
+    ...ADMIN_STATUS,
+    models: ADMIN_STATUS.models.map(m =>
+      m.name === "qwen" ? { ...m, engine: "bline", ctx: null, loaded: true, state: "ready" } : m
+    ),
+  })));
+  await page.route("**/v1/chat/budget", route => route.fulfill(json(
+    exactBudget
+      ? {
+          prompt_tokens: 1200,
+          reserved_tokens: 1024,
+          total_tokens: 2224,
+          context_tokens: 32768,
+          exact: true,
+          over_budget: false,
+          reason: "Counted with B-Line.",
+        }
+      : {
+          prompt_tokens: 1200,
+          reserved_tokens: 1024,
+          total_tokens: 2224,
+          context_tokens: 32768,
+          exact: false,
+          over_budget: false,
+          reason: "Estimated.",
+        }
+  )));
+  await page.route("**/v1/chat/completions", route => route.fulfill({
+    status: 400,
+    contentType: "application/json",
+    body: JSON.stringify({ error: { message: "This model's maximum context length is 32768 tokens" } }),
+  }));
+  await openChat(page, origin);
+  await openContext(page);
+  await page.waitForFunction(() => document.querySelector("#ctx-label-left")?.textContent?.startsWith("2,224 / 32,768"));
+  const meterText = await page.locator("#ctx-label-left").innerText();
+  assert.doesNotMatch(meterText, /^~/);
+
+  exactBudget = false;
+  await page.route("**/v1/chat/budget", route => route.fulfill({ status: 500, contentType: "text/plain", body: "boom" }));
+  await page.route("**/v1/chat/completions", route => route.fulfill({
+    status: 400,
+    contentType: "text/plain",
+    body: "This model's maximum context length is 32768 tokens",
+  }));
+  await page.fill("#message-input", "Too long for the context window");
+  await page.press("#message-input", "Enter");
+  const warning = page.locator(".budget-warning");
+  await warning.waitFor();
+  assert.equal(await warning.getByRole("button", { name: "Compact older turns" }).isVisible(), true);
+  assert.equal(await page.getByText(/Generation failed: 400/).count(), 0);
+  // Stale exact count (2,224) must NOT be reused when fresh countBudget failed; meter must show over-budget.
+  await page.waitForFunction(() => document.querySelector("#ctx-meter")?.classList.contains("over-budget"));
+  const fallbackMeter = await page.locator("#ctx-label-left").innerText();
+  assert.match(fallbackMeter, /^~/);
+  assert.doesNotMatch(fallbackMeter, /2,224/);
 }

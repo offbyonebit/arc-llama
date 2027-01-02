@@ -141,7 +141,7 @@ import {
 } from "./compaction-cases.mjs";
 
 import { testInterruptedAnswerPersists, testStoppedAnswerPersists, testExactBudgetAndReplyLimit,
-  testBudgetDiscardsStaleResponses, testDownloadFolderAndRetry } from "./release-cases.mjs";
+  testBudgetDiscardsStaleResponses, testDownloadFolderAndRetry, testBlineExactBudgetAnd400CompactCard } from "./release-cases.mjs";
 
 import { testWorkProjectsJobsAndReview, testWorkManualTokenLoadsModels, testWorkAttemptSettingsAndResults } from "./workbench-cases.mjs";
 import {
@@ -224,6 +224,7 @@ const TESTS = [
   ["interrupted-answer-persists", testInterruptedAnswerPersists],
   ["stopped-answer-persists", testStoppedAnswerPersists],
   ["exact-budget-and-reply-limit", testExactBudgetAndReplyLimit],
+  ["bline-exact-budget-and-400-compact-card", testBlineExactBudgetAnd400CompactCard],
   ["budget-discards-stale-responses", testBudgetDiscardsStaleResponses],
   ["download-folder-and-retry", testDownloadFolderAndRetry],
   ["compaction-requires-persistence-ack", testCompactionRequiresPersistenceAck],

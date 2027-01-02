@@ -11,7 +11,13 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 
-_BUDGET_PATHS = {"/props", "/apply-template", "/tokenize"}
+_BUDGET_PATHS = {
+    "/props",
+    "/apply-template",
+    "/tokenize",
+    "/v1/models",
+    "/v1/messages/count_tokens",
+}
 
 
 class _QuietBudgetRequests(logging.Filter):
@@ -28,6 +34,226 @@ _QUIET_BUDGET_REQUESTS = _QuietBudgetRequests()
 
 def _positive(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
+
+
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def _content_blocks(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, list):
+        return list(content)
+    if isinstance(content, str) and content:
+        return [{"type": "text", "text": content}]
+    return []
+
+
+def _to_anthropic_count_payload(model_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """Translate OpenAI chat budget input into B-Line's /v1/messages/count_tokens shape."""
+    system_parts: list[str] = []
+    anthropic_messages: list[dict[str, Any]] = []
+
+    def _append(role: str, content: Any) -> None:
+        if anthropic_messages and anthropic_messages[-1]["role"] == role:
+            merged = _content_blocks(anthropic_messages[-1]["content"]) + _content_blocks(content)
+            anthropic_messages[-1]["content"] = merged if merged else ""
+        else:
+            anthropic_messages.append({"role": role, "content": content})
+
+    for msg in body.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role in ("system", "developer"):
+            text = _extract_text(msg.get("content"))
+            if text:
+                system_parts.append(text)
+        elif role == "user":
+            _append("user", _extract_text(msg.get("content")))
+        elif role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            text = _extract_text(msg.get("content"))
+            if text:
+                blocks.append({"type": "text", "text": text})
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for idx, call in enumerate(tool_calls):
+                    if not isinstance(call, dict):
+                        continue
+                    raw_fn = call.get("function")
+                    fn = raw_fn if isinstance(raw_fn, dict) else {}
+                    call_id = str(call.get("id") or f"toolu_{idx}")
+                    name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, dict):
+                        args = dict(raw_args)
+                    elif isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                            args = parsed if isinstance(parsed, dict) else {}
+                        except ValueError:
+                            args = {}
+                    else:
+                        args = {}
+                    blocks.append({"type": "tool_use", "id": call_id, "name": name, "input": args})
+            if len(blocks) == 1 and blocks[0]["type"] == "text":
+                _append("assistant", blocks[0]["text"])
+            else:
+                _append("assistant", blocks if blocks else "")
+        elif role == "tool":
+            _append(
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": str(msg.get("tool_call_id") or "toolu_0"),
+                        "content": _extract_text(msg.get("content")),
+                    }
+                ],
+            )
+
+    if not anthropic_messages:
+        anthropic_messages.append({"role": "user", "content": ""})
+    else:
+        if anthropic_messages[0]["role"] != "user":
+            anthropic_messages.insert(0, {"role": "user", "content": ""})
+        if anthropic_messages[-1]["role"] == "assistant":
+            anthropic_messages.append({"role": "user", "content": ""})
+
+    payload: dict[str, Any] = {"model": model_id, "messages": anthropic_messages}
+    if system_parts:
+        payload["system"] = "\n\n".join(system_parts)
+
+    raw_tools = body.get("tools")
+    if isinstance(raw_tools, list) and raw_tools:
+        anthropic_tools: list[dict[str, Any]] = []
+        for tool in raw_tools:
+            if not isinstance(tool, dict):
+                continue
+            if (
+                isinstance(tool.get("name"), str)
+                and tool["name"]
+                and isinstance(tool.get("input_schema"), dict)
+            ):
+                anthropic_tools.append(
+                    {
+                        "name": tool["name"],
+                        "description": str(tool.get("description") or ""),
+                        "input_schema": tool["input_schema"],
+                    }
+                )
+            elif isinstance(tool.get("function"), dict):
+                fn = tool["function"]
+                name = fn.get("name")
+                if isinstance(name, str) and name:
+                    params = fn.get("parameters")
+                    anthropic_tools.append(
+                        {
+                            "name": name,
+                            "description": str(fn.get("description") or ""),
+                            "input_schema": (
+                                params
+                                if isinstance(params, dict)
+                                else {"type": "object", "properties": {}}
+                            ),
+                        }
+                    )
+        if anthropic_tools:
+            payload["tools"] = anthropic_tools
+
+    if "tools" in payload:
+        raw_choice = body.get("tool_choice")
+        if raw_choice == "auto":
+            payload["tool_choice"] = {"type": "auto"}
+        elif raw_choice == "required":
+            payload["tool_choice"] = {"type": "any"}
+        elif raw_choice == "none":
+            payload["tool_choice"] = {"type": "none"}
+        elif isinstance(raw_choice, dict):
+            choice_type = raw_choice.get("type")
+            if choice_type == "function":
+                raw_choice_fn = raw_choice.get("function")
+                if (
+                    isinstance(raw_choice_fn, dict)
+                    and isinstance(raw_choice_fn.get("name"), str)
+                    and raw_choice_fn["name"]
+                ):
+                    payload["tool_choice"] = {"type": "tool", "name": raw_choice_fn["name"]}
+            elif choice_type in ("auto", "any", "none"):
+                payload["tool_choice"] = {"type": choice_type}
+            elif choice_type == "tool" and isinstance(raw_choice.get("name"), str) and raw_choice["name"]:
+                payload["tool_choice"] = {"type": "tool", "name": raw_choice["name"]}
+
+    raw_kwargs = body.get("chat_template_kwargs")
+    kwargs = raw_kwargs if isinstance(raw_kwargs, dict) else {}
+    raw_effort = body.get("reasoning_effort")
+    effort = raw_effort if isinstance(raw_effort, str) else None
+    if kwargs.get("enable_thinking") is False or effort == "none":
+        payload["thinking"] = {"type": "disabled"}
+    else:
+        if kwargs.get("enable_thinking") is True:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": 1024}
+        if effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            payload["output_config"] = {"effort": effort}
+    return payload
+
+
+async def _bline_budget(
+    client: httpx.AsyncClient, model: Any, backend: Any, body: dict[str, Any]
+) -> tuple[int, int]:
+    token = getattr(getattr(backend, "plan", None), "auth_token", None)
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    url = backend.plan.backend_url
+    models_resp = await client.get(url + "/v1/models", headers=headers)
+    models_resp.raise_for_status()
+    data = models_resp.json()
+    if not isinstance(data, dict):
+        raise ValueError("B-Line /v1/models returned a non-object payload")
+    raw_items = data.get("data")
+    candidates = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
+    matching = [item for item in candidates if item.get("id") == model.name]
+    search_items = matching if matching else (candidates if len(candidates) == 1 else [])
+    ctx: int | None = None
+    bline_model_id = str(model.name)
+    for item in search_items:
+        raw_meta = item.get("meta")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        item_ctx = (
+            _positive(item.get("max_model_len"))
+            or _positive(meta.get("max_model_len"))
+            or _positive(item.get("context_length"))
+        )
+        if item_ctx is not None:
+            ctx = item_ctx
+            raw_id = item.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                bline_model_id = raw_id.strip()
+            break
+    if ctx is None:
+        ctx = _positive(data.get("max_model_len"))
+    if ctx is None:
+        raise ValueError("B-Line did not report max_model_len")
+
+    count_payload = _to_anthropic_count_payload(bline_model_id, body)
+    counted = await client.post(
+        url + "/v1/messages/count_tokens", json=count_payload, headers=headers
+    )
+    counted.raise_for_status()
+    count_data = counted.json()
+    input_tokens = count_data.get("input_tokens") if isinstance(count_data, dict) else None
+    if type(input_tokens) is not int or input_tokens < 0:
+        raise ValueError("B-Line did not return input_tokens")
+    return input_tokens, ctx
 
 
 def _estimate(messages: list[dict[str, Any]], tools: Any) -> int:
@@ -73,6 +299,8 @@ async def _native_budget(
             async with async_http_client(
                 timeout=2.5, follow_redirects=False, httpx_module=httpx
             ) as client:
+                if getattr(model, "engine", "llama_cpp") == "bline":
+                    return await _bline_budget(client, model, backend, body)
                 url = backend.plan.backend_url
                 props = await client.get(url + "/props")
                 props.raise_for_status()
