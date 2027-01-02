@@ -2997,6 +2997,45 @@ def create_app(
             )
         return {"name": name, "was_running": was_running, "loaded": False}
 
+    @app.post("/admin/stop-leftover/{pid}")
+    async def admin_stop_leftover(
+        pid: int, request: Request, _auth: None = Depends(_require_admin)
+    ) -> Any:
+        from arc_llama.gpu_ownership import (
+            container_engine_pids,
+            is_engine_pid,
+            stop_leftover_engine,
+        )
+
+        if pid <= 0:
+            raise HTTPException(status_code=400, detail="PID must be a positive integer.")
+        rt: Router = request.app.state.router
+        managed = {
+            proc.pid
+            for srv in rt._servers.values()
+            if (proc := getattr(srv, "process", None)) is not None
+            and getattr(proc, "pid", None) is not None
+            and getattr(srv, "is_running", False)
+        }
+        running = set(rt.running_models())
+        bline_ports = {
+            m.port for m in rt.cfg.models if m.engine == "bline" and m.name in running
+        }
+        if bline_ports:
+            managed |= await asyncio.to_thread(container_engine_pids, bline_ports)
+        if pid in managed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"PID {pid} is managed by Arc Llama; use /admin/stop/{{name}} instead.",
+            )
+        if not await asyncio.to_thread(is_engine_pid, pid):
+            raise HTTPException(
+                status_code=404,
+                detail=f"PID {pid} is not a running llama-server or B-Line process.",
+            )
+        stopped = await asyncio.to_thread(stop_leftover_engine, pid)
+        return {"pid": pid, "stopped": stopped}
+
     @app.post("/admin/stop-all")
     async def admin_stop_all(
         request: Request, force: bool = False, _auth: None = Depends(_require_admin)
