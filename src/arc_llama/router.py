@@ -1097,7 +1097,11 @@ class Router:
                 )
                 changed = await asyncio.to_thread(self.correctness.is_runtime_changed, target_model)
                 target_srv.first_load_after_runtime_change = changed
-                await self.correctness.after_load(target_model, target_srv.plan.backend_url)
+                await self.correctness.after_load(
+                    target_model,
+                    target_srv.plan.backend_url,
+                    getattr(target_srv.plan, "auth_token", None),
+                )
                 if (
                     changed
                     and self.correctness.records.get(target_model.name, {}).get("status") == "passed"
