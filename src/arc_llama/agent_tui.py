@@ -44,9 +44,10 @@ from arc_llama.skills import load_skills
 class AgentEvent(Message):
     """Message carrying one agent loop event."""
 
-    def __init__(self, event: dict[str, Any]) -> None:
+    def __init__(self, event: dict[str, Any], *, chat_id: str | None = None) -> None:
         super().__init__()
         self.event = event
+        self.chat_id = chat_id
 
 
 class ConfirmToolScreen(ModalScreen[bool]):
@@ -208,6 +209,7 @@ class AgentApp(App):
         )
         self.chat_log: RichLog | None = None
         self.chat_input: Input | None = None
+        self._active_turn_agents: list[Any] = []
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -267,6 +269,8 @@ class AgentApp(App):
 
     @on(AgentEvent)
     def on_agent_event(self, message: AgentEvent) -> None:
+        if message.chat_id is not None and message.chat_id != self.session_chat.id:
+            return
         event = message.event
         t = event.get("type")
         if t == "status":
@@ -297,8 +301,21 @@ class AgentApp(App):
         elif t == "done":
             self._write("[dim]Done.[/dim]")
 
+    def _schedule_close_agent(self, agent: Any) -> None:
+        async def _close() -> None:
+            try:
+                await agent.close()
+            except Exception:
+                pass
+
+        self.run_worker(_close(), group="agent-cleanup", exclusive=False)
+
     @work(group="agent", exclusive=True)
     async def run_agent_turn(self, text: str) -> None:
+        chat_id = self.session_chat.id
+        agent = self.agent
+        self._active_turn_agents.append(agent)
+
         async def confirm_callback(call_id: str, tool: str, arguments: dict[str, Any]) -> bool:
             return await self.push_screen_wait(ConfirmToolScreen(tool, arguments))
 
@@ -307,27 +324,42 @@ class AgentApp(App):
 
         turn_messages: list[ChatMessage] = [ChatMessage(role="user", content=text)]
         try:
-            async for event in self.agent.chat(
+            async for event in agent.chat(
                 text,
                 confirm_callback=confirm_callback,
                 plan_callback=plan_callback,
             ):
-                self.post_message(AgentEvent(event))
+                if self.session_chat.id == chat_id:
+                    self.post_message(AgentEvent(event, chat_id=chat_id))
                 if event.get("type") == "assistant" and event.get("content"):
                     turn_messages.append(ChatMessage(role="assistant", content=event["content"]))
                 elif event.get("type") == "tool_result":
                     name = event.get("name", "tool")
                     content = event.get("content", "")
                     turn_messages.append(ChatMessage(role="tool", content=f"{name}:\n{content}"))
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            self.post_message(AgentEvent({"type": "error", "message": str(e)}))
+            if self.session_chat.id == chat_id:
+                self.post_message(AgentEvent({"type": "error", "message": str(e)}, chat_id=chat_id))
         finally:
-            chat = self.chat_store.get(self.session_chat.id)
+            for i, active in enumerate(self._active_turn_agents):
+                if active is agent:
+                    del self._active_turn_agents[i]
+                    break
+            chat = self.chat_store.get(chat_id)
             if chat is not None:
                 chat.messages.extend(turn_messages)
                 self.chat_store.save(chat)
+            if agent is not self.agent and not any(a is agent for a in self._active_turn_agents):
+                try:
+                    await agent.close()
+                except Exception:
+                    pass
 
     def action_new_session(self) -> None:
+        self.workers.cancel_group(self, "agent")
+        old_agent = self.agent
         self.session_chat = self.chat_store.create(
             str(uuid.uuid4()), "TUI session", folder=self.folder
         )
@@ -335,12 +367,14 @@ class AgentApp(App):
             model=self.model,
             base_url=self.base_url,
             root=self.root,
-            auto_confirm=self.agent.auto_confirm,
-            plan_mode=self.agent.plan_mode,
+            auto_confirm=old_agent.auto_confirm,
+            plan_mode=old_agent.plan_mode,
             chat_store=self.chat_store,
             checkpoint_store=self.checkpoint_store,
             run_id=str(uuid.uuid4()),
         )
+        if not any(active is old_agent for active in self._active_turn_agents):
+            self._schedule_close_agent(old_agent)
         if self.chat_log is not None:
             self.chat_log.clear()
         self._write("[b]New session started.[/b]")
