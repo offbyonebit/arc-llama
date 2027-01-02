@@ -116,7 +116,9 @@ def test_bench_runs_on_the_loaded_model_and_prints_plain_text(monkeypatch, tmp_p
     monkeypatch.setattr(benchmark, "llama_cpp_build", lambda binary, **_: "b12243 (abc1234)")
     seen = {}
 
-    async def fake_depths(url, model, depths, *, gen_tokens, headers=None, idle_unload_minutes=0):
+    async def fake_depths(
+        url, model, depths, *, gen_tokens, headers=None, idle_unload_minutes=0, engine="llama_cpp"
+    ):
         seen.update(model=model, depths=depths)
         return [
             benchmark.DepthResult(depth=d, measured_depth=d, prompt_eval_tok_s=900.0,

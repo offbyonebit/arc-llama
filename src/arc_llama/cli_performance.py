@@ -138,6 +138,7 @@ def register_performance_commands(
                     url, model, runnable, gen_tokens=gen_tokens,
                     headers={"Authorization": f"Bearer {token}"} if token else None,
                     idle_unload_minutes=model_cfg.idle_unload_minutes,
+                    engine=model_cfg.engine,
                 )
                 if as_json:
                     click.echo(
@@ -243,14 +244,32 @@ def register_performance_commands(
             list(benchmark_mod.BENCH_DEPTHS), (model_cfg.recipe or {}).get("ctx"), gen
         )
         token = cfg.server.admin_token
+        auth_headers = {"Authorization": f"Bearer {token}"} if token else None
+        build_out: list[str] | None = [] if model_cfg.engine != "llama_cpp" else None
+        depth_kwargs: dict[str, Any] = {
+            "gen_tokens": gen,
+            "headers": auth_headers,
+            "idle_unload_minutes": model_cfg.idle_unload_minutes,
+            "engine": model_cfg.engine,
+        }
+        if build_out is not None:
+            depth_kwargs["engine_build_out"] = build_out
         rows = asyncio.run(
             benchmark_mod.benchmark_depths(
-                url, model_cfg.name, runnable, gen_tokens=gen,
-                headers={"Authorization": f"Bearer {token}"} if token else None,
-                idle_unload_minutes=model_cfg.idle_unload_minutes,
+                url,
+                model_cfg.name,
+                runnable,
+                **depth_kwargs,
             )
         )
-        click.echo("\n".join(benchmark_mod.bench_lines(cfg, model_cfg.name, rows, skipped)))
+        engine_build = build_out[0] if build_out else None
+        click.echo(
+            "\n".join(
+                benchmark_mod.bench_lines(
+                    cfg, model_cfg.name, rows, skipped, engine_build=engine_build
+                )
+            )
+        )
         if rows and all(r.error for r in rows):
             sys.exit(1)
 

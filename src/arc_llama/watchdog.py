@@ -255,6 +255,13 @@ class ServerWatchdog:
                         srv.start(log_dir=rt.log_dir)
                         if not await srv.wait_ready(rt.cfg.server.model_load_seconds):
                             raise RuntimeError("llama-server did not become healthy")
+                        model_cfg = rt.cfg.find_model(name)
+                        if (
+                            model_cfg is not None
+                            and model_cfg.engine == "bline"
+                            and hasattr(srv, "probe_engine_build")
+                        ):
+                            await srv.probe_engine_build()
                         rt.metrics["loads"] += 1
                         rt.metrics["last_load_at"] = time.time()
                         rt.metrics["last_error"] = None

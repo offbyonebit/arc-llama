@@ -973,6 +973,11 @@ def create_app(
                         ),
                         "ctx": (m.recipe or {}).get("ctx"),
                         "engine": m.engine,
+                        "engine_build": (
+                            getattr(srv, "engine_build", None)
+                            if (srv and srv.is_running and srv.ready)
+                            else None
+                        ),
                         "engine_capabilities": engine_capabilities(m).to_dict(),
                     },
                 }
@@ -2587,6 +2592,7 @@ def create_app(
                     "vram_estimate": fit_info,
                     "correctness_check": rt.correctness.warning(m.name) if hasattr(rt, "correctness") else None,
                     "engine": m.engine,
+                    "engine_build": getattr(srv, "engine_build", None) if loaded else None,
                     "engine_capabilities": engine_capabilities(m).to_dict(),
                 }
             )
