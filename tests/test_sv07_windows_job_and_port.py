@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -168,6 +169,7 @@ def test_stop_leftover_engine_confirms_exit(monkeypatch) -> None:
     import arc_llama.process_tree as pt
 
     monkeypatch.setattr(gpu_ownership.sys, "platform", "linux")
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
     monkeypatch.setattr(gpu_ownership, "is_engine_pid", lambda pid: pid == 300)
     monkeypatch.setattr(pt, "kill_process_tree", lambda _pid: None)
 
