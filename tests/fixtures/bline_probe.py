@@ -348,6 +348,7 @@ async def main() -> None:
     cfg = make_config(Path(sys.argv[1]))
     with (
         mock.patch("arc_llama.launcher.host_memory_pressure", lambda: None),
+        mock.patch("arc_llama.bline_runtime._host_ram_gib", lambda: 62.0),
         mock.patch("arc_llama.bline_runtime._load_file_list", lambda _name: LISTED),
     ):
         await {
