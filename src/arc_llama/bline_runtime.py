@@ -501,8 +501,8 @@ def install_plan(
     target_gpu = gpu or pick_gpu(cfg, entry)
     problem = "" if bline_available() else "B-Line only runs on Linux with an Intel card."
     problem = problem or unfit_reason(entry, target_gpu)
-    total_gib = _host_ram_gib()
-    if not problem and (total_gib or entry.ram_gb) < entry.ram_gb * 0.875:  # a 32 GB PC reports a little less
+    total_gib, available_gib = host_ram_snapshot()
+    if not problem and total_gib is not None and total_gib < entry.ram_gb * 0.875:  # a 32 GB PC reports a little less
         problem = f"This model needs a PC with {entry.ram_gb} GB of normal memory."
     if not problem and existing is not None and existing.engine != "bline":
         problem = f"You already have another model named {name}. Rename or remove it first."
@@ -528,6 +528,16 @@ def install_plan(
             f"Not enough disk space: this needs {_gb(missing + _SPARE_DISK_BYTES)} free "
             f"and {probe} has {_gb(free)}."
         )
+    low_ram_mode = False
+    if existing is not None:
+        low_ram_mode, _ = bline_uses_low_ram(entry, existing, total_gib, available_gib)
+    else:
+        emergency_gib = BLINE_EMERGENCY_RAM_RESERVE_MB / 1024.0
+        low_ram_mode = (total_gib is not None and total_gib < _LOW_RAM_BELOW_GIB) or (
+            available_gib is not None
+            and entry.low_ram_gib < entry.default_ram_gib
+            and available_gib < entry.default_ram_gib + emergency_gib
+        )
     return {
         "model": entry.id,
         "display_name": entry.display_name,
@@ -536,7 +546,7 @@ def install_plan(
         "tried": release.tried,
         "image": release.image,
         "gpu_pci_slot": target_gpu.pci_slot if target_gpu is not None else None,
-        "low_ram_mode": bool(total_gib is not None and total_gib < _LOW_RAM_BELOW_GIB),
+        "low_ram_mode": low_ram_mode,
         "updates": cfg.bline.image not in ("", release.image),
         "license": BLINE_LICENSE,
         "sources": [BLINE_UPSTREAM_REPO, *(f"https://huggingface.co/{f.repo}" for f in entry.parts.values())],
@@ -904,13 +914,37 @@ def _host_ram_gib() -> float | None:
     return mem[0] / 1024.0 if mem is not None else None
 
 
+_DEFAULT_HOST_RAM_GIB = _host_ram_gib
+
+
 def host_ram_snapshot() -> tuple[float | None, float | None]:
     """Return ``(total_gib, available_gib)`` without mixing mocked totals and live /proc."""
-    total = _host_ram_gib()
-    raw = host_memory_mb()
-    if raw is not None and total is not None and abs(total - raw[0] / 1024.0) < 0.5:
-        return total, raw[1] / 1024.0
-    return total, None
+    if _host_ram_gib is not _DEFAULT_HOST_RAM_GIB:
+        return _host_ram_gib(), None
+    mem = host_memory_mb()
+    if mem is None:
+        return None, None
+    return mem[0] / 1024.0, mem[1] / 1024.0
+
+
+def _prefix_cache_extra_gib(entry: BLineModel, model: ModelConfig, *, low_ram_active: bool) -> float:
+    raw = model.env.get("XEN_PREFIX_CACHE_GIB")
+    if raw is None:
+        return 0.0
+    try:
+        requested = float(raw.strip())
+    except ValueError:
+        return 0.0
+    if not math.isfinite(requested) or requested <= 0:
+        return 0.0
+    baseline_raw = entry.settings.get("XEN_PREFIX_CACHE_GIB")
+    if low_ram_active:
+        baseline = float(BLINE_LOW_RAM_SETTINGS["XEN_PREFIX_CACHE_GIB"])
+    elif baseline_raw is not None:
+        baseline = float(baseline_raw)
+    else:
+        baseline = 8.0
+    return max(0.0, requested - baseline)
 
 
 def bline_uses_low_ram(
@@ -920,10 +954,12 @@ def bline_uses_low_ram(
     available_gib: float | None,
 ) -> tuple[bool, bool]:
     """Return ``(low_ram_active, forced_full_ram)`` for a B-Line model launch."""
-    override = model.env.get("XEN_PLE_RESIDENT")
-    if override == "0":
-        return True, False
-    if override == "1":
+    if "XEN_PLE_RESIDENT" in model.env:
+        override = model.env["XEN_PLE_RESIDENT"].strip()
+        if override == "0":
+            return True, False
+        # "1" or any non-canonical value skips injecting XEN_PLE_RESIDENT=0 in
+        # build_bline_launch_plan, so validate conservatively as full-RAM.
         return False, True
     emergency_gib = BLINE_EMERGENCY_RAM_RESERVE_MB / 1024.0
     auto_low = (total_gib is not None and total_gib < _LOW_RAM_BELOW_GIB) or (
@@ -934,7 +970,12 @@ def bline_uses_low_ram(
     return auto_low, False
 
 
-def check_bline_memory_fit(model: ModelConfig, gpu: GPUConfig) -> None:
+def check_bline_memory_fit(
+    model: ModelConfig,
+    gpu: GPUConfig,
+    *,
+    plan: LaunchPlan | None = None,
+) -> None:
     """Validate GPU VRAM and host RAM budgets for a B-Line preset before loading."""
     entry = next((m for m in BLINE_MODELS if m.preset == model.bline_preset), None)
     if entry is None:
@@ -942,8 +983,8 @@ def check_bline_memory_fit(model: ModelConfig, gpu: GPUConfig) -> None:
     if gpu.vram_mb and gpu.vram_mb < entry.min_vram_mb:
         raise StartupFailureError(
             "out_of_memory",
-            f"B-Line model {model.name!r} needs at least {entry.min_vram_mb / 1024:.0f} GB of GPU memory, "
-            f"but GPU {gpu.pci_slot} has {gpu.vram_mb / 1024:.1f} GB.",
+            f"B-Line model {model.name!r} needs at least {entry.min_vram_mb / 1024:.0f} GiB of GPU memory, "
+            f"but GPU {gpu.pci_slot} has {gpu.vram_mb / 1024:.1f} GiB.",
             "Choose a GPU with enough VRAM for this B-Line preset, or pick a smaller model.",
             details={
                 "model": model.name,
@@ -965,21 +1006,35 @@ def check_bline_memory_fit(model: ModelConfig, gpu: GPUConfig) -> None:
                 "total_ram_gib": round(total_gib, 1),
             },
         )
-    low_ram_active, forced_full = bline_uses_low_ram(entry, model, total_gib, available_gib)
+    if plan is not None and plan.bline_low_ram is not None:
+        low_ram_active = plan.bline_low_ram
+        forced_full = not low_ram_active and "XEN_PLE_RESIDENT" in model.env
+    else:
+        low_ram_active, forced_full = bline_uses_low_ram(entry, model, total_gib, available_gib)
     emergency_gib = BLINE_EMERGENCY_RAM_RESERVE_MB / 1024.0
-    needed_gib = (entry.low_ram_gib if low_ram_active else entry.default_ram_gib) + emergency_gib
+    extra_cache_gib = _prefix_cache_extra_gib(entry, model, low_ram_active=low_ram_active)
+    needed_gib = (
+        (entry.low_ram_gib if low_ram_active else entry.default_ram_gib)
+        + extra_cache_gib
+        + emergency_gib
+    )
     if available_gib is not None and available_gib < needed_gib:
+        low_needed_gib = (
+            entry.low_ram_gib
+            + _prefix_cache_extra_gib(entry, model, low_ram_active=True)
+            + emergency_gib
+        )
         if (
             not low_ram_active
             and entry.low_ram_gib < entry.default_ram_gib
-            and available_gib >= entry.low_ram_gib + emergency_gib
+            and available_gib >= low_needed_gib
         ):
             raise StartupFailureError(
                 "out_of_memory",
                 f"Not enough free RAM to load {model.name!r} in full-RAM mode "
-                f"({available_gib:.1f} GiB free, needs ~{needed_gib:.0f} GiB).",
+                f"({available_gib:.1f} GiB free, needs ~{needed_gib:.1f} GiB).",
                 "Use B-Line's low-RAM settings (XEN_PLE_RESIDENT=0 and XEN_PREFIX_CACHE_GIB=3), "
-                "or clear XEN_PLE_RESIDENT=1 from this model's runtime environment.",
+                "or clear XEN_PLE_RESIDENT from this model's runtime environment.",
                 details={
                     "model": model.name,
                     "available_ram_gib": round(available_gib, 1),
@@ -992,7 +1047,7 @@ def check_bline_memory_fit(model: ModelConfig, gpu: GPUConfig) -> None:
         raise StartupFailureError(
             "out_of_memory",
             f"Not enough free RAM to load {model.name!r} "
-            f"({available_gib:.1f} GiB free, needs at least ~{needed_gib:.0f} GiB including headroom).",
+            f"({available_gib:.1f} GiB free, needs at least ~{needed_gib:.1f} GiB including headroom).",
             "Close other memory-heavy programs before loading this B-Line model.",
             details={
                 "model": model.name,
@@ -1092,4 +1147,5 @@ def build_bline_launch_plan(
         container=container,
         key_file=key_file,
         host_ram_reserve_mb=BLINE_EMERGENCY_RAM_RESERVE_MB,
+        bline_low_ram=low_ram_active,
     )

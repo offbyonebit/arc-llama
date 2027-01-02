@@ -474,6 +474,8 @@ class LaunchPlan:
     key_file: Path | None = None
     # Override the load-time host RAM reserve cap (MiB), e.g. B-Line emergency floor.
     host_ram_reserve_mb: int | None = None
+    # Recorded by build_bline_launch_plan so _check_vram_fit validates the exact built mode.
+    bline_low_ram: bool | None = None
 
 
 # Environment variables that only make sense for the SYCL backend; they can
@@ -1253,7 +1255,7 @@ class LlamaServer:
         try:
             return host_memory_pressure(
                 max_reserve_mb=self.plan.host_ram_reserve_mb,
-                reserve_fraction=(1, 8),
+                reserve_fraction=(1, 1),
             )
         except TypeError:
             return host_memory_pressure()

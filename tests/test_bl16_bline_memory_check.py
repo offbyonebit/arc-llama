@@ -293,3 +293,95 @@ async def test_bline_folder_preflight_skips_gguf_and_preserves_running_model_on_
 
 async def _noop_async() -> None:
     return None
+
+
+def test_bl16_r1_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("arc_llama.launcher.host_memory_pressure", gpu_ownership.host_memory_pressure)
+    cfg = _make_cfg(tmp_path)
+    gpu = cfg.gpus[0]
+
+    # 1. Mocking _host_ram_gib even within 0.5 GiB of live MemTotal must NOT leak live MemAvailable.
+    _set_meminfo(tmp_path, monkeypatch, total_gib=62.3, available_gib=10.0)
+    with monkeypatch.context() as mp:
+        mp.setattr(bline, "_host_ram_gib", lambda: 62.0)
+        assert bline.host_ram_snapshot() == (62.0, None)
+
+    # 2. Muse Glimmer on 16 GB PC passes pre-load and enforces exact 4 GiB emergency floor (not 2 GiB).
+    glimmer_model = ModelConfig(
+        name="glimmer",
+        path=str(tmp_path / "pack"),
+        drafter_path=str(tmp_path / "drafter"),
+        port=18995,
+        gpu_pci_slot=SLOT,
+        engine="bline",
+        bline_preset="muse-glimmer-1.5-30b-24gb",
+    )
+    _set_meminfo(tmp_path, monkeypatch, total_gib=16.0, available_gib=14.0)
+    bline.check_bline_memory_fit(glimmer_model, gpu)
+    glimmer_srv = LlamaServer(
+        LaunchPlan(
+            argv=["docker", "run", "bline"],
+            env={},
+            host_ram_reserve_mb=bline.BLINE_EMERGENCY_RAM_RESERVE_MB,
+        ),
+        "glimmer",
+    )
+    _set_meminfo(tmp_path, monkeypatch, total_gib=16.0, available_gib=5.0)
+    assert glimmer_srv._check_host_memory_pressure() is None
+    _set_meminfo(tmp_path, monkeypatch, total_gib=16.0, available_gib=3.0)
+    tripped = glimmer_srv._check_host_memory_pressure()
+    assert tripped is not None
+    assert tripped["reserved_host_mb"] == bline.BLINE_EMERGENCY_RAM_RESERVE_MB
+
+    # 3. Non-canonical XEN_PLE_RESIDENT="true" is validated conservatively as full-RAM.
+    weird_env = _make_cfg(tmp_path, bline_env={"XEN_PLE_RESIDENT": "true"}).models[0]
+    _set_meminfo(tmp_path, monkeypatch, total_gib=48.0, available_gib=25.0)
+    with pytest.raises(StartupFailureError) as caught:
+        bline.check_bline_memory_fit(weird_env, gpu)
+    assert caught.value.details["suggest_low_ram"] is True
+    assert caught.value.details["forced_full_ram"] is True
+
+    # 4. Large XEN_PREFIX_CACHE_GIB increases needed_gib; non-numeric value does not crash.
+    big_cache = _make_cfg(
+        tmp_path, bline_env={"XEN_PLE_RESIDENT": "0", "XEN_PREFIX_CACHE_GIB": "20"}
+    ).models[0]
+    _set_meminfo(tmp_path, monkeypatch, total_gib=32.0, available_gib=20.0)
+    with pytest.raises(StartupFailureError) as cache_err:
+        bline.check_bline_memory_fit(big_cache, gpu)
+    assert cache_err.value.details["required_ram_gib"] == pytest.approx(29.0)
+    bad_cache = _make_cfg(
+        tmp_path, bline_env={"XEN_PLE_RESIDENT": "0", "XEN_PREFIX_CACHE_GIB": "abc"}
+    ).models[0]
+    bline.check_bline_memory_fit(bad_cache, gpu)
+
+    # 5. Built LaunchPlan.bline_low_ram pins check_bline_memory_fit to avoid TOCTOU mismatch.
+    _set_meminfo(tmp_path, monkeypatch, total_gib=64.0, available_gib=32.5)
+    full_plan = LaunchPlan(argv=["docker", "run", "bline"], env={}, bline_low_ram=False)
+    with pytest.raises(StartupFailureError) as toctou_err:
+        bline.check_bline_memory_fit(cfg.models[0], gpu, plan=full_plan)
+    assert toctou_err.value.details["suggest_low_ram"] is True
+
+    # 6. Corrupt/zero/negative/missing/non-Linux meminfo returns None safely.
+    proc_root = tmp_path / "bad_proc"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(gpu_ownership, "_PROC_ROOT", proc_root)
+    (proc_root / "meminfo").write_text("MemTotal: 0 kB\nMemAvailable: 0 kB\n")
+    assert gpu_ownership.host_memory_mb() is None
+    (proc_root / "meminfo").write_text("MemTotal: 32000 kB\nMemAvailable: -5 kB\n")
+    assert gpu_ownership.host_memory_mb() is None
+    (proc_root / "meminfo").unlink()
+    assert gpu_ownership.host_memory_mb() is None
+    monkeypatch.setattr(gpu_ownership.sys, "platform", "win32")
+    assert gpu_ownership.host_memory_mb() is None
+
+    # 7. install_plan()["low_ram_mode"] reacts to tight available_gib even on a 64 GB PC.
+    _set_meminfo(tmp_path, monkeypatch, total_gib=64.0, available_gib=22.0)
+    monkeypatch.setattr(bline, "bline_available", lambda: True)
+    monkeypatch.setattr(bline, "_check_docker", lambda: None)
+    monkeypatch.setattr(bline, "_has_image", lambda _img: True)
+    entry = bline.BLINE_MODELS[0]
+    plan = bline.install_plan(cfg, entry)
+    assert plan["low_ram_mode"] is True
+    _set_meminfo(tmp_path, monkeypatch, total_gib=64.0, available_gib=52.0)
+    plan_full = bline.install_plan(cfg, entry)
+    assert plan_full["low_ram_mode"] is False

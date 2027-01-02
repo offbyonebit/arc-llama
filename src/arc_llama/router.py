@@ -51,6 +51,7 @@ from arc_llama.gpu_ownership import (
     describe_busy_gpu_failure,
 )
 from arc_llama.launcher import (
+    LaunchPlan,
     LlamaServer,
     build_plan,
     load_timeout_hint,
@@ -1168,7 +1169,13 @@ class Router:
                 targets.add(name)
         return targets
 
-    def _check_vram_fit(self, target: ModelConfig, target_gpu: GPUConfig) -> None:
+    def _check_vram_fit(
+        self,
+        target: ModelConfig,
+        target_gpu: GPUConfig,
+        *,
+        plan: LaunchPlan | None = None,
+    ) -> None:
         """Refuse to load *target* if its estimated VRAM won't fit on target_gpu.
 
         Any running server that ``_evict_for`` will stop (single-resident mode,
@@ -1179,7 +1186,11 @@ class Router:
         if target.engine == "bline":
             from arc_llama.bline_runtime import check_bline_memory_fit
 
-            check_bline_memory_fit(target, target_gpu)
+            effective_plan = plan
+            if effective_plan is None:
+                srv = self._servers.get(target.name)
+                effective_plan = getattr(srv, "plan", None)
+            check_bline_memory_fit(target, target_gpu, plan=effective_plan)
             return
         if not target_gpu.vram_mb:
             return

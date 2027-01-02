@@ -291,7 +291,10 @@ def host_memory_mb() -> tuple[int, int] | None:
             key, _, value = line.partition(":")
             if key in {"MemAvailable", "MemTotal"}:
                 fields[key] = int(value.split()[0]) // 1024
-        return fields["MemTotal"], fields["MemAvailable"]
+        total, available = fields["MemTotal"], fields["MemAvailable"]
+        if total <= 0 or available < 0:
+            return None
+        return total, available
     except (OSError, KeyError, ValueError, IndexError):
         return None
 
