@@ -1,7 +1,10 @@
 """Messages API shapes over the existing OpenAI chat proxy."""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import logging
 import math
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -11,6 +14,18 @@ from fastapi import HTTPException
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from arc_llama.keep_alive import with_keep_alive
+from arc_llama.pdf import MAX_PDF_BYTES, extract_pdf_text
+
+log = logging.getLogger(__name__)
+
+_REJECTED_FIELDS = frozenset({"thread", "mcp_servers", "container", "return_progress"})
+_LOGGED_UNKNOWN_FIELDS: set[str] = set()
+
+
+def _log_unknown_field(name: str) -> None:
+    if name not in _LOGGED_UNKNOWN_FIELDS:
+        _LOGGED_UNKNOWN_FIELDS.add(name)
+        log.info("Ignoring unsupported Messages API field %r", name)
 
 
 def _bad(message: str) -> NoReturn:
@@ -31,10 +46,53 @@ def _parts(content: Any) -> list[dict[str, Any]]:
     return content
 
 
+def _document_text(block: dict[str, Any]) -> str:
+    source = block.get("source")
+    if not isinstance(source, dict):
+        _bad("Documents require a source object")
+    src_type = source.get("type")
+    if src_type in ("url", "file"):
+        _bad("Document URLs and file IDs are not supported; send inline text or base64 PDF instead.")
+    title = block.get("title")
+    prefix = f"[Document: {title}]\n" if isinstance(title, str) and title.strip() else ""
+    if src_type == "text":
+        media = source.get("media_type", "text/plain")
+        if not isinstance(media, str) or not media.startswith("text/"):
+            _bad("Unsupported text document media_type")
+        return prefix + _string(source.get("data"), "document data")
+    if src_type == "content":
+        sub_blocks = _parts(source.get("content"))
+        if any(b.get("type") != "text" for b in sub_blocks):
+            _bad("Content documents support text blocks only")
+        return prefix + "\n\n".join(_string(b.get("text"), "document text") for b in sub_blocks)
+    if src_type == "base64":
+        media = source.get("media_type")
+        data = _string(source.get("data"), "document data")
+        compact = "".join(data.split())
+        if len(compact) > (MAX_PDF_BYTES * 4 // 3) + 16:
+            raise HTTPException(status_code=413, detail="Document must be under 50 MB")
+        try:
+            raw = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError):
+            _bad("Document base64 data is invalid")
+        if media == "application/pdf":
+            return prefix + extract_pdf_text(raw)
+        if isinstance(media, str) and media.startswith("text/"):
+            try:
+                return prefix + raw.decode("utf-8")
+            except UnicodeDecodeError:
+                _bad("Text document must be valid UTF-8")
+        _bad("Unsupported document media_type")
+    _bad("Unsupported document source type")
+    raise AssertionError("unreachable")
+
+
 def _ordinary(block: dict[str, Any]) -> dict[str, Any]:
     kind = block.get("type")
     if kind == "text":
         return {"type": "text", "text": _string(block.get("text"), "text")}
+    if kind == "document":
+        return {"type": "text", "text": _document_text(block)}
     if kind == "image":
         source = block.get("source")
         if not isinstance(source, dict) or source.get("type") != "base64":
@@ -59,9 +117,11 @@ def to_openai(body: dict[str, Any]) -> dict[str, Any]:
     harmless = {"metadata", "cache_control", "service_tier", "betas", "speed", "inference_geo"}
     supported = {"model", "max_tokens", "messages", "system", "tools", "tool_choice",
                  "temperature", "top_p", "top_k", "stop_sequences", "stream", "thinking", "output_config"}
-    unsupported = set(body) - harmless - supported
-    if unsupported:
-        _bad(f"Cannot map request field(s): {', '.join(sorted(unsupported))}")
+    rejected = set(body) & _REJECTED_FIELDS
+    if rejected:
+        _bad(f"Cannot map request field(s): {', '.join(sorted(rejected))}")
+    for name in sorted(set(body) - harmless - supported - _REJECTED_FIELDS):
+        _log_unknown_field(name)
     payload: dict[str, Any] = {"model": model, "max_tokens": maximum, "messages": []}
     if "system" in body:
         blocks = _parts(body["system"])
@@ -70,11 +130,20 @@ def to_openai(body: dict[str, Any]) -> dict[str, Any]:
         payload["messages"].append({"role": "system", "content": "\n\n".join(
             _string(b.get("text"), "system text") for b in blocks
         )})
+    pending_system: list[str] = []
     for message in messages:
-        if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
-            _bad("messages require user or assistant roles")
+        if not isinstance(message, dict) or message.get("role") not in ("user", "assistant", "system"):
+            _bad("messages require user, assistant, or system roles")
         role = message["role"]
-        normal, calls, results = [], [], []
+        if role == "system":
+            blocks = _parts(message.get("content"))
+            if any(b.get("type") != "text" for b in blocks):
+                _bad("system supports text blocks only")
+            text = "\n\n".join(_string(b.get("text"), "system text") for b in blocks)
+            if text.strip():
+                pending_system.append(text)
+            continue
+        normal, calls, results, thinking_parts = [], [], [], []
         for block in _parts(message.get("content")):
             kind = block.get("type")
             if kind == "tool_use":
@@ -95,16 +164,30 @@ def to_openai(body: dict[str, Any]) -> dict[str, Any]:
                     else:
                         value.insert(0, {"type": "text", "text": "Tool error:"})
                 results.append({"role": "tool", "tool_call_id": _string(block.get("tool_use_id"), "tool_result.tool_use_id"), "content": value})
+            elif kind == "thinking":
+                if role != "assistant":
+                    _bad("thinking blocks require an assistant role")
+                thinking_parts.append(_string(block.get("thinking"), "thinking"))
+            elif kind == "redacted_thinking":
+                if role != "assistant":
+                    _bad("redacted_thinking blocks require an assistant role")
             else:
                 normal.append(_ordinary(block))
+        if role == "user" and pending_system:
+            normal.insert(0, {"type": "text", "text": "\n\n".join(pending_system)})
+            pending_system.clear()
         # OpenAI requires tool results directly after the assistant tool calls,
         # before an accompanying user message.
         payload["messages"].extend(results)
-        if normal or calls or not results:
+        if normal or calls or thinking_parts or not results:
             entry: dict[str, Any] = {"role": role, "content": normal or None}
             if calls:
                 entry["tool_calls"] = calls
+            if thinking_parts:
+                entry["reasoning_content"] = "\n\n".join(thinking_parts)
             payload["messages"].append(entry)
+    if pending_system:
+        payload["messages"].append({"role": "user", "content": [{"type": "text", "text": "\n\n".join(pending_system)}]})
     for field in ("temperature", "top_p", "top_k"):
         if field in body:
             value = body[field]
@@ -156,8 +239,10 @@ def to_openai(body: dict[str, Any]) -> dict[str, Any]:
             payload["parallel_tool_calls"] = not choice["disable_parallel_tool_use"]
     output = body.get("output_config")
     if output is not None:
-        if not isinstance(output, dict) or set(output) - {"effort", "format"}:
-            _bad("output_config supports effort and JSON schema format only")
+        if not isinstance(output, dict):
+            _bad("output_config must be an object")
+        for key in sorted(set(output) - {"effort", "format"}):
+            _log_unknown_field(f"output_config.{key}")
         if "effort" in output:
             if output["effort"] not in ("minimal", "low", "medium", "high", "xhigh", "max"):
                 _bad("Unsupported output_config.effort")
@@ -215,7 +300,8 @@ def _tool(call: dict[str, Any]) -> dict[str, Any]:
 
 def error_response(message: str, status: int = 502) -> JSONResponse:
     kind = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
-            404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 529: "overloaded_error"}.get(status, "api_error")
+            404: "not_found_error", 413: "request_too_large", 422: "invalid_request_error",
+            429: "rate_limit_error", 529: "overloaded_error"}.get(status, "api_error")
     return JSONResponse({"type": "error", "error": {"type": kind, "message": message}}, status_code=status)
 
 
@@ -229,6 +315,21 @@ async def _close_response(response: StreamingResponse) -> None:
             await response.background()
 
 
+def _reasoning_text(obj: dict[str, Any]) -> str:
+    rc = obj.get("reasoning_content")
+    if rc is not None:
+        if not isinstance(rc, str):
+            raise ValueError("Expected string reasoning_content")
+        if rc:
+            return rc
+    fallback = obj.get("reasoning")
+    if fallback is None:
+        return ""
+    if not isinstance(fallback, str):
+        raise ValueError("Expected string reasoning")
+    return fallback
+
+
 async def from_openai(response: Response, model: str) -> Response:
     if isinstance(response, StreamingResponse):
         return _stream_response(response, model)
@@ -240,6 +341,9 @@ async def from_openai(response: Response, model: str) -> Response:
         choice = obj["choices"][0]
         message = choice["message"]
         result = _envelope(obj, model)
+        reasoning = _reasoning_text(message)
+        if reasoning:
+            result["content"].append({"type": "thinking", "thinking": reasoning, "signature": ""})
         if message.get("content"):
             if not isinstance(message["content"], str):
                 raise ValueError("Expected string assistant content")
@@ -291,6 +395,7 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
 
     async def stream() -> AsyncGenerator[bytes, None]:
         started = False
+        thinking_open = False
         text_open = False
         index = 0
         tools: dict[int, dict[str, Any]] = {}
@@ -340,7 +445,22 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
                     continue
                 choice = choices[0]
                 delta = choice.get("delta") or {}
+                reasoning_chunk = _reasoning_text(delta)
+                if reasoning_chunk:
+                    if not thinking_open:
+                        if text_open:
+                            yield _event("content_block_stop", index=index)
+                            index += 1
+                            text_open = False
+                        thinking_open = True
+                        yield _event("content_block_start", index=index, content_block={"type": "thinking", "thinking": ""})
+                    yield _event("content_block_delta", index=index, delta={"type": "thinking_delta", "thinking": reasoning_chunk})
                 if delta.get("content"):
+                    if thinking_open:
+                        yield _event("content_block_delta", index=index, delta={"type": "signature_delta", "signature": ""})
+                        yield _event("content_block_stop", index=index)
+                        index += 1
+                        thinking_open = False
                     if not text_open:
                         text_open = True
                         yield _event("content_block_start", index=index, content_block={"type": "text", "text": ""})
@@ -357,6 +477,11 @@ def _stream_response(response: StreamingResponse, model: str) -> StreamingRespon
                     finish = choice
             if not done or finish is None:
                 raise ValueError("Chat stream ended before its completion marker")
+            if thinking_open:
+                yield _event("content_block_delta", index=index, delta={"type": "signature_delta", "signature": ""})
+                yield _event("content_block_stop", index=index)
+                index += 1
+                thinking_open = False
             if text_open:
                 yield _event("content_block_stop", index=index)
                 index += 1

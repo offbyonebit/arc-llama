@@ -147,27 +147,37 @@ the existing client-key rules; this route accepts either `x-api-key` or
 `Authorization: Bearer <key>`. If both are supplied, Bearer takes precedence.
 Beta/version headers are accepted without enabling hosted service features.
 
-Supported request shapes include string or text-block system prompts; user and
-assistant text; base64 PNG/JPEG/GIF/WebP images; client tools with `input_schema`;
-assistant `tool_use` and user `tool_result` blocks; tool selection and parallel
-call control; `max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences` and
-`stream`. Tool errors are preserved as labeled tool output. Metadata, cache
-hints and hosted service-tier/speed/geography hints are accepted and ignored.
-They do not enable prompt caching, hosted tools or geography guarantees locally.
+Supported request shapes include string or text-block system prompts (including
+mid-history `system` messages, which are folded into the next user turn, skipping
+empty ones); user and assistant text; base64 PNG/JPEG/GIF/WebP images; inline
+text, content-block, and base64 PDF `document` blocks (including inside
+`tool_result`); client tools with `input_schema`; assistant `tool_use`,
+`thinking`, `redacted_thinking`, and user `tool_result` blocks; tool selection
+and parallel call control; `max_tokens`, `temperature`, `top_p`, `top_k`,
+`stop_sequences` and `stream`. Tool errors are preserved as labeled tool output.
+Metadata, cache hints, hosted service-tier/speed/geography hints, and other
+unknown extra fields (such as `context_management`, `diagnostics`, `fallbacks`,
+`safeguards`, and `output_config.task_budget`) are accepted and ignored (unknown
+field names are logged once). They do not enable prompt caching, hosted tools or
+geography guarantees locally.
 
 `thinking: {"type":"adaptive"}` and `thinking: {"type":"enabled"}` enable
 runtime template thinking; `disabled` disables it. An enabled request's
 `budget_tokens` is accepted and ignored: a fixed thinking budget is not enforced
-by the local runtime. `output_config.effort` maps to `reasoning_effort`, and its
-JSON schema format maps to OpenAI `response_format`. These remain dependent on
-the chosen runtime/template. Signed thinking-history blocks, server-executed
-tools, PDF/documents and automatic context edits cannot be faithfully mapped
-and return a descriptive 400. The adapter returns final
-text and tool calls, without hosted signed-reasoning blocks. Other unsupported
-answer-changing request fields are errors rather than silently discarded.
+by the local runtime. Prior assistant `thinking` blocks are forwarded as
+`reasoning_content` so the model template decides what to keep;
+`redacted_thinking` blocks are dropped. `output_config.effort` maps to
+`reasoning_effort`, and its JSON schema format maps to OpenAI `response_format`.
+These remain dependent on the chosen runtime/template. `thread`, `mcp_servers`,
+`container`, and `return_progress` return a 400 rather than silently dropping
+chat state, tools, or incompatible stream-control flags.
+Server-executed tools, document URLs or file IDs, and image-only scanned PDFs
+are rejected with clear errors.
 
-Responses contain text/tool-use blocks, JSON object tool inputs, stop reasons
-and token usage. Length and tool-call finishes map to `max_tokens` and `tool_use`.
+Responses contain thinking blocks (`{"type":"thinking","thinking":...,"signature":""}`
+when the engine returns `reasoning_content` or, if missing, `reasoning`),
+text/tool-use blocks, JSON object tool inputs, stop reasons and token usage.
+Length and tool-call finishes map to `max_tokens` and `tool_use`.
 An explicitly reported matched stop string maps to `stop_sequence`; a generic
 OpenAI `stop` without that information maps to `end_turn` because it cannot
 identify whether a custom sequence or ordinary end-of-turn ended generation.
@@ -176,7 +186,9 @@ not establish that no tokens were consumed. No hosted cache-token counts are
 invented.
 
 Streams emit `message_start`, indexed content block start/delta/stop events,
-`message_delta` and `message_stop`. Text is forwarded incrementally. Tool
+`message_delta` and `message_stop`. Thinking is streamed first in its own block
+with `thinking_delta`, followed by an empty `signature_delta` and
+`content_block_stop` before any text block starts. Text is forwarded incrementally. Tool
 metadata/arguments are collected until completion so split names/IDs and
 parallel calls form stable blocks; argument fragments then use
 `input_json_delta`. Final usage arrives in `message_delta`. A malformed,
