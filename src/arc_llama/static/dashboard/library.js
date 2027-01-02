@@ -662,9 +662,11 @@ window.ArcDashboard.createLibraryController = function createLibraryController({
         size.className = "library-option-size";
         const optTotalMb = option.download_size_mb || (option.size_mb + (option.mmproj_size_mb > 0 ? option.mmproj_size_mb : 0));
         const totalFiles = (option.shards || 1) + (option.mmproj_size_mb > 0 ? 1 : 0);
-        size.textContent = option.mmproj_size_mb > 0
-          ? `Download: ${gb(option.size_mb)} (+${gb(option.mmproj_size_mb)} for pictures, ${gb(optTotalMb)} total${totalFiles > 1 ? ` across ${totalFiles} files` : ""})`
-          : `Download: ${modelSize(option.size_mb)}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
+        size.textContent = !(option.size_mb > 0)
+          ? `Download: ${modelSize(option.size_mb)}${totalFiles > 1 ? ` (${totalFiles} files)` : ""}`
+          : option.mmproj_size_mb > 0
+            ? `Download: ${gb(option.size_mb)} (+${gb(option.mmproj_size_mb)} for pictures, ${gb(optTotalMb)} total${totalFiles > 1 ? ` across ${totalFiles} files` : ""})`
+            : `Download: ${modelSize(option.size_mb)}${option.shards > 1 ? ` total across ${option.shards} files` : ""}`;
         const [label, tone, fitExplanation] = fitLabel(option, data.vram_mb);
         const badge = doc.createElement("span");
         badge.className = `status-pill ${tone}`;

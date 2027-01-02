@@ -374,28 +374,46 @@ def _normalize_segment(segment: str) -> str | None:
     return " ".join(tokens).lower()
 
 
+_ENV_PREFIX_RE = re.compile(r"^\s*env(?:\s+|$)", re.IGNORECASE)
+_ENV_ASSIGN_RE = re.compile(
+    r'^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"\r\n]*)"|\'([^\'\r\n]*)\'|([^\s"\'&|]*))(?:\s+|$)'
+)
+_ENV_ASSIGN_HEAD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _prepare_windows_command(command: str) -> str:
-    """Translate the portable env wrapper for the Windows shell."""
+    """Translate the portable env wrapper for the Windows shell without mangling paths or quotes."""
     if sys.platform != "win32":
         return command
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
+    prefix = _ENV_PREFIX_RE.match(command)
+    if prefix is None:
         return command
-    if not tokens or tokens[0].lower() != "env":
+    rest = command[prefix.end() :]
+    assignments: list[tuple[str, str]] = []
+    while True:
+        match = _ENV_ASSIGN_RE.match(rest)
+        if match is None:
+            if _ENV_ASSIGN_HEAD_RE.match(rest):
+                return command
+            break
+        key = match.group(1)
+        value = (
+            match.group(2)
+            if match.group(2) is not None
+            else match.group(3)
+            if match.group(3) is not None
+            else match.group(4) or ""
+        )
+        if '"' in value or "\r" in value or "\n" in value:
+            return command
+        assignments.append((key, value))
+        rest = rest[match.end() :]
+    if not rest.strip():
         return command
-    assignments: list[str] = []
-    index = 1
-    while index < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]):
-        assignments.append(tokens[index])
-        index += 1
-    if index == len(tokens):
-        return command
-    wrapped = subprocess.list2cmdline(tokens[index:])
     if not assignments:
-        return wrapped
-    setters = " && ".join(f'set "{assignment}"' for assignment in assignments)
-    return f"{setters} && {wrapped}"
+        return rest
+    setters = " && ".join(f'set "{key}={value}"' for key, value in assignments)
+    return f"{setters} && {rest}"
 
 
 def _ensure_checkpoint(ctx: ToolContext) -> str | None:
