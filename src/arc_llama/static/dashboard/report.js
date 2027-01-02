@@ -8,6 +8,7 @@
   if (!dialog || !trigger) return;
 
   const status = dialog.querySelector("#report-status");
+  const blineNote = dialog.querySelector("#report-bline-note");
   const preview = dialog.querySelector("#report-preview");
   const issueLink = dialog.querySelector("#report-issue");
   const discussionLink = dialog.querySelector("#report-discussion");
@@ -24,14 +25,45 @@
     return response.json();
   }
 
+  function renderBlineNote(issue) {
+    if (!blineNote) return;
+    blineNote.textContent = "";
+    const lines = Array.isArray(issue?.bline_routing) ? issue.bline_routing : [];
+    if (!lines.length) {
+      blineNote.hidden = true;
+      return;
+    }
+    const lead = document.createElement("span");
+    lead.textContent = "B-Line engine crashes, loading/inference bugs, or doctor failures go to ";
+    blineNote.appendChild(lead);
+    if (typeof issue.bline_issue_url === "string" && issue.bline_issue_url.startsWith("https://")) {
+      const link = document.createElement("a");
+      link.href = issue.bline_issue_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "B-Line's issue tracker";
+      blineNote.appendChild(link);
+    } else {
+      const fallback = document.createElement("span");
+      fallback.textContent = "B-Line's issue tracker";
+      blineNote.appendChild(fallback);
+    }
+    const tail = document.createElement("span");
+    tail.textContent = ". Install/update/remove, container launch/stop, router, settings, and UI problems go to Arc Llama.";
+    blineNote.appendChild(tail);
+    blineNote.hidden = false;
+  }
+
   async function open() {
     status.textContent = "Collecting details…";
+    if (blineNote) blineNote.hidden = true;
     preview.hidden = true;
     dialog.showModal();
     try {
       const [issue, discussion] = await Promise.all([fetchLink("issue"), fetchLink("discussion")]);
       issueLink.href = issue.url;
       discussionLink.href = discussion.url;
+      renderBlineNote(issue);
       const p = issue.preview;
       preview.querySelector("code").textContent = [p.environment, "", p.gpu, "", p.log].join("\n");
       preview.hidden = false;
@@ -40,6 +72,7 @@
         : "This is what will be filled in. You can edit everything on GitHub.";
     } catch (_) {
       // Keep the plain links from the markup so reporting still works.
+      if (blineNote) blineNote.hidden = true;
       status.textContent = "Couldn't collect details from the server. The links below open an empty report.";
     }
   }

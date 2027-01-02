@@ -73,3 +73,14 @@ the speed comes from.
 1. Delete the model on the Models page, with its files. Files outside your models folder are left alone.
 2. Reload the Discover page and press **Remove B-Line**, or run `arc-llama runtime remove bline`. That takes its image,
    its cache and keys, and any of its model files that are still there, like after a cancelled download. Anything that stayed is named. Docker itself stays.
+
+## Reporting problems
+
+`arc-llama report` (or `arc-llama report --model NAME`) and `arc-llama support-bundle` include B-Line's version and
+image, the redacted tails of its logs (and `bline-ctl.sh doctor --json` output when a host B-Line home exists), and
+list anything that is missing. B-Line keys, home paths, prompt text, and private addresses are redacted first.
+
+- Report B-Line engine crashes, model loading/inference/output bugs inside B-Line, or `bline-ctl.sh doctor` failures
+  to [B-Line's issue tracker](https://github.com/nxtlvlyt/b-line/issues).
+- Report Arc Llama install/update/remove, container launch/stop/watchdog/router, settings, API proxy, or chat UI
+  problems to [Arc Llama's issue tracker](https://github.com/offbyonebit/arc-llama/issues).

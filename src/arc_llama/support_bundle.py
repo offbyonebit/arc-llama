@@ -112,9 +112,32 @@ def _gpu_text(gpus: list[DetectedGPU]) -> str:
 def _model_text(cfg: Config | None) -> str:
     if cfg is None or not cfg.models:
         return "No registered models."
+    from arc_llama.bline_runtime import model_files
+
     lines = []
     for model in cfg.models:
         path = _safe_text(model.path)
+        if model.engine == "bline":
+            try:
+                model_path = Path(model.path).expanduser()
+                model_path.stat()
+            except OSError:
+                size = "missing"
+            else:
+                total = 0
+                found_any = False
+                for entry in model_files(model):
+                    try:
+                        total += entry.stat().st_size
+                        found_any = True
+                    except OSError:
+                        continue
+                size = str(total) if found_any else "directory"
+            parts = [f"name={model.name}", f"path={path}", f"size_bytes={size}", f"port={model.port}", "engine=bline"]
+            if model.bline_preset:
+                parts.append(f"preset={model.bline_preset}")
+            lines.append(" | ".join(parts))
+            continue
         try:
             model_path = Path(model.path).expanduser()
             model_path.stat()
@@ -181,6 +204,8 @@ def _collect_logs(
     max_model_logs: int,
     max_log_bytes: int,
     include_default_autostart: bool = False,
+    extra_secrets: Any = (),
+    required_model_logs: Any = (),
 ) -> list[tuple[str, str]]:
     from arc_llama.config import default_state_dir
     from arc_llama.issue_report import clean_log_text
@@ -190,6 +215,7 @@ def _collect_logs(
     model_logs: list[Path] = []
     startup_logs: list[Path] = []
     autostart_dirs: list[Path] = []
+    required_names = {str(name) for name in required_model_logs}
     if log_dir is not None:
         base = Path(log_dir).expanduser()
         try:
@@ -225,10 +251,12 @@ def _collect_logs(
         except OSError:
             continue
 
+    required_paths = [p for p in sorted(model_logs, key=_mtime, reverse=True) if p.name in required_names]
     selected: list[tuple[str, Path]] = [
         (p.name, p)
         for p in sorted(model_logs, key=_mtime, reverse=True)[: max(0, max_model_logs)]
     ]
+    selected.extend((p.name, p) for p in required_paths)
     selected.extend((p.name, p) for p in sorted(startup_logs, key=_mtime, reverse=True)[:1])
     selected.extend(
         (f"autostart/{p.name}", p)
@@ -244,7 +272,7 @@ def _collect_logs(
         except OSError:
             continue
         seen_names.add(entry_name)
-        collected.append((entry_name, clean_log_text(tail) + "\n"))
+        collected.append((entry_name, clean_log_text(tail, extra_secrets=extra_secrets) + "\n"))
     return collected
 
 
@@ -258,30 +286,62 @@ def create_support_bundle(
     log_dir: Path | None = None,
     max_model_logs: int = 3,
     max_log_bytes: int = 128 * 1024,
+    bline_home: Path | None = None,
+    live_bline_builds: Any = None,
+    extra_secrets: Any = (),
+    run_bline_doctor: bool = True,
+    bline_doctor_runner: Any = None,
 ) -> Path:
-    """Write a diagnostic zip with redacted config, metadata, log tails, and doctor report."""
+    """Write a diagnostic zip with redacted config, metadata, log tails, doctor report, and B-Line diagnostics."""
     import json
 
+    from arc_llama.bline_support import collect_bline_diagnostics
     from arc_llama.issue_report import redact
 
     output = output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    explicit_log_dir = log_dir is not None
+    effective_log_dir = log_dir
+    if effective_log_dir is None and cfg is not None and cfg.paths.state_dir:
+        effective_log_dir = Path(cfg.paths.state_dir)
+    effective_state_dir = (
+        Path(cfg.paths.state_dir).expanduser()
+        if (cfg is not None and cfg.paths.state_dir)
+        else effective_log_dir
+    )
+
+    bline_diag = collect_bline_diagnostics(
+        cfg,
+        state_dir=effective_state_dir,
+        log_dir=effective_log_dir,
+        bline_home=bline_home,
+        live_builds=live_bline_builds,
+        extra_secrets=extra_secrets,
+        max_log_bytes=max_log_bytes,
+        run_doctor=run_bline_doctor,
+        doctor_runner=bline_doctor_runner,
+    )
+    secrets = tuple(bline_diag.secrets)
+
+    def _redact_with_secrets(value: str) -> str:
+        return redact(value, extra_secrets=secrets)
+
     config_text = "config file not found\n"
     if config_path.exists():
         try:
             config_text = redact_config(config_path.read_bytes().decode("utf-8-sig"))
         except (OSError, ValueError) as exc:
             # Text that doesn't parse can't be redacted safely, so leave it out.
-            config_text = f"# config.toml left out, could not read it: {_safe_text(str(exc))}\n"
-    explicit_log_dir = log_dir is not None
-    effective_log_dir = log_dir
-    if effective_log_dir is None and cfg is not None and cfg.paths.state_dir:
-        effective_log_dir = Path(cfg.paths.state_dir)
+            config_text = (
+                f"# config.toml left out, could not read it: {_redact_with_secrets(str(exc))}\n"
+            )
     logs = _collect_logs(
         effective_log_dir,
         max_model_logs=max_model_logs,
         max_log_bytes=max_log_bytes,
         include_default_autostart=not explicit_log_dir,
+        extra_secrets=secrets,
+        required_model_logs=bline_diag.model_log_names,
     )
     contents = ["config.toml (redacted)", "hardware.txt", "models.txt", "plugins.txt"]
     if doctor_report is not None:
@@ -292,6 +352,10 @@ def create_support_bundle(
     else:
         contents.append("logs/ (none found)")
         log_note = "no log files found"
+    if bline_diag.present:
+        included_bline = ", ".join(bline_diag.found) if bline_diag.found else "summary.txt only"
+        missing_bline = ", ".join(bline_diag.missing) if bline_diag.missing else "none"
+        contents.append(f"bline/ (included: {included_bline}; missing: {missing_bline})")
     manifest = (
         "\n".join(
             (
@@ -306,7 +370,12 @@ def create_support_bundle(
         + "\n"
     )
     doctor_text = (
-        json.dumps(_redact_json_value(doctor_report, redact), indent=2, ensure_ascii=False) + "\n"
+        json.dumps(
+            _redact_json_value(doctor_report, _redact_with_secrets),
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
         if doctor_report is not None
         else None
     )
@@ -320,4 +389,15 @@ def create_support_bundle(
             archive.writestr("doctor.json", doctor_text)
         for name, body in logs:
             archive.writestr(f"logs/{name}", body)
+        if bline_diag.present:
+            archive.writestr("bline/summary.txt", bline_diag.summary_text())
+            for name, body in bline_diag.home_logs:
+                archive.writestr(f"bline/{name}", body)
+            if bline_diag.doctor_json is not None:
+                archive.writestr(
+                    "bline/doctor.json",
+                    json.dumps(bline_diag.doctor_json, indent=2, ensure_ascii=False) + "\n",
+                )
+            elif bline_diag.doctor_text and bline_diag.doctor_status not in {"missing", "skipped"}:
+                archive.writestr("bline/doctor.txt", bline_diag.doctor_text + "\n")
     return output
