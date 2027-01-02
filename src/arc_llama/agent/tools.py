@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -1259,7 +1260,11 @@ async def run_command_async(command: str, root: Path, timeout: float = 60.0) -> 
                 if sys.platform != "win32":
                     _force_kill_process_tree(proc.pid)
         if not task.cancelled():
-            task.exception()
+            exc = task.exception()
+            if exc is not None:
+                logging.getLogger(__name__).warning(
+                    "agent: command cleanup failed for pid %s: %r", proc.pid, exc
+                )
 
     if cancelled_during_spawn:
         await _cancel_cleanup()

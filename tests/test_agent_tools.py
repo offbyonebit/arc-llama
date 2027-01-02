@@ -588,6 +588,7 @@ async def test_run_command_cancel_escalates_sigkill_for_sigterm_ignoring_child(
     tmp_root: Path, monkeypatch
 ) -> None:
     import asyncio
+    import os
     import shlex
     import signal
     import time
@@ -595,6 +596,14 @@ async def test_run_command_cancel_escalates_sigkill_for_sigterm_ignoring_child(
     from arc_llama.agent.tools import TOOLS, ToolContext
 
     allowed, real_kill = _allow_own_process_signals(monkeypatch)
+    prev_killpg = os.killpg
+    killpg_calls: list[tuple[int, int]] = []
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+        prev_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", recording_killpg)
     real_shell = asyncio.create_subprocess_shell
     real_exec = asyncio.create_subprocess_exec
 
@@ -633,9 +642,20 @@ async def test_run_command_cancel_escalates_sigkill_for_sigterm_ignoring_child(
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and _pid_alive_real(child_pid, real_kill):
             await asyncio.sleep(0.05)
-        assert not _pid_alive_real(child_pid, real_kill), (
-            f"SIGTERM-ignoring child {child_pid} survived cancel"
-        )
+        if _pid_alive_real(child_pid, real_kill):
+            try:
+                child_pgid: int | str = os.getpgid(child_pid)
+            except OSError as exc:
+                child_pgid = f"err:{exc}"
+            try:
+                stat = Path(f"/proc/{child_pid}/stat").read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                stat = f"err:{exc}"
+            pytest.fail(
+                f"SIGTERM-ignoring child {child_pid} survived cancel "
+                f"(allowed={sorted(allowed)}, killpg_calls={killpg_calls}, "
+                f"child_pgid={child_pgid}, stat={stat!r})"
+            )
     finally:
         if _pid_alive_real(child_pid, real_kill):
             try:
