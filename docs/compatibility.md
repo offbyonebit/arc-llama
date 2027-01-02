@@ -7,13 +7,17 @@ below may still happen during 0.9, but releases will document them.
 
 - Windows 10/11 x86-64 and Linux x86-64.
 - Python 3.10 through 3.14.
-- Battlemage GPUs recognized by `arc-llama gpus`; native validation is recorded
-  for the Arc Pro B60 on Linux (see the README's Tested hardware table).
-- Alchemist and Lunar Lake GPUs are recognized and expected to work through the
+- Native validation is recorded for the **Arc Pro B60 (24 GiB)** on Linux
+  (Vulkan and SYCL) and Windows 11 (Vulkan); see the README's Tested hardware
+  table.
+- Other Battlemage discrete cards (B570, B580, Pro B50, Pro B65, Pro B70) and
+  Alchemist (A-series) GPUs are recognized and expected to work through the
   same Vulkan and SYCL runtimes, but no native results have been recorded for
-  them yet, so they are not covered by this contract. Hardware reports
-  ([issue #71](https://github.com/offbyonebit/arc-llama/issues/71)) move a
-  device into the validated list.
+  them yet, so they are not covered by this contract.
+- Integrated Intel graphics (Lunar Lake, Panther Lake, Arrow Lake) are detected
+  when no discrete Arc card is present, but are not tuned for yet. Hardware
+  reports ([issue #71](https://github.com/offbyonebit/arc-llama/issues/71)) move
+  a device into the validated list.
 - Vulkan is the portable default. SYCL is supported when a compatible Intel
   oneAPI runtime and SYCL llama.cpp build are installed.
 
@@ -89,11 +93,13 @@ Arc Llama also provides a small compatibility surface for Ollama-aware clients:
   details. It omits unmeasured VRAM allocation, content digests and per-request
   expiration times. Upstream-server residency is not observable here.
 
-Common client settings `keep_alive`, `think` and server load options such as
+Common client settings `keep_alive` and server load options such as
 `num_ctx`, `num_gpu`, `num_thread`, `num_batch`, `main_gpu`, `use_mmap`,
 `use_mlock`, `numa`, `low_vram`, `f16_kv`, `logits_all`, `vocab_only` and
 `num_gqa` are accepted and ignored. Configure model lifetime, context and runtime
-settings in Arc Llama's controls; `think` does not change reasoning behavior.
+settings in Arc Llama's controls. `think` (`true`, `false`, or an effort level
+such as `"low"` or `"none"`) is translated for `/api/chat` and `/api/generate`
+the same way as the chat **Think** control.
 Unmappable prompt controls (raw/templates/suffixes and legacy encoded context)
 and unknown options return clear errors. Load-only empty requests are refused
 rather than being treated as chat generation. Invalid upstream tool arguments

@@ -98,12 +98,17 @@ off, Arc Llama never contacts PyPI.
 `kv_class` controls the KV-cache size estimate that `arc-llama add` uses to
 pick a context length. Currently:
 
-| value             | per-token f16 KV | typical for                                  |
-|-------------------|------------------|----------------------------------------------|
-| `default`         | ~80 KiB          | most ≤30B dense models, conservative ceiling |
-| `qwen3_27b_dense` | ~70 KiB          | Qwen 3 27B dense                             |
-| `moe_a3b`         | ~24 KiB          | Qwen 3 30B/35B-A3B MoE                       |
-| `gemma_swa`       | ~16 KiB          | Gemma 3/4 (interleaved sliding-window attn)  |
+| value                 | per-token f16 KV | typical for                                  |
+|-----------------------|------------------|----------------------------------------------|
+| `default`             | ~70 KiB          | most ≤30B dense models, conservative ceiling |
+| `qwen3_dense`         | ~67 KiB          | Qwen 3 0.6B–32B dense (incl. Coder, Instruct)|
+| `qwen3_27b_dense`     | ~67 KiB          | kept for backwards compatibility             |
+| `qwen2_5`             | ~70 KiB          | Qwen 2.5 / Qwen 2.5-Coder dense              |
+| `moe_a3b`             | ~20 KiB          | Qwen 3 30B/35B-A3B-class MoE                 |
+| `gemma_swa`           | ~16 KiB          | Gemma 2/3/4 (interleaved sliding-window attn)|
+| `phi4`                | ~72 KiB          | Phi-4 / Phi-4-reasoning 14.7B dense          |
+| `llama3`              | ~75 KiB          | Llama 3.x / 4 dense & small MoE distills     |
+| `deepseek_r1_distill` | ~70 KiB          | R1 distill on Llama/Qwen                     |
 
 `arc-llama add` sizes the context length to the detected GPU's VRAM and the
 model's file size. You can cap the auto-suggested value with the environment
