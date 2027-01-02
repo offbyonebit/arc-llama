@@ -722,3 +722,39 @@ async def test_run_command_cancel_during_spawn_still_kills_process(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert reaped == [424242]
+
+
+@pytest.mark.asyncio
+async def test_run_command_spawn_oserror_with_and_without_cancel(
+    tmp_root: Path, monkeypatch
+) -> None:
+    import asyncio
+
+    from arc_llama.agent import tools as tools_mod
+
+    async def fail_immediate(*_args, **_kwargs):
+        raise FileNotFoundError("no such binary")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", fail_immediate)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_immediate)
+    res = await tools_mod.run_command_async("echo hi", tmp_root)
+    assert res.error is True
+    assert "Error running command: no such binary" in res.content
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail_after_wait(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        raise OSError("boom")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", fail_after_wait)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_after_wait)
+    task = asyncio.create_task(tools_mod.run_command_async("echo hi", tmp_root))
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task

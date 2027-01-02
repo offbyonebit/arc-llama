@@ -1234,17 +1234,21 @@ async def run_command_async(command: str, root: Path, timeout: float = 60.0) -> 
 
     spawn_task = asyncio.create_task(spawn_coro)
     cancelled_during_spawn = False
-    while not spawn_task.done():
-        try:
-            await asyncio.shield(spawn_task)
-        except asyncio.CancelledError:
-            cancelled_during_spawn = True
     try:
+        while not spawn_task.done():
+            try:
+                await asyncio.shield(spawn_task)
+            except asyncio.CancelledError:
+                cancelled_during_spawn = True
         proc = spawn_task.result()
     except OSError as e:
         if cancelled_during_spawn:
             raise asyncio.CancelledError from e
         return ToolResult(f"Error running command: {e}", error=True)
+    except Exception as e:
+        if cancelled_during_spawn:
+            raise asyncio.CancelledError from e
+        raise
 
     async def _cancel_cleanup() -> None:
         task = asyncio.create_task(_kill_and_reap_async(proc))
