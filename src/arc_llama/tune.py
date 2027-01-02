@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import statistics
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -55,6 +56,14 @@ log = logging.getLogger("arc_llama.tune")
 TUNE_PROMPT_TOKENS = 1024
 """Longer than the benchmark default: prompt-eval differences between ubatch
 settings only show up once the prompt spans several ubatches."""
+
+TUNE_MIN_GAIN = 0.05
+"""Minimum confirmed relative speed win required to replace the incumbent."""
+
+TUNE_CONFIRM_MARGIN = 0.20
+"""Close-call band matching ~20% run-to-run noise; wins inside trigger re-measurement."""
+
+NO_REAL_DIFF_NOTE = "no real difference, kept yours"
 
 TARGETS = ("balanced", "generation", "prompt")
 
@@ -642,17 +651,22 @@ async def tune_model(
         state: dict[str, Any],
         *,
         depth_tokens: int | None = None,
+        bypass_cache: bool = False,
+        force_reload: bool = False,
     ) -> tuple[BenchmarkResult, float | None, str | None]:
         # depth_tokens overrides prompt_tokens for stages measured at the
         # declared workload depth; the cache key must include it because the
         # same config at 1k and at 32k is two different measurements.
         pt = depth_tokens or prompt_tokens
         key = (_state_key(state), pt)
-        if key in measured:
+        if not bypass_cache and key in measured:
             res, sc = measured[key]
             return res, sc, "same config as an earlier run"
         # Trials stay in memory; only the final restore below writes config.toml.
-        err = await _apply_edits(client, model_name, {**state, "persist": False})
+        edit_payload: dict[str, Any] = {**state, "persist": False}
+        if force_reload:
+            edit_payload["force_reload"] = True
+        err = await _apply_edits(client, model_name, edit_payload)
         if err:
             res = BenchmarkResult(
                 model=model_name,
@@ -716,8 +730,52 @@ async def tune_model(
                 error=f"measurement failed: {exc}",
             )
         sc = score_result(res, target, priority)
-        measured[key] = (res, sc)
+        if not bypass_cache:
+            measured[key] = (res, sc)
         return res, sc, None
+
+    async def _beats_incumbent(
+        client: httpx.AsyncClient,
+        incumbent_state: dict[str, Any],
+        incumbent_score: float,
+        candidate_state: dict[str, Any],
+        candidate_score: float | None,
+        *,
+        depth_tokens: int | None = None,
+    ) -> tuple[bool, float | None, str | None]:
+        """Confirm a candidate genuinely beats the incumbent beyond run-to-run noise."""
+        if candidate_score is None or candidate_score <= incumbent_score:
+            return False, None, None
+        if incumbent_score <= 0 or candidate_score >= incumbent_score * (1.0 + TUNE_CONFIRM_MARGIN):
+            return True, candidate_score, None
+        inc_samples = [incumbent_score]
+        cand_samples = [candidate_score]
+        for _ in range(2):
+            for sample_state, target_list in (
+                (incumbent_state, inc_samples),
+                (candidate_state, cand_samples),
+            ):
+                if should_abort and should_abort():
+                    report.aborted = True
+                    return False, None, None
+                _, re_sc, _ = await measure(
+                    client,
+                    sample_state,
+                    depth_tokens=depth_tokens,
+                    bypass_cache=True,
+                    force_reload=True,
+                )
+                if report.aborted:
+                    return False, None, None
+                if re_sc is not None:
+                    target_list.append(re_sc)
+        if len(cand_samples) < 2:
+            return False, None, NO_REAL_DIFF_NOTE
+        inc_med = statistics.median(inc_samples)
+        cand_med = statistics.median(cand_samples)
+        if cand_med >= inc_med * (1.0 + TUNE_MIN_GAIN):
+            return True, cand_med, None
+        return False, cand_med, NO_REAL_DIFF_NOTE
 
     from arc_llama.http_client import async_http_client
 
@@ -837,12 +895,25 @@ async def tune_model(
                         return True
                     st = await _try_offload(below)
                     if st.score is not None and st.score > (anchor.score or 0):
-                        # Estimator was conservative: less offload fits and
-                        # measures faster. One step only — do not chase the
-                        # floor with more cold starts.
-                        anchor.chosen = False
-                        st.chosen = True
-                        winner_step = st
+                        inc_state = {**base_state, **best_edits, "n_cpu_moe": n_min}
+                        cand_state = {**base_state, **best_edits, "n_cpu_moe": below}
+                        won, conf_score, note = await _beats_incumbent(
+                            client, inc_state, anchor.score or 0.0, cand_state, st.score
+                        )
+                        if report.aborted:
+                            return True
+                        if won:
+                            # Estimator was conservative: less offload fits and
+                            # measures faster. One step only — do not chase the
+                            # floor with more cold starts.
+                            anchor.chosen = False
+                            st.chosen = True
+                            st.score = conf_score
+                            winner_step = st
+                        elif note:
+                            st.skipped_reason = note
+                            if conf_score is not None:
+                                st.score = conf_score
                     # A failing below-probe is information, not an error:
                     # n_min stands and we stop probing downward.
                 # No upward probe on the success path: more offload is
@@ -958,20 +1029,35 @@ async def tune_model(
                     ot_winner = st
             if ot_winner is not None and (ot_winner.score or 0) > moe_winner_score:
                 chosen = ot_winner.edits["override_tensor"]
-                log.info(
-                    "tune %s: override_tensor %s beats n_cpu_moe=%d (score %.1f > %.1f); using -ot",
-                    model_name,
-                    chosen,
-                    n_moe_winner,
-                    ot_winner.score or 0,
-                    moe_winner_score,
+                inc_state = {**base_state, **best_edits}
+                cand_state = {**base_state, **best_edits, "override_tensor": list(chosen)}
+                cand_state.pop("n_cpu_moe", None)
+                won, conf_score, note = await _beats_incumbent(
+                    client, inc_state, moe_winner_score, cand_state, ot_winner.score
                 )
-                best_edits.pop("n_cpu_moe", None)
-                best_edits["override_tensor"] = chosen
-                if ot_winner.result is not None:
-                    best_result = ot_winner.result
-                    best_score = ot_winner.score
-                return True
+                if report.aborted:
+                    return True
+                if won:
+                    log.info(
+                        "tune %s: override_tensor %s beats n_cpu_moe=%d (score %.1f > %.1f); using -ot",
+                        model_name,
+                        chosen,
+                        n_moe_winner,
+                        conf_score or 0,
+                        moe_winner_score,
+                    )
+                    ot_winner.chosen = True
+                    ot_winner.score = conf_score
+                    best_edits.pop("n_cpu_moe", None)
+                    best_edits["override_tensor"] = chosen
+                    if ot_winner.result is not None:
+                        best_result = ot_winner.result
+                        best_score = conf_score
+                    return True
+                if note:
+                    ot_winner.skipped_reason = note
+                    if conf_score is not None:
+                        ot_winner.score = conf_score
             log.info(
                 "tune %s: override_tensor did not beat n_cpu_moe=%d; keeping simpler flag",
                 model_name,
@@ -1121,11 +1207,28 @@ async def tune_model(
                     # may contribute to the final restored recipe.
                     break
                 if stage_winner is not None:
-                    stage_winner.chosen = True
-                    best_edits.update(stage_winner.edits)
-                    if stage_winner.result is not None:
-                        best_result = stage_winner.result
-                        best_score = stage_winner.score
+                    cand_state = {**base_state, **best_edits, **stage_winner.edits}
+                    won, conf_score, note = await _beats_incumbent(
+                        client,
+                        anchor_state,
+                        bar,
+                        cand_state,
+                        stage_winner.score,
+                        depth_tokens=stage_depth,
+                    )
+                    if report.aborted:
+                        break
+                    if won:
+                        stage_winner.chosen = True
+                        stage_winner.score = conf_score
+                        best_edits.update(stage_winner.edits)
+                        if stage_winner.result is not None:
+                            best_result = stage_winner.result
+                            best_score = conf_score
+                    elif note:
+                        stage_winner.skipped_reason = note
+                        if conf_score is not None:
+                            stage_winner.score = conf_score
         finally:
             report.best_edits = dict(best_edits)
             report.best = best_result
@@ -1223,7 +1326,14 @@ def print_report(report: TuneReport) -> None:
         if r.error:
             table.add_row(step.label, "[red]failed[/red]", "", "", "")
             continue
-        note = "◀ chosen" if step.chosen else ("(cached)" if step.skipped_reason else "")
+        if step.chosen:
+            note = "◀ chosen"
+        elif step.skipped_reason == NO_REAL_DIFF_NOTE:
+            note = NO_REAL_DIFF_NOTE
+        elif step.skipped_reason:
+            note = "(cached)"
+        else:
+            note = ""
         table.add_row(
             step.label,
             _fmt(r.prompt_eval_tok_s),
@@ -1234,7 +1344,10 @@ def print_report(report: TuneReport) -> None:
     console.print(table)
 
     if not report.best_edits:
-        console.print("[dim]Baseline recipe is already the best of the tried configs.[/dim]")
+        if any(s.skipped_reason == NO_REAL_DIFF_NOTE for s in report.steps):
+            console.print("[dim]No real difference, kept yours.[/dim]")
+        else:
+            console.print("[dim]Baseline recipe is already the best of the tried configs.[/dim]")
         return
     imp = report.improvement_pct
     parts = []

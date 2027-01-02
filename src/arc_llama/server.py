@@ -3722,6 +3722,7 @@ def create_app(
             saved_settings = c.model_saved_settings.get(name)
             persist = body.get("persist", True) is not False
             want_reload = body.get("reload") is True
+            force_reload = body.get("force_reload") is True
             if not persist and saved_settings is None:
                 saved_entry = {
                     "recipe": previous_recipe,
@@ -3764,7 +3765,11 @@ def create_app(
             sig_unchanged = (
                 before_sig is not None and after_sig is not None and before_sig == after_sig
             )
-            will_rebuild = not sig_unchanged or (persist and had_failed_reload and want_reload)
+            will_rebuild = (
+                force_reload
+                or not sig_unchanged
+                or (persist and had_failed_reload and want_reload)
+            )
             gen: int | None = None
             if persist:
                 reload_errors.pop(name, None)
@@ -3790,7 +3795,7 @@ def create_app(
         if not will_rebuild:
             rebuilt, was_running, reloading = False, False, False
         else:
-            if not sig_unchanged:
+            if force_reload or not sig_unchanged:
                 try:
                     rebuilt, was_running = await rt.rebuild_model(name)
                 except Exception:
