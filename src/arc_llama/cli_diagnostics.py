@@ -563,6 +563,19 @@ def register_diagnostic_commands(
                         hint = "Model remains available. Consider arc-llama runtime rollback."
                     console.print(f"    [yellow]runtime self-check: {escape(detail)}[/yellow]")
                     report.add(f"runtime_correctness_{name}", False, detail, severity="warn", hint=hint)
+            if not is_windows() and (cfg.bline.image or any(m.engine == "bline" for m in cfg.models)):
+                from arc_llama.bline_runtime import bline_kernel_status
+
+                k_status, k_msg = bline_kernel_status()
+                if k_status == "warning":
+                    console.print(f"    [yellow]B-Line kernel: {escape(k_msg)}[/yellow]")
+                    report.add(
+                        "bline_kernel",
+                        False,
+                        k_msg,
+                        severity="warn",
+                        hint="Move off Linux kernel 7.0 (for example to Linux 7.3.8 or newer).",
+                    )
 
         console.print("\n  config:")
         if cfg is not None:

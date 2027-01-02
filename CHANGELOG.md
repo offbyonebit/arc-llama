@@ -19,6 +19,9 @@ and package versions follow [PEP 440](https://peps.python.org/pep-0440/).
   that integrated GPUs aren't tuned for yet and how to pick a small model manually.
 
 ### Added
+- B-Line warns on Linux kernel 7.0 (`doctor` and install plan) about Battlemage
+  `UR_RESULT_ERROR_DEVICE_LOST` resets, explains that crash when seen in B-Line's log, and stops
+  automatic restarts after the second consecutive `DEVICE_LOST` crash.
 - Arc Pro B65 and B70 detection with the `bmg-g31` build target and 32 GB VRAM size.
 - Panther Lake and Wildcat Lake integrated GPU detection with conservative defaults.
 - Muse Glimmer 1.5 30B as a second model for [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, next to

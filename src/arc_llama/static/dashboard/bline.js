@@ -72,7 +72,8 @@ window.ArcDashboard.createBLineController = function createBLineController({
         return;
       }
       el("bline-question").textContent =
-        (plan.updates ? `This updates B-Line, and stops a B-Line model that is loaded. ` : "")
+        (plan.kernel_warning ? `Warning: ${plan.kernel_warning} ` : "")
+        + (plan.updates ? `This updates B-Line, and stops a B-Line model that is loaded. ` : "")
         + `Download ${gb(plan.download_bytes)} for ${model.display_name}? You have ${gb(plan.free_bytes)} free. `
         + `B-Line ${plan.version} and this version of the model are made by ${plan.maker}, not by Arc Llama (${plan.license}). `
         + `We tried this version on ${plan.tried}, but didn't read all of its code. It runs in a Docker container as your user `

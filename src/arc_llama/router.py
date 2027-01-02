@@ -1034,13 +1034,17 @@ class Router:
                         )
                 if not ready:
                     tail = target_srv.tail_log(lines=40)
-                    busy_line = (
-                        await asyncio.to_thread(
-                            lambda: bline_card_busy_line(target_srv.run_log())
+                    busy_line = None
+                    device_lost_line = None
+                    if target_model.engine == "bline":
+                        from arc_llama.bline_runtime import (
+                            bline_device_lost_line,
+                            describe_bline_device_lost_failure,
                         )
-                        if target_model.engine == "bline"
-                        else None
-                    )
+
+                        run_log_text = await asyncio.to_thread(target_srv.run_log)
+                        busy_line = bline_card_busy_line(run_log_text)
+                        device_lost_line = bline_device_lost_line(run_log_text)
                     log.error(
                         "model %s failed health-check; stopping it",
                         target_model.name,
@@ -1062,6 +1066,12 @@ class Router:
                             target_gpu.pci_slot,
                             ignored_pids=ignored,
                             log_line=busy_line,
+                        )
+                        self.metrics["last_error"] = failure.message
+                        raise failure
+                    if device_lost_line:
+                        failure = describe_bline_device_lost_failure(
+                            target_model.name, log_line=device_lost_line
                         )
                         self.metrics["last_error"] = failure.message
                         raise failure

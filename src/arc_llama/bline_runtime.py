@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -1002,6 +1003,79 @@ def stop_container(name: str, port: int, grace_seconds: float) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_BLINE_DEVICE_LOST_RE = re.compile(
+    r"UR_RESULT_ERROR_DEVICE_LOST|level_zero backend failed with error:\s*20\b",
+    re.IGNORECASE,
+)
+
+
+def bline_kernel_status(release: str | None = None) -> tuple[str, str]:
+    """Return ``(status, message)`` for B-Line on a Linux kernel release.
+
+    ``status`` is ``"no"`` (<7.0), ``"warning"`` (7.0.x, known ``DEVICE_LOST``
+    under sustained Battlemage load), ``"yes"`` (>=7.1), or ``"unknown"``.
+    """
+    from arc_llama.platform_checks import parse_kernel_version
+
+    rel = (release if release is not None else platform.release()).strip()
+    kv = parse_kernel_version(rel)
+    if kv is None:
+        return "unknown", ""
+    if kv < (7, 0):
+        return (
+            "no",
+            f"Linux kernel {kv[0]}.{kv[1]} is older than B-Line's Linux 7.0 minimum; "
+            "upgrade to Linux 7.3.8 or newer.",
+        )
+    if kv == (7, 0):
+        return (
+            "warning",
+            "Linux kernel 7.0 can drop the GPU (UR_RESULT_ERROR_DEVICE_LOST) under "
+            "sustained B-Line load on Battlemage. Move off kernel 7.0 (for example "
+            "to Linux 7.3.8 or newer); no B-Line setting avoids this on 7.0.",
+        )
+    return "yes", ""
+
+
+def bline_device_lost_line(log_text: str) -> str | None:
+    """Return the first B-Line log line showing a Level Zero DEVICE_LOST crash."""
+    for raw in log_text.splitlines():
+        if _BLINE_DEVICE_LOST_RE.search(raw):
+            return raw.strip()
+    return None
+
+
+def bline_device_lost_message(model_name: str, *, stopped_after: int | None = None) -> str:
+    """Plain explanation for a B-Line UR_RESULT_ERROR_DEVICE_LOST crash."""
+    if stopped_after is not None:
+        return (
+            f"B-Line model {model_name!r} hit UR_RESULT_ERROR_DEVICE_LOST "
+            f"{stopped_after} times in a row, so automatic restarts stopped. "
+            "On Linux kernel 7.0 the xe driver can drop the GPU under sustained load; "
+            "move off kernel 7.0 (for example to Linux 7.3.8 or newer) and check "
+            "dmesg for xe engine resets before starting it again."
+        )
+    return (
+        f"B-Line model {model_name!r} stopped with UR_RESULT_ERROR_DEVICE_LOST. "
+        "On Linux kernel 7.0 the xe driver can drop the GPU under sustained load; "
+        "move off kernel 7.0 (for example to Linux 7.3.8 or newer) and check "
+        "dmesg for xe engine resets."
+    )
+
+
+def describe_bline_device_lost_failure(
+    model_name: str, *, log_line: str
+) -> StartupFailureError:
+    """Build a structured StartupFailureError for a B-Line DEVICE_LOST crash."""
+    return StartupFailureError(
+        "gpu_unavailable",
+        bline_device_lost_message(model_name),
+        "Move off Linux kernel 7.0 (for example to Linux 7.3.8 or newer) and check "
+        "dmesg for xe engine resets before retrying.",
+        details={"model": model_name, "log_line": log_line},
+    )
+
+
 def install_plan(
     cfg: Config, entry: BLineModel, *, own: dict[str, Path] | None = None, name: str = "", gpu: GPUConfig | None = None
 ) -> dict[str, Any]:
@@ -1049,6 +1123,7 @@ def install_plan(
             and entry.low_ram_gib < entry.default_ram_gib
             and available_gib < entry.default_ram_gib + emergency_gib
         )
+    k_status, k_msg = bline_kernel_status() if sys.platform == "linux" else ("unknown", "")
     return {
         "model": entry.id,
         "display_name": entry.display_name,
@@ -1058,6 +1133,8 @@ def install_plan(
         "image": release.image,
         "gpu_pci_slot": target_gpu.pci_slot if target_gpu is not None else None,
         "low_ram_mode": low_ram_mode,
+        "kernel_status": k_status,
+        "kernel_warning": k_msg if k_status == "warning" else "",
         "updates": cfg.bline.image not in ("", release.image),
         "license": BLINE_LICENSE,
         "sources": [BLINE_UPSTREAM_REPO, *(f"https://huggingface.co/{f.repo}" for f in entry.parts.values())],

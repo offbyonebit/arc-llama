@@ -33,6 +33,8 @@ class _Health:
     next_attempt: float = 0
     paused: bool = False
     error: str | None = None
+    device_lost_streak: int = 0
+    device_lost_needs_new_start: bool = False
 
 
 class ServerWatchdog:
@@ -65,6 +67,8 @@ class ServerWatchdog:
         if state is not None:
             state.pending = False
             state.failures = 0
+            state.device_lost_streak = 0
+            state.device_lost_needs_new_start = False
             state.error = None
 
     def clear_restart_notice(self, name: str) -> None:
@@ -225,10 +229,70 @@ class ServerWatchdog:
                     if (
                         self._busy() or rt._servers.get(name) is not srv
                         or self.states.get(name) is not state
+                        or name in rt._stopping
                         or (not srv.ready and not state.pending)
                         or (state.pending and any(n != name for n in rt.running_models()))
                     ):
                         continue
+                    model_cfg = rt.cfg.find_model(name)
+                    is_bline = bool(
+                        (model_cfg is not None and model_cfg.engine == "bline")
+                        or getattr(getattr(srv, "plan", None), "container", None)
+                    )
+                    if is_bline and hasattr(srv, "run_log"):
+                        from arc_llama.bline_runtime import (
+                            bline_device_lost_line,
+                            bline_device_lost_message,
+                        )
+
+                        log_text = await asyncio.to_thread(srv.run_log)
+                        if (
+                            self._busy() or rt._servers.get(name) is not srv
+                            or self.states.get(name) is not state
+                            or name in rt._stopping
+                            or (not srv.ready and not state.pending)
+                            or (state.pending and any(n != name for n in rt.running_models()))
+                        ):
+                            continue
+                        lost_line = (
+                            bline_device_lost_line(log_text)
+                            if isinstance(log_text, str)
+                            else None
+                        )
+                        if lost_line is not None:
+                            if not state.device_lost_needs_new_start:
+                                state.device_lost_streak += 1
+                                state.device_lost_needs_new_start = True
+                                if state.device_lost_streak >= 2:
+                                    stop_failed = False
+                                    rt._stopping.add(name)
+                                    try:
+                                        await srv.astop()
+                                    except Exception:
+                                        stop_failed = True
+                                        log.exception("watchdog: failed stopping %s after DEVICE_LOST", name)
+                                    finally:
+                                        rt._stopping.discard(name)
+                                    if not stop_failed:
+                                        rt.metrics["stops"] += 1
+                                    state.paused = True
+                                    state.pending = False
+                                    err = bline_device_lost_message(
+                                        name, stopped_after=state.device_lost_streak
+                                    )
+                                    if stop_failed:
+                                        err += " Stopping the container also failed; check docker ps."
+                                    state.error = err
+                                    rt.metrics["last_error"] = state.error
+                                    log.error("%s", state.error)
+                                    continue
+                                log.warning("%s", bline_device_lost_message(name))
+                        else:
+                            state.device_lost_streak = 0
+                            state.device_lost_needs_new_start = False
+                    elif is_bline:
+                        state.device_lost_streak = 0
+                        state.device_lost_needs_new_start = False
                     now = self.now()
                     while state.attempts and state.attempts[0] <= now - 3600:
                         state.attempts.popleft()
@@ -253,6 +317,7 @@ class ServerWatchdog:
                         await rt.recheck_bline(srv)
                         started = True
                         srv.start(log_dir=rt.log_dir)
+                        state.device_lost_needs_new_start = False
                         if not await srv.wait_ready(rt.cfg.server.model_load_seconds):
                             raise RuntimeError("llama-server did not become healthy")
                         model_cfg = rt.cfg.find_model(name)
