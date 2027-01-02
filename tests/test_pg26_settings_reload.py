@@ -375,6 +375,7 @@ def test_concurrent_edit_mid_reload_and_gen_guards(tmp_path: Path) -> None:
         srv = _FakeSrv(running=True, ready=True)
         rt._servers["m"] = srv
         gen1_release: asyncio.Event | None = None
+        gen2_release: asyncio.Event | None = None
         gen1_started = asyncio.Event()
         gen2_started = asyncio.Event()
         attempt = 0
@@ -386,15 +387,16 @@ def test_concurrent_edit_mid_reload_and_gen_guards(tmp_path: Path) -> None:
             return True, was_running
 
         async def staged_load(name: str) -> tuple[ModelConfig, _FakeSrv]:
-            nonlocal attempt, gen1_release
+            nonlocal attempt, gen1_release, gen2_release
             attempt += 1
             if attempt == 1:
                 gen1_release = asyncio.Event()
                 gen1_started.set()
                 await gen1_release.wait()
                 raise RuntimeError("stale gen1 failure")
+            gen2_release = asyncio.Event()
             gen2_started.set()
-            await asyncio.sleep(0.02)
+            await gen2_release.wait()
             srv.is_running = True
             srv.ready = True
             return cfg.find_model(name), srv
@@ -412,13 +414,19 @@ def test_concurrent_edit_mid_reload_and_gen_guards(tmp_path: Path) -> None:
             assert r2.status_code == 200 and r2.json()["reloading"] is True
             assert app.state.model_last_good_settings["m"]["recipe"] == {"ctx": 16384}
 
-            _wait_until(lambda: attempt == 2)
-            _wait_until(lambda: "m" not in app.state.model_reloading)
+            portal = client.portal
+            assert portal is not None
+            try:
+                _wait_until(lambda: attempt == 2 and gen2_release is not None)
+                assert gen2_release is not None
+                portal.call(gen2_release.set)
+                _wait_until(lambda: "m" not in app.state.model_reloading)
+            finally:
+                if gen2_release is not None:
+                    portal.call(gen2_release.set)
 
             # Release stale gen 1 failure; it must NOT overwrite gen 2 success state.
             assert gen1_release is not None
-            portal = client.portal
-            assert portal is not None
             portal.call(gen1_release.set)
             time.sleep(0.05)
 

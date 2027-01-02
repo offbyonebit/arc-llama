@@ -229,7 +229,7 @@ async def test_a_missing_docker_is_named_and_installing_it_is_enough(
 @LINUX
 def test_preflight_wants_the_model_folder(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("arc_llama.preflight._check_runtime", lambda *_a: None)
-    monkeypatch.setattr("arc_llama.preflight._check_port", lambda *_a: None)
+    monkeypatch.setattr("arc_llama.preflight._check_port", lambda *_a, **_k: None)
     model, gpu = cfg.models[0], cfg.gpus[0]
     plan = build_plan(cfg, model, gpu)
     preflight_launch(model, gpu, plan)
